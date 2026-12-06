@@ -208,6 +208,20 @@ pub struct BotDatabase {
     /// Session secret — placeholder values only, never log.
     #[serde(rename = "BackingSteamGuardData", skip_serializing_if = "Option::is_none")]
     pub steam_guard_data: Option<String>,
+    /// XinuRustyFarm extension (not an ASF field; ASF ignores the
+    /// unknown property when loading): set when the user stops this
+    /// bot explicitly. A marked bot must not auto-start — not on
+    /// process start, not on background starts — until an explicit
+    /// Start clears the marker (user decision, 2026-12-06; a
+    /// deliberate deviation from ASF, where Stop is runtime-only).
+    /// Omitted from the file while `false`, so unmarked databases
+    /// keep ASF's exact shape.
+    #[serde(
+        rename = "StoppedByUser",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub stopped_by_user: bool,
     #[serde(rename = "TradingBlacklistSteamIDs")]
     pub trading_blacklist_steam_ids: BTreeSet<u64>,
     /// From ASF's `GenericDatabase` base class.
@@ -218,6 +232,11 @@ pub struct BotDatabase {
 }
 
 db_impl!(BotDatabase);
+
+/// For `skip_serializing_if` on bool fields that only serialize when set.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// Serialize an insertion-ordered pair list as a JSON object (ASF's
 /// `OrderedDictionary` shape).
@@ -403,6 +422,22 @@ mod tests {
         assert!(!bot.trade_restrictions_acknowledged);
         assert!(bot.mobile_authenticator.is_none());
         assert!(bot.games_to_redeem_in_background.is_empty());
+    }
+
+    #[test]
+    fn stopped_by_user_marker_round_trip() {
+        // Absent from the file → false, and an unmarked database keeps
+        // ASF's exact shape (the field is not written at all).
+        let db = BotDatabase::from_json("{}").unwrap();
+        assert!(!db.stopped_by_user);
+        assert!(!db.to_json().unwrap().contains("StoppedByUser"));
+
+        // Marked → survives a serialize/parse round trip.
+        let db = BotDatabase::from_json(r#"{ "StoppedByUser": true }"#).unwrap();
+        assert!(db.stopped_by_user);
+        let text = db.to_json().unwrap();
+        assert!(text.contains("\"StoppedByUser\": true"), "missing marker in:\n{text}");
+        assert_eq!(BotDatabase::from_json(&text).unwrap(), db);
     }
 
     #[test]

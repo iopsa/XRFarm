@@ -1140,6 +1140,60 @@ impl BotHandle {
         }
         Ok(format!("Bot {} stopped.", self.name))
     }
+
+    /// The persistent "stopped by user" marker (user decision,
+    /// 2026-12-06): a deliberate deviation from ASF, where Stop is a
+    /// runtime-only state and every enabled bot restarts with the
+    /// process. Here an explicit Stop is recorded in the bot database
+    /// and survives process restarts; only an explicit Start clears
+    /// it. Internal stops (shutdown, config replacement, delete,
+    /// reconnect) go through `stop_inner` and never touch the marker.
+    fn is_stopped_by_user(&self) -> bool {
+        self.load_db().stopped_by_user
+    }
+
+    fn set_stopped_by_user(&self, stopped: bool) {
+        let mut db = self.load_db();
+        if db.stopped_by_user != stopped {
+            db.stopped_by_user = stopped;
+            if let Err(e) = self.save_db(&db) {
+                elog(&format!(
+                    "Bot {}: couldn't persist the stopped-by-user marker: {e}",
+                    self.name
+                ));
+            }
+        }
+    }
+
+    /// Explicit user Start (IPC/ASF-ui Start, or the START command):
+    /// clears the marker, then starts like any other start.
+    fn start_by_user(&self) -> Result<String, String> {
+        self.set_stopped_by_user(false);
+        self.start_inner()
+    }
+
+    /// Explicit user Stop (IPC/ASF-ui Stop, or the STOP command):
+    /// stops the bot, then records the marker so the bot stays down
+    /// across process restarts until it is started again.
+    fn stop_by_user(&self) -> Result<String, String> {
+        let result = self.stop_inner();
+        if result.is_ok() {
+            self.set_stopped_by_user(true);
+        }
+        result
+    }
+
+    /// Automatic/background start (process startup, the post-upsert
+    /// and post-rename background starts): honors the marker. `None`
+    /// means the bot stays stopped by the user's earlier explicit
+    /// Stop and was left alone.
+    fn start_background(&self) -> Option<Result<String, String>> {
+        if self.is_stopped_by_user() {
+            None
+        } else {
+            Some(self.start_inner())
+        }
+    }
 }
 
 fn format_list<T: std::fmt::Display>(
@@ -1590,8 +1644,8 @@ impl CmdBotApi for BotHandle {
     fn status(&self) -> Result<String, String> {
         Ok(format!("Bot {} is {}.", self.name, self.state_text()))
     }
-    fn start(&self) -> Result<String, String> { self.start_inner() }
-    fn stop(&self) -> Result<String, String> { self.stop_inner() }
+    fn start(&self) -> Result<String, String> { self.start_by_user() }
+    fn stop(&self) -> Result<String, String> { self.stop_by_user() }
     fn pause(&self, permanent: bool) -> Result<String, String> {
         *self.paused.lock().unwrap() = true;
         self.set_paused_bot(true);
@@ -2261,7 +2315,9 @@ impl IpcBotApi for IpcBots {
     fn start_bot(&self, name: &str) -> Result<bool, String> {
         let h = self.find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        let result = h.start_inner().map(|_| true);
+        // Explicit Start: also clears the persistent stopped-by-user
+        // marker (see BotHandle::start_by_user).
+        let result = h.start_by_user().map(|_| true);
         if result.is_ok() {
             elog(&format!("Bot {} started.", h.name));
         }
@@ -2270,7 +2326,9 @@ impl IpcBotApi for IpcBots {
     fn stop_bot(&self, name: &str) -> Result<bool, String> {
         let h = self.find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        let result = h.stop_inner().map(|_| true);
+        // Explicit Stop: persistent — the bot stays stopped across
+        // process restarts until an explicit Start.
+        let result = h.stop_by_user().map(|_| true);
         if result.is_ok() {
             elog(&format!("Bot {} stopped.", h.name));
         }
@@ -2378,11 +2436,21 @@ impl IpcBotApi for IpcBots {
         } else if enabled {
             // ASF connects a freshly saved bot in the background; the logon
             // (with a possible Steam Guard round-trip) must not block the
-            // IPC response.
-            std::thread::spawn(move || {
-                let _ = handle.start_inner();
-            });
-            Ok(true)
+            // IPC response. XinuRustyFarm deviation: this background start
+            // honors the persistent stopped-by-user marker — a bot the
+            // user stopped stays stopped after a config edit too, until
+            // an explicit Start.
+            if handle.is_stopped_by_user() {
+                elog(&format!(
+                    "Bot {name} config saved; not started: it was stopped by the user and stays stopped until Start."
+                ));
+                Ok(true)
+            } else {
+                std::thread::spawn(move || {
+                    let _ = handle.start_inner();
+                });
+                Ok(true)
+            }
         } else {
             Ok(true)
         }
@@ -2597,7 +2665,9 @@ impl IpcBotApi for IpcBots {
             }
         }
         elog(&format!("Bot {canonical} renamed to {new_name}."));
-        if enabled {
+        if enabled && !handle.is_stopped_by_user() {
+            // Background start: honors the persistent stopped-by-user
+            // marker (it travels with the renamed bot database).
             std::thread::spawn(move || {
                 let _ = handle.start_inner();
             });
@@ -2802,9 +2872,15 @@ async fn main() {
         handle.set_guard_code(guard_code.clone());
         handle.arm_mafile_code();
         if cfg.enabled {
-            match handle.start_inner() {
-                Ok(msg) => elog(&msg),
-                Err(e) => elog(&format!("Bot {name}: start failed: {e}")),
+            // Process startup is a background start: a bot carrying
+            // the persistent stopped-by-user marker stays stopped
+            // (deviation from ASF, user decision 2026-12-06).
+            match handle.start_background() {
+                Some(Ok(msg)) => elog(&msg),
+                Some(Err(e)) => elog(&format!("Bot {name}: start failed: {e}")),
+                None => elog(&format!(
+                    "Bot {name}: stopped by the user, not starting (it stays stopped until Start)."
+                )),
             }
         } else {
             println!("Bot {name}: disabled in config.");
@@ -2932,8 +3008,10 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::redeem_switches;
+    use super::{redeem_switches, BotHandle};
     use asf_config::e_redeeming_preferences as p;
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
     fn flags(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -2958,5 +3036,68 @@ mod tests {
         // Long flag names work too, case-insensitively.
         let s = redeem_switches(&flags(&["forceforwarding"]), 0);
         assert!(s.forward);
+    }
+
+    /// A fake-client bot handle rooted at a fresh temp config dir, so
+    /// its `<bot>.db` (where the stopped-by-user marker lives) is real.
+    fn temp_handle(name: &str) -> (Arc<BotHandle>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-persistent-stop-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = asf_config::BotConfig::default();
+        config.enabled = true;
+        // The fake client rejects an empty login, like Steam would.
+        config.steam_login = Some("test".to_owned());
+        config.steam_password = Some("test".to_owned());
+        let handle = BotHandle::fake_in(name.to_owned(), config, None, dir.clone());
+        (handle, dir)
+    }
+
+    #[test]
+    fn stop_by_user_sets_persistent_marker() {
+        let (handle, dir) = temp_handle("StopMark");
+        assert!(!handle.is_stopped_by_user());
+        handle.start_by_user().unwrap();
+        assert!(handle.is_running());
+        handle.stop_by_user().unwrap();
+        assert!(!handle.is_running());
+        assert!(handle.is_stopped_by_user());
+        // The marker is really on disk, in the bot database.
+        let db = asf_config::database::BotDatabase::load(&dir.join("StopMark.db")).unwrap();
+        assert!(db.stopped_by_user);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_by_user_clears_persistent_marker() {
+        let (handle, dir) = temp_handle("StartClear");
+        handle.stop_by_user().unwrap();
+        assert!(handle.is_stopped_by_user());
+        handle.start_by_user().unwrap();
+        assert!(handle.is_running());
+        assert!(!handle.is_stopped_by_user());
+        let db = asf_config::database::BotDatabase::load(&dir.join("StartClear.db")).unwrap();
+        assert!(!db.stopped_by_user);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_start_skips_stopped_by_user_bot() {
+        let (handle, dir) = temp_handle("BgSkip");
+        handle.stop_by_user().unwrap();
+        // The startup/background path leaves a marked bot alone.
+        assert!(handle.start_background().is_none());
+        assert!(!handle.is_running());
+        // Without the marker the same path starts the bot.
+        handle.set_stopped_by_user(false);
+        let started = handle
+            .start_background()
+            .expect("an unmarked bot must be started by the background path");
+        assert!(started.is_ok());
+        assert!(handle.is_running());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
