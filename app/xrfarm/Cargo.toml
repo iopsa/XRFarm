@@ -16,5 +16,4 @@ asf-ipc = { path = "../../crates/asf-ipc" }
 asf-commands = { path = "../../crates/asf-commands" }
 serde_json = { workspace = true }
 sha1 = "0.10"
-libloading = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }

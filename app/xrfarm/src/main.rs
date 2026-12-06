@@ -13,8 +13,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-mod plugins;
-
 use asf_commands::{BotApi as CmdBotApi, BotResolver, GlobalApi};
 use asf_core::{Bot, BotState};
 use asf_ipc::{AppState, BotApi as IpcBotApi, BotStatus};
@@ -1160,12 +1158,6 @@ fn format_list<T: std::fmt::Display>(
 
 /// Process start instant, for the STATS command (set in main).
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-/// Reply locale from ASF.json's CurrentCulture (set in main).
-static CURRENT_CULTURE: Mutex<Option<String>> = Mutex::new(None);
-
-fn reply_locale() -> asf_commands::Locale {
-    asf_commands::Locale::from_culture(CURRENT_CULTURE.lock().unwrap().as_deref())
-}
 
 /// Global SteamOwnerID from ASF.json, for the LOOT command (set in main).
 static STEAM_OWNER_ID: Mutex<u64> = Mutex::new(0);
@@ -2123,37 +2115,20 @@ fn run_command(handles: &[Arc<BotHandle>], text: &str) -> Result<String, String>
     let cmd = match asf_commands::parse(&prefixed) {
         Some(cmd) => cmd,
         None => {
-            // ASF offers commands it doesn't recognize to plugins
-            // (IASFPlugin.OnBotCommand) before giving up on them.
-            let bot = handles
-                .first()
-                .map(|h| h.name.clone())
-                .unwrap_or_else(|| "ASF".to_owned());
-            if let Some(reply) = plugins::dispatch(&bot, text.trim().trim_start_matches('!')) {
-                return Ok(format!("<{bot}> {reply}"));
-            }
             return Err(format!("Couldn't parse command: {text}"));
         }
     };
     if handles.is_empty() {
         return Ok(format!(
             "<ASF> {}",
-            asf_commands::tr(reply_locale(), asf_commands::Msg::NoBotsConfigured)
+            asf_commands::tr(asf_commands::Msg::NoBotsConfigured)
         ));
-    }
-    if let asf_commands::Command::Unknown { .. } = cmd {
-        // ASF offers unrecognized commands to plugins
-        // (IASFPlugin.OnBotCommand) before answering "Unknown command!".
-        let bot = handles[0].name.clone();
-        if let Some(reply) = plugins::dispatch(&bot, text.trim().trim_start_matches('!')) {
-            return Ok(format!("<{bot}> {reply}"));
-        }
     }
     if let Some(reply) = run_transfer_family(handles, &cmd) {
         return Ok(reply);
     }
     let resolver = Resolver { handles, current: 0, global: Global };
-    Ok(asf_commands::execute_localized(&cmd, &resolver, reply_locale()))
+    Ok(asf_commands::execute(&cmd, &resolver))
 }
 
 // ---------------------------------------------------------------------------
@@ -2684,18 +2659,6 @@ impl IpcBotApi for IpcBots {
         h.save_db(&db)?;
         Ok(true)
     }
-    fn plugins_list(&self) -> Vec<serde_json::Value> {
-        plugins::list()
-            .iter()
-            .map(|p| serde_json::json!({ "Name": p.name, "Version": p.version }))
-            .collect()
-    }
-    fn plugins_update(&self) -> Result<serde_json::Value, String> {
-        // Native plugins are deployed as files with the binary; there
-        // is no upstream plugin feed to update them from (ASF's feed
-        // serves .NET assemblies, which this runtime cannot load).
-        Ok(serde_json::Value::Array(self.plugins_list()))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2777,7 +2740,6 @@ async fn main() {
     let guard_code = arg_value(&args, "--guard-code");
 
     let _ = PROCESS_START.set(std::time::Instant::now());
-    plugins::init(&config_dir);
     elog(&format!("XinuRustyFarm {VERSION} — config dir: {}", config_dir.display()));
 
     let global = asf_config::GlobalConfig::load(&config_dir.join("ASF.json"))
@@ -2788,7 +2750,6 @@ async fn main() {
     // compatibility but never acted on.
     *STEAM_OWNER_ID.lock().unwrap() = global.steam_owner_id;
     *MAX_TRADE_HOLD_DURATION.lock().unwrap() = global.max_trade_hold_duration;
-    *CURRENT_CULTURE.lock().unwrap() = global.current_culture.clone();
 
     // ASF's global database (ASF.db): create-or-load, minting the
     // Identifier ASF assigns on first run, and persist it back.

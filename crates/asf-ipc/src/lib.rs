@@ -225,15 +225,6 @@ pub trait BotApi: Send + Sync {
     fn clear_games_to_redeem(&self, _name: &str) -> Result<bool, String> {
         Err("GamesToRedeemInBackground is not available for this bot.".into())
     }
-    /// ASF's GET /Api/Plugins data: [{"Name": ..., "Version": ...}].
-    fn plugins_list(&self) -> Vec<serde_json::Value> {
-        Vec::new()
-    }
-    /// ASF's POST /Api/Plugins/Update.
-    fn plugins_update(&self) -> Result<serde_json::Value, String> {
-        Ok(serde_json::json!([]))
-    }
-
     /// Recent log lines, oldest first (ASF's NLog file source).
     fn log_lines(&self) -> Vec<String> {
         Vec::new()
@@ -721,10 +712,6 @@ async fn nlog_file_get(
         "Content": lines[start..last_at],
         "TotalLines": lines.len(),
     }))
-}
-
-async fn plugins_get(State(state): State<AppState>) -> Envelope {
-    ok(state.handler.plugins_list())
 }
 
 async fn storage_get(State(state): State<AppState>, Path(key): Path<String>) -> Envelope {
@@ -1268,14 +1255,6 @@ async fn bans_delete_one(
     ok(state.unban_ip(&ip))
 }
 
-/// POST /Api/Plugins/Update — delegates to the plugin registry.
-async fn plugins_update(State(state): State<AppState>) -> Envelope {
-    match state.handler.plugins_update() {
-        Ok(result) => ok(result),
-        Err(message) => fail(message),
-    }
-}
-
 /// GET /Api/WWW/GitHub/Release/{version} — ASF's release info for a
 /// specific version, fetched from the ASF GitHub repository.
 async fn github_release_version_get(
@@ -1454,6 +1433,13 @@ async fn swagger_get(
     // additionally forced to 0 on config upserts that omit it).
     strip_schema_property(&mut document, "SteamMasterClanID");
     strip_schema_property(&mut document, "UserInterfaceMode");
+    // XinuRustyFarm has no plugin system (removed at the user's
+    // request, 2026-12-06): the Plugins operations are not served, so
+    // they must not appear in the document ASF-ui reads either.
+    if let Some(paths) = document["paths"].as_object_mut() {
+        paths.remove("/Api/Plugins");
+        paths.remove("/Api/Plugins/Update");
+    }
     Json(document)
 }
 
@@ -1740,10 +1726,6 @@ pub fn router(state: AppState) -> Router {
             "/api/bot/{botNames}/gamestoredeeminbackground",
             get(bot_bgr_get).post(bot_bgr_post).delete(bot_bgr_delete),
         )
-        .route("/api/Plugins", get(plugins_get))
-        .route("/Api/Plugins", get(plugins_get))
-        .route("/Api/Plugins/Update", post(plugins_update))
-        .route("/api/plugins/update", post(plugins_update))
         .route("/api/ipc/bans", get(bans_list).delete(bans_delete_all))
         .route("/Api/IPC/Bans", get(bans_list).delete(bans_delete_all))
         .route("/api/ipc/bans/{ip}", delete(bans_delete_one))

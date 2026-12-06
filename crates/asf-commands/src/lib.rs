@@ -17,9 +17,9 @@
 //!   map to the same variant as their long form.
 //!
 //! Commands present in this ASF version's `Commands.cs` but *not* modelled
-//! as dedicated variants (plugin-registered commands) fall through to
-//! [`Command::Unknown`], exactly like ASF falls through to its plugin hook
-//! before answering `Unknown command!`. Note this ASF version has no
+//! as dedicated variants fall through to [`Command::Unknown`] and are
+//! answered `Unknown command!`. (ASF would offer them to plugins first;
+//! XinuRustyFarm has no plugin system.) Note this ASF version has no
 //! `GAMES` or `BADGE` command in `Commands.cs`.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +75,6 @@ pub enum Command {
     Help,
     Exit,
     Update { target: Option<String> },
-    UpdatePlugins { plugins: Vec<String> },
     Unknown { name: String },
 }
 
@@ -115,7 +114,7 @@ impl Command {
             TwoFactorAuthConfirm { target, .. } => target.as_deref()?,
             Update { target } => target.as_deref()?,
             StatusAll | Encrypt { .. } | Hash { .. } | Version | Help
-            | Exit | UpdatePlugins { .. } | Unknown { .. } => return None,
+            | Exit | Unknown { .. } => return None,
         })
     }
 
@@ -130,7 +129,6 @@ impl Command {
                 | Command::Version
                 | Command::Help
                 | Command::Exit
-                | Command::UpdatePlugins { .. }
         )
     }
 }
@@ -267,7 +265,6 @@ pub fn parse(input: &str) -> Option<Command> {
         "help" => Command::Help,
         "exit" => Command::Exit,
         "update" => Command::Update { target },
-        "updateplugins" => Command::UpdatePlugins { plugins: args },
         "encrypt" => Command::Encrypt { method: target?, text: tail(&args, 1)? },
         "hash" => Command::Hash { method: target?, text: tail(&args, 1)? },
 
@@ -320,7 +317,7 @@ pub trait GlobalApi {
     fn exit(&self) -> Result<String, String>;
     fn update(&self) -> Result<String, String>;
     /// Fallback for global commands without a dedicated method
-    /// (`ENCRYPT`, `HASH`, `UPDATEPLUGINS`, …).
+    /// (`ENCRYPT`, `HASH`, …).
     fn handle(&self, cmd: &Command) -> Result<String, String> {
         Err(format!("Command {} is not available.", cmd.name()))
     }
@@ -388,7 +385,6 @@ impl Command {
             Help => "HELP",
             Exit => "EXIT",
             Update { .. } => "UPDATE",
-            UpdatePlugins { .. } => "UPDATEPLUGINS",
             Unknown { .. } => "UNKNOWN",
         }
     }
@@ -430,34 +426,10 @@ fn dispatch_bot(cmd: &Command, bot: &dyn BotApi) -> Result<String, String> {
     }
 }
 
-/// Reply locale (execution-plan item 12). ASF ships 41 string tables;
-/// XinuRustyFarm localizes the dispatch-level replies for English and
-/// Indonesian, selected by ASF's `CurrentCulture` global config.
-/// Everything not in the table remains English, as in ASF when a
-/// translation is missing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Locale {
-    #[default]
-    En,
-    Id,
-}
-
-impl Locale {
-    /// Map an ASF/.NET culture name ("id", "id-ID", "in-ID", ...) to a
-    /// locale; anything unknown stays English.
-    pub fn from_culture(culture: Option<&str>) -> Locale {
-        match culture {
-            Some(c) if c.to_ascii_lowercase().starts_with("id")
-                || c.to_ascii_lowercase().starts_with("in") =>
-            {
-                Locale::Id
-            }
-            _ => Locale::En,
-        }
-    }
-}
-
-/// One localizable dispatch-level reply.
+/// Fixed dispatch-level replies. XinuRustyFarm answers in English
+/// only (user decision, 2026-12-06): ASF's `CurrentCulture` config is
+/// still parsed for compatibility but no longer selects a reply
+/// language, and there is no other string table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg {
     UnknownCommand,
@@ -465,24 +437,18 @@ pub enum Msg {
     NoBotsConfigured,
 }
 
-/// The localized text for a fixed reply.
-pub fn tr(locale: Locale, msg: Msg) -> &'static str {
-    match (locale, msg) {
-        (Locale::En, Msg::UnknownCommand) => "Unknown command!",
-        (Locale::Id, Msg::UnknownCommand) => "Perintah tidak dikenal!",
-        (Locale::En, Msg::StatusOfAllBots) => "Status of all bots:",
-        (Locale::Id, Msg::StatusOfAllBots) => "Status semua bot:",
-        (Locale::En, Msg::NoBotsConfigured) => "There are no bots configured.",
-        (Locale::Id, Msg::NoBotsConfigured) => "Belum ada bot yang dikonfigurasi.",
+/// The (English) text for a fixed reply.
+pub fn tr(msg: Msg) -> &'static str {
+    match msg {
+        Msg::UnknownCommand => "Unknown command!",
+        Msg::StatusOfAllBots => "Status of all bots:",
+        Msg::NoBotsConfigured => "There are no bots configured.",
     }
 }
 
-/// The localized "bot not found" reply for `name`.
-pub fn bot_not_found(locale: Locale, name: &str) -> String {
-    match locale {
-        Locale::En => format!("Couldn't find any bot named {name}!"),
-        Locale::Id => format!("Tidak ada bot bernama {name}!"),
-    }
+/// The "bot not found" reply for `name`.
+pub fn bot_not_found(name: &str) -> String {
+    format!("Couldn't find any bot named {name}!")
 }
 
 /// ASF's `EBotUserAccess` ladder: the effective access of a command
@@ -523,8 +489,7 @@ pub fn min_access(cmd: &Command) -> u8 {
         | Command::BackgroundGamesRedeemerClear { .. } | Command::Start { .. }
         | Command::Stop { .. } | Command::RemoveLicense { .. } => MASTER,
         Command::Stats { .. } | Command::Restart { .. } | Command::Encrypt { .. }
-        | Command::Hash { .. } | Command::Exit | Command::Update { .. }
-        | Command::UpdatePlugins { .. } => OWNER,
+        | Command::Hash { .. } | Command::Exit | Command::Update { .. } => OWNER,
     }
 }
 
@@ -549,18 +514,10 @@ fn denied(bot_name: &str) -> String {
 /// `Couldn't find any bot named …!`, both exactly as ASF does
 /// (`Strings.UnknownCommand` / `Strings.BotNotFound`).
 pub fn execute(cmd: &Command, resolver: &dyn BotResolver) -> String {
-    execute_localized(cmd, resolver, Locale::En)
+    execute_with_access(cmd, resolver, access::OWNER, &|_| access::OWNER)
 }
 
-/// [`execute`] with a reply locale for the dispatch-level messages.
-/// This is the owner path (IPC, local console): every gate passes,
-/// exactly like ASF's IPC controllers calling `Response` with
-/// `EBotUserAccess.Owner`.
-pub fn execute_localized(cmd: &Command, resolver: &dyn BotResolver, locale: Locale) -> String {
-    execute_with_access(cmd, resolver, locale, access::OWNER, &|_| access::OWNER)
-}
-
-/// [`execute_localized`] for a caller with limited access (ASF's Steam
+/// [`execute`] for a caller with limited access (ASF's Steam
 /// chat path): `receiving_access` is the caller's effective access on
 /// the bot that received the message (`Bot.GetAccess`), and `access_of`
 /// resolves the caller's access on any other bot for ASF's proxy rule.
@@ -572,7 +529,6 @@ pub fn execute_localized(cmd: &Command, resolver: &dyn BotResolver, locale: Loca
 pub fn execute_with_access(
     cmd: &Command,
     resolver: &dyn BotResolver,
-    locale: Locale,
     receiving_access: u8,
     access_of: &dyn Fn(&str) -> u8,
 ) -> String {
@@ -584,8 +540,7 @@ pub fn execute_with_access(
     // Global commands first.
     match cmd {
         Command::Version | Command::Help | Command::Exit | Command::StatusAll
-        | Command::Update { target: None } | Command::Encrypt { .. } | Command::Hash { .. }
-        | Command::UpdatePlugins { .. } => {
+        | Command::Update { target: None } | Command::Encrypt { .. } | Command::Hash { .. } => {
             if receiving_access < min_access(cmd) {
                 return denied(current_name);
             }
@@ -594,7 +549,7 @@ pub fn execute_with_access(
             if receiving_access < min_access(cmd) {
                 return denied(current_name);
             }
-            return format!("<{current_name}> {}", tr(locale, Msg::UnknownCommand));
+            return format!("<{current_name}> {}", tr(Msg::UnknownCommand));
         }
         _ => {}
     }
@@ -609,7 +564,7 @@ pub fn execute_with_access(
             return static_reply(&resolver.global().exit().unwrap_or_else(|e| e));
         }
         Command::StatusAll => {
-            let mut lines = vec![static_reply(tr(locale, Msg::StatusOfAllBots))];
+            let mut lines = vec![static_reply(tr(Msg::StatusOfAllBots))];
             for (name, bot) in resolver.all_bots() {
                 lines.push(bot_reply(&name, bot.status()));
             }
@@ -618,7 +573,7 @@ pub fn execute_with_access(
         Command::Update { target: None } => {
             return static_reply(&resolver.global().update().unwrap_or_else(|e| e));
         }
-        Command::Encrypt { .. } | Command::Hash { .. } | Command::UpdatePlugins { .. } => {
+        Command::Encrypt { .. } | Command::Hash { .. } => {
             return static_reply(&resolver.global().handle(cmd).unwrap_or_else(|e| e));
         }
         Command::Unknown { .. } => unreachable!("handled above"),
@@ -638,7 +593,7 @@ pub fn execute_with_access(
         Some(name) if name.eq_ignore_ascii_case("ASF") => {
             let bots = resolver.all_bots();
             if bots.is_empty() {
-                return static_reply(&bot_not_found(locale, "ASF"));
+                return static_reply(&bot_not_found("ASF"));
             }
             bots.iter()
                 .map(|(bot_name, bot)| {
@@ -671,7 +626,7 @@ pub fn execute_with_access(
                     bot_reply(name, dispatch_bot(cmd, bot))
                 }
             }
-            None => static_reply(&bot_not_found(locale, name)),
+            None => static_reply(&bot_not_found(name)),
         },
     }
 }
@@ -867,29 +822,29 @@ mod tests {
         let r = FakeResolver::new();
         let no_access = |_: &str| NONE;
         // A stranger (below FamilySharing) gets total silence, ASF-style.
-        let reply = execute_with_access(&parse("!status").unwrap(), &r, Locale::En, NONE, &no_access);
+        let reply = execute_with_access(&parse("!status").unwrap(), &r, NONE, &no_access);
         assert_eq!(reply, "");
         // FamilySharing may see status and version, nothing more.
-        let reply = execute_with_access(&parse("!status").unwrap(), &r, Locale::En, FAMILY_SHARING, &no_access);
+        let reply = execute_with_access(&parse("!status").unwrap(), &r, FAMILY_SHARING, &no_access);
         assert_eq!(reply, "<bot1> did status");
-        let reply = execute_with_access(&parse("!version").unwrap(), &r, Locale::En, FAMILY_SHARING, &no_access);
+        let reply = execute_with_access(&parse("!version").unwrap(), &r, FAMILY_SHARING, &no_access);
         assert_eq!(reply, "<ASF> XinuRustyFarm 0.1.0");
-        let reply = execute_with_access(&parse("!start bot1").unwrap(), &r, Locale::En, FAMILY_SHARING, &no_access);
+        let reply = execute_with_access(&parse("!start bot1").unwrap(), &r, FAMILY_SHARING, &no_access);
         assert_eq!(reply, "<bot1> Access denied!");
         // Operator unlocks REDEEM/OWNS/INVENTORY tier, not Master tier.
-        let reply = execute_with_access(&parse("!inventory").unwrap(), &r, Locale::En, OPERATOR, &no_access);
+        let reply = execute_with_access(&parse("!inventory").unwrap(), &r, OPERATOR, &no_access);
         assert_eq!(reply, "<bot1> did handle INVENTORY");
-        let reply = execute_with_access(&parse("!2fa bot1").unwrap(), &r, Locale::En, OPERATOR, &no_access);
+        let reply = execute_with_access(&parse("!2fa bot1").unwrap(), &r, OPERATOR, &no_access);
         assert_eq!(reply, "<bot1> Access denied!");
         // Master runs bot actions but not global admin (EXIT is Owner).
-        let reply = execute_with_access(&parse("!start bot1").unwrap(), &r, Locale::En, MASTER, &no_access);
+        let reply = execute_with_access(&parse("!start bot1").unwrap(), &r, MASTER, &no_access);
         assert_eq!(reply, "<bot1> did start");
-        let reply = execute_with_access(&parse("!exit").unwrap(), &r, Locale::En, MASTER, &no_access);
+        let reply = execute_with_access(&parse("!exit").unwrap(), &r, MASTER, &no_access);
         assert_eq!(reply, "<bot1> Access denied!");
         // Unknown commands: feedback only from Operator up.
-        let reply = execute_with_access(&parse("!frobnicate").unwrap(), &r, Locale::En, FAMILY_SHARING, &no_access);
+        let reply = execute_with_access(&parse("!frobnicate").unwrap(), &r, FAMILY_SHARING, &no_access);
         assert_eq!(reply, "<bot1> Access denied!");
-        let reply = execute_with_access(&parse("!frobnicate").unwrap(), &r, Locale::En, OPERATOR, &no_access);
+        let reply = execute_with_access(&parse("!frobnicate").unwrap(), &r, OPERATOR, &no_access);
         assert_eq!(reply, "<bot1> Unknown command!");
     }
 
@@ -900,13 +855,13 @@ mod tests {
         // Caller is Master on bot2 only; receiving bot is bot1.
         let access_of = |name: &str| if name.eq_ignore_ascii_case("bot2") { MASTER } else { NONE };
         // Targeted at bot2: bot2's own access governs (proxy rule).
-        let reply = execute_with_access(&parse("!start bot2").unwrap(), &r, Locale::En, FAMILY_SHARING, &access_of);
+        let reply = execute_with_access(&parse("!start bot2").unwrap(), &r, FAMILY_SHARING, &access_of);
         assert_eq!(reply, "<bot2> did start");
         // Targeted at bot1 with only FamilySharing there: denied.
-        let reply = execute_with_access(&parse("!start bot1").unwrap(), &r, Locale::En, FAMILY_SHARING, &access_of);
+        let reply = execute_with_access(&parse("!start bot1").unwrap(), &r, FAMILY_SHARING, &access_of);
         assert_eq!(reply, "<bot1> Access denied!");
         // Owner on the receiving bot carries over to any target.
-        let reply = execute_with_access(&parse("!start bot2").unwrap(), &r, Locale::En, OWNER, &|_| NONE);
+        let reply = execute_with_access(&parse("!start bot2").unwrap(), &r, OWNER, &|_| NONE);
         assert_eq!(reply, "<bot2> did start");
     }
 
@@ -925,29 +880,25 @@ mod tests {
         let r = FakeResolver::new();
         // unknown command, ASF wording
         assert_eq!(execute(&parse("!bogus").unwrap(), &r), "<bot1> Unknown command!");
-
-    #[test]
-    fn indonesian_dispatch_replies() {
-        let r = FakeResolver::new();
-        assert_eq!(Locale::from_culture(Some("id-ID")), Locale::Id);
-        assert_eq!(Locale::from_culture(Some("en-US")), Locale::En);
-        assert_eq!(Locale::from_culture(None), Locale::En);
-        assert_eq!(
-            execute_localized(&parse("!bogus").unwrap(), &r, Locale::Id),
-            "<bot1> Perintah tidak dikenal!"
-        );
-        assert_eq!(
-            execute_localized(&parse("!status nobody").unwrap(), &r, Locale::Id),
-            "<ASF> Tidak ada bot bernama nobody!"
-        );
-        assert_eq!(
-            execute_localized(&parse("!status nobody").unwrap(), &r, Locale::En),
-            "<ASF> Couldn't find any bot named nobody!"
-        );
-    }
         // missing bot, ASF wording
         assert_eq!(execute(&parse("!start nobody").unwrap(), &r),
             "<ASF> Couldn't find any bot named nobody!");
+    }
+
+    #[test]
+    fn dispatch_replies_are_english_only() {
+        // Replies are always English (user decision, 2026-12-06); the
+        // former Indonesian string table is gone, so the dispatch-level
+        // messages have exactly one wording each.
+        assert_eq!(tr(Msg::UnknownCommand), "Unknown command!");
+        assert_eq!(tr(Msg::StatusOfAllBots), "Status of all bots:");
+        assert_eq!(tr(Msg::NoBotsConfigured), "There are no bots configured.");
+        assert_eq!(bot_not_found("nobody"), "Couldn't find any bot named nobody!");
+        let r = FakeResolver::new();
+        assert_eq!(
+            execute(&parse("!status nobody").unwrap(), &r),
+            "<ASF> Couldn't find any bot named nobody!"
+        );
     }
 
     #[test]
