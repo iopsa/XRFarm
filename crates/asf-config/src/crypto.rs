@@ -1,0 +1,285 @@
+//! ASF's `ArchiCryptoHelper` (execution-plan items 6+9): the exact
+//! encryption and hashing schemes ASF uses for `PasswordFormat`,
+//! `IPCPasswordFormat` and the ENCRYPT/HASH commands.
+//!
+//! - AES: key = SHA-256 of the UTF-8 encryption key (default
+//!   "ArchiSteamFarm"); the payload is `AES-256-ECB(IV) ||
+//!   AES-256-CBC-PKCS7(plaintext, IV)`, base64-encoded. Decryption
+//!   reverses it. (This is SteamKit2's `CryptoHelper.SymmetricEncrypt`
+//!   layout, which ASF wraps.)
+//! - Hashing: PBKDF2-HMAC-SHA256 (10000 iterations) or scrypt
+//!   (N=8192, r=8, p=1), salt = the encryption key bytes, 32-byte
+//!   output, base64-encoded — ASF's Steam parental parameters.
+//!
+//! The default encryption key matches ASF's; `SetEncryptionKey` (ASF's
+//! `--cryptkey` / INPUT Cryptkey) replaces it process-wide.
+
+use std::sync::Mutex;
+
+use aes::Aes256;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use cbc::{Decryptor, Encryptor};
+use ecb::{Decryptor as EcbDecryptor, Encryptor as EcbEncryptor};
+use sha2::{Digest, Sha256};
+
+use crate::{e_crypto_method, e_hashing_method, ECryptoMethod, EHashingMethod};
+
+type Aes256CbcEnc = Encryptor<Aes256>;
+type Aes256CbcDec = Decryptor<Aes256>;
+type Aes256EcbEnc = EcbEncryptor<Aes256>;
+type Aes256EcbDec = EcbDecryptor<Aes256>;
+
+static ENCRYPTION_KEY: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+fn encryption_key() -> Vec<u8> {
+    let key = ENCRYPTION_KEY.lock().unwrap();
+    if key.is_empty() {
+        b"ArchiSteamFarm".to_vec()
+    } else {
+        key.clone()
+    }
+}
+
+/// ASF's `ArchiCryptoHelper.SetEncryptionKey`.
+pub fn set_encryption_key(key: &str) {
+    *ENCRYPTION_KEY.lock().unwrap() = key.as_bytes().to_vec();
+}
+
+/// True when the default ASF key is in use (ASF's `HasDefaultCryptKey`).
+pub fn has_default_key() -> bool {
+    ENCRYPTION_KEY.lock().unwrap().is_empty()
+}
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut buf);
+    }
+    buf
+}
+
+/// ASF's `ArchiCryptoHelper.Encrypt`. `None` mirrors ASF's null
+/// (unsupported method, or ProtectedData off Windows).
+pub fn encrypt(method: ECryptoMethod, text: &str) -> Option<String> {
+    match method {
+        e_crypto_method::PLAIN_TEXT => Some(text.to_owned()),
+        e_crypto_method::AES => encrypt_aes(text),
+        // ASF returns the reference itself for these two on encrypt:
+        // the stored value *is* the variable name / file path.
+        e_crypto_method::ENVIRONMENT_VARIABLE | e_crypto_method::FILE => {
+            Some(text.to_owned())
+        }
+        // ProtectedData is Windows-only in ASF (DPAPI); elsewhere null.
+        _ => None,
+    }
+}
+
+/// ASF's `ArchiCryptoHelper.Decrypt`.
+pub fn decrypt(method: ECryptoMethod, text: &str) -> Option<String> {
+    match method {
+        e_crypto_method::PLAIN_TEXT => Some(text.to_owned()),
+        e_crypto_method::AES => decrypt_aes(text),
+        e_crypto_method::ENVIRONMENT_VARIABLE => {
+            std::env::var(text).ok().filter(|v| !v.is_empty())
+        }
+        e_crypto_method::FILE => {
+            std::fs::read_to_string(text).ok().map(|v| v.trim().to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn encrypt_aes(text: &str) -> Option<String> {
+    use aes::cipher::KeyInit;
+    use cbc::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    let key = Sha256::digest(encryption_key());
+    let iv = random_bytes(16);
+    let mut iv_block = aes::Block::clone_from_slice(&iv);
+    Aes256EcbEnc::new_from_slice(&key).ok()?.encrypt_block_mut(&mut iv_block);
+    let encrypted_text = Aes256CbcEnc::new_from_slices(&key, &iv)
+        .ok()?
+        .encrypt_padded_vec_mut::<Pkcs7>(text.as_bytes());
+    let mut out = Vec::with_capacity(16 + encrypted_text.len());
+    out.extend_from_slice(iv_block.as_slice());
+    out.extend_from_slice(&encrypted_text);
+    Some(BASE64.encode(out))
+}
+
+fn decrypt_aes(text: &str) -> Option<String> {
+    use aes::cipher::KeyInit;
+    use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    let key = Sha256::digest(encryption_key());
+    let data = BASE64.decode(text).ok()?;
+    if data.len() <= 16 {
+        return None;
+    }
+    let (enc_iv, enc_text) = data.split_at(16);
+    let mut iv_block = aes::Block::clone_from_slice(enc_iv);
+    Aes256EcbDec::new_from_slice(&key).ok()?.decrypt_block_mut(&mut iv_block);
+    let plain = Aes256CbcDec::new_from_slices(&key, iv_block.as_slice())
+        .ok()?
+        .decrypt_padded_vec_mut::<Pkcs7>(enc_text)
+        .ok()?;
+    String::from_utf8(plain).ok()
+}
+
+/// ASF's `ArchiCryptoHelper.Hash` (32-byte output, base64).
+pub fn hash(method: EHashingMethod, text: &str) -> String {
+    match method {
+        e_hashing_method::PLAIN_TEXT => text.to_owned(),
+        e_hashing_method::PBKDF2 => {
+            let mut out = [0u8; 32];
+            pbkdf2::pbkdf2_hmac::<Sha256>(
+                text.as_bytes(),
+                &encryption_key(),
+                10_000,
+                &mut out,
+            );
+            BASE64.encode(out)
+        }
+        e_hashing_method::S_CRYPT => {
+            let params = scrypt::Params::new(13, 8, 1, 32).expect("valid scrypt params");
+            let mut out = [0u8; 32];
+            scrypt::scrypt(text.as_bytes(), &encryption_key(), &params, &mut out)
+                .expect("scrypt");
+            BASE64.encode(out)
+        }
+        _ => text.to_owned(),
+    }
+}
+
+/// ASF's `ArchiCryptoHelper.VerifyHash`.
+pub fn verify_hash(method: EHashingMethod, text: &str, expected: &str) -> bool {
+    hash(method, text) == expected
+}
+
+/// ASF's `ArchiCryptoHelper.Hash(byte[], salt, length, method)`: the raw
+/// form used for Steam parental codes — password is the PIN's digit
+/// bytes, salt and output length come from the account's parental
+/// settings (PBKDF2-HMAC-SHA256 x10000 or scrypt N=8192/r=8/p=1).
+pub fn hash_parental(method: EHashingMethod, password: &[u8], salt: &[u8], out_len: usize) -> Vec<u8> {
+    match method {
+        e_hashing_method::PBKDF2 => {
+            let mut out = vec![0u8; out_len];
+            pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, 10_000, &mut out);
+            out
+        }
+        e_hashing_method::S_CRYPT => {
+            let params = scrypt::Params::new(13, 8, 1, out_len).expect("valid scrypt params");
+            let mut out = vec![0u8; out_len];
+            scrypt::scrypt(password, salt, &params, &mut out).expect("scrypt");
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// ASF's parental candidate check in `ValidateSteamParental`: the code
+/// must be all digits and hash to the stored parental password hash.
+pub fn parental_code_matches(code: &str, password_hash: &[u8], salt: &[u8], method: EHashingMethod) -> bool {
+    !code.is_empty()
+        && code.bytes().all(|b| b.is_ascii_digit())
+        && hash_parental(method, code.as_bytes(), salt, password_hash.len()) == password_hash
+}
+
+/// ASF's `ArchiCryptoHelper.RecoverSteamParentalCode`: brute-force the
+/// 4-digit PIN space (0000-9999) against the parental hash, in parallel
+/// like ASF's `AsParallel` scan.
+pub fn recover_parental_code(password_hash: &[u8], salt: &[u8], method: EHashingMethod) -> Option<String> {
+    if password_hash.is_empty() || password_hash.len() > 255 {
+        return None;
+    }
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
+    let found = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chunk = 10_000usize.div_ceil(workers);
+    let mut handles = Vec::new();
+    for w in 0..workers {
+        let start = w * chunk;
+        let end = (start + chunk).min(10_000);
+        if start >= end {
+            break;
+        }
+        let found = std::sync::Arc::clone(&found);
+        let stop = std::sync::Arc::clone(&stop);
+        let hash = password_hash.to_vec();
+        let salt = salt.to_vec();
+        handles.push(std::thread::spawn(move || {
+            for n in start..end {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let code = format!("{n:04}");
+                if parental_code_matches(&code, &hash, &salt, method) {
+                    *found.lock().unwrap() = Some(code);
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    let result = found.lock().unwrap().clone();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ASF's own test password from ArchiSteamFarm.Tests/ArchiCryptoHelper.cs
+    const TEST_PASSWORD: &str =
+        "a2o41PuPdZNDLw9AT6dZt5pLVC23MN9O7NfKI4a0MWJgWWIAVGt3naYiIA0BhPel";
+
+    #[test]
+    fn hash_matches_asf_test_vectors() {
+        // Expected values are ASF's CanHash DataRows.
+        assert_eq!(
+            hash(e_hashing_method::PBKDF2, TEST_PASSWORD),
+            "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A="
+        );
+        assert_eq!(
+            hash(e_hashing_method::S_CRYPT, TEST_PASSWORD),
+            "9LjhjyugakDQ7Haq/ufyTZDfIGeeWbLcE+/9IeKm8gc="
+        );
+        assert_eq!(hash(e_hashing_method::PLAIN_TEXT, TEST_PASSWORD), TEST_PASSWORD);
+        assert!(verify_hash(e_hashing_method::PBKDF2, TEST_PASSWORD, "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A="));
+    }
+
+    #[test]
+    fn parental_hash_verify_and_recover() {
+        // Build a parental hash for PIN 0007 the way Steam does, then
+        // check ASF's candidate validation and brute-force recovery.
+        // (A low PIN keeps the debug-build scan short; recovery scans
+        // the full 0000-9999 space in production.)
+        let salt = b"parental-salt".to_vec();
+        for method in [e_hashing_method::PBKDF2, e_hashing_method::S_CRYPT] {
+            let stored = hash_parental(method, b"0007", &salt, 32);
+            assert_eq!(stored.len(), 32);
+            assert!(parental_code_matches("0007", &stored, &salt, method));
+            assert!(!parental_code_matches("0421", &stored, &salt, method));
+            assert!(!parental_code_matches("420", &stored, &salt, method));
+            assert!(!parental_code_matches("abcd", &stored, &salt, method));
+        }
+        let stored = hash_parental(e_hashing_method::PBKDF2, b"0007", &salt, 32);
+        assert_eq!(
+            recover_parental_code(&stored, &salt, e_hashing_method::PBKDF2).as_deref(),
+            Some("0007")
+        );
+        assert_eq!(recover_parental_code(&[], &salt, e_hashing_method::PBKDF2), None);
+    }
+
+    #[test]
+    fn aes_roundtrip_like_asf() {
+        let encrypted = encrypt(e_crypto_method::AES, TEST_PASSWORD).unwrap();
+        assert_ne!(encrypted, TEST_PASSWORD);
+        assert_eq!(decrypt(e_crypto_method::AES, &encrypted).as_deref(), Some(TEST_PASSWORD));
+        // Random IV: two encryptions of the same text differ.
+        let again = encrypt(e_crypto_method::AES, TEST_PASSWORD).unwrap();
+        assert_ne!(encrypted, again);
+        assert_eq!(decrypt(e_crypto_method::AES, "!!!not-base64!!!"), None);
+    }
+}

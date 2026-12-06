@@ -1,0 +1,833 @@
+//! Steam web session (ASF's `ArchiWebHandler` foundation).
+//!
+//! ASF does not log in to the Steam website separately: the access token
+//! from the CM auth session becomes the `steamLoginSecure` cookie
+//! (`{steamID}||{accessToken}`), plus a random `sessionid`. This module is
+//! that cookie jar + HTTP client: one session per bot, cookies refreshed
+//! from `Set-Cookie` response headers, requests against steamcommunity /
+//! the Steam store with the session attached.
+//!
+//! The access token is a credential: it is never logged or serialized.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// A logged-in Steam web session for one account.
+pub struct WebSession {
+    steam_id: u64,
+    access_token: String,
+    session_id: String,
+    cookies: Mutex<BTreeMap<String, String>>,
+    agent: ureq::Agent,
+}
+
+/// Per-bot web proxy (ASF's `BotConfig.WebProxy` cluster): the proxy
+/// URL text plus the optional separate credentials ASF applies on top
+/// (`WebProxyUsername`/`WebProxyPassword` replace any URI userinfo).
+/// Only web traffic uses it — ASF never routes the CM connection
+/// through the web proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyConfig {
+    pub url: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+fn build_proxy(cfg: &ProxyConfig) -> Option<ureq::Proxy> {
+    // ASF: an unparseable proxy URI means no proxy at all.
+    let base = ureq::Proxy::new(&cfg.url).ok()?;
+    if cfg.username.is_none() && cfg.password.is_none() {
+        return Some(base);
+    }
+    let mut builder = ureq::Proxy::builder(base.protocol()).host(base.host()).port(base.port());
+    if let Some(username) = &cfg.username {
+        builder = builder.username(username);
+    }
+    if let Some(password) = &cfg.password {
+        builder = builder.password(password);
+    }
+    builder.build().ok()
+}
+
+fn build_agent(proxy: Option<&ProxyConfig>) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(30)));
+    if let Some(cfg) = proxy {
+        if let Some(proxy) = build_proxy(cfg) {
+            builder = builder.proxy(Some(proxy));
+        }
+    }
+    let agent: ureq::Agent = builder.build().into();
+    agent
+}
+
+fn new_session_id() -> String {
+    // 24 hex chars from time/pid entropy — the value only needs to be a
+    // stable, unique-per-session identifier (ASF uses random bytes too).
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    let mut out = String::with_capacity(24);
+    while out.len() < 24 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push_str(&format!("{x:016x}"));
+    }
+    out.truncate(24);
+    out
+}
+
+impl WebSession {
+    pub fn new(steam_id: u64, token: impl Into<String>) -> Self {
+        Self::build(steam_id, token.into(), None)
+    }
+
+    /// A session whose HTTP traffic goes through the bot's configured
+    /// web proxy (ASF's `BotConfig.WebProxy`).
+    pub fn new_proxied(steam_id: u64, token: impl Into<String>, proxy: &ProxyConfig) -> Self {
+        Self::build(steam_id, token.into(), Some(proxy))
+    }
+
+    fn build(steam_id: u64, access_token: String, proxy: Option<&ProxyConfig>) -> Self {
+        Self {
+            steam_id,
+            access_token,
+            session_id: new_session_id(),
+            cookies: Mutex::new(BTreeMap::new()),
+            agent: build_agent(proxy),
+        }
+    }
+
+    pub fn steam_id(&self) -> u64 {
+        self.steam_id
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// The access token backing this session (web API calls such as
+    /// mobileconf key generation need it as a parameter). Never log it.
+    pub fn access_token(&self) -> &str {
+        &self.access_token
+    }
+
+    fn cookie_header(&self) -> String {
+        let mut parts = vec![
+            format!(
+                "steamLoginSecure={}%7C%7C{}",
+                self.steam_id, self.access_token
+            ),
+            format!("sessionid={}", self.session_id),
+            "Steam_Language=english".to_owned(),
+            "timezoneOffset=25200,0".to_owned(),
+        ];
+        if let Ok(cookies) = self.cookies.lock() {
+            for (name, value) in cookies.iter() {
+                if name != "sessionid" && name != "steamLoginSecure" {
+                    parts.push(format!("{name}={value}"));
+                }
+            }
+        }
+        parts.join("; ")
+    }
+
+    fn absorb_cookies(&self, response: &ureq::http::Response<impl Sized>) {
+        if let Ok(mut cookies) = self.cookies.lock() {
+            for value in response.headers().get_all("set-cookie") {
+                if let Ok(text) = value.to_str() {
+                    if let Some((pair, _)) = text.split_once(';') {
+                        if let Some((name, val)) = pair.split_once('=') {
+                            cookies.insert(name.trim().to_owned(), val.trim().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// ASF's `ArchiWebHandler.MarkInventory`: loading the own
+    /// inventory page with the session is what clears Steam's "new
+    /// items" notification (used for `DismissInventoryNotifications`).
+    pub fn mark_inventory(&self) -> bool {
+        matches!(self.get("https://steamcommunity.com/my/inventory"), Ok((200, _)))
+    }
+
+    /// ASF's `Bot.GetPossiblyCompletedBadgeAppIDs`: app IDs whose
+    /// badge can be crafted right now (a craft button on the badges
+    /// page) or is already at level 5 — the games that may hold
+    /// complete card sets. ASF parses the DOM; this scans the same
+    /// markers in the page text. `None` on fetch failure (ASF aborts).
+    pub fn badge_craftable_app_ids(&self) -> Option<std::collections::BTreeSet<u32>> {
+        let mut result = std::collections::BTreeSet::new();
+        let mut page = 1u32;
+        loop {
+            let (status, body) = self
+                .get(&format!("https://steamcommunity.com/my/badges/?l=english&p={page}"))
+                .ok()?;
+            if status != 200 {
+                return None;
+            }
+            extract_craftable_app_ids(&body, &mut result);
+            let max_page = badge_page_count(&body);
+            if page >= max_page || page >= 40 {
+                break;
+            }
+            page += 1;
+        }
+        Some(result)
+    }
+
+    /// ASF's `ArchiWebHandler.GetCardCountForGame`: how many cards
+    /// the game's badge set has, from its game cards page (0 on
+    /// failure, which makes ASF's caller abort the round).
+    pub fn card_count_for_game(&self, app_id: u32) -> u8 {
+        let Ok((status, body)) = self
+            .get(&format!("https://steamcommunity.com/my/gamecards/{app_id}/?l=english"))
+        else {
+            return 0;
+        };
+        if status != 200 {
+            return 0;
+        }
+        let mut count = 0u32;
+        let mut rest = body.as_str();
+        while let Some(pos) = rest.find("badge_card_set_card") {
+            let after = &rest[pos + "badge_card_set_card".len()..];
+            if !after.starts_with('s') {
+                count += 1; // not the "badge_card_set_cards" container
+            }
+            rest = after;
+        }
+        count.min(255) as u8
+    }
+
+    /// ASF's `ArchiWebHandler.GetTradeOffers(active, received, !sent,
+    /// descriptions)`: the IEconService list of active received offers,
+    /// with item descriptions resolved into ASF's asset derivations.
+    pub fn get_trade_offers(&self) -> Result<Vec<TradeOfferData>, String> {
+        let url = format!(
+            "https://api.steampowered.com/IEconService/GetTradeOffers/v1?access_token={}&active_only=true&time_historical_cutoff=4294967295&get_received_offers=true&get_sent_offers=false&get_descriptions=true",
+            self.access_token
+        );
+        let (status, body) = self.get(&url)?;
+        if status != 200 {
+            return Err(format!("GetTradeOffers failed with HTTP {status}"));
+        }
+        parse_trade_offers(&body)
+    }
+
+    /// ASF's `ArchiWebHandler.GetTradeOffer` (single offer, used for
+    /// its escrow/hold data among other things).
+    pub fn get_trade_offer(&self, trade_offer_id: u64) -> Result<Option<TradeOfferData>, String> {
+        let url = format!(
+            "https://api.steampowered.com/IEconService/GetTradeOffer/v1?access_token={}&tradeofferid={trade_offer_id}&get_descriptions=true",
+            self.access_token
+        );
+        let (status, body) = self.get(&url)?;
+        if status != 200 {
+            return Err(format!("GetTradeOffer failed with HTTP {status}"));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| format!("Invalid response: {e}"))?;
+        let Some(response) = value.get("response") else {
+            return Ok(None);
+        };
+        let descriptions = collect_descriptions(response);
+        Ok(response
+            .get("trade_offer")
+            .map(|offer| trade_offer_from_json(offer, &descriptions)))
+    }
+
+    /// ASF's `ArchiWebHandler.AcceptTradeOffer`: POST to the community
+    /// accept endpoint; Ok carries Steam's mobile-confirmation flag.
+    pub fn accept_trade_offer(&self, trade_offer_id: u64) -> Result<bool, String> {
+        let params = vec![
+            ("serverid".to_owned(), "1".to_owned()),
+            ("tradeofferid".to_owned(), trade_offer_id.to_string()),
+            ("sessionid".to_owned(), self.session_id.clone()),
+        ];
+        let (status, body) = self.post_form(
+            &format!("https://steamcommunity.com/tradeoffer/{trade_offer_id}/accept"),
+            &params,
+        )?;
+        if status != 200 {
+            return Err(format!("AcceptTradeOffer failed with HTTP {status}"));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| format!("Invalid response: {e}"))?;
+        if let Some(error) = value.get("strError").and_then(|v| v.as_str()) {
+            return Err(format!("Steam refused the trade accept: {error}"));
+        }
+        Ok(value
+            .get("needs_mobile_confirmation")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    /// ASF's `ArchiWebHandler.DeclineTradeOffer` (received offers).
+    pub fn decline_trade_offer(&self, trade_offer_id: u64) -> bool {
+        self.post_session_only(&format!(
+            "https://steamcommunity.com/tradeoffer/{trade_offer_id}/decline"
+        ))
+    }
+
+    /// ASF's `ArchiWebHandler.CancelTradeOffer` (sent offers).
+    pub fn cancel_trade_offer(&self, trade_offer_id: u64) -> bool {
+        self.post_session_only(&format!(
+            "https://steamcommunity.com/tradeoffer/{trade_offer_id}/cancel"
+        ))
+    }
+
+    fn post_session_only(&self, url: &str) -> bool {
+        let params = vec![("sessionid".to_owned(), self.session_id.clone())];
+        matches!(self.post_form(url, &params), Ok((200, _)))
+    }
+
+    /// The account's Steam Community inventory (app 753, context 6 —
+    /// where tradeable community items live), with ASF's description
+    /// derivations applied; ASF's `GetMyInventoryAsync` equivalent for
+    /// the trading engine.
+    pub fn inventory_trade_items(&self) -> Result<Vec<TradeItem>, String> {
+        let mut items = Vec::new();
+        let mut start: Option<String> = None;
+        loop {
+            let mut url = format!(
+                "https://steamcommunity.com/inventory/{}/753/6?l=english&count=5000",
+                self.steam_id
+            );
+            if let Some(asset_id) = &start {
+                url.push_str(&format!("&start_assetid={asset_id}"));
+            }
+            let (status, body) = self.get(&url)?;
+            if status != 200 {
+                return Err(format!("Inventory fetch failed with HTTP {status}"));
+            }
+            let value: serde_json::Value =
+                serde_json::from_str(&body).map_err(|e| format!("Invalid response: {e}"))?;
+            let descriptions = collect_descriptions(&value);
+            if let Some(assets) = value.get("assets").and_then(|v| v.as_array()) {
+                for asset in assets {
+                    items.push(trade_item_from_json(asset, &descriptions));
+                }
+            }
+            if value.get("more_items").and_then(|v| v.as_i64()) == Some(1) {
+                start = value
+                    .get("last_assetid")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                if start.is_none() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    /// ASF's `ArchiWebHandler.UnlockParentalAccount`: POST the PIN to
+    /// `/parental/ajaxunlock` on both the community and the store; the
+    /// `steamparental` cookie Steam sets in reply is absorbed into this
+    /// session's jar. ASF counts a received, non-expired response as
+    /// success (it never inspects a success field), so HTTP 200 on both
+    /// services is our success bar too.
+    pub fn unlock_parental(&self, code: &str) -> bool {
+        let mut ok = true;
+        for base in ["https://steamcommunity.com", "https://store.steampowered.com"] {
+            let params = vec![
+                ("pin".to_owned(), code.to_owned()),
+                ("sessionid".to_owned(), self.session_id.clone()),
+            ];
+            match self.post_form(&format!("{base}/parental/ajaxunlock"), &params) {
+                Ok((200, _)) => {}
+                _ => ok = false,
+            }
+        }
+        ok
+    }
+
+    /// GET `url` with the session cookies; returns (status, body).
+    pub fn get(&self, url: &str) -> Result<(u16, String), String> {
+        let mut response = self
+            .agent
+            .get(url)
+            .header("Cookie", self.cookie_header())
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm")
+            .call()
+            .map_err(|e| format!("web GET failed: {e}"))?;
+        let status = response.status().as_u16();
+        self.absorb_cookies(&response);
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("web GET body failed: {e}"))?;
+        Ok((status, body))
+    }
+
+    /// POST a form (application/x-www-form-urlencoded) with the session
+    /// cookies; returns (status, body).
+    pub fn post_form(
+        &self,
+        url: &str,
+        params: &[(String, String)],
+    ) -> Result<(u16, String), String> {
+        let encode = |s: &str| -> String {
+            let mut out = String::new();
+            for b in s.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        out.push(b as char)
+                    }
+                    b' ' => out.push('+'),
+                    _ => out.push_str(&format!("%{b:02X}")),
+                }
+            }
+            out
+        };
+        let body: Vec<String> =
+            params.iter().map(|(k, v)| format!("{}={}", encode(k), encode(v))).collect();
+        let body = body.join("&");
+        let mut response = self
+            .agent
+            .post(url)
+            .header("Cookie", self.cookie_header())
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm")
+            .send(body.as_bytes())
+            .map_err(|e| format!("web POST failed: {e}"))?;
+        let status = response.status().as_u16();
+        self.absorb_cookies(&response);
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("web POST body failed: {e}"))?;
+        Ok((status, text))
+    }
+
+    /// True when `body` looks like a page served to a logged-in user
+    /// (the community header shows the account's persona controls) rather
+    /// than the sign-in page.
+    pub fn looks_logged_in(body: &str) -> bool {
+        !body.contains("login_btn_signin")
+            && (body.contains("badge_row_inner")
+                || body.contains("persona_name")
+                || body.contains("header_notification")
+                || body.contains("account_pulldown"))
+    }
+}
+
+fn app_id_from_href(href: &str) -> Option<u32> {
+    let path = href.split('?').next()?;
+    path.trim_end_matches('/').rsplit('/').next()?.parse().ok()
+}
+
+fn href_after(body: &str, from: usize, needle: &str) -> Option<u32> {
+    let window = body.get(from..(from + 400).min(body.len()))?;
+    let start = window.find(needle)? + needle.len();
+    let rest = &window[start..];
+    let end = rest.find('"')?;
+    app_id_from_href(&rest[..end])
+}
+
+/// The badges-page markers ASF's DOM queries select: craft buttons,
+/// and the row-overlay links of badges already at level 5.
+fn extract_craftable_app_ids(body: &str, out: &mut std::collections::BTreeSet<u32>) {
+    let mut rest = body;
+    let mut offset = 0usize;
+    while let Some(pos) = rest.find("badge_craft_button") {
+        let absolute = offset + pos;
+        if let Some(app_id) = href_after(body, absolute, "href=\"") {
+            out.insert(app_id);
+        }
+        offset = absolute + "badge_craft_button".len();
+        rest = &body[offset..];
+    }
+    // Level 5 rows: take the nearest preceding badge_row_overlay href.
+    let mut overlays: Vec<(usize, u32)> = Vec::new();
+    let mut rest = body;
+    let mut offset = 0usize;
+    while let Some(pos) = rest.find("badge_row_overlay") {
+        let absolute = offset + pos;
+        if let Some(app_id) = href_after(body, absolute, "href=\"") {
+            overlays.push((absolute, app_id));
+        }
+        offset = absolute + "badge_row_overlay".len();
+        rest = &body[offset..];
+    }
+    let mut rest = body;
+    let mut offset = 0usize;
+    while let Some(pos) = rest.find("Level 5") {
+        let absolute = offset + pos;
+        if let Some((_, app_id)) = overlays.iter().rev().find(|(at, _)| *at < absolute) {
+            out.insert(*app_id);
+        }
+        offset = absolute + "Level 5".len();
+        rest = &body[offset..];
+    }
+}
+
+fn badge_page_count(body: &str) -> u32 {
+    let mut max_page = 1u32;
+    let mut rest = body;
+    while let Some(pos) = rest.find("pagelink") {
+        let window = &rest[pos..(pos + 200).min(rest.len())];
+        if let Some(p) = window.find("p=") {
+            let digits: String = window[p + 2..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                max_page = max_page.max(n);
+            }
+        }
+        rest = &rest[pos + "pagelink".len()..];
+    }
+    max_page
+}
+
+/// One item of a trade offer or the community inventory, with ASF's
+/// `InventoryDescription` derivations applied (type/rarity/real app
+/// from the description tags). `asset_type`/`rarity` carry ASF's
+/// EAssetType/EAssetRarity discriminants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeItem {
+    pub app_id: u32,
+    pub context_id: u64,
+    pub asset_id: u64,
+    pub class_id: u64,
+    pub instance_id: u64,
+    pub amount: u32,
+    pub real_app_id: u32,
+    pub asset_type: u8,
+    pub rarity: u8,
+    pub marketable: bool,
+    pub tradable: bool,
+}
+
+/// A trade offer as reported by IEconService (ASF's `TradeOffer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeOfferData {
+    pub id: u64,
+    pub other_id: u64,
+    pub state: u32,
+    pub is_our_offer: bool,
+    pub escrow_end_date: u64,
+    pub items_to_give: Vec<TradeItem>,
+    pub items_to_receive: Vec<TradeItem>,
+}
+
+fn json_u64(value: Option<&serde_json::Value>) -> u64 {
+    match value {
+        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+type DescriptionMap<'a> = std::collections::HashMap<(u64, u64), &'a serde_json::Value>;
+
+fn collect_descriptions(root: &serde_json::Value) -> DescriptionMap<'_> {
+    let mut map = DescriptionMap::new();
+    if let Some(list) = root.get("descriptions").and_then(|v| v.as_array()) {
+        for description in list {
+            let key = (
+                json_u64(description.get("classid")),
+                json_u64(description.get("instanceid")),
+            );
+            map.insert(key, description);
+        }
+    }
+    map
+}
+
+/// ASF's `InventoryDescription.RealAppID`: the `app_<id>` tag of the
+/// `Game` category, 0 when absent.
+fn derive_real_app_id(description: &serde_json::Value) -> u32 {
+    if let Some(tags) = description.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags {
+            if tag.get("category").and_then(|v| v.as_str()) == Some("Game") {
+                if let Some(name) = tag.get("internal_name").and_then(|v| v.as_str()) {
+                    if let Some(id) = name.strip_prefix("app_") {
+                        return id.parse().unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// ASF's `InventoryDescription.Type`: `cardborder` decides cards and
+/// foils first; `item_class` covers the rest (with item_class_2 as the
+/// trading-card fallback). Returns ASF's EAssetType discriminant.
+fn derive_asset_type(description: &serde_json::Value) -> u8 {
+    const UNKNOWN: u8 = 0;
+    const BOOSTER_PACK: u8 = 1;
+    const EMOTICON: u8 = 2;
+    const FOIL_TRADING_CARD: u8 = 3;
+    const PROFILE_BACKGROUND: u8 = 4;
+    const TRADING_CARD: u8 = 5;
+    const STEAM_GEMS: u8 = 6;
+    const SALE_ITEM: u8 = 7;
+    const CONSUMABLE: u8 = 8;
+    const PROFILE_MODIFIER: u8 = 9;
+    const STICKER: u8 = 10;
+    const CHAT_EFFECT: u8 = 11;
+    const MINI_PROFILE_BACKGROUND: u8 = 12;
+    const AVATAR_PROFILE_FRAME: u8 = 13;
+    const ANIMATED_AVATAR: u8 = 14;
+    const KEYBOARD_SKIN: u8 = 15;
+    const STARTUP_VIDEO: u8 = 16;
+    let mut fallback = UNKNOWN;
+    if let Some(tags) = description.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags {
+            let category = tag.get("category").and_then(|v| v.as_str()).unwrap_or("");
+            let name = tag.get("internal_name").and_then(|v| v.as_str()).unwrap_or("");
+            match category {
+                "cardborder" => {
+                    return match name {
+                        "cardborder_0" => TRADING_CARD,
+                        "cardborder_1" => FOIL_TRADING_CARD,
+                        _ => UNKNOWN,
+                    };
+                }
+                "item_class" => match name {
+                    "item_class_2" => {
+                        if fallback == UNKNOWN {
+                            fallback = TRADING_CARD;
+                        }
+                    }
+                    "item_class_3" => return PROFILE_BACKGROUND,
+                    "item_class_4" => return EMOTICON,
+                    "item_class_5" => return BOOSTER_PACK,
+                    "item_class_6" => return CONSUMABLE,
+                    "item_class_7" => return STEAM_GEMS,
+                    "item_class_8" => return PROFILE_MODIFIER,
+                    "item_class_10" => return SALE_ITEM,
+                    "item_class_11" => return STICKER,
+                    "item_class_12" => return CHAT_EFFECT,
+                    "item_class_13" => return MINI_PROFILE_BACKGROUND,
+                    "item_class_14" => return AVATAR_PROFILE_FRAME,
+                    "item_class_15" => return ANIMATED_AVATAR,
+                    "item_class_16" => return KEYBOARD_SKIN,
+                    "item_class_17" => return STARTUP_VIDEO,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    fallback
+}
+
+/// ASF's `InventoryDescription.Rarity` for the `droprate` category
+/// (0/1/2 -> Common/Uncommon/Rare; anything else stays Unknown).
+fn derive_rarity(description: &serde_json::Value) -> u8 {
+    if let Some(tags) = description.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags {
+            let category = tag.get("category").and_then(|v| v.as_str()).unwrap_or("");
+            if category.eq_ignore_ascii_case("droprate") {
+                return match tag.get("internal_name").and_then(|v| v.as_str()) {
+                    Some("droprate_0") => 1,
+                    Some("droprate_1") => 2,
+                    Some("droprate_2") => 3,
+                    _ => 0,
+                };
+            }
+        }
+    }
+    0
+}
+
+fn trade_item_from_json(
+    asset: &serde_json::Value,
+    descriptions: &DescriptionMap<'_>,
+) -> TradeItem {
+    let class_id = json_u64(asset.get("classid"));
+    let instance_id = json_u64(asset.get("instanceid"));
+    let description = descriptions.get(&(class_id, instance_id));
+    TradeItem {
+        app_id: json_u64(asset.get("appid")) as u32,
+        context_id: json_u64(asset.get("contextid")),
+        asset_id: json_u64(asset.get("assetid")),
+        class_id,
+        instance_id,
+        amount: json_u64(asset.get("amount")) as u32,
+        real_app_id: description.map(|d| derive_real_app_id(d)).unwrap_or(0),
+        asset_type: description.map(|d| derive_asset_type(d)).unwrap_or(0),
+        rarity: description.map(|d| derive_rarity(d)).unwrap_or(0),
+        marketable: description
+            .map(|d| json_u64(d.get("marketable")) == 1)
+            .unwrap_or(false),
+        tradable: description
+            .map(|d| json_u64(d.get("tradable")) == 1)
+            .unwrap_or(false),
+    }
+}
+
+fn trade_offer_from_json(
+    offer: &serde_json::Value,
+    descriptions: &DescriptionMap<'_>,
+) -> TradeOfferData {
+    let items = |key: &str| -> Vec<TradeItem> {
+        offer
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|list| list.iter().map(|a| trade_item_from_json(a, descriptions)).collect())
+            .unwrap_or_default()
+    };
+    TradeOfferData {
+        id: json_u64(offer.get("tradeofferid")),
+        other_id: json_u64(offer.get("accountid_other")) + 76_561_197_960_265_728,
+        state: json_u64(offer.get("trade_offer_state")) as u32,
+        is_our_offer: offer.get("is_our_offer").and_then(|v| v.as_bool()).unwrap_or(false),
+        escrow_end_date: json_u64(offer.get("escrow_end_date")),
+        items_to_give: items("items_to_give"),
+        items_to_receive: items("items_to_receive"),
+    }
+}
+
+/// Parse an IEconService `GetTradeOffers` response body (ASF's
+/// `TradeOffersResponse` handling).
+pub fn parse_trade_offers(body: &str) -> Result<Vec<TradeOfferData>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid response: {e}"))?;
+    let response = value.get("response").cloned().unwrap_or(serde_json::Value::Null);
+    let descriptions = collect_descriptions(&response);
+    let offers = response
+        .get("trade_offers_received")
+        .and_then(|v| v.as_array())
+        .map(|list| list.iter().map(|o| trade_offer_from_json(o, &descriptions)).collect())
+        .unwrap_or_default();
+    Ok(offers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_header_carries_login_secure() {
+        let session = WebSession::new(76561198000000000, "token-value");
+        let header = session.cookie_header();
+        assert!(header.contains("steamLoginSecure=76561198000000000%7C%7Ctoken-value"));
+        assert!(header.contains("sessionid="));
+        assert_eq!(session.session_id().len(), 24);
+    }
+
+    #[test]
+    fn logged_in_detection() {
+        assert!(WebSession::looks_logged_in("<div class='badge_row_inner'></div>"));
+        assert!(!WebSession::looks_logged_in("<a class='login_btn_signin'>Sign in</a>"));
+    }
+
+    #[test]
+    fn parses_trade_offers_with_descriptions() {
+        let body = r#"{"response":{"trade_offers_received":[{
+            "tradeofferid":"123456789","accountid_other":22202,"trade_offer_state":2,
+            "is_our_offer":false,"escrow_end_date":0,
+            "items_to_give":[{"appid":753,"contextid":"6","assetid":"111","classid":"100","instanceid":"0","amount":1}],
+            "items_to_receive":[{"appid":753,"contextid":"6","assetid":"222","classid":"200","instanceid":"0","amount":1}]
+        }],"descriptions":[
+            {"appid":753,"classid":"100","instanceid":"0","marketable":1,"tradable":1,
+             "tags":[{"category":"Game","internal_name":"app_730"},{"category":"cardborder","internal_name":"cardborder_0"},{"category":"droprate","internal_name":"droprate_2"}]},
+            {"appid":753,"classid":"200","instanceid":"0","marketable":1,"tradable":1,
+             "tags":[{"category":"Game","internal_name":"app_730"},{"category":"item_class","internal_name":"item_class_5"}]}
+        ]}}"#;
+        let offers = parse_trade_offers(body).unwrap();
+        assert_eq!(offers.len(), 1);
+        let offer = &offers[0];
+        assert_eq!(offer.id, 123_456_789);
+        assert_eq!(offer.other_id, 76_561_197_960_265_728 + 22_202);
+        assert_eq!(offer.state, 2);
+        let give = &offer.items_to_give[0];
+        assert_eq!(give.real_app_id, 730);
+        assert_eq!(give.asset_type, 5, "cardborder_0 = TradingCard");
+        assert_eq!(give.rarity, 3, "droprate_2 = Rare");
+        assert!(give.tradable);
+        let receive = &offer.items_to_receive[0];
+        assert_eq!(receive.asset_type, 1, "item_class_5 = BoosterPack");
+        assert_eq!(receive.rarity, 0);
+        // Empty/absent lists parse to no offers, not an error.
+        assert!(parse_trade_offers(r#"{"response":{}}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn proxy_config_credentials_override() {
+        let cfg = ProxyConfig {
+            url: "http://proxy.example:8080".to_owned(),
+            username: Some("alice".to_owned()),
+            password: Some("s3cret".to_owned()),
+        };
+        let proxy = build_proxy(&cfg).expect("proxy parses");
+        assert_eq!(proxy.host(), "proxy.example");
+        assert_eq!(proxy.port(), 8080);
+        assert_eq!(proxy.username(), Some("alice"));
+        assert_eq!(proxy.password(), Some("s3cret"));
+        // ASF: an unparseable proxy URI means no proxy.
+        let bad = ProxyConfig { url: "not a uri".to_owned(), username: None, password: None };
+        assert!(build_proxy(&bad).is_none());
+    }
+
+    #[test]
+    fn proxied_session_routes_through_proxy() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        // A one-shot local HTTP proxy: the session's request must reach
+        // the proxy (absolute-URI form, or CONNECT for a tunnel), never
+        // the (unresolvable) target directly.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut first_line = String::new();
+            reader.read_line(&mut first_line).unwrap();
+            // Drain headers.
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            if first_line.starts_with("CONNECT") {
+                reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                let mut tunneled = String::new();
+                reader.read_line(&mut tunneled).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                .unwrap();
+            first_line
+        });
+        let session = WebSession::new_proxied(
+            123,
+            "token",
+            &ProxyConfig {
+                url: format!("http://127.0.0.1:{port}"),
+                username: None,
+                password: None,
+            },
+        );
+        let (status, body) = session.get("http://example.invalid/thing").expect("proxied GET");
+        assert_eq!(status, 200);
+        assert_eq!(body, "hello");
+        let first_line = server.join().unwrap();
+        assert!(
+            first_line.contains("example.invalid"),
+            "proxy saw unexpected request: {first_line}"
+        );
+        // Silence the unused-import warning path for Read in some cfgs.
+        let _ = std::io::empty().read(&mut [0u8; 1]);
+    }
+}

@@ -1,0 +1,288 @@
+//! CardsFarmer data layer (execution-plan item 2): parsing of the Steam
+//! badges page and ASF's farming-order application.
+//!
+//! The parsing mirrors ASF's `CardsFarmer.CheckPage` semantics: one
+//! `badge_row_inner` block per badge; the appID comes from the
+//! `card_drop_info_dialog` element id (5th `_`-separated field), cards
+//! remaining from `progress_info_bold`, hours from
+//! `badge_title_stats_playtime`, the game name from the last
+//! `card_drop_info_body` ("… by playing <name>.") and the badge level
+//! from "Level N," in the badge description. Only games with cards
+//! remaining are returned (ASF's zero-remaining "risky discovery"
+//! re-check of individual game pages is not ported).
+
+use std::collections::BTreeSet;
+
+/// One game with cards left to drop — ASF's `Steam/Cards/Game.cs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FarmGame {
+    pub app_id: u32,
+    pub name: String,
+    pub hours_played: f32,
+    pub cards_remaining: u16,
+    pub badge_level: u8,
+}
+
+/// Text content of the first element whose opening tag contains `marker`:
+/// the raw text between that tag's `>` and the next `<`, entity-decoded.
+fn element_text(html: &str, marker: &str) -> Option<String> {
+    let start = html.find(marker)?;
+    let tag_end = html[start..].find('>')? + start + 1;
+    let end = html[tag_end..].find('<').map(|i| i + tag_end).unwrap_or(html.len());
+    Some(decode_entities(html[tag_end..end].trim()))
+}
+
+/// Text content of the LAST element whose opening tag contains `marker`.
+fn last_element_text(html: &str, marker: &str) -> Option<String> {
+    let start = html.rfind(marker)?;
+    let tag_end = html[start..].find('>')? + start + 1;
+    let end = html[tag_end..].find('<').map(|i| i + tag_end).unwrap_or(html.len());
+    Some(decode_entities(html[tag_end..end].trim()))
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+/// Percent-decode (`Uri.UnescapeDataString` in ASF: `%XX` only, `+` kept).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn first_number(text: &str) -> Option<f32> {
+    let mut num = String::new();
+    let mut seen_digit = false;
+    for c in text.chars() {
+        if c.is_ascii_digit() || (c == '.' && seen_digit && !num.contains('.')) {
+            num.push(c);
+            seen_digit = true;
+        } else if seen_digit {
+            break;
+        }
+    }
+    if seen_digit {
+        num.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Parse one badges page (`/my/badges/?l=english&p=N`) into the games
+/// that still have card drops, in page order.
+pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
+    let mut games = Vec::new();
+    // Each badge block starts with the badge_row_inner div; the first
+    // split segment is the page preamble.
+    for block in html.split("badge_row_inner").skip(1) {
+        // AppID: id attribute of the card_drop_info_dialog element.
+        let Some(dialog) = block.find("card_drop_info_dialog") else { continue };
+        let Some(id_pos) = block[dialog..].find("id=\"") else { continue };
+        let id_start = dialog + id_pos + 4;
+        let Some(id_end) = block[id_start..].find('"') else { continue };
+        let id_text = &block[id_start..id_start + id_end];
+        let parts: Vec<&str> = id_text.split('_').collect();
+        let app_id = if parts.len() >= 5 {
+            parts[4].parse::<u32>().ok()
+        } else {
+            parts.iter().rev().find_map(|p| p.parse::<u32>().ok())
+        };
+        let Some(app_id) = app_id.filter(|id| *id > 0) else { continue };
+
+        // Cards remaining: digits inside progress_info_bold (absent = 0).
+        let cards_remaining = element_text(block, "progress_info_bold")
+            .and_then(|t| first_number(&t))
+            .map(|n| n as u16)
+            .unwrap_or(0);
+        if cards_remaining == 0 {
+            continue;
+        }
+
+        // Hours played: decimal inside badge_title_stats_playtime.
+        let hours_played = element_text(block, "badge_title_stats_playtime")
+            .and_then(|t| first_number(&t))
+            .unwrap_or(0.0);
+
+        // Name: last card_drop_info_body, "… by playing <name>."
+        let Some(body) = last_element_text(block, "card_drop_info_body") else { continue };
+        let name = if let Some(i) = body.find(" by playing ") {
+            let start = i + " by playing ".len();
+            body[start..].trim_end_matches('.').trim().to_owned()
+        } else if let Some(i) = body.find("You don't have any more drops remaining for ") {
+            let start = i + "You don't have any more drops remaining for ".len();
+            body[start..].trim_end_matches('.').trim().to_owned()
+        } else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let name = percent_decode(&name);
+
+        // Badge level: "Level N," inside the block (absent = level 0).
+        let badge_level = block
+            .find("Level ")
+            .and_then(|i| first_number(&block[i + 6..]))
+            .map(|n| n as u8)
+            .unwrap_or(0);
+
+        games.push(FarmGame { app_id, name, hours_played, cards_remaining, badge_level });
+    }
+    games
+}
+
+/// Apply ASF's `FarmingOrders` (EFarmingOrder values from asf-config)
+/// the way ASF's SortGamesToFarm does: priority-queue membership is the
+/// primary key, each configured order a ThenBy tiebreaker. Orders
+/// needing data we do not have (RedeemDateTimes, Marketable) are
+/// skipped, as is Unordered.
+pub fn order_games(
+    mut games: Vec<FarmGame>,
+    farming_orders: &[u8],
+    priority: &BTreeSet<u32>,
+) -> Vec<FarmGame> {
+    use asf_config::e_farming_order as o;
+    use std::cmp::Ordering;
+    // ASF's SortGamesToFarm: OrderByDescending(IsPriorityIdling) first,
+    // then every FarmingOrder as a ThenBy tiebreaker.
+    games.sort_by(|a, b| {
+        let mut result = priority
+            .contains(&b.app_id)
+            .cmp(&priority.contains(&a.app_id));
+        for &order in farming_orders {
+            if result != Ordering::Equal {
+                break;
+            }
+            result = match order {
+                o::APP_IDS_ASCENDING => a.app_id.cmp(&b.app_id),
+                o::APP_IDS_DESCENDING => b.app_id.cmp(&a.app_id),
+                o::CARD_DROPS_ASCENDING => a.cards_remaining.cmp(&b.cards_remaining),
+                o::CARD_DROPS_DESCENDING => b.cards_remaining.cmp(&a.cards_remaining),
+                o::HOURS_ASCENDING => a.hours_played.total_cmp(&b.hours_played),
+                o::HOURS_DESCENDING => b.hours_played.total_cmp(&a.hours_played),
+                o::NAMES_ASCENDING => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                o::NAMES_DESCENDING => b.name.to_lowercase().cmp(&a.name.to_lowercase()),
+                o::BADGE_LEVELS_ASCENDING => a.badge_level.cmp(&b.badge_level),
+                o::BADGE_LEVELS_DESCENDING => b.badge_level.cmp(&a.badge_level),
+                _ => Ordering::Equal,
+            };
+        }
+        result
+    });
+    if farming_orders.contains(&o::RANDOM) {
+        // ASF applies random order to ties; with the comparator above all
+        // non-tied keys are already decided, so shuffle only exact ties by
+        // shuffling wholesale when Random is the sole effective order —
+        // simplest faithful approximation: full deterministic shuffle.
+        let mut seed = (games.len() as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ games.iter().map(|g| u64::from(g.app_id)).sum::<u64>();
+        for i in (1..games.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let j = (seed % (i as u64 + 1)) as usize;
+            games.swap(i, j);
+        }
+        // Priority still floats to the top after shuffling.
+        games.sort_by_key(|g| !priority.contains(&g.app_id));
+    }
+    games
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = r#"
+    <div class="badge_row_inner">
+      <div class="badge_title_stats_content">
+        <div class="card_drop_info_dialog" id="card_drop_info_1_730"></div>
+        <span class="progress_info_bold">3</span>
+        <div class="badge_title_stats_playtime">12.5 hrs on record</div>
+        <div class="card_drop_info_body">You can get 3 more trading cards by playing Counter-Strike 2.</div>
+      </div>
+      <div class="badge_info_description"><div>Counter-Strike 2</div><div>Level 2, 100 XP</div></div>
+    </div>
+    <div class="badge_row_inner">
+      <div class="badge_title_stats_content">
+        <div class="card_drop_info_dialog" id="card_drop_info_1_570"></div>
+        <div class="badge_title_stats_playtime">0.4 hrs on record</div>
+        <div class="card_drop_info_body">You don't have any more drops remaining for Dota 2.</div>
+      </div>
+    </div>"#;
+
+    #[test]
+    fn parses_badge_rows_like_asf() {
+        let games = parse_badge_page(PAGE);
+        // Dota 2 has no progress_info_bold -> 0 remaining -> excluded.
+        assert_eq!(games.len(), 1);
+        let g = &games[0];
+        assert_eq!(g.app_id, 730);
+        assert_eq!(g.name, "Counter-Strike 2");
+        assert_eq!(g.cards_remaining, 3);
+        assert_eq!(g.hours_played, 12.5);
+        assert_eq!(g.badge_level, 2);
+    }
+
+    #[test]
+    fn parses_real_world_gamebadge_ids() {
+        // Shape captured from a live badges page (2026-12-06): the dialog
+        // id is card_drop_info_gamebadge_<appID>_1_0 and games without
+        // drops print no number in progress_info_bold.
+        const LIVE: &str = r#"
+        <div class="badge_row_inner">
+          <div class="badge_title_stats_content">
+            <div class="card_drop_info_dialog" id="card_drop_info_gamebadge_730_1_0"></div>
+            <span class="progress_info_bold">No card drops remaining</span>
+            <div class="badge_title_stats_playtime">245 hrs on record</div>
+            <div class="card_drop_info_body">You don't have any more drops remaining for Counter-Strike 2.</div>
+          </div>
+        </div>
+        <div class="badge_row_inner">
+          <div class="badge_title_stats_content">
+            <div class="card_drop_info_dialog" id="card_drop_info_gamebadge_440_1_0"></div>
+            <span class="progress_info_bold">2</span>
+            <div class="badge_title_stats_playtime">1.5 hrs on record</div>
+            <div class="card_drop_info_body">You can earn 2 more trading cards by playing Team Fortress 2.</div>
+          </div>
+        </div>"#;
+        let games = parse_badge_page(LIVE);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].app_id, 440);
+        assert_eq!(games[0].cards_remaining, 2);
+        assert_eq!(games[0].name, "Team Fortress 2");
+    }
+
+    #[test]
+    fn ordering_applies_priority_then_orders() {
+        let games = vec![
+            FarmGame { app_id: 10, name: "B".into(), hours_played: 1.0, cards_remaining: 5, badge_level: 0 },
+            FarmGame { app_id: 20, name: "A".into(), hours_played: 9.0, cards_remaining: 1, badge_level: 0 },
+            FarmGame { app_id: 30, name: "C".into(), hours_played: 0.0, cards_remaining: 3, badge_level: 0 },
+        ];
+        let priority = BTreeSet::from([30]);
+        let ordered = order_games(games, &[7], &priority); // NamesAscending
+        // Priority first (30), then the rest by name: A(20), B(10)
+        assert_eq!(ordered.iter().map(|g| g.app_id).collect::<Vec<_>>(), vec![30, 20, 10]);
+    }
+}

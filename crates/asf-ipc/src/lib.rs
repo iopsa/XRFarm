@@ -1,0 +1,2164 @@
+//! ASF IPC: the HTTP API ASF-ui and external tools talk to
+//! (`ArchiSteamFarm/IPC/` in ASF, ASP.NET Core + Kestrel there, `axum` here).
+//!
+//! Compatibility contract (BLUEPRINT.md §3): routes, JSON field names and the
+//! `{ Success, Message, Result }` envelope stay ASF's, and `/swagger/ASF/
+//! swagger.json` must keep the metadata ASF-ui reads from it.
+//!
+//! Behaviour notes, checked against ASF's controllers
+//! (`IPC/Controllers/Api/*.cs`, `IPC/Integration/ApiAuthenticationMiddleware.cs`):
+//! - ASF answers API-level failures with the same envelope and
+//!   `Success: false` (e.g. bot-not-found is
+//!   `"Couldn't find any bot named {botNames}!"`); this implementation
+//!   returns those with HTTP 200, and reserves 404 for unknown routes
+//!   (no route matched at all).
+//! - ASF's POST `/Api/Bot/{botNames}` updates bot config and its DELETE
+//!   deletes bot files. This crate's [`BotApi`] surface is deliberately
+//!   narrower — status / start / stop / command — so here POST starts the
+//!   named bots and DELETE stops them. Config update and file deletion are
+//!   intentionally not exposed.
+//! - IPC password: ASF compares the `Authentication` header against the
+//!   configured IPC password and answers 401 on mismatch. When no password
+//!   is configured ASF additionally restricts callers to loopback/known
+//!   networks; this crate's open mode allows all callers (the embedding app
+//!   is responsible for binding to a safe address in that mode).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+/// ASF's standard IPC response envelope.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct ApiResponse<T: Serialize> {
+    #[serde(rename = "Success")]
+    pub success: bool,
+    #[serde(rename = "Message")]
+    pub message: String,
+    #[serde(rename = "Result")]
+    pub result: Option<T>,
+}
+
+impl<T: Serialize> ApiResponse<T> {
+    pub fn ok(result: T) -> Self {
+        Self { success: true, message: "OK".into(), result: Some(result) }
+    }
+    pub fn fail(message: impl Into<String>) -> Self {
+        Self { success: false, message: message.into(), result: None }
+    }
+}
+
+/// (method, route) pairs, mirroring ASF's Api controllers.
+pub fn routes() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("GET", "/Api/ASF"),
+        ("POST", "/Api/ASF"),
+        ("GET", "/Api/Bot/{botNames}"),
+        ("POST", "/Api/Bot/{botNames}"),
+        ("DELETE", "/Api/Bot/{botNames}"),
+        ("POST", "/Api/Command"),
+        ("GET", "/Api/Type/{type}"),
+        ("GET", "/swagger/ASF/swagger.json"),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Bot surface
+// ---------------------------------------------------------------------------
+
+/// Status of one bot, as returned inside the envelope's `Result`
+/// (a map of bot name → status, like ASF's `BotGet`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BotStatus {
+    #[serde(rename = "BotName")]
+    pub bot_name: String,
+    /// Whether the bot is started (ASF's `Bot.IsConnectedAndLoggedOn` is the
+    /// finer-grained live state; `Running` is this crate's start/stop state).
+    #[serde(rename = "Running")]
+    pub running: bool,
+}
+
+impl BotStatus {
+    pub fn new(bot_name: impl Into<String>, running: bool) -> Self {
+        Self { bot_name: bot_name.into(), running }
+    }
+}
+
+/// The bot operations the IPC layer needs. The embedding app (asf-core)
+/// implements this over its real bots; tests implement it over a fake.
+/// All methods take `&self` — implementations use interior mutability.
+pub trait BotApi: Send + Sync {
+    /// Names of all known bots, in display order.
+    fn bot_names(&self) -> Vec<String>;
+    /// Status of one bot, or `None` when no bot has that name.
+    fn bot_status(&self, name: &str) -> Option<BotStatus>;
+    /// Start one bot. `Err(message)` is an ASF-style failure message.
+    fn start_bot(&self, name: &str) -> Result<bool, String>;
+    /// Stop one bot. `Err(message)` is an ASF-style failure message.
+    fn stop_bot(&self, name: &str) -> Result<bool, String>;
+    /// Execute an ASF command (without any leading command prefix) and
+    /// return its reply text, as ASF's `/Api/Command` does.
+    fn execute_command(&self, command: &str) -> Result<String, String>;
+    /// Full ASF `Bot` object for GET /Api/Bot/{botNames} (ASF-ui builds its
+    /// dashboard from these fields). `None` = fall back to the minimal
+    /// `{ BotName, Running }` status object.
+    fn bot_details(&self, _name: &str) -> Option<serde_json::Value> {
+        None
+    }
+    /// Pause one bot (ASF's POST /Api/Bot/{botNames}/Pause).
+    fn pause_bot(&self, _name: &str) -> Result<bool, String> {
+        Err("Pause is not available for this bot.".into())
+    }
+    /// Resume one bot (ASF's POST /Api/Bot/{botNames}/Resume).
+    fn resume_bot(&self, _name: &str) -> Result<bool, String> {
+        Err("Resume is not available for this bot.".into())
+    }
+    /// Create or replace a bot from a posted BotConfig JSON (ASF's
+    /// POST /Api/Bot/{botNames} with a `{ botConfig }` body, used by
+    /// ASF-ui's create/edit dialogs). The bot starts if enabled.
+    fn upsert_bot(&self, _name: &str, _config: serde_json::Value) -> Result<bool, String> {
+        Err("Bot creation is not supported by this IPC handler.".into())
+    }
+
+    /// Delete a bot: stop it and remove its config (ASF's
+    /// DELETE /Api/Bot/{botNames}, used by ASF-ui's delete dialog).
+    fn delete_bot(&self, _name: &str) -> Result<bool, String> {
+        Err("Bot deletion is not supported by this IPC handler.".into())
+    }
+
+    /// Current 2FA token for one bot (ASF's
+    /// GET /Api/Bot/{botNames}/TwoFactorAuthentication/Token).
+    fn two_factor_token(&self, _name: &str) -> Result<String, String> {
+        Err("Two-factor authentication is not available for this bot.".into())
+    }
+    /// Pending mobile confirmations of one bot, as ASF `Confirmation`
+    /// JSON objects (GET .../TwoFactorAuthentication/Confirmations).
+    fn two_factor_confirmations(
+        &self,
+        _name: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        Err("Two-factor authentication is not available for this bot.".into())
+    }
+    /// Accept/decline pending confirmations of one bot (POST
+    /// .../TwoFactorAuthentication/Confirmations); returns the handled
+    /// confirmations in ASF's shape.
+    fn two_factor_handle_confirmations(
+        &self,
+        _name: &str,
+        _accept: bool,
+        _creator_ids: Option<Vec<u64>>,
+        _accepted_type: Option<i32>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        Err("Two-factor authentication is not available for this bot.".into())
+    }
+    /// Import a mobile authenticator (POST .../TwoFactorAuthentication).
+    fn two_factor_import(
+        &self,
+        _name: &str,
+        _authenticator: serde_json::Value,
+    ) -> Result<bool, String> {
+        Err("Two-factor authentication is not available for this bot.".into())
+    }
+    /// Remove the bot's mobile authenticator (DELETE
+    /// .../TwoFactorAuthentication); the Ok text is ASF's message.
+    fn two_factor_remove(&self, _name: &str) -> Result<String, String> {
+        Err("Two-factor authentication is not available for this bot.".into())
+    }
+
+    /// Save a new global config (ASF's POST /Api/ASF).
+    fn update_global_config(&self, _config: serde_json::Value) -> Result<bool, String> {
+        Err("Updating the global config is not supported by this IPC handler.".into())
+    }
+    /// Process-level ASF actions: "exit", "restart", "update"
+    /// (ASF's POST /Api/ASF/Exit|Restart|Update).
+    fn asf_action(&self, _action: &str) -> Result<String, String> {
+        Err("This ASF action is not supported by this IPC handler.".into())
+    }
+    /// ASF's POST /Api/Bot/{botNames}/AddLicense.
+    fn add_license(&self, _name: &str, _apps: Vec<u32>) -> Result<bool, String> {
+        Err("AddLicense is not available for this bot.".into())
+    }
+    /// ASF's POST /Api/Bot/{botNames}/RemoveLicense.
+    fn remove_license(&self, _name: &str, _apps: Vec<u32>) -> Result<bool, String> {
+        Err("RemoveLicense is not available for this bot.".into())
+    }
+    /// ASF's POST /Api/Bot/{botNames}/Redeem.
+    fn redeem_keys(&self, _name: &str, _keys: Vec<String>) -> Result<bool, String> {
+        Err("Redeem is not available for this bot.".into())
+    }
+    /// ASF's POST /Api/Bot/{botNames}/RedeemPoints/{definitionID}.
+    fn redeem_points(&self, _name: &str, _definition_id: u32) -> Result<bool, String> {
+        Err("RedeemPoints is not available for this bot.".into())
+    }
+    /// ASF's POST /Api/Bot/{botNames}/Input (EInputType + value).
+    fn bot_input(&self, _name: &str, _input_type: i32, _value: String) -> Result<bool, String> {
+        Err("Input is not available for this bot.".into())
+    }
+    /// ASF's POST /Api/Bot/{botName}/Rename.
+    fn rename_bot(&self, _name: &str, _new_name: &str) -> Result<bool, String> {
+        Err("Rename is not supported by this IPC handler.".into())
+    }
+    /// ASF's GET /Api/Bot/{botNames}/Inventory (optionally per app/context).
+    fn bot_inventory(&self, _name: &str) -> Result<serde_json::Value, String> {
+        Err("Inventory is not available for this bot.".into())
+    }
+    /// ASF's GET /Api/Bot/{botNames}/GamesToRedeemInBackground:
+    /// the key → name map from the bot database.
+    fn games_to_redeem(&self, _name: &str) -> Result<serde_json::Value, String> {
+        Err("GamesToRedeemInBackground is not available for this bot.".into())
+    }
+    /// ASF's POST /Api/Bot/{botNames}/GamesToRedeemInBackground.
+    fn set_games_to_redeem(
+        &self,
+        _name: &str,
+        _games: Vec<(String, String)>,
+    ) -> Result<bool, String> {
+        Err("GamesToRedeemInBackground is not available for this bot.".into())
+    }
+    /// ASF's DELETE /Api/Bot/{botNames}/GamesToRedeemInBackground.
+    fn clear_games_to_redeem(&self, _name: &str) -> Result<bool, String> {
+        Err("GamesToRedeemInBackground is not available for this bot.".into())
+    }
+    /// ASF's GET /Api/Plugins data: [{"Name": ..., "Version": ...}].
+    fn plugins_list(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    /// ASF's POST /Api/Plugins/Update.
+    fn plugins_update(&self) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!([]))
+    }
+
+    /// Recent log lines, oldest first (ASF's NLog file source).
+    fn log_lines(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The global config object ASF embeds in GET /Api/ASF responses.
+    fn global_config(&self) -> Option<serde_json::Value> {
+        None
+    }
+    /// Process start time (RFC 3339) for GET /Api/ASF.
+    fn process_start_time(&self) -> Option<String> {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Application state
+// ---------------------------------------------------------------------------
+
+/// Everything the HTTP handlers need: the known bot names, the bot
+/// implementation behind them, and the optional IPC password.
+#[derive(Clone)]
+pub struct AppState {
+    pub bot_names: Vec<String>,
+    pub handler: Arc<dyn BotApi>,
+    /// `None` (or empty) = open mode, no `Authentication` header required.
+    pub ipc_password: Option<String>,
+    /// Version string reported by GET /Api/ASF.
+    pub version: String,
+    /// ASF Storage endpoint backing map (ASF-ui keeps its settings here).
+    pub storage: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    /// Failed-authentication counters per client IP (ASF's
+    /// ApiAuthenticationMiddleware: 5 failures = banned, counters
+    /// cleared hourly).
+    pub failed_auth: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (u8, std::time::Instant)>>>,
+    /// EHashingMethod the stored IPC password uses (ASF's
+    /// IPCPasswordFormat); 0 = PlainText.
+    pub ipc_password_format: u8,
+}
+
+impl AppState {
+    pub fn new(handler: Arc<dyn BotApi>) -> Self {
+        let bot_names = handler.bot_names();
+        Self { bot_names, handler, ipc_password: None, version: env!("CARGO_PKG_VERSION").to_owned(), storage: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), failed_auth: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), ipc_password_format: 0 }
+    }
+
+    pub fn with_ipc_password(mut self, password: Option<String>) -> Self {
+        self.ipc_password = password.filter(|p| !p.is_empty());
+        self
+    }
+
+    /// The stored IPC password is hashed with the given EHashingMethod
+    /// (ASF's IPCPasswordFormat); presented passwords are verified
+    /// against it with ASF's ArchiCryptoHelper.VerifyHash.
+    pub fn with_ipc_password_format(mut self, format: u8) -> Self {
+        self.ipc_password_format = format;
+        self
+    }
+
+    /// Client IP for ban bookkeeping: the first X-Forwarded-For entry
+    /// when present (this deployment sits behind a reverse proxy),
+    /// otherwise the connection's remote address.
+    fn client_ip(headers: &HeaderMap, remote: Option<std::net::SocketAddr>) -> String {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next() {
+                let ip = first.trim();
+                if !ip.is_empty() {
+                    return ip.to_owned();
+                }
+            }
+        }
+        remote.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into())
+    }
+
+    /// ASF bans an IP at 5 failed authorization attempts.
+    fn is_banned(&self, ip: &str) -> bool {
+        self.failed_auth
+            .lock()
+            .map(|map| map.get(ip).map(|(count, _)| *count >= 5).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    fn note_failed_auth(&self, ip: &str) {
+        if let Ok(mut map) = self.failed_auth.lock() {
+            let entry = map.entry(ip.to_owned()).or_insert((0, std::time::Instant::now()));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = std::time::Instant::now();
+        }
+    }
+
+    /// Currently banned IPs (ASF's IPCBans GET).
+    pub fn banned_ips(&self) -> Vec<String> {
+        self.failed_auth
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, (count, _))| *count >= 5)
+                    .map(|(ip, _)| ip.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// ASF's IPCBans DELETE /{ip}: true when the IP was banned.
+    pub fn unban_ip(&self, ip: &str) -> bool {
+        let was_banned = self.is_banned(ip);
+        if let Ok(mut map) = self.failed_auth.lock() {
+            map.remove(ip);
+        }
+        was_banned
+    }
+
+    /// ASF's IPCBans DELETE: clear all bans/counters.
+    pub fn clear_bans(&self) {
+        if let Ok(mut map) = self.failed_auth.lock() {
+            map.clear();
+        }
+    }
+
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    fn password_required(&self) -> Option<&str> {
+        self.ipc_password.as_deref().filter(|p| !p.is_empty())
+    }
+
+    /// Resolve an ASF `botNames` path segment: `"ASF"` means all bots,
+    /// otherwise a comma-separated list of names. Returns the ASF-style
+    /// error message when any requested bot is unknown.
+    fn resolve_bots(&self, bot_names: &str) -> Result<Vec<String>, String> {
+        // ASF resolves bot names case-insensitively (its IPC layer uses
+        // OrdinalIgnoreCase), and ASF-ui asks for `bot/asf` in lowercase.
+        // Consult the handler live: bots can be created/deleted at runtime.
+        let known = self.handler.bot_names();
+        if bot_names.eq_ignore_ascii_case("ASF") {
+            return Ok(known);
+        }
+        let mut resolved = Vec::new();
+        for name in bot_names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if let Some(actual) = known.iter().find(|b| b.eq_ignore_ascii_case(name)) {
+                resolved.push(actual.clone());
+            } else {
+                // ASF: Strings.FormatBotNotFound(botNames)
+                return Err(format!("Couldn't find any bot named {bot_names}!"));
+            }
+        }
+        if resolved.is_empty() {
+            return Err(format!("Couldn't find any bot named {bot_names}!"));
+        }
+        Ok(resolved)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP layer
+// ---------------------------------------------------------------------------
+
+type Envelope = (StatusCode, Json<serde_json::Value>);
+
+fn envelope<T: Serialize>(response: ApiResponse<T>) -> Envelope {
+    let status = StatusCode::OK;
+    let value = serde_json::to_value(response).unwrap_or(serde_json::Value::Null);
+    (status, Json(value))
+}
+
+fn ok<T: Serialize>(result: T) -> Envelope {
+    envelope(ApiResponse::ok(result))
+}
+
+fn fail(message: impl Into<String>) -> Envelope {
+    envelope(ApiResponse::<serde_json::Value>::fail(message))
+}
+
+/// Info object for GET /Api/ASF, mirroring ASF's `ASFResponse`
+/// (version / variant / can-update / memory usage).
+#[derive(Debug, Serialize)]
+pub struct AsfInfo {
+    #[serde(rename = "Version")]
+    pub version: String,
+    #[serde(rename = "BuildVariant")]
+    pub build_variant: String,
+    #[serde(rename = "CanUpdate")]
+    pub can_update: bool,
+    #[serde(rename = "MemoryUsage")]
+    pub memory_usage: u64,
+}
+
+async fn asf_get(State(state): State<AppState>) -> Envelope {
+    ok(serde_json::json!({
+        "BuildVariant": "Generic",
+        "CanUpdate": false,
+        "GlobalConfig": state.handler.global_config(),
+        "MemoryUsage": 0,
+        "ProcessStartTime": state.handler.process_start_time(),
+        "Service": false,
+        "Version": state.version,
+    }))
+}
+
+async fn bot_get(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
+    match state.resolve_bots(&bot_names) {
+        Ok(names) => {
+            let mut result = BTreeMap::new();
+            for name in names {
+                if let Some(details) = state.handler.bot_details(&name) {
+                    result.insert(name, details);
+                    continue;
+                }
+                match state.handler.bot_status(&name) {
+                    Some(status) => {
+                        result.insert(name, serde_json::to_value(status).unwrap_or(serde_json::Value::Null));
+                    }
+                    None => return fail(format!("Couldn't find any bot named {bot_names}!")),
+                }
+            }
+            ok(result)
+        }
+        Err(message) => fail(message),
+    }
+}
+
+async fn bot_start(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
+    bot_action(&state, &bot_names, |handler, name| handler.start_bot(name))
+}
+
+async fn bot_stop(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
+    bot_action(&state, &bot_names, |handler, name| handler.stop_bot(name))
+}
+
+/// POST /Api/Bot/{botNames}: with a `{ botConfig }` body this is ASF's
+/// create/update-bot call (ASF-ui's create & config dialogs); with no
+/// config body it starts the bot(s), as before.
+async fn bot_post(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> Envelope {
+    let config = body.and_then(|Json(v)| {
+        let obj = v.as_object()?;
+        obj.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("botConfig"))
+            .map(|(_, v)| v.clone())
+            .filter(|v| v.is_object())
+    });
+    match config {
+        Some(config) => {
+            let mut results = serde_json::Map::new();
+            for name in bot_names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                match state.handler.upsert_bot(name, config.clone()) {
+                    Ok(done) => {
+                        results.insert(name.to_owned(), serde_json::Value::Bool(done));
+                    }
+                    Err(e) => return fail(e),
+                }
+            }
+            if results.is_empty() {
+                return fail(format!("Couldn't find any bot named {bot_names}!"));
+            }
+            ok(serde_json::Value::Object(results))
+        }
+        None => bot_action(&state, &bot_names, |handler, name| handler.start_bot(name)),
+    }
+}
+
+/// DELETE /Api/Bot/{botNames}: ASF deletes the bot (config included).
+async fn bot_delete(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
+    bot_action(&state, &bot_names, |handler, name| handler.delete_bot(name))
+}
+
+async fn bot_pause(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
+    bot_action(&state, &bot_names, |handler, name| handler.pause_bot(name))
+}
+
+async fn bot_resume(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
+    bot_action(&state, &bot_names, |handler, name| handler.resume_bot(name))
+}
+
+fn bot_action(
+    state: &AppState,
+    bot_names: &str,
+    action: impl Fn(&dyn BotApi, &str) -> Result<bool, String>,
+) -> Envelope {
+    match state.resolve_bots(bot_names) {
+        Ok(names) => {
+            let mut result = BTreeMap::new();
+            for name in names {
+                match action(state.handler.as_ref(), &name) {
+                    Ok(done) => {
+                        result.insert(name, done);
+                    }
+                    Err(message) => return fail(message),
+                }
+            }
+            ok(result)
+        }
+        Err(message) => fail(message),
+    }
+}
+
+/// Body of ASF's POST /Api/Command: `{ "Command": "..." }`.
+#[derive(Debug, Deserialize)]
+pub struct CommandRequest {
+    #[serde(rename = "Command", default)]
+    pub command: Option<String>,
+}
+
+async fn command_post(
+    State(state): State<AppState>,
+    Json(request): Json<CommandRequest>,
+) -> Envelope {
+    let command = request.command.unwrap_or_default();
+    if command.trim().is_empty() {
+        // ASF: Strings.FormatErrorIsEmpty(nameof(Command))
+        return fail("\"Command\" is empty!");
+    }
+    match state.handler.execute_command(&command) {
+        Ok(reply) => ok(reply),
+        Err(message) => fail(message),
+    }
+}
+
+/// GET Api/WWW/GitHub/Release — ASF-ui compares our version against the
+/// latest release to decide which wiki revision to read. Reporting our
+/// own version (truthful: this build is not ASF) makes the UI use the
+/// current wiki page, which is what we serve below.
+async fn github_release_get(State(state): State<AppState>) -> Envelope {
+    ok(serde_json::json!({
+        "ChangelogHTML": "",
+        "ChangelogPlainText": "",
+        "ReleasedAt": state.handler.process_start_time().unwrap_or_default(),
+        "Stable": true,
+        "Version": state.version,
+    }))
+}
+
+/// GET Api/WWW/GitHub/Wiki/Page/{page} — ASF proxies the project's wiki
+/// page (the `markdown-body` fragment) for ASF-ui's parameter
+/// descriptions. We fetch it live the same way and cache it in memory.
+async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(html) = cache.lock().ok().and_then(|c| c.get(&page).cloned()) {
+        return ok(html);
+    }
+    let url = format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}");
+    // Blocking HTTP on a worker thread: this handler is async.
+    let fetched = tokio::task::spawn_blocking(move || {
+        let mut response = ureq::get(&url)
+            .header("User-Agent", "XinuRustyFarm")
+            .call()
+            .map_err(|e| e.to_string())?;
+        response.body_mut().read_to_string().map_err(|e| e.to_string())
+    })
+    .await;
+    match fetched {
+        Ok(Ok(html)) => {
+            let mut fragment = extract_markdown_body(&html).unwrap_or(html);
+            // XinuRustyFarm has no remote-communication feature (no ASF group
+            // auto-join, no public listing), and the user asked for it to
+            // disappear from the bot menu entirely: strip the parameter's
+            // section from the Configuration page ASF-ui builds the
+            // config editor from.
+            if page.eq_ignore_ascii_case("Configuration") {
+                fragment = strip_remote_communication(&fragment);
+                fragment = strip_wiki_parameter(&fragment, "SteamMasterClanID");
+                fragment = strip_wiki_parameter(&fragment, "UserInterfaceMode");
+            }
+            if let Ok(mut c) = cache.lock() {
+                c.insert(page, fragment.clone());
+            }
+            ok(fragment)
+        }
+        _ => fail("Couldn't fetch the wiki page."),
+    }
+}
+
+/// Remove the `RemoteCommunication` parameter from a rendered wiki
+/// Configuration fragment: its whole section (from the preceding <hr>
+/// to the next one) plus its lines in the example configs. ASF-ui builds
+/// the config editor's fields from these sections, so a stripped
+/// parameter simply does not appear in the menu.
+fn strip_remote_communication(fragment: &str) -> String {
+    let mut out = fragment.to_owned();
+    // The parameter section.
+    if let Some(heading) = out.find("<code>RemoteCommunication</code>") {
+        let section_start = out[..heading].rfind("<hr>").unwrap_or(heading);
+        let section_end = out[heading..]
+            .find("<hr>")
+            .map(|i| i + heading)
+            .unwrap_or(out.len());
+        out.replace_range(section_start..section_end, "");
+    }
+    // Its lines in the example configs (plain and syntax-highlighted).
+    for needle in [
+        "&quot;RemoteCommunication&quot;: 3,",
+        ">\"RemoteCommunication\"</span>: <span class=\"pl-c1\">3</span>,",
+    ] {
+        if let Some(pos) = out.find(needle) {
+            let line_start = out[..pos].rfind('\n').map(|i| i + 1).unwrap_or(pos);
+            let line_end = out[pos..].find('\n').map(|i| i + pos + 1).unwrap_or(out.len());
+            out.replace_range(line_start..line_end, "");
+        }
+    }
+    out
+}
+
+/// Remove one parameter from a rendered wiki Configuration fragment:
+/// its whole section (from the preceding <hr> to the next one) plus
+/// every example-config line mentioning it (plain `&quot;Name&quot;`
+/// and syntax-highlighted forms). Generic counterpart of
+/// `strip_remote_communication` for the M1-hidden parameters.
+fn strip_wiki_parameter(fragment: &str, name: &str) -> String {
+    let mut out = fragment.to_owned();
+    let heading_marker = format!("<code>{name}</code>");
+    if let Some(heading) = out.find(&heading_marker) {
+        let section_start = out[..heading].rfind("<hr>").unwrap_or(heading);
+        let section_end = out[heading..]
+            .find("<hr>")
+            .map(|i| i + heading)
+            .unwrap_or(out.len());
+        out.replace_range(section_start..section_end, "");
+    }
+    for needle in [
+        format!("&quot;{name}&quot;"),
+        format!(">\"{name}\"</span>"),
+    ] {
+        while let Some(pos) = out.find(&needle) {
+            let line_start = out[..pos].rfind('\n').map(|i| i + 1).unwrap_or(pos);
+            let line_end = out[pos..].find('\n').map(|i| i + pos + 1).unwrap_or(out.len());
+            out.replace_range(line_start..line_end, "");
+        }
+    }
+    out
+}
+
+/// Slice out the inner HTML of GitHub's `markdown-body` div by balancing
+/// nested <div> tags (good enough for GitHub's rendered wiki pages).
+fn extract_markdown_body(html: &str) -> Option<String> {
+    let marker = html.find("markdown-body")?;
+    let open_end = html[marker..].find('>')? + marker + 1;
+    let mut depth = 1usize;
+    let mut pos = open_end;
+    while depth > 0 {
+        let next_open = html[pos..].find("<div").map(|i| i + pos);
+        let next_close = html[pos..].find("</div>").map(|i| i + pos);
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                pos = o + 4;
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(html[open_end..c].to_owned());
+                }
+                pos = c + 6;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// GET Api/NLog/File?count=N&lastAt=M — ASF's log history endpoint with
+/// ASF's pagination semantics (lastAt 0 = from the end).
+async fn nlog_file_get(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Envelope {
+    let lines = state.handler.log_lines();
+    if lines.is_empty() {
+        return fail("Log is empty.");
+    }
+    let count: usize = params.get("count").and_then(|v| v.parse().ok()).unwrap_or(100);
+    let mut last_at: usize = params.get("lastAt").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if last_at == 0 || last_at > lines.len() {
+        last_at = lines.len();
+    }
+    let start = last_at.saturating_sub(count.max(1));
+    ok(serde_json::json!({
+        "Content": lines[start..last_at],
+        "TotalLines": lines.len(),
+    }))
+}
+
+async fn plugins_get(State(state): State<AppState>) -> Envelope {
+    ok(state.handler.plugins_list())
+}
+
+async fn storage_get(State(state): State<AppState>, Path(key): Path<String>) -> Envelope {
+    match state.storage.lock().ok().and_then(|s| s.get(&key).cloned()) {
+        Some(value) => ok(value),
+        None => fail(format!("Couldn't find a storage entry named {key}!")),
+    }
+}
+
+async fn storage_post(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(value): Json<serde_json::Value>,
+) -> Envelope {
+    if let Ok(mut store) = state.storage.lock() {
+        store.insert(key, value);
+    }
+    ok(true)
+}
+
+async fn storage_delete(State(state): State<AppState>, Path(key): Path<String>) -> Envelope {
+    let removed = state
+        .storage
+        .lock()
+        .ok()
+        .and_then(|mut s| s.remove(&key))
+        .is_some();
+    ok(removed)
+}
+
+/// ASF's nested per-bot GenericResponse shape used by the
+/// TwoFactorAuthentication controller: Result maps each bot name to its
+/// own { Success, Message, Result } envelope.
+fn nested_envelope(
+    state: &AppState,
+    bot_names: &str,
+    action: impl Fn(&dyn BotApi, &str) -> Result<serde_json::Value, String>,
+) -> Envelope {
+    match state.resolve_bots(bot_names) {
+        Ok(names) => {
+            let mut result = serde_json::Map::new();
+            for name in names {
+                let entry = match action(state.handler.as_ref(), &name) {
+                    Ok(value) => serde_json::json!({
+                        "Success": true, "Message": "OK", "Result": value
+                    }),
+                    Err(message) => serde_json::json!({
+                        "Success": false, "Message": message, "Result": null
+                    }),
+                };
+                result.insert(name, entry);
+            }
+            ok(serde_json::Value::Object(result))
+        }
+        Err(message) => fail(message),
+    }
+}
+
+async fn two_factor_token_get(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+) -> Envelope {
+    nested_envelope(&state, &bot_names, |handler, name| {
+        handler.two_factor_token(name).map(serde_json::Value::String)
+    })
+}
+
+async fn two_factor_confirmations_get(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+) -> Envelope {
+    nested_envelope(&state, &bot_names, |handler, name| {
+        handler.two_factor_confirmations(name).map(serde_json::Value::Array)
+    })
+}
+
+/// Body of ASF's Confirmations POST
+/// (TwoFactorAuthenticationConfirmationsRequest).
+#[derive(Debug, Deserialize)]
+pub struct ConfirmationsRequest {
+    #[serde(rename = "Accept", default)]
+    pub accept: bool,
+    #[serde(rename = "AcceptedCreatorIDs", default)]
+    pub accepted_creator_ids: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "AcceptedType", default)]
+    pub accepted_type: Option<i32>,
+}
+
+async fn two_factor_confirmations_post(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    Json(request): Json<ConfirmationsRequest>,
+) -> Envelope {
+    let creator_ids: Option<Vec<u64>> = request.accepted_creator_ids.map(|ids| {
+        ids.iter()
+            .filter_map(|v| {
+                v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
+            .collect()
+    });
+    nested_envelope(&state, &bot_names, |handler, name| {
+        handler
+            .two_factor_handle_confirmations(
+                name,
+                request.accept,
+                creator_ids.clone(),
+                request.accepted_type,
+            )
+            .map(serde_json::Value::Array)
+    })
+}
+
+async fn two_factor_post(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    Json(authenticator): Json<serde_json::Value>,
+) -> Envelope {
+    nested_envelope(&state, &bot_names, |handler, name| {
+        handler
+            .two_factor_import(name, authenticator.clone())
+            .map(|done| serde_json::Value::Bool(done))
+    })
+}
+
+async fn two_factor_delete(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+) -> Envelope {
+    nested_envelope(&state, &bot_names, |handler, name| {
+        handler.two_factor_remove(name).map(serde_json::Value::String)
+    })
+}
+
+/// POST /Api/ASF — ASF's global-config update (body: { GlobalConfig }).
+async fn asf_post(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> Envelope {
+    let config = body
+        .get("GlobalConfig")
+        .or_else(|| body.get("globalConfig"))
+        .cloned();
+    match config {
+        Some(config) => match state.handler.update_global_config(config) {
+            Ok(done) => ok(done),
+            Err(message) => fail(message),
+        },
+        None => fail("\"GlobalConfig\" is empty!"),
+    }
+}
+
+/// An ASF enum field given as a number or a friendly name.
+fn enum_value(value: Option<&serde_json::Value>, names: &[&str]) -> Option<u8> {
+    match value {
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v as u8),
+        Some(serde_json::Value::String(s)) => {
+            names.iter().position(|n| n.eq_ignore_ascii_case(s)).map(|i| i as u8)
+        }
+        _ => None,
+    }
+}
+
+/// POST /Api/ASF/Encrypt — ASF's ArchiCryptoHelper.Encrypt over IPC.
+async fn asf_encrypt(Json(body): Json<serde_json::Value>) -> Envelope {
+    let method = enum_value(
+        body.get("CryptoMethod"),
+        &["PlainText", "AES", "ProtectedDataForCurrentUser", "EnvironmentVariable", "File"],
+    );
+    let text = body.get("StringToEncrypt").and_then(|v| v.as_str()).unwrap_or("");
+    match method {
+        Some(method) => match asf_config::crypto::encrypt(method, text) {
+            Some(out) => ok(out),
+            None => fail("Encryption failed for the given method."),
+        },
+        None => fail("\"CryptoMethod\" is invalid!"),
+    }
+}
+
+/// POST /Api/ASF/Hash — ASF's ArchiCryptoHelper.Hash over IPC.
+async fn asf_hash(Json(body): Json<serde_json::Value>) -> Envelope {
+    let method = enum_value(
+        body.get("HashingMethod"),
+        &["PlainText", "SCrypt", "Pbkdf2"],
+    );
+    let text = body.get("StringToHash").and_then(|v| v.as_str()).unwrap_or("");
+    match method {
+        Some(method) => ok(asf_config::crypto::hash(method, text)),
+        None => fail("\"HashingMethod\" is invalid!"),
+    }
+}
+
+async fn asf_exit(State(state): State<AppState>) -> Envelope {
+    match state.handler.asf_action("exit") {
+        Ok(message) => ok(message),
+        Err(message) => fail(message),
+    }
+}
+
+async fn asf_restart(State(state): State<AppState>) -> Envelope {
+    match state.handler.asf_action("restart") {
+        Ok(message) => ok(message),
+        Err(message) => fail(message),
+    }
+}
+
+async fn asf_update(State(state): State<AppState>) -> Envelope {
+    match state.handler.asf_action("update") {
+        Ok(message) => ok(message),
+        Err(message) => fail(message),
+    }
+}
+
+/// Shared body shape of the license endpoints: { Apps: [...], Packages: [...] }.
+fn apps_from_body(body: &serde_json::Value) -> Vec<u32> {
+    let mut apps = Vec::new();
+    for key in ["Apps", "Packages"] {
+        if let Some(list) = body.get(key).and_then(|v| v.as_array()) {
+            for item in list {
+                match item {
+                    serde_json::Value::Number(n) => {
+                        if let Some(v) = n.as_u64() {
+                            apps.push(v as u32);
+                        }
+                    }
+                    serde_json::Value::String(s) => {
+                        if let Ok(v) = s.parse() {
+                            apps.push(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    apps
+}
+
+async fn bot_add_license(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Envelope {
+    let apps = apps_from_body(&body);
+    bot_action(&state, &bot_names, |handler, name| handler.add_license(name, apps.clone()))
+}
+
+async fn bot_remove_license(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Envelope {
+    let apps = apps_from_body(&body);
+    bot_action(&state, &bot_names, |handler, name| handler.remove_license(name, apps.clone()))
+}
+
+async fn bot_redeem(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Envelope {
+    let keys: Vec<String> = body
+        .get("KeysToRedeem")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|k| k.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    bot_action(&state, &bot_names, |handler, name| handler.redeem_keys(name, keys.clone()))
+}
+
+async fn bot_redeem_points(
+    State(state): State<AppState>,
+    Path((bot_names, definition_id)): Path<(String, u32)>,
+) -> Envelope {
+    bot_action(&state, &bot_names, |handler, name| {
+        handler.redeem_points(name, definition_id)
+    })
+}
+
+async fn bot_input(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Envelope {
+    let input_type = body.get("Type").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let value = body
+        .get("Value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    bot_action(&state, &bot_names, |handler, name| {
+        handler.bot_input(name, input_type, value.clone())
+    })
+}
+
+async fn bot_rename(
+    State(state): State<AppState>,
+    Path(bot_name): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Envelope {
+    let new_name = body.get("NewName").and_then(|v| v.as_str()).unwrap_or("");
+    if new_name.is_empty() {
+        return fail("\"NewName\" is empty!");
+    }
+    // ASF's rename applies to exactly one bot.
+    let names = match state.resolve_bots(&bot_name) {
+        Ok(names) if names.len() == 1 => names,
+        _ => return fail(format!("Couldn't find any bot named {bot_name}!")),
+    };
+    match state.handler.rename_bot(&names[0], new_name) {
+        Ok(done) => {
+            let mut result = BTreeMap::new();
+            result.insert(names[0].clone(), done);
+            ok(result)
+        }
+        Err(message) => fail(message),
+    }
+}
+
+async fn bot_inventory_get(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+) -> Envelope {
+    match state.resolve_bots(&bot_names) {
+        Ok(names) => {
+            let mut result = BTreeMap::new();
+            for name in names {
+                match state.handler.bot_inventory(&name) {
+                    Ok(items) => {
+                        result.insert(name, items);
+                    }
+                    Err(message) => return fail(message),
+                }
+            }
+            ok(result)
+        }
+        Err(message) => fail(message),
+    }
+}
+
+async fn bot_bgr_get(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+) -> Envelope {
+    match state.resolve_bots(&bot_names) {
+        Ok(names) => {
+            let mut result = BTreeMap::new();
+            for name in names {
+                match state.handler.games_to_redeem(&name) {
+                    Ok(games) => {
+                        result.insert(name, games);
+                    }
+                    Err(message) => return fail(message),
+                }
+            }
+            ok(result)
+        }
+        Err(message) => fail(message),
+    }
+}
+
+async fn bot_bgr_post(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Envelope {
+    let games: Vec<(String, String)> = body
+        .get("GamesToRedeemInBackground")
+        .and_then(|v| v.as_object())
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| v.as_str().map(|name| (k.clone(), name.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    bot_action(&state, &bot_names, |handler, name| {
+        handler.set_games_to_redeem(name, games.clone())
+    })
+}
+
+async fn bot_bgr_delete(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+) -> Envelope {
+    bot_action(&state, &bot_names, |handler, name| handler.clear_games_to_redeem(name))
+}
+
+async fn bot_inventory_ctx_get(
+    State(state): State<AppState>,
+    Path((bot_names, _app_id, _context_id)): Path<(String, u32, u64)>,
+) -> Envelope {
+    // Our inventory source is the community (753/6) endpoint; ASF's
+    // per-app/context shape is served from the same data.
+    bot_inventory_get(State(state), Path(bot_names)).await
+}
+
+/// GET /Api/Type/{type} — ASF's type decomposition (enums and the two
+/// config classes, from this implementation's own definitions).
+async fn type_get(Path(type_name): Path<String>) -> Envelope {
+    match type_response(&type_name) {
+        Some(response) => ok(response),
+        None => fail(format!("Couldn't find a type named {type_name}!")),
+    }
+}
+
+/// GET /Api/Structure/{structure} — same decomposition for structures.
+async fn structure_get(Path(name): Path<String>) -> Envelope {
+    match type_response(&name) {
+        Some(response) => ok(response),
+        None => fail(format!("Couldn't find a structure named {name}!")),
+    }
+}
+
+fn enum_type_response(pairs: &[(&str, i64)]) -> serde_json::Value {
+    let body: serde_json::Map<String, serde_json::Value> = pairs
+        .iter()
+        .map(|(name, value)| (name.to_string(), serde_json::Value::String(value.to_string())))
+        .collect();
+    let properties: serde_json::Map<String, serde_json::Value> = pairs
+        .iter()
+        .map(|(name, _)| {
+            (
+                name.to_string(),
+                serde_json::json!({ "Type": "System.Int32", "IsEnum": true }),
+            )
+        })
+        .collect();
+    serde_json::json!({ "Body": body, "Properties": properties })
+}
+
+fn class_type_response(defaults: serde_json::Value) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    let mut properties = serde_json::Map::new();
+    if let Some(obj) = defaults.as_object() {
+        for (field, value) in obj {
+            body.insert(field.clone(), serde_json::Value::String(value.to_string()));
+            let dotnet_type = match value {
+                serde_json::Value::Bool(_) => "System.Boolean",
+                serde_json::Value::Number(_) => "System.UInt32",
+                serde_json::Value::String(_) => "System.String",
+                serde_json::Value::Array(_) => "System.Collections.Generic.HashSet",
+                serde_json::Value::Object(_) => "System.Collections.Generic.Dictionary",
+                serde_json::Value::Null => "System.String",
+            };
+            properties.insert(
+                field.clone(),
+                serde_json::json!({ "Type": dotnet_type, "IsEnum": false }),
+            );
+        }
+    }
+    serde_json::json!({ "Body": body, "Properties": properties })
+}
+
+fn type_response(name: &str) -> Option<serde_json::Value> {
+    let simple = name.rsplit('.').next().unwrap_or(name);
+    Some(match simple {
+        "ECryptoMethod" => enum_type_response(&[
+            ("PlainText", 0),
+            ("AES", 1),
+            ("ProtectedDataForCurrentUser", 2),
+            ("EnvironmentVariable", 3),
+            ("File", 4),
+        ]),
+        "EHashingMethod" => enum_type_response(&[
+            ("PlainText", 0),
+            ("SCrypt", 1),
+            ("Pbkdf2", 2),
+        ]),
+        "EFarmingOrder" => enum_type_response(&[
+            ("Unordered", 0),
+            ("AppIDsAscending", 1),
+            ("AppIDsDescending", 2),
+            ("CardDropsAscending", 3),
+            ("CardDropsDescending", 4),
+            ("HoursAscending", 5),
+            ("HoursDescending", 6),
+            ("NamesAscending", 7),
+            ("NamesDescending", 8),
+            ("Random", 9),
+            ("BadgeLevelsAscending", 10),
+            ("BadgeLevelsDescending", 11),
+            ("RedeemDateTimesAscending", 12),
+            ("RedeemDateTimesDescending", 13),
+            ("MarketableAscending", 14),
+            ("MarketableDescending", 15),
+        ]),
+        "EAssetType" => enum_type_response(&[
+            ("Unknown", 0),
+            ("BoosterPack", 1),
+            ("Emoticon", 2),
+            ("FoilTradingCard", 3),
+            ("ProfileBackground", 4),
+            ("TradingCard", 5),
+            ("SteamGems", 6),
+            ("SaleItem", 7),
+            ("Consumable", 8),
+            ("ProfileModifier", 9),
+            ("Sticker", 10),
+            ("ChatEffect", 11),
+            ("MiniProfileBackground", 12),
+            ("AvatarProfileFrame", 13),
+            ("AnimatedAvatar", 14),
+            ("KeyboardSkin", 15),
+            ("StartupVideo", 16),
+        ]),
+        "BotConfig" => {
+            class_type_response(serde_json::to_value(asf_config::BotConfig::default()).ok()?)
+        }
+        "GlobalConfig" => {
+            class_type_response(serde_json::to_value(asf_config::GlobalConfig::default()).ok()?)
+        }
+        "Game" => class_type_response(serde_json::json!({
+            "AppID": 0, "GameName": "", "CardsRemaining": 0,
+            "HoursPlayed": 0.0, "BadgeLevel": 0
+        })),
+        _ => return None,
+    })
+}
+
+/// GET /HealthCheck — ASF's health endpoint (unauthenticated, at root).
+async fn health_check() -> Envelope {
+    ok(serde_json::json!({ "Status": 2, "StatusText": "Healthy" }))
+}
+
+/// GET /Api/IPC/Bans — currently banned IPs.
+async fn bans_list(State(state): State<AppState>) -> Envelope {
+    ok(state.banned_ips())
+}
+
+async fn bans_delete_all(State(state): State<AppState>) -> Envelope {
+    state.clear_bans();
+    ok(true)
+}
+
+async fn bans_delete_one(
+    State(state): State<AppState>,
+    Path(ip): Path<String>,
+) -> Envelope {
+    ok(state.unban_ip(&ip))
+}
+
+/// POST /Api/Plugins/Update — delegates to the plugin registry.
+async fn plugins_update(State(state): State<AppState>) -> Envelope {
+    match state.handler.plugins_update() {
+        Ok(result) => ok(result),
+        Err(message) => fail(message),
+    }
+}
+
+/// GET /Api/WWW/GitHub/Release/{version} — ASF's release info for a
+/// specific version, fetched from the ASF GitHub repository.
+async fn github_release_version_get(
+    State(state): State<AppState>,
+    Path(version): Path<String>,
+) -> Envelope {
+    if version == state.version {
+        return github_release_get(State(state)).await;
+    }
+    // ASF tags carry no "v" prefix (e.g. "7.0.0.11"); accept both.
+    let url = format!(
+        "https://api.github.com/repos/JustArchiNET/ArchiSteamFarm/releases/tags/{version}"
+    );
+    let alt_url = if version.starts_with('v') {
+        url.clone()
+    } else {
+        format!(
+            "https://api.github.com/repos/JustArchiNET/ArchiSteamFarm/releases/tags/v{version}"
+        )
+    };
+    let fetched = tokio::task::spawn_blocking(move || {
+        let attempt = |u: &str| -> Result<String, String> {
+            let mut response = ureq::get(u)
+                .header("User-Agent", "XinuRustyFarm")
+                .call()
+                .map_err(|e| e.to_string())?;
+            response.body_mut().read_to_string().map_err(|e| e.to_string())
+        };
+        attempt(&url).or_else(|_| attempt(&alt_url))
+    })
+    .await;
+    match fetched {
+        Ok(Ok(text)) => {
+            let value: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+            ok(serde_json::json!({
+                "ChangelogHTML": "",
+                "ChangelogPlainText": value.get("body").and_then(|v| v.as_str()).unwrap_or(""),
+                "ReleasedAt": value.get("published_at").and_then(|v| v.as_str()).unwrap_or(""),
+                "Stable": !value.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false),
+                "Version": version,
+            }))
+        }
+        _ => fail(format!("Couldn't fetch release {version}.")),
+    }
+}
+
+/// GET /Api/WWW/GitHub/Wiki/History/{page} — like the wiki page proxy,
+/// against the page's _history view.
+async fn github_wiki_history_get(Path(page): Path<String>) -> Envelope {
+    let url =
+        format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}/_history");
+    let fetched = tokio::task::spawn_blocking(move || {
+        let mut response = ureq::get(&url)
+            .header("User-Agent", "XinuRustyFarm")
+            .call()
+            .map_err(|e| e.to_string())?;
+        response.body_mut().read_to_string().map_err(|e| e.to_string())
+    })
+    .await;
+    match fetched {
+        Ok(Ok(html)) => {
+            let fragment = extract_markdown_body(&html).unwrap_or_else(|| {
+                // The _history view has no markdown-body; ASF serves the
+                // page's main content region instead.
+                if let (Some(start), Some(end)) =
+                    (html.find("<main"), html.find("</main>"))
+                {
+                    html[start..end + 7].to_owned()
+                } else {
+                    html.clone()
+                }
+            });
+            ok(fragment)
+        }
+        _ => fail("Couldn't fetch the wiki history page."),
+    }
+}
+
+/// Format a stored log line ("HH:MM:SS message", UTC) the way ASF's
+/// NLog layout streams it: "yyyy-MM-dd HH:MM:SS|process|level|logger|text".
+/// Lines that do not start with a time pass through unchanged (ASF-ui's
+/// parser tolerates them as plain text).
+fn format_nlog_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let looks_like_time = bytes.len() > 9
+        && bytes[2] == b':'
+        && bytes[5] == b':'
+        && bytes[8] == b' '
+        && bytes[..8].iter().all(|b| b.is_ascii_digit() || *b == b':');
+    if !looks_like_time {
+        return line.to_owned();
+    }
+    let (time, message) = line.split_at(8);
+    let message = message.trim_start();
+    // UTC calendar date for today (civil-from-days, no chrono dependency).
+    let days = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02} {time}|XRFarm|Info|XRFarm|{message}")
+}
+
+/// GET /Api/NLog (websocket) — ASF's live log stream: backlog first,
+/// then every new line as it is logged.
+async fn nlog_ws(
+    State(state): State<AppState>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    ws.on_upgrade(move |mut socket| async move {
+        use axum::extract::ws::Message;
+        let mut sent = 0usize;
+        loop {
+            let lines = state.handler.log_lines();
+            while sent < lines.len() {
+                // ASF-ui parses each frame as JSON and reads .Result, then
+                // splits the line as time|process|level|logger|text — raw
+                // text frames make the Log page render nothing at all.
+                let frame = serde_json::json!({
+                    "Result": format_nlog_line(&lines[sent])
+                });
+                if socket
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                sent += 1;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    })
+}
+
+async fn swagger_get(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Json<serde_json::Value> {
+    let mut document = swagger_document();
+    document["info"]["version"] = serde_json::Value::String(state.version.clone());
+    // The served document is ASF's spec (ASF-ui reads its paths/schemas),
+    // but the product presenting it is XinuRustyFarm.
+    document["info"]["title"] = serde_json::Value::String("XinuRustyFarm".into());
+    // ASF generates the spec per request with the address the client
+    // actually used; ASF-ui takes its API base URL from `servers`, so a
+    // baked-in 127.0.0.1 would send every browser to its own localhost.
+    let header = |name: &str| {
+        headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+    };
+    let proto = header("x-forwarded-proto").unwrap_or_else(|| "http".into());
+    let host = header("x-forwarded-host")
+        .or_else(|| header("host"))
+        .unwrap_or_else(|| "127.0.0.1:1242".into());
+    document["servers"] = serde_json::json!([{ "url": format!("{proto}://{host}") }]);
+    // XinuRustyFarm has no remote-communication feature (removed at the
+    // user's request): drop the property from every schema in the
+    // served document. ASF-ui builds the bot config editor's fields
+    // from the BotConfig schema inlined in the request bodies, so a
+    // property that is not in the spec does not appear in the menu.
+    strip_schema_property(&mut document, "RemoteCommunication");
+    // M1 (Program 2): SteamMasterClanID is never implemented (XinuRustyFarm
+    // bots must never join a Steam group) and UserInterfaceMode has no
+    // meaning for a headless service; hide both from the menu the same
+    // way. Their stored values are untouched (SteamMasterClanID is
+    // additionally forced to 0 on config upserts that omit it).
+    strip_schema_property(&mut document, "SteamMasterClanID");
+    strip_schema_property(&mut document, "UserInterfaceMode");
+    Json(document)
+}
+
+/// Recursively remove `name` from every `properties` map in a JSON
+/// document (used to hide removed config properties from ASF-ui).
+fn strip_schema_property(value: &mut serde_json::Value, name: &str) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Object(properties)) = map.get_mut("properties") {
+                properties.remove(name);
+            }
+            // The BotRequest schema also embeds a full default config
+            // object; the hidden property must not survive there either.
+            if let Some(serde_json::Value::Object(default)) = map.get_mut("default") {
+                default.remove(name);
+            }
+            for child in map.values_mut() {
+                strip_schema_property(child, name);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strip_schema_property(item, name);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// ASF's OpenAPI document (from ASF's own IPC, Apache-2.0), embedded so
+/// ASF-ui — which builds its entire API client from this spec — can drive
+/// XinuRustyFarm exactly like ASF. Paths XinuRustyFarm has not implemented yet simply
+/// answer 404 until they land.
+pub fn swagger_document() -> serde_json::Value {
+    static RAW: &str = include_str!("../assets/swagger.json");
+    serde_json::from_str(RAW).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+#[allow(dead_code)]
+fn minimal_swagger_document() -> serde_json::Value {
+    let envelope_response = serde_json::json!({
+        "description": "ASF envelope: { Success, Message, Result }",
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "Success": { "type": "boolean" },
+                        "Message": { "type": "string" },
+                        "Result": {}
+                    },
+                    "required": ["Success", "Message", "Result"]
+                }
+            }
+        }
+    });
+    let bot_names_param = serde_json::json!({
+        "name": "botNames",
+        "in": "path",
+        "required": true,
+        "description": "Comma-separated bot names, or ASF for all bots",
+        "schema": { "type": "string" }
+    });
+    serde_json::json!({
+        "openapi": "3.0.1",
+        "info": { "title": "ASF", "version": "1.0" },
+        "paths": {
+            "/Api/ASF": {
+                "get": {
+                    "summary": "Fetches common info related to ASF as a whole",
+                    "responses": { "200": envelope_response }
+                }
+            },
+            "/Api/Bot/{botNames}": {
+                "get": {
+                    "summary": "Fetches common info related to given bots",
+                    "parameters": [bot_names_param],
+                    "responses": { "200": envelope_response }
+                },
+                "post": {
+                    "summary": "Starts given bots",
+                    "parameters": [bot_names_param],
+                    "responses": { "200": envelope_response }
+                },
+                "delete": {
+                    "summary": "Stops given bots",
+                    "parameters": [bot_names_param],
+                    "responses": { "200": envelope_response }
+                }
+            },
+            "/Api/Command": {
+                "post": {
+                    "summary": "Executes a command",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": { "Command": { "type": "string" } },
+                                    "required": ["Command"]
+                                }
+                            }
+                        }
+                    },
+                    "responses": { "200": envelope_response }
+                }
+            }
+        }
+    })
+}
+
+/// ASF's `ApiAuthenticationMiddleware`, reduced to the password check:
+/// when an IPC password is configured, `/Api/*` requires the
+/// `Authentication` header to match it, otherwise 401 + envelope.
+async fn require_authentication(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if let Some(password) = state.password_required() {
+        let remote = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0);
+        let ip = AppState::client_ip(&headers, remote);
+        // ASF: a banned IP stays banned even with the right password.
+        if state.is_banned(&ip) {
+            let body = ApiResponse::<serde_json::Value>::fail("Unauthorized");
+            return (StatusCode::UNAUTHORIZED, Json(
+                serde_json::to_value(body).unwrap_or(serde_json::Value::Null),
+            ))
+                .into_response();
+        }
+        let provided = headers.get("Authentication").and_then(|v| v.to_str().ok());
+        let check = |candidate: &str| {
+            if state.ipc_password_format == 0 {
+                candidate == password
+            } else {
+                asf_config::crypto::verify_hash(state.ipc_password_format, candidate, password)
+            }
+        };
+        let mut valid = provided.map(&check).unwrap_or(false);
+        if !valid {
+            // Browsers cannot set headers on a websocket, so ASF accepts
+            // the IPC password as ?password= for the NLog stream. Honour
+            // that on the NLog paths only; every other route still needs
+            // the Authentication header.
+            let path = request.uri().path().to_lowercase();
+            if path == "/api/nlog" {
+                if let Some(query) = request.uri().query() {
+                    for pair in query.split('&') {
+                        if let Some(value) = pair.strip_prefix("password=") {
+                            if check(&value.replace("%20", " ").replace('+', " ")) {
+                                valid = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !valid {
+            state.note_failed_auth(&ip);
+            let body = ApiResponse::<serde_json::Value>::fail("Unauthorized");
+            return (StatusCode::UNAUTHORIZED, Json(
+                serde_json::to_value(body).unwrap_or(serde_json::Value::Null),
+            ))
+                .into_response();
+        }
+    }
+    next.run(request).await
+}
+
+/// Build the IPC router for `state`.
+pub fn router(state: AppState) -> Router {
+    // ASF's Kestrel routing is case-insensitive, and ASF-ui calls the API
+    // in lowercase (`/api/asf`, `/api/bot/{name}/pause`, ...). Axum is
+    // case-sensitive, so every route is registered in both casings.
+    let api = Router::new()
+        .route("/Api/ASF", get(asf_get).post(asf_post))
+        .route("/api/asf", get(asf_get).post(asf_post))
+        .route("/Api/ASF/Encrypt", post(asf_encrypt))
+        .route("/api/asf/encrypt", post(asf_encrypt))
+        .route("/Api/ASF/Hash", post(asf_hash))
+        .route("/api/asf/hash", post(asf_hash))
+        .route("/Api/ASF/Exit", post(asf_exit))
+        .route("/api/asf/exit", post(asf_exit))
+        .route("/Api/ASF/Restart", post(asf_restart))
+        .route("/api/asf/restart", post(asf_restart))
+        .route("/Api/ASF/Update", post(asf_update))
+        .route("/api/asf/update", post(asf_update))
+        .route("/Api/Type/{type_name}", get(type_get))
+        .route("/api/type/{type_name}", get(type_get))
+        .route("/Api/Structure/{structure_name}", get(structure_get))
+        .route("/api/structure/{structure_name}", get(structure_get))
+        .route(
+            "/Api/Bot/{botNames}",
+            get(bot_get).post(bot_post).delete(bot_delete),
+        )
+        .route(
+            "/api/bot/{botNames}",
+            get(bot_get).post(bot_post).delete(bot_delete),
+        )
+        .route("/Api/Command", post(command_post))
+        .route("/api/command", post(command_post))
+        .route("/Api/Bot/{botNames}/Start", post(bot_start))
+        .route("/Api/Bot/{botNames}/Stop", post(bot_stop))
+        .route("/Api/Bot/{botNames}/Pause", post(bot_pause))
+        .route("/Api/Bot/{botNames}/Resume", post(bot_resume))
+        .route("/api/bot/{botNames}/start", post(bot_start))
+        .route("/api/bot/{botNames}/stop", post(bot_stop))
+        .route("/api/bot/{botNames}/pause", post(bot_pause))
+        .route("/api/bot/{botNames}/resume", post(bot_resume))
+        .route("/api/www/github/release", get(github_release_get))
+        .route("/Api/WWW/GitHub/Release", get(github_release_get))
+        .route("/Api/WWW/GitHub/Release/{version}", get(github_release_version_get))
+        .route("/api/www/github/release/{version}", get(github_release_version_get))
+        .route("/api/www/github/wiki/page/{page}", get(github_wiki_page_get))
+        .route("/Api/WWW/GitHub/Wiki/Page/{page}", get(github_wiki_page_get))
+        .route("/Api/WWW/GitHub/Wiki/History/{page}", get(github_wiki_history_get))
+        .route("/api/www/github/wiki/history/{page}", get(github_wiki_history_get))
+        .route(
+            "/Api/Bot/{botNames}/TwoFactorAuthentication/Token",
+            get(two_factor_token_get),
+        )
+        .route(
+            "/api/bot/{botNames}/twofactorauthentication/token",
+            get(two_factor_token_get),
+        )
+        .route(
+            "/Api/Bot/{botNames}/TwoFactorAuthentication/Confirmations",
+            get(two_factor_confirmations_get).post(two_factor_confirmations_post),
+        )
+        .route(
+            "/api/bot/{botNames}/twofactorauthentication/confirmations",
+            get(two_factor_confirmations_get).post(two_factor_confirmations_post),
+        )
+        .route(
+            "/Api/Bot/{botNames}/TwoFactorAuthentication",
+            post(two_factor_post).delete(two_factor_delete),
+        )
+        .route(
+            "/api/bot/{botNames}/twofactorauthentication",
+            post(two_factor_post).delete(two_factor_delete),
+        )
+        .route("/Api/NLog/File", get(nlog_file_get))
+        .route("/api/nlog/file", get(nlog_file_get))
+        .route("/Api/NLog", get(nlog_ws))
+        .route("/api/nlog", get(nlog_ws))
+        .route("/Api/Bot/{botNames}/AddLicense", post(bot_add_license))
+        .route("/api/bot/{botNames}/addlicense", post(bot_add_license))
+        .route("/Api/Bot/{botNames}/RemoveLicense", post(bot_remove_license))
+        .route("/api/bot/{botNames}/removelicense", post(bot_remove_license))
+        .route("/Api/Bot/{botNames}/Redeem", post(bot_redeem))
+        .route("/api/bot/{botNames}/redeem", post(bot_redeem))
+        .route(
+            "/Api/Bot/{botNames}/RedeemPoints/{definition_id}",
+            post(bot_redeem_points),
+        )
+        .route(
+            "/api/bot/{botNames}/redeempoints/{definition_id}",
+            post(bot_redeem_points),
+        )
+        .route("/Api/Bot/{botNames}/Input", post(bot_input))
+        .route("/api/bot/{botNames}/input", post(bot_input))
+        .route("/Api/Bot/{bot_name}/Rename", post(bot_rename))
+        .route("/api/bot/{bot_name}/rename", post(bot_rename))
+        .route("/Api/Bot/{botNames}/Inventory", get(bot_inventory_get))
+        .route("/api/bot/{botNames}/inventory", get(bot_inventory_get))
+        .route(
+            "/Api/Bot/{botNames}/Inventory/{app_id}/{context_id}",
+            get(bot_inventory_ctx_get),
+        )
+        .route(
+            "/api/bot/{botNames}/inventory/{app_id}/{context_id}",
+            get(bot_inventory_ctx_get),
+        )
+        .route(
+            "/Api/Bot/{botNames}/GamesToRedeemInBackground",
+            get(bot_bgr_get).post(bot_bgr_post).delete(bot_bgr_delete),
+        )
+        .route(
+            "/api/bot/{botNames}/gamestoredeeminbackground",
+            get(bot_bgr_get).post(bot_bgr_post).delete(bot_bgr_delete),
+        )
+        .route("/api/Plugins", get(plugins_get))
+        .route("/Api/Plugins", get(plugins_get))
+        .route("/Api/Plugins/Update", post(plugins_update))
+        .route("/api/plugins/update", post(plugins_update))
+        .route("/api/ipc/bans", get(bans_list).delete(bans_delete_all))
+        .route("/Api/IPC/Bans", get(bans_list).delete(bans_delete_all))
+        .route("/api/ipc/bans/{ip}", delete(bans_delete_one))
+        .route("/Api/IPC/Bans/{ip}", delete(bans_delete_one))
+        .route(
+            "/api/storage/{key}",
+            get(storage_get).post(storage_post).delete(storage_delete),
+        )
+        .route(
+            "/Api/Storage/{key}",
+            get(storage_get).post(storage_post).delete(storage_delete),
+        )
+        .layer(middleware::from_fn_with_state(state.clone(), require_authentication));
+
+    Router::new()
+        .route("/HealthCheck", get(health_check))
+        .route("/healthcheck", get(health_check))
+        .merge(api)
+        .route("/swagger/ASF/swagger.json", get(swagger_get))
+        .fallback(static_fallback)
+        .with_state(state)
+}
+
+/// Directory holding the ASF-ui static files, mirroring ASF serving its
+/// bundled `www` folder at the IPC root (the UI itself prompts for the IPC
+/// password when the API answers 401, so static files are public by design).
+/// Resolution: `$ASF_WWW_DIR`, else `www` next to the executable, else `./www`.
+fn www_dir() -> Option<std::path::PathBuf> {
+    use std::sync::OnceLock;
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let candidates = [
+            std::env::var_os("ASF_WWW_DIR").map(std::path::PathBuf::from),
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|d| d.join("www"))),
+            Some(std::path::PathBuf::from("www")),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|d| d.join("index.html").is_file())
+    })
+    .clone()
+}
+
+fn not_found() -> Envelope {
+    (
+        StatusCode::NOT_FOUND,
+        Json(
+            serde_json::to_value(ApiResponse::<serde_json::Value>::fail("Not found"))
+                .unwrap_or(serde_json::Value::Null),
+        ),
+    )
+}
+
+/// Serve ASF-ui (SPA): real files when they exist, `index.html` for
+/// client-side routes, ASF's JSON 404 envelope when no UI is installed.
+async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(dir) = www_dir() else {
+        return not_found().into_response();
+    };
+    let raw = uri.path().trim_start_matches('/');
+    let raw = if raw.is_empty() { "index.html" } else { raw };
+    // Never serve anything outside the www directory.
+    if raw.split('/').any(|part| part == "..") {
+        return fail("Bad path").into_response();
+    }
+    let mut file = dir.join(raw);
+    if !file.is_file() {
+        // SPA fallback: extensionless paths are client-side routes.
+        if std::path::Path::new(raw).extension().is_none() {
+            file = dir.join("index.html");
+        } else {
+            return not_found().into_response();
+        }
+    }
+    match std::fs::read(&file) {
+        Ok(bytes) => (
+            [(axum::http::header::CONTENT_TYPE, content_type_for(&file))],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => not_found().into_response(),
+    }
+}
+
+fn content_type_for(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("map") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serve the IPC API on `addr` (e.g. `"127.0.0.1:1242"`, ASF's default
+/// IPC address) until the process is stopped.
+pub async fn serve(addr: &str, state: AppState) -> std::io::Result<()> {
+    // Retry the bind briefly: an ASF-Restart re-exec overlaps the old
+    // process for a moment, and the new one must not lose its IPC.
+    let mut last_error = None;
+    let mut listener = None;
+    for _ in 0..30 {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(bound) => {
+                listener = Some(bound);
+                break;
+            }
+            Err(e) => {
+                last_error = Some(e);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+    let listener = match listener {
+        Some(bound) => bound,
+        None => return Err(last_error.expect("bind error")),
+    };
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+
+    #[test]
+    fn envelope_matches_asf_shape() {
+        let json = serde_json::to_value(ApiResponse::ok(1u8)).unwrap();
+        assert_eq!(json["Success"], true);
+        assert_eq!(json["Message"], "OK");
+        assert_eq!(json["Result"], 1);
+    }
+
+    #[test]
+    fn command_route_exists() {
+        assert!(routes().iter().any(|&(_, r)| r == "/Api/Command"));
+    }
+
+    #[test]
+    fn hidden_parameters_stripped_from_swagger_schema() {
+        // The three menu-hidden properties must vanish from every
+        // schema in the served document while real properties stay.
+        let mut document = swagger_document();
+        for name in ["RemoteCommunication", "SteamMasterClanID", "UserInterfaceMode"] {
+            strip_schema_property(&mut document, name);
+        }
+        let text = document.to_string();
+        for name in ["RemoteCommunication", "SteamMasterClanID", "UserInterfaceMode"] {
+            assert!(!text.contains(&format!("\"{name}\"")), "{name} leaked");
+        }
+        assert!(text.contains("\"SteamLogin\""));
+        assert!(text.contains("\"GamesPlayedWhileIdle\""));
+    }
+
+    #[test]
+    fn wiki_parameter_strip_removes_section_and_examples() {
+        let fragment = "intro<hr><h2><code>SteamMasterClanID</code></h2><p>docs</p>\n&quot;SteamMasterClanID&quot;: 123,\n<hr><h2><code>Enabled</code></h2>keep";
+        let out = strip_wiki_parameter(fragment, "SteamMasterClanID");
+        assert!(!out.contains("SteamMasterClanID"));
+        assert!(out.contains("Enabled"));
+        assert!(out.contains("keep"));
+    }
+
+    // -- Fake BotApi --------------------------------------------------------
+
+    #[derive(Default)]
+    struct FakeApi {
+        running: Mutex<BTreeMap<String, bool>>,
+    }
+
+    impl FakeApi {
+        fn with_bots(names: &[&str]) -> Self {
+            Self {
+                running: Mutex::new(names.iter().map(|n| (n.to_string(), false)).collect()),
+            }
+        }
+    }
+
+    impl BotApi for FakeApi {
+        fn bot_names(&self) -> Vec<String> {
+            self.running.lock().unwrap().keys().cloned().collect()
+        }
+        fn bot_status(&self, name: &str) -> Option<BotStatus> {
+            self.running.lock().unwrap().get(name).map(|&r| BotStatus::new(name, r))
+        }
+        fn start_bot(&self, name: &str) -> Result<bool, String> {
+            let mut running = self.running.lock().unwrap();
+            match running.get_mut(name) {
+                Some(r) => {
+                    *r = true;
+                    Ok(true)
+                }
+                None => Err(format!("Couldn't find any bot named {name}!")),
+            }
+        }
+        fn stop_bot(&self, name: &str) -> Result<bool, String> {
+            let mut running = self.running.lock().unwrap();
+            match running.get_mut(name) {
+                Some(r) => {
+                    *r = false;
+                    Ok(true)
+                }
+                None => Err(format!("Couldn't find any bot named {name}!")),
+            }
+        }
+        fn execute_command(&self, command: &str) -> Result<String, String> {
+            Ok(format!("executed: {command}"))
+        }
+        fn upsert_bot(&self, name: &str, _config: serde_json::Value) -> Result<bool, String> {
+            self.running.lock().unwrap().insert(name.to_owned(), true);
+            Ok(true)
+        }
+        fn delete_bot(&self, name: &str) -> Result<bool, String> {
+            match self.running.lock().unwrap().remove(name) {
+                Some(_) => Ok(true),
+                None => Err(format!("Couldn't find any bot named {name}!")),
+            }
+        }
+    }
+
+    fn test_state() -> AppState {
+        AppState::new(Arc::new(FakeApi::with_bots(&["bot1", "bot2"]))).with_version("9.9.9-test")
+    }
+
+    async fn call(app: Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap()
+    }
+
+    // -- Endpoint tests -----------------------------------------------------
+
+    #[tokio::test]
+    async fn asf_get_returns_version_in_envelope() {
+        let (status, json) = call(router(test_state()), get("/Api/ASF")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+        assert_eq!(json["Message"], "OK");
+        assert_eq!(json["Result"]["Version"], "9.9.9-test");
+    }
+
+    #[tokio::test]
+    async fn bot_get_single_all_and_unknown() {
+        let app = router(test_state());
+
+        let (status, json) = call(app.clone(), get("/Api/Bot/bot1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+        assert_eq!(json["Result"]["bot1"]["BotName"], "bot1");
+        assert_eq!(json["Result"]["bot1"]["Running"], false);
+
+        let (_, json) = call(app.clone(), get("/Api/Bot/ASF")).await;
+        assert_eq!(json["Success"], true);
+        assert!(json["Result"].get("bot1").is_some());
+        assert!(json["Result"].get("bot2").is_some());
+
+        let (_, json) = call(app.clone(), get("/Api/Bot/bot1,bot2")).await;
+        assert_eq!(json["Success"], true);
+        assert!(json["Result"].get("bot2").is_some());
+
+        // Unknown bot: ASF-style message in a Success=false envelope, HTTP 200.
+        let (status, json) = call(app, get("/Api/Bot/nope")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], false);
+        assert_eq!(json["Message"], "Couldn't find any bot named nope!");
+        assert!(json["Result"].is_null());
+    }
+
+    #[tokio::test]
+    async fn bot_post_starts_and_delete_deletes() {
+        let app = router(test_state());
+
+        let post = Request::builder().method("POST").uri("/Api/Bot/bot1").body(Body::empty()).unwrap();
+        let (status, json) = call(app.clone(), post).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Result"]["bot1"], true);
+
+        let (_, json) = call(app.clone(), get("/Api/Bot/bot1")).await;
+        assert_eq!(json["Result"]["bot1"]["Running"], true);
+
+        // ASF semantics: DELETE removes the bot entirely.
+        let delete_req =
+            Request::builder().method("DELETE").uri("/Api/Bot/bot1").body(Body::empty()).unwrap();
+        let (_, json) = call(app.clone(), delete_req).await;
+        assert_eq!(json["Result"]["bot1"], true);
+
+        let (_, json) = call(app.clone(), get("/Api/Bot/bot1")).await;
+        assert_eq!(json["Success"], false);
+
+        // ASF semantics: POST with a { botConfig } body creates the bot.
+        let body = serde_json::json!({ "botConfig": { "Enabled": true } }).to_string();
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/Api/Bot/bot3")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (_, json) = call(app.clone(), create_req).await;
+        assert_eq!(json["Result"]["bot3"], true);
+
+        let (_, json) = call(app, get("/Api/Bot/bot3")).await;
+        assert_eq!(json["Result"]["bot3"]["Running"], true);
+    }
+
+    #[tokio::test]
+    async fn command_post_executes_and_rejects_empty() {
+        let app = router(test_state());
+
+        let body = serde_json::json!({ "Command": "status ASF" }).to_string();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/Api/Command")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (status, json) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+        assert_eq!(json["Result"], "executed: status ASF");
+
+        let body = serde_json::json!({ "Command": "" }).to_string();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/Api/Command")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let (_, json) = call(app, request).await;
+        assert_eq!(json["Success"], false);
+    }
+
+    #[tokio::test]
+    async fn swagger_document_is_valid_openapi() {
+        let (status, json) = call(router(test_state()), get("/swagger/ASF/swagger.json")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["openapi"].as_str().unwrap().starts_with("3."));
+        for path in ["/Api/ASF", "/Api/Bot/{botNames}", "/Api/Command"] {
+            assert!(json["paths"].get(path).is_some(), "missing path {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_route_is_404() {
+        let (status, _) = call(router(test_state()), get("/Api/Nope")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // -- Authentication tests ----------------------------------------------
+
+    #[tokio::test]
+    async fn open_mode_needs_no_header() {
+        let (status, json) = call(router(test_state()), get("/Api/ASF")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+    }
+
+    #[tokio::test]
+    async fn protected_mode_rejects_wrong_and_missing_password() {
+        let state = test_state().with_ipc_password(Some("s3cret".into()));
+        let app = router(state);
+
+        // No header at all.
+        let (status, json) = call(app.clone(), get("/Api/ASF")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json["Success"], false);
+
+        // Wrong password.
+        let request = Request::builder()
+            .method("GET")
+            .uri("/Api/ASF")
+            .header("Authentication", "wrong")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json["Success"], false);
+
+        // Correct password passes.
+        let request = Request::builder()
+            .method("GET")
+            .uri("/Api/ASF")
+            .header("Authentication", "s3cret")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+
+        // Swagger stays reachable without a password, as in ASF.
+        let (status, _) = call(app, get("/swagger/ASF/swagger.json")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}

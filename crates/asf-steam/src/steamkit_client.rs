@@ -1,0 +1,1047 @@
+//! Real Steam client on `steamkit-rs` (feature `steamkit`).
+//!
+//! Logon uses Steam's modern authentication flow, the same one the official
+//! client and website use: connect to a CM server, run
+//! `BeginAuthSessionViaCredentials` (RSA-encrypted password), answer the
+//! Steam Guard prompt through an [`IAuthenticator`], poll for tokens, then
+//! log on to the CM with the resulting refresh token. The legacy
+//! password-only `CMsgClientLogon` is rejected by Steam for accounts that
+//! have only ever used the new flow (it answers `InvalidPassword` even for
+//! the correct password), which is why this path exists.
+//!
+//! Guard codes come from, in order: a code set through the `SteamClient`
+//! trait (CLI `--guard-code`, or a code generated from the bot's `.maFile`),
+//! or a code file (env `ASF_GUARD_CODE_FILE`) that an external helper fills
+//! in while the authenticator waits — used to fetch e-mail codes from the
+//! mailbox API without restarting the logon session (a fresh session would
+//! invalidate the code that was just sent).
+//!
+//! The synchronous `SteamClient` trait is bridged with a private tokio
+//! runtime; all `block_on` calls run on a fresh OS thread because the app
+//! itself runs under tokio and `block_on` panics inside a runtime context.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use steamkit::error::SteamError;
+use steamkit::steam::authentication::auth_session_details::AuthSessionDetails;
+use steamkit::steam::authentication::i_authenticator::IAuthenticator;
+use steamkit::steam::handlers::steam_friends::steam_friends::SteamFriends;
+use steamkit::steam::handlers::steam_user::callbacks::LoggedOnCallback;
+use steamkit::steam::handlers::steam_user::steam_user::{LogOnDetails, SteamUser};
+use steamkit::steam::steam_client::callbacks::ConnectedCallback;
+use steamkit::steam::steam_client::steam_client::SteamClient as SkClient;
+
+use crate::{LogOnError, LoggedOn, SessionTokens, SteamClient};
+
+// ---------------------------------------------------------------------------
+// Steam Guard answering
+// ---------------------------------------------------------------------------
+
+struct GuardAuthenticator {
+    email_code: Option<String>,
+    device_code: Option<String>,
+    code_file: Option<PathBuf>,
+    /// Code submitted while the logon is already waiting (ASF's IPC
+    /// Input endpoint writes here via the client's setters).
+    manual_code: Arc<Mutex<Option<String>>>,
+    /// EUserInputType currently being waited for (0 = none).
+    awaiting: Arc<AtomicU8>,
+}
+
+
+impl GuardAuthenticator {
+    /// Poll the manually-submitted code slot and the code file for up
+    /// to ~10 minutes (the code belongs to the session that just began;
+    /// abandoning it early would invalidate the code).
+    async fn wait_for_submitted_code(&self) -> Option<String> {
+        for _ in 0..200 {
+            if let Ok(slot) = self.manual_code.lock() {
+                if let Some(code) = &*slot {
+                    if !code.trim().is_empty() {
+                        return Some(code.trim().to_owned());
+                    }
+                }
+            }
+            if let Some(path) = &self.code_file {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    let code = text.trim().to_owned();
+                    if !code.is_empty() {
+                        return Some(code);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        None
+    }
+
+}
+
+#[async_trait]
+impl IAuthenticator for GuardAuthenticator {
+    async fn get_device_code(
+        &self,
+        _previous_code_was_incorrect: bool,
+    ) -> Result<String, SteamError> {
+        if let Some(code) = &self.device_code {
+            return Ok(code.clone());
+        }
+        // No code source: wait for one to be submitted (IPC Input) or
+        // dropped into the code file, like the e-mail path below, and
+        // advertise the wait as RequiredInput = TwoFactorAuthentication.
+        self.awaiting.store(5, Ordering::SeqCst);
+        let result = self.wait_for_submitted_code().await;
+        self.awaiting.store(0, Ordering::SeqCst);
+        result.ok_or_else(|| {
+            SteamError::Connection("no device (2FA) code available".to_string())
+        })
+    }
+
+    async fn get_email_code(
+        &self,
+        _email: &str,
+        _previous_code_was_incorrect: bool,
+    ) -> Result<String, SteamError> {
+        if let Some(code) = &self.email_code {
+            return Ok(code.clone());
+        }
+        // Advertise the wait as RequiredInput = SteamGuard while polling
+        // the submitted-code slot and the code file.
+        self.awaiting.store(3, Ordering::SeqCst);
+        let result = self.wait_for_submitted_code().await;
+        self.awaiting.store(0, Ordering::SeqCst);
+        match result {
+            Some(code) => Ok(code),
+            None => Err(SteamError::Connection("no e-mail code available".to_string())),
+        }
+    }
+
+    async fn accept_device_confirmation(&self) -> Result<bool, SteamError> {
+        // With a code source (a maFile-generated device code) the code path
+        // is unattended and faster. Without one, accept the device
+        // confirmation so the user can approve the logon in the Steam app;
+        // declining would force a device code we cannot provide, and the
+        // logon would fail with SteamGuardRequired.
+        Ok(self.device_code.is_none())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct LogOnState {
+    result: Option<steamkit::base::generated::steam_language::EResult>,
+    steam_id: Option<u64>,
+}
+
+pub struct SteamKitClient {
+    runtime: Option<tokio::runtime::Runtime>,
+    client: Arc<SkClient>,
+    user: Arc<SteamUser>,
+    friends: Arc<SteamFriends>,
+    state: Arc<Mutex<LogOnState>>,
+    connected_flag: Arc<AtomicBool>,
+    disconnected_flag: Arc<AtomicBool>,
+    connected: bool,
+    auth_code: Option<String>,
+    two_factor_code: Option<String>,
+    refresh_token: Option<String>,
+    tokens: Arc<Mutex<Option<SessionTokens>>>,
+    licenses: Arc<Mutex<Vec<u32>>>,
+    personas: Arc<Mutex<std::collections::HashMap<u64, String>>>,
+    games_cache: Arc<Mutex<Vec<(u32, String)>>>,
+    manual_code: Arc<Mutex<Option<String>>>,
+    awaiting: Arc<AtomicU8>,
+    web_access: Arc<Mutex<Option<String>>>,
+    wallet: Arc<Mutex<Option<(i64, i32)>>>,
+    /// Parental settings from the latest logon response (ASF's
+    /// `LoggedOnCallback.ParentalSettings`).
+    parental: Arc<Mutex<Option<crate::ParentalSettings>>>,
+    /// Pending incoming friend invites (RequestRecipient, individual
+    /// accounts) from the friends-list callbacks (ASF's OnFriendsList).
+    friend_invites: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+    /// Pending incoming group invites (RequestRecipient, clan accounts).
+    group_invites: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+    /// Guest pass IDs Steam listed as redeemable (ASF's OnGuestPassList).
+    guest_passes: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+    /// BotConfig.OnlineStatus / OnlineFlags, applied after every logon
+    /// (ASF's ResetPersonaState). Defaults mirror ASF's config defaults.
+    persona_status: i32,
+    persona_flags: i32,
+    /// BotConfig.GamingDeviceType / MachineName for the next logon
+    /// (ASF's LogOnDetails + auth-session device name).
+    gaming_device_type: i32,
+    machine_name: Option<String>,
+
+    pump: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl SteamKitClient {
+    pub fn new() -> Result<Self, LogOnError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| LogOnError::Network(e.to_string()))?;
+        let client = SkClient::new();
+        let user = client
+            .get_required_handler::<SteamUser>()
+            .map_err(|e| LogOnError::Other(e.to_string()))?;
+        let friends = client
+            .get_required_handler::<SteamFriends>()
+            .map_err(|e| LogOnError::Other(e.to_string()))?;
+        Ok(Self {
+            runtime: Some(runtime),
+            client,
+            user,
+            friends,
+            state: Arc::new(Mutex::new(LogOnState::default())),
+            connected_flag: Arc::new(AtomicBool::new(false)),
+            disconnected_flag: Arc::new(AtomicBool::new(false)),
+            connected: false,
+            auth_code: None,
+            two_factor_code: None,
+            refresh_token: None,
+            tokens: Arc::new(Mutex::new(None)),
+            licenses: Arc::new(Mutex::new(Vec::new())),
+            personas: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            games_cache: Arc::new(Mutex::new(Vec::new())),
+            manual_code: Arc::new(Mutex::new(None)),
+            awaiting: Arc::new(AtomicU8::new(0)),
+            web_access: Arc::new(Mutex::new(None)),
+            wallet: Arc::new(Mutex::new(None)),
+            parental: Arc::new(Mutex::new(None)),
+            friend_invites: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            group_invites: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            guest_passes: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            persona_status: 1, // EPersonaState::Online, ASF's default
+            persona_flags: 0,
+            gaming_device_type: 1, // EGamingDeviceType::StandardPC, ASF's default
+            machine_name: None,
+            pump: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    fn block_on_fresh_thread<F: FnOnce(&tokio::runtime::Runtime) + Send>(&self, f: F) {
+        let runtime = self.runtime.as_ref().expect("runtime alive");
+        std::thread::scope(|scope| {
+            scope.spawn(move || f(runtime)).join().expect("steamkit worker thread");
+        });
+    }
+
+    /// ASF's `Bot.ResetPersonaState` + `ArchiHandler.SetPersonaState`:
+    /// an Offline config sends nothing at all (the account simply never
+    /// comes online); any other status goes out as a persona-state
+    /// change, and positive flags additionally as a raw
+    /// `CMsgClientChangeStatus` carrying `persona_state_flags`.
+    fn apply_persona_state(&self) {
+        use steamkit::base::generated::steam_language::EPersonaState;
+        if self.persona_status == 0 {
+            return; // EPersonaState::Offline
+        }
+        let Some(state) = EPersonaState::from_value(self.persona_status) else {
+            return; // Undefined enum value: ASF would throw; we stay put.
+        };
+        let _ = self.friends.set_persona_state(state);
+        if self.persona_flags > 0 {
+            use steamkit::base::client_msg::ClientMsgProtobuf;
+            use steamkit::base::generated::steam_language::EMsg;
+            use steamkit_protos::steam::CMsgClientChangeStatus;
+            let mut msg =
+                ClientMsgProtobuf::<CMsgClientChangeStatus>::new(EMsg::ClientChangeStatus);
+            msg.body_mut().persona_state = Some(self.persona_status as u32);
+            msg.body_mut().persona_state_flags = Some(self.persona_flags as u32);
+            let _ = self.client.send(&msg);
+        }
+    }
+
+    /// ASF's `ArchiHandler.PlayGames`: a `ClientGamesPlayedWithDataBlob`
+    /// message carrying the OS type. With a custom game name, Steam's
+    /// broken display behaviour forces a workaround — an empty request
+    /// on the clean session first, a `CallbackSleep` pause, then the
+    /// real request with the shortcut entry ahead of the games.
+    fn send_games_played(&self, app_ids: &[u32], custom_name: Option<&str>) {
+        if !self.connected {
+            return;
+        }
+        use steamkit::base::client_msg::ClientMsgProtobuf;
+        use steamkit::base::generated::steam_language::EMsg;
+        use steamkit_protos::steam::c_msg_client_games_played::GamePlayed;
+        use steamkit_protos::steam::CMsgClientGamesPlayed;
+
+        let name = custom_name.filter(|s| !s.is_empty());
+        let mut msg =
+            ClientMsgProtobuf::<CMsgClientGamesPlayed>::new(EMsg::ClientGamesPlayedWithDataBlob);
+        msg.body_mut().client_os_type = Some(client_os_type());
+        if name.is_some() {
+            let _ = self.client.send(&msg);
+            std::thread::sleep(Duration::from_millis(500)); // ASF CallbackSleep
+        }
+        msg.body_mut().games_played =
+            crate::build_play_entries(app_ids, name)
+                .into_iter()
+                .map(|(game_id, extra)| {
+                    let mut game = GamePlayed::default();
+                    game.game_id = Some(game_id);
+                    game.game_extra_info = extra;
+                    game
+                })
+                .collect();
+        let _ = self.client.send(&msg);
+    }
+
+    fn map_auth_error(error: SteamError) -> LogOnError {
+        let text = error.to_string();
+        if text.contains("InvalidPassword") {
+            LogOnError::InvalidPassword
+        } else if text.contains("no e-mail code available")
+            || text.contains("no device (2FA) code available")
+            || text.contains("AccountLogonDenied")
+            || text.contains("AccountLoginDeniedNeedTwoFactor")
+        {
+            LogOnError::SteamGuardRequired
+        } else if text.contains("RateLimitExceeded") {
+            LogOnError::Other(format!("Steam rate limit hit: {text}"))
+        } else {
+            LogOnError::Other(format!("auth failed: {text}"))
+        }
+    }
+}
+
+impl SteamClient for SteamKitClient {
+    fn set_auth_code(&mut self, code: Option<String>) {
+        // Also feed the in-flight slot: an Input submission during a
+        // waiting logon must reach the authenticator of THIS attempt.
+        if let Ok(mut slot) = self.manual_code.lock() {
+            *slot = code.clone();
+        }
+        self.auth_code = code;
+    }
+
+    fn set_two_factor_code(&mut self, code: Option<String>) {
+        if let Ok(mut slot) = self.manual_code.lock() {
+            *slot = code.clone();
+        }
+        self.two_factor_code = code;
+    }
+
+    fn set_persona(&mut self, status: i32, flags: i32) {
+        self.persona_status = status;
+        self.persona_flags = flags;
+        if self.connected {
+            self.apply_persona_state();
+        }
+    }
+
+    fn set_logon_presentation(&mut self, gaming_device_type: i32, machine_name: Option<String>) {
+        self.gaming_device_type = gaming_device_type;
+        self.machine_name = machine_name;
+    }
+
+    fn set_refresh_token(&mut self, token: Option<String>) {
+        self.refresh_token = token;
+    }
+
+    fn session_tokens(&self) -> Option<SessionTokens> {
+        self.tokens.lock().ok().and_then(|t| t.clone())
+    }
+
+    fn access_token(&self) -> Option<String> {
+        self.web_access.lock().ok().and_then(|w| w.clone())
+    }
+
+    fn log_on(&mut self, login: &str, password: &str) -> Result<LoggedOn, LogOnError> {
+        use steamkit::base::generated::steam_language::EResult;
+
+        // Callback subscriptions (registered once per logon attempt).
+        let flag = Arc::clone(&self.connected_flag);
+        self.client.subscribe::<ConnectedCallback>(Box::new(move |_cb| {
+            flag.store(true, Ordering::SeqCst);
+        }));
+        let dflag = Arc::clone(&self.disconnected_flag);
+        self.client.subscribe::<steamkit::steam::steam_client::callbacks::DisconnectedCallback>(
+            Box::new(move |_cb| {
+                dflag.store(true, Ordering::SeqCst);
+            }),
+        );
+        let licenses = Arc::clone(&self.licenses);
+        self.client.subscribe::<steamkit::steam::handlers::steam_apps::callbacks::LicenseListCallback>(
+            Box::new(move |cb| {
+                if let Ok(mut l) = licenses.lock() {
+                    *l = cb.license_list().iter().map(|lic| lic.package_id()).collect();
+                }
+            }),
+        );
+        let wallet = Arc::clone(&self.wallet);
+        self.client.subscribe::<steamkit::steam::handlers::steam_user::callbacks::WalletInfoCallback>(
+            Box::new(move |cb| {
+                if cb.has_wallet() {
+                    if let Ok(mut w) = wallet.lock() {
+                        *w = Some((cb.balance().into(), cb.currency() as i32));
+                    }
+                }
+            }),
+        );
+        let personas = Arc::clone(&self.personas);
+        self.client.subscribe::<steamkit::steam::handlers::steam_friends::callbacks::PersonaStateCallback>(
+            Box::new(move |cb| {
+                if let Some(hash) = cb.avatar_hash() {
+                    if !hash.is_empty() && hash.iter().any(|b| *b != 0) {
+                        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                        if let Ok(mut map) = personas.lock() {
+                            map.insert(cb.friend_id().convert_to_u64(), hex);
+                        }
+                    }
+                }
+            }),
+        );
+        let state = Arc::clone(&self.state);
+        let parental = Arc::clone(&self.parental);
+        self.client.subscribe::<LoggedOnCallback>(Box::new(move |cb| {
+            if let Ok(mut s) = state.lock() {
+                s.result = Some(cb.result());
+                s.steam_id = cb.client_steam_id().map(|id| id.convert_to_u64());
+            }
+            if let Ok(mut slot) = parental.lock() {
+                *slot = cb.parental_settings().map(|ps| crate::ParentalSettings {
+                    is_enabled: ps.is_enabled.unwrap_or(false),
+                    password_hash: ps.passwordhash.clone().unwrap_or_default(),
+                    salt: ps.salt.clone().unwrap_or_default(),
+                    hash_type: ps.passwordhashtype.unwrap_or(0),
+                });
+            }
+        }));
+        // Guest passes (ASF's OnGuestPassList): when Steam reports
+        // passes to redeem, collect every listed pass ID.
+        let guest_passes = Arc::clone(&self.guest_passes);
+        self.client.subscribe::<
+            steamkit::steam::handlers::steam_apps::callbacks::GuestPassListCallback,
+        >(Box::new(move |cb| {
+            if cb.count_guest_passes_to_redeem() == 0 {
+                return;
+            }
+            if let Ok(mut set) = guest_passes.lock() {
+                for pass in cb.guest_passes() {
+                    let gid = pass.get("gid").as_unsigned_long(0);
+                    if gid != 0 {
+                        set.insert(gid);
+                    }
+                }
+            }
+        }));
+        // Pending invites (ASF's OnFriendsList): track the
+        // RequestRecipient entries, split by account type; entries
+        // whose relationship moved on are dropped again.
+        let friend_invites = Arc::clone(&self.friend_invites);
+        let group_invites = Arc::clone(&self.group_invites);
+        self.client.subscribe::<
+            steamkit::steam::handlers::steam_friends::callbacks::FriendsListCallback,
+        >(Box::new(move |cb| {
+            use steamkit::base::generated::steam_language::{EAccountType, EFriendRelationship};
+            for friend in cb.friend_list() {
+                let id = friend.steam_id().convert_to_u64();
+                let is_clan = friend.steam_id().account_type() == EAccountType::Clan;
+                let set = if is_clan { &group_invites } else { &friend_invites };
+                if let Ok(mut set) = set.lock() {
+                    if friend.relationship() == EFriendRelationship::RequestRecipient {
+                        set.insert(id);
+                    } else {
+                        set.remove(&id);
+                    }
+                }
+            }
+        }));
+
+        // steamkit-rs's default configuration uses an empty in-memory server
+        // list (unlike SteamKit2, which fetches the Steam Directory list), so
+        // an explicit CM endpoint is required. WebSocket on 443, Singapore.
+        let record = steamkit::steam::discovery::server_record::ServerRecord::create_web_socket_server(
+            "cmp2-sea1.steamserver.net:443",
+        )
+        .map_err(|e| LogOnError::Network(e.to_string()))?;
+
+        let client = Arc::clone(&self.client);
+        let user = Arc::clone(&self.user);
+        let tokens = Arc::clone(&self.tokens);
+        let login_owned = login.to_owned();
+        let password_owned = password.to_owned();
+        // A fresh attempt must not inherit a stale wait state or a code
+        // submitted for a previous session.
+        self.awaiting.store(0, Ordering::SeqCst);
+        if let Ok(mut slot) = self.manual_code.lock() {
+            *slot = None;
+        }
+        let authenticator = Arc::new(GuardAuthenticator {
+            email_code: self.auth_code.clone(),
+            device_code: self.two_factor_code.clone(),
+            manual_code: Arc::clone(&self.manual_code),
+            awaiting: Arc::clone(&self.awaiting),
+            code_file: Some(
+                std::env::var_os("ASF_GUARD_CODE_FILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/tmp/guard.txt")),
+            ),
+        });
+        let refresh_token = self.refresh_token.clone();
+        let gaming_device_type = self.gaming_device_type;
+        let machine_name = self.machine_name.clone();
+        let web_access = Arc::clone(&self.web_access);
+        let state = Arc::clone(&self.state);
+        let connected_flag = Arc::clone(&self.connected_flag);
+        let pump_slot = Arc::clone(&self.pump);
+
+        self.disconnected_flag.store(false, Ordering::SeqCst);
+        let mut out: Option<Result<LoggedOn, LogOnError>> = None;
+        let out_ref = &mut out;
+        self.block_on_fresh_thread(move |runtime| {
+            *out_ref = Some(runtime.block_on(async move {
+                // Pump callbacks for the whole attempt.
+                let pump_client = Arc::clone(&client);
+                let pump = tokio::spawn(async move {
+                    loop {
+                        pump_client
+                            .run_wait_all_callbacks(Duration::from_millis(100))
+                            .await;
+                    }
+                });
+                let pump_slot = Arc::clone(&pump_slot);
+
+                // A previous attempt may have left the flag set and a stale
+                // logon result behind; without this reset a retry proceeds
+                // before the new connection is actually up and Steam
+                // answers "must be connected".
+                connected_flag.store(false, Ordering::SeqCst);
+                if let Ok(mut s) = state.lock() {
+                    s.result = None;
+                    s.steam_id = None;
+                }
+
+                if let Err(e) = client.connect(Some(record)) {
+                    pump.abort();
+                    return Err(LogOnError::Network(e.to_string()));
+                }
+                // Wait for the CM connection.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                while !connected_flag.load(Ordering::SeqCst) {
+                    if tokio::time::Instant::now() >= deadline {
+                        pump.abort();
+                        return Err(LogOnError::Network("connect timed out".into()));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+
+                // Obtain a refresh token: reuse the stored one when present,
+                // otherwise run the credentials auth session.
+                let (account_name, token) = if let Some(token) = refresh_token {
+                    (login_owned.clone(), token)
+                } else {
+                    let mut details = AuthSessionDetails::new();
+                    details.username = Some(login_owned.clone());
+                    details.password = Some(password_owned);
+                    details.is_persistent_session = true;
+                    // ASF sets the auth session's device name from the
+                    // same computed MachineName as the CM logon.
+                    if let Some(name) = &machine_name {
+                        details.device_friendly_name = Some(name.clone());
+                    }
+                    details.authenticator = Some(authenticator);
+                    let session = match client
+                        .authentication()
+                        .begin_auth_session_via_credentials(&details)
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            pump.abort();
+                            return Err(Self::map_auth_error(e));
+                        }
+                    };
+                    let poll = match session.polling_wait_for_result(tokio_util::sync::CancellationToken::new()).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            pump.abort();
+                            return Err(Self::map_auth_error(e));
+                        }
+                    };
+                    if let Ok(mut t) = tokens.lock() {
+                        *t = Some(SessionTokens {
+                            refresh_token: poll.refresh_token.clone(),
+                            access_token: poll.access_token.clone(),
+                            new_guard_data: poll.new_guard_data.clone(),
+                        });
+                    }
+                    (poll.account_name, poll.refresh_token)
+                };
+
+                // CM logon with the refresh token.
+                let token_for_web = token.clone();
+                let mut logon = LogOnDetails::default();
+                logon.username = Some(account_name.clone());
+                logon.access_token = Some(token);
+                logon.should_remember_password = true;
+                // ASF's LogOnDetails: GamingDeviceType + MachineName
+                // from the bot config (A3/A4).
+                logon.gaming_device_type =
+                    steamkit::base::generated::steam_language::EGamingDeviceType::from_value(
+                        gaming_device_type,
+                    )
+                    .unwrap_or(
+                        steamkit::base::generated::steam_language::EGamingDeviceType::Unknown,
+                    );
+                if let Some(name) = &machine_name {
+                    logon.machine_name = Some(name.clone());
+                }
+                if let Err(e) = user.log_on(&logon) {
+                    pump.abort();
+                    return Err(LogOnError::Other(e.to_string()));
+                }
+
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                loop {
+                    let got = state
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.result.map(|r| (r, s.steam_id)));
+                    if let Some((result, steam_id)) = got {
+                        if result == EResult::OK {
+                            // Web access token for the web session (ASF's
+                            // Bot.AccessToken): minted from the refresh
+                            // token now that the account's SteamID is known.
+                            // Failure is not fatal — farming continues, the
+                            // web layer simply stays unavailable.
+                            let sid = steam_id.unwrap_or_default();
+                            if sid != 0 {
+                                let id = steamkit::types::steam_id::SteamID::from_id(sid);
+                                if let Ok(gen) = client
+                                    .authentication()
+                                    .generate_access_token_for_app(id, &token_for_web, true)
+                                    .await
+                                {
+                                    if !gen.access_token.is_empty() {
+                                        if let Ok(mut w) = web_access.lock() {
+                                            *w = Some(gen.access_token.clone());
+                                        }
+                                        if let Ok(mut slot) = tokens.lock() {
+                                            let previous = slot.clone();
+                                            *slot = Some(SessionTokens {
+                                                refresh_token: if gen.refresh_token.is_empty() {
+                                                    token_for_web.clone()
+                                                } else {
+                                                    gen.refresh_token.clone()
+                                                },
+                                                access_token: gen.access_token.clone(),
+                                                new_guard_data: previous
+                                                    .and_then(|p| p.new_guard_data),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok(mut slot) = pump_slot.lock() {
+                                *slot = Some(pump);
+                            }
+                        } else {
+                            pump.abort();
+                        }
+                        return match result {
+                            EResult::OK => Ok(LoggedOn {
+                                steam_id: steam_id.unwrap_or_default(),
+                                account_name,
+                            }),
+                            EResult::InvalidPassword | EResult::AccessDenied => {
+                                Err(LogOnError::InvalidPassword)
+                            }
+                            EResult::AccountLoginDeniedNeedTwoFactor
+                            | EResult::AccountLogonDenied
+                            | EResult::TwoFactorCodeMismatch => {
+                                Err(LogOnError::SteamGuardRequired)
+                            }
+                            other => Err(LogOnError::Other(format!(
+                                "logon result: {other:?}"
+                            ))),
+                        };
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        pump.abort();
+                        return Err(LogOnError::Network("logon timed out".into()));
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }));
+        });
+        let logged = out.expect("logon result")?;
+        self.connected = true;
+        // ASF sets the persona state right after logon (BotConfig
+        // OnlineStatus/OnlineFlags via ResetPersonaState; default
+        // Online). Without this the account stays "Offline" to everyone
+        // and Steam shows no in-game status, even though games-played
+        // messages are accepted.
+        self.apply_persona_state();
+        Ok(logged)
+    }
+
+    fn log_off(&mut self) {
+        if let Ok(mut slot) = self.pump.lock() {
+            if let Some(pump) = slot.take() {
+                pump.abort();
+            }
+        }
+        let _ = self.user.log_off();
+        let client = Arc::clone(&self.client);
+        self.block_on_fresh_thread(move |runtime| {
+            runtime.block_on(async move { client.disconnect().await });
+        });
+        self.connected = false;
+        self.connected_flag.store(false, Ordering::SeqCst);
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected && !self.disconnected_flag.load(Ordering::SeqCst)
+    }
+
+    fn connection_lost(&self) -> bool {
+        self.connected && self.disconnected_flag.load(Ordering::SeqCst)
+    }
+
+    fn awaiting_input(&self) -> u8 {
+        self.awaiting.load(Ordering::SeqCst)
+    }
+
+    fn parental_settings(&self) -> Option<crate::ParentalSettings> {
+        self.parental.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn friend_invites(&self) -> Vec<u64> {
+        self.friend_invites.lock().map(|set| set.iter().copied().collect()).unwrap_or_default()
+    }
+
+    fn group_invites(&self) -> Vec<u64> {
+        self.group_invites.lock().map(|set| set.iter().copied().collect()).unwrap_or_default()
+    }
+
+    fn accept_friend_invite(&mut self, steam_id: u64) -> bool {
+        let id = steamkit::types::steam_id::SteamID::from_id(steam_id);
+        if self.friends.add_friend_by_steam_id(id).is_ok() {
+            if let Ok(mut set) = self.friend_invites.lock() {
+                set.remove(&steam_id);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn decline_friend_invite(&mut self, steam_id: u64) -> bool {
+        let id = steamkit::types::steam_id::SteamID::from_id(steam_id);
+        if self.friends.remove_friend(id).is_ok() {
+            if let Ok(mut set) = self.friend_invites.lock() {
+                set.remove(&steam_id);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn decline_group_invite(&mut self, clan_id: u64) -> bool {        // ASF's ArchiHandler.AcknowledgeClanInvite: a raw
+        // ClientAcknowledgeClanInvite CM message. steamkit-protos does
+        // not generate that body, so it is defined locally (SteamKit2's
+        // steammessages layout: fixed64 clan_id, bool accept_invite).
+        use steamkit::base::client_msg::ClientMsgProtobuf;
+        use steamkit::base::generated::steam_language::EMsg;
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct CMsgClientAcknowledgeClanInvite {
+            #[prost(fixed64, optional, tag = "1")]
+            clan_id: Option<u64>,
+            #[prost(bool, optional, tag = "2")]
+            accept_invite: Option<bool>,
+        }
+
+        if !self.connected {
+            return false;
+        }
+        let mut msg = ClientMsgProtobuf::<CMsgClientAcknowledgeClanInvite>::new(
+            EMsg::ClientAcknowledgeClanInvite,
+        );
+        msg.body_mut().clan_id = Some(clan_id);
+        msg.body_mut().accept_invite = Some(false);
+        if self.client.send(&msg).is_ok() {
+            if let Ok(mut set) = self.group_invites.lock() {
+                set.remove(&clan_id);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_guest_passes(&mut self) -> Vec<u64> {
+        self.guest_passes
+            .lock()
+            .map(|mut set| std::mem::take(&mut *set).into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn redeem_guest_pass(&mut self, guest_pass_id: u64) -> bool {
+        // ASF's ArchiHandler.RedeemGuestPass: a ClientRedeemGuestPass
+        // protobuf message (ASF awaits the response job; the redeem
+        // itself is effected by the message, we do not block on it).
+        use steamkit::base::client_msg::ClientMsgProtobuf;
+        use steamkit::base::generated::steam_language::EMsg;
+        use steamkit_protos::steam::CMsgClientRedeemGuestPass;
+        if !self.connected {
+            return false;
+        }
+        let mut msg = ClientMsgProtobuf::<CMsgClientRedeemGuestPass>::new(EMsg::ClientRedeemGuestPass);
+        msg.body_mut().guest_pass_id = Some(guest_pass_id);
+        self.client.send(&msg).is_ok()
+    }
+
+    fn avatar_hash(&self) -> Option<String> {
+        let steam_id = self.state.lock().ok().and_then(|s| s.steam_id)?;
+        self.personas.lock().ok().and_then(|map| map.get(&steam_id).cloned())
+    }
+
+    fn owned_app_ids(&self) -> Vec<u32> {
+        if !self.connected {
+            return Vec::new();
+        }
+        let client = Arc::clone(&self.client);
+        let licenses = Arc::clone(&self.licenses);
+        let games_cache = Arc::clone(&self.games_cache);
+        let mut out: Option<Vec<u32>> = None;
+        let out_ref = &mut out;
+        self.block_on_fresh_thread(move |runtime| {
+            *out_ref = Some(runtime.block_on(async move {
+                use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
+                // Steam sends the license list right after logon; wait for it.
+                let mut packages: Vec<u32> = Vec::new();
+                for _ in 0..60 {
+                    if let Ok(l) = licenses.lock() {
+                        if !l.is_empty() {
+                            packages = l.clone();
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if packages.is_empty() {
+                    return Vec::new();
+                }
+                let apps = match SteamApps::new(&client) {
+                    a => a,
+                };
+                let tokens = apps
+                    .pics_get_access_tokens_for_ids(&[], &packages)
+                    .await
+                    .map(|cb| cb.package_tokens().clone())
+                    .unwrap_or_default();
+                let requests: Vec<PICSRequest> = packages
+                    .iter()
+                    .map(|id| PICSRequest::new(*id, tokens.get(id).copied().unwrap_or(0)))
+                    .collect();
+                let mut owned = std::collections::BTreeSet::new();
+                if let Ok(set) = apps.pics_get_product_info_for_ids(&[], &requests, false).await {
+                    for cb in set.results.unwrap_or_default() {
+                        for info in cb.packages().values() {
+                            for child in info.key_values().children() {
+                                if child.name().map(|n| n.eq_ignore_ascii_case("appids")) == Some(true) {
+                                    for entry in child.children() {
+                                        if let Some(v) = entry.value().and_then(|s| s.parse::<u32>().ok()) {
+                                            owned.insert(v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let owned_ids: Vec<u32> = owned.into_iter().collect();
+                // Fetch app names too (ASF's `owns` lists them): PICS app
+                // info carries the display name under common/name.
+                let mut named: Vec<(u32, String)> =
+                    owned_ids.iter().map(|id| (*id, String::new())).collect();
+                if !owned_ids.is_empty() {
+                    let app_tokens = apps
+                        .pics_get_access_tokens_for_ids(&owned_ids, &[])
+                        .await
+                        .map(|cb| cb.app_tokens().clone())
+                        .unwrap_or_default();
+                    let app_requests: Vec<PICSRequest> = owned_ids
+                        .iter()
+                        .map(|id| PICSRequest::new(*id, app_tokens.get(id).copied().unwrap_or(0)))
+                        .collect();
+                    if let Ok(set) = apps.pics_get_product_info_for_ids(&app_requests, &[], false).await {
+                        let mut names: std::collections::HashMap<u32, String> =
+                            std::collections::HashMap::new();
+                        let mut types: std::collections::HashMap<u32, String> =
+                            std::collections::HashMap::new();
+                        for cb in set.results.unwrap_or_default() {
+                            for (app_id, info) in cb.apps() {
+                                for section in info.key_values().children() {
+                                    if section.name().map(|n| n.eq_ignore_ascii_case("common")) == Some(true) {
+                                        for field in section.children() {
+                                            if field.name().map(|n| n.eq_ignore_ascii_case("name")) == Some(true) {
+                                                if let Some(value) = field.value() {
+                                                    names.insert(*app_id, value.to_owned());
+                                                }
+                                            }
+                                            if field.name().map(|n| n.eq_ignore_ascii_case("type")) == Some(true) {
+                                                if let Some(value) = field.value() {
+                                                    types.insert(*app_id, value.to_owned());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for entry in &mut named {
+                            if let Some(name) = names.get(&entry.0) {
+                                entry.1 = name.clone();
+                            }
+                        }
+                        // Games only for the named list (ASF-ui's games
+                        // picker): PICS marks DLC/tools/soundtracks via
+                        // common/type; entries whose type could not be read
+                        // are kept so real games never vanish silently.
+                        let before = named.len();
+                        named.retain(|(id, _)| {
+                            types
+                                .get(id)
+                                .map(|ty| ty.eq_ignore_ascii_case("game"))
+                                .unwrap_or(true)
+                        });
+                        eprintln!(
+                            "owned games list: {} games kept, {} non-game entries (DLC/tool/etc.) filtered out",
+                            named.len(),
+                            before - named.len()
+                        );
+                    }
+                }
+                if let Ok(mut cache) = games_cache.lock() {
+                    *cache = named;
+                }
+                owned_ids
+            }));
+        });
+        out.expect("owned apps result")
+    }
+
+    fn owned_games(&self) -> Vec<(u32, String)> {
+        if let Ok(cache) = self.games_cache.lock() {
+            if !cache.is_empty() {
+                return cache.clone();
+            }
+        }
+        let _ = self.owned_app_ids();
+        self.games_cache.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    fn wallet(&self) -> Option<(i64, i32)> {
+        self.wallet.lock().ok().and_then(|w| *w)
+    }
+
+    fn request_free_license(&mut self, app_ids: &[u32]) -> Vec<u32> {
+        if !self.connected || app_ids.is_empty() {
+            return Vec::new();
+        }
+        let client = Arc::clone(&self.client);
+        let apps: Vec<u32> = app_ids.to_vec();
+        let mut out: Option<Vec<u32>> = None;
+        let out_ref = &mut out;
+        self.block_on_fresh_thread(move |runtime| {
+            *out_ref = Some(runtime.block_on(async move {
+                use steamkit::steam::handlers::steam_apps::steam_apps::SteamApps;
+                let apps_handler = SteamApps::new(&client);
+                match apps_handler.request_free_licenses(&apps).await {
+                    Ok(cb) => cb.granted_apps().to_vec(),
+                    Err(_) => Vec::new(),
+                }
+            }));
+        });
+        out.expect("free license result")
+    }
+
+    fn set_nickname(&mut self, name: &str) -> bool {
+        if !self.connected {
+            return false;
+        }
+        self.friends.set_persona_name(name).is_ok()
+    }
+
+    fn set_games_played(&mut self, app_ids: &[u32]) {
+        self.send_games_played(app_ids, None);
+    }
+
+    fn set_games_played_named(&mut self, app_ids: &[u32], custom_name: Option<&str>) {
+        self.send_games_played(app_ids, custom_name);
+    }
+}
+
+/// The `client_os_type` of games-played messages: the same value
+/// steamkit-rs detects for the CM logon (its `get_os_type` is private,
+/// so the Linux kernel-version table is mirrored here; other platforms
+/// report Unknown, which Steam treats as unspecified).
+fn client_os_type() -> u32 {
+    use steamkit::base::generated::steam_language::EOSType;
+    #[cfg(target_os = "linux")]
+    let os = {
+        let text = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut parts = text.trim().split('.');
+        let major: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(-1);
+        let minor: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(-1);
+        match major {
+            2 => match minor {
+                2 => EOSType::Linux22,
+                4 => EOSType::Linux24,
+                6 => EOSType::Linux26,
+                _ => EOSType::LinuxUnknown,
+            },
+            3 => match minor {
+                2 => EOSType::Linux32,
+                5 => EOSType::Linux35,
+                6 => EOSType::Linux36,
+                10 => EOSType::Linux310,
+                16 => EOSType::Linux316,
+                18 => EOSType::Linux318,
+                _ => EOSType::Linux3x,
+            },
+            4 => match minor {
+                1 => EOSType::Linux41,
+                4 => EOSType::Linux44,
+                9 => EOSType::Linux49,
+                14 => EOSType::Linux414,
+                19 => EOSType::Linux419,
+                _ => EOSType::Linux4x,
+            },
+            5 => match minor {
+                4 => EOSType::Linux54,
+                10 => EOSType::Linux510,
+                _ => EOSType::Linux5x,
+            },
+            6 => EOSType::Linux6x,
+            7 => EOSType::Linux7x,
+            _ => EOSType::LinuxUnknown,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let os = EOSType::Unknown;
+    os as i32 as u32
+}
+
+impl Drop for SteamKitClient {
+    fn drop(&mut self) {
+        // A tokio runtime cannot be dropped inside another runtime's context
+        // (the app itself runs under tokio); drop it on a plain thread.
+        if let Some(runtime) = self.runtime.take() {
+            let _ = std::thread::spawn(move || drop(runtime)).join();
+        }
+    }
+}

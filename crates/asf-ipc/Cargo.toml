@@ -1,0 +1,14 @@
+[package]
+name = "asf-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tower = { version = "0.5", features = ["util"] }
+ureq = { version = "3", features = ["rustls"] }
+asf-config = { path = "../asf-config" }

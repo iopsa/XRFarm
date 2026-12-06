@@ -1,0 +1,990 @@
+//! Bot core: the Rust counterpart of ASF's `Steam/Bot.cs`, `Steam/Cards/`
+//! (CardsFarmer) and `Steam/Exchange/` (Trading) — see BLUEPRINT.md §2.
+//! State machines only; all Steam I/O goes through `asf_steam::SteamClient`.
+//!
+//! Pure ASF logic ported with ASF's own test cases lives in [`trading`],
+//! [`ma`] and [`steam_utilities`].
+
+pub mod cards;
+pub mod ma;
+pub mod mobileconf;
+pub mod steam_utilities;
+pub mod trading;
+
+pub use cards::FarmGame;
+pub use trading::{is_fair_exchange, is_trade_neutral_or_better, Asset, AssetRarity, AssetType};
+
+use asf_config::BotConfig;
+use asf_steam::{LogOnError, SessionTokens, SteamClient};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotState {
+    Disabled,
+    Stopped,
+    Connecting,
+    Online,
+    Farming,
+}
+
+#[derive(Debug)]
+pub enum BotError {
+    LogOn(LogOnError),
+    Disabled,
+}
+
+/// One ASF bot. ASF keeps one `Bot` per config file in `config/`; so do we.
+pub struct Bot<C: SteamClient> {
+    pub name: String,
+    pub config: BotConfig,
+    pub state: BotState,
+    client: C,
+    farming: CardsFarmer,
+    steam_id: Option<u64>,
+    account_name: Option<String>,
+    played_games: Vec<u32>,
+    paused: bool,
+    manual_games: Option<Vec<u32>>,
+    farming_priority: std::collections::BTreeSet<u32>,
+    idling_blacklist: std::collections::BTreeSet<u32>,
+    family_sharing_ids: std::collections::BTreeSet<u64>,
+    max_farming_time_hours: u8,
+    farming_delay_minutes: u8,
+    parental_cache: std::sync::Mutex<Option<ParentalResolution>>,
+}
+
+/// Outcome of ASF's `Bot.ValidateSteamParental` for the current logon:
+/// whether family view is active on the account, and the PIN that
+/// unlocks it (from the config, or brute-force recovered from the
+/// parental hash exactly like ASF) when one could be determined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentalResolution {
+    pub active: bool,
+    pub code: Option<String>,
+}
+
+impl<C: SteamClient> Bot<C> {
+    pub fn new(name: impl Into<String>, config: BotConfig, client: C) -> Self {
+        let state = if config.enabled { BotState::Stopped } else { BotState::Disabled };
+        Self {
+            name: name.into(),
+            config,
+            state,
+            client,
+            farming: CardsFarmer::default(),
+            steam_id: None,
+            account_name: None,
+            played_games: Vec::new(),
+            paused: false,
+            manual_games: None,
+            farming_priority: std::collections::BTreeSet::new(),
+            idling_blacklist: std::collections::BTreeSet::new(),
+            family_sharing_ids: std::collections::BTreeSet::new(),
+            max_farming_time_hours: 10,
+            farming_delay_minutes: 15,
+            parental_cache: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Forward a Steam Guard code to the client for the next logon attempt.
+    pub fn set_auth_code(&mut self, code: Option<String>) {
+        self.client.set_auth_code(code);
+    }
+
+    /// Forward a mobile-authenticator code to the client for the next logon.
+    pub fn set_two_factor_code(&mut self, code: Option<String>) {
+        self.client.set_two_factor_code(code);
+    }
+
+    /// Forward a stored refresh token; logon then skips password + Guard.
+    pub fn set_refresh_token(&mut self, token: Option<String>) {
+        self.client.set_refresh_token(token);
+    }
+
+    /// Tokens from the last successful auth session, for persistence.
+    pub fn session_tokens(&self) -> Option<SessionTokens> {
+        self.client.session_tokens()
+    }
+
+    /// Web-capable access token of the current session, if any.
+    pub fn access_token(&self) -> Option<String> {
+        self.client.access_token()
+    }
+
+    /// A Steam web session for this bot (item 1 of the execution plan):
+    /// built from the logon SteamID + the session access token, exactly
+    /// like ASF's ArchiWebHandler.Init. `None` until the bot is logged on
+    /// with a token-backed session. When family view is active, ASF's
+    /// Init unlocks it with the parental code first — and fails without
+    /// a code — so the same happens here.
+    pub fn web_session(&self) -> Option<asf_steam::web::WebSession> {
+        let steam_id = self.steam_id?;
+        let token = self.client.access_token()?;
+        // ASF's BotConfig.WebProxy cluster: the bot's web traffic (and
+        // only the web traffic) goes through the configured proxy.
+        let proxy = self
+            .config
+            .web_proxy_text
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .map(|text| asf_steam::web::ProxyConfig {
+                url: text.to_owned(),
+                username: self.config.web_proxy_username.clone().filter(|v| !v.is_empty()),
+                password: self.config.web_proxy_password.clone().filter(|v| !v.is_empty()),
+            });
+        let session = match &proxy {
+            Some(proxy) => asf_steam::web::WebSession::new_proxied(steam_id, token, proxy),
+            None => asf_steam::web::WebSession::new(steam_id, token),
+        };
+        let resolution = self.parental_resolution();
+        if resolution.active {
+            match &resolution.code {
+                Some(code) => {
+                    if !session.unlock_parental(code) {
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+        }
+        Some(session)
+    }
+
+    /// ASF's `Bot.ValidateSteamParental`, resolved once per logon and
+    /// cached: parental is active when Steam's logon settings say the
+    /// account is enabled and carry a PIN hash. The code comes from
+    /// `SteamParentalCode` when it hashes to the stored value (ASF also
+    /// tries its database cache; ours is persisted back into the config
+    /// by the app layer, so the config covers that role), otherwise ASF
+    /// brute-force recovers the 4-digit PIN from the hash. An unknown
+    /// hash type leaves the account active with no code (ASF logs the
+    /// same and asks the user).
+    pub fn parental_resolution(&self) -> ParentalResolution {
+        if let Some(resolution) = self.parental_cache.lock().unwrap().clone() {
+            return resolution;
+        }
+        let resolution = self.resolve_parental();
+        *self.parental_cache.lock().unwrap() = Some(resolution.clone());
+        resolution
+    }
+
+    fn resolve_parental(&self) -> ParentalResolution {
+        let inactive = ParentalResolution { active: false, code: None };
+        let Some(settings) = self.client.parental_settings() else {
+            return inactive;
+        };
+        if !settings.is_enabled || settings.password_hash.is_empty() {
+            return inactive;
+        }
+        let method = match settings.hash_type {
+            4 => asf_config::e_hashing_method::PBKDF2,
+            6 => asf_config::e_hashing_method::S_CRYPT,
+            _ => return ParentalResolution { active: true, code: None },
+        };
+        if let Some(code) = &self.config.steam_parental_code {
+            if asf_config::crypto::parental_code_matches(
+                code,
+                &settings.password_hash,
+                &settings.salt,
+                method,
+            ) {
+                return ParentalResolution { active: true, code: Some(code.clone()) };
+            }
+        }
+        let code = asf_config::crypto::recover_parental_code(
+            &settings.password_hash,
+            &settings.salt,
+            method,
+        );
+        ParentalResolution { active: true, code }
+    }
+
+    /// Forget the cached parental resolution (after the user supplies a
+    /// new `SteamParentalCode` through INPUT, so it gets re-validated).
+    pub fn reset_parental_cache(&self) {
+        *self.parental_cache.lock().unwrap() = None;
+    }
+
+    /// Guest passes Steam listed as redeemable (ASF's OnGuestPassList
+    /// source), drained for the app's AcceptGifts handling.
+    pub fn take_guest_passes(&mut self) -> Vec<u64> {
+        self.client.take_guest_passes()
+    }
+
+    /// Redeem one guest pass (ASF's `ArchiHandler.RedeemGuestPass`).
+    pub fn redeem_guest_pass(&mut self, guest_pass_id: u64) -> bool {
+        self.client.redeem_guest_pass(guest_pass_id)
+    }
+
+    /// ASF's `OnFriendsList` invite handling, driven from the app's
+    /// per-minute loop instead of the CM callback: a friend invite from
+    /// a user with at least FamilySharing access is accepted; with
+    /// `RejectInvalidFriendInvites` any other invite is declined;
+    /// otherwise it is left pending (ASF only logs it). Group invites
+    /// are declined with `RejectInvalidGroupInvites` — and never
+    /// accepted: ASF accepts only its configured master clan, and
+    /// XinuRustyFarm never configures one (SteamMasterClanID stays 0).
+    pub fn process_friend_invites(&mut self, owner_id: u64) {
+        use asf_config::{e_bot_behaviour as behaviour, e_bot_user_access};
+        for steam_id in self.client.friend_invites() {
+            if self.get_access(steam_id, owner_id) >= e_bot_user_access::FAMILY_SHARING {
+                self.client.accept_friend_invite(steam_id);
+            } else if self.config.bot_behaviour & behaviour::REJECT_INVALID_FRIEND_INVITES != 0 {
+                self.client.decline_friend_invite(steam_id);
+            }
+        }
+        if self.config.bot_behaviour & behaviour::REJECT_INVALID_GROUP_INVITES != 0 {
+            for clan_id in self.client.group_invites() {
+                self.client.decline_group_invite(clan_id);
+            }
+        }
+    }
+
+    /// ASF's `ShouldAckChatMessage`: mark a conversation as read when    /// `MarkReceivedMessagesAsRead` is set, or — with
+    /// `MarkBotMessagesAsRead` — when the sender is one of our bots.
+    /// (No Steam chat ingress exists yet to consume this; the predicate
+    /// is ASF's, ready for it.)
+    pub fn should_ack_chat_message(&self, steam_id: u64, bot_steam_ids: &[u64]) -> bool {
+        use asf_config::e_bot_behaviour as behaviour;
+        if self.config.bot_behaviour & behaviour::MARK_RECEIVED_MESSAGES_AS_READ != 0 {
+            return true;
+        }
+        self.config.bot_behaviour & behaviour::MARK_BOT_MESSAGES_AS_READ != 0
+            && bot_steam_ids.contains(&steam_id)
+    }
+
+    /// Own avatar hash (hex) as reported by Steam persona state.
+    pub fn avatar_hash(&self) -> Option<String> {
+        self.client.avatar_hash()
+    }
+
+    /// EUserInputType the current logon is waiting for (0 = none). When
+    /// family view is active but no parental code could be determined,
+    /// ASF asks for `SteamParentalCode` (4) — mirrored here once the
+    /// (cheap, settings-gated) resolution has run.
+    pub fn awaiting_input(&self) -> u8 {
+        let waiting = self.client.awaiting_input();
+        if waiting != 0 {
+            return waiting;
+        }
+        if self.client.parental_settings().is_some() {
+            let resolution = self.parental_resolution();
+            if resolution.active && resolution.code.is_none() {
+                return 4; // EUserInputType::SteamParentalCode
+            }
+        }
+        0
+    }
+
+    /// Owned games with display names, live from Steam.
+    pub fn owned_games(&self) -> Vec<(u32, String)> {
+        self.client.owned_games()
+    }
+
+    /// AppIDs this account owns (licenses -> PICS), live from Steam.
+    pub fn owned_app_ids(&self) -> Vec<u32> {
+        self.client.owned_app_ids()
+    }
+
+    /// Farming priority queue (ASF's BotDatabase
+    /// `FarmingPriorityQueueAppIDs`, loaded by the app).
+    pub fn set_farming_priority(&mut self, ids: std::collections::BTreeSet<u32>) {
+        self.farming_priority = ids;
+    }
+
+    /// Apps that must never be idled (global blacklist + the bot
+    /// database's `FarmingBlacklistAppIDs`).
+    pub fn set_idling_blacklist(&mut self, ids: std::collections::BTreeSet<u32>) {
+        self.idling_blacklist = ids;
+    }
+
+    /// Members of this account's Steam family group (ASF's
+    /// `SteamFamilySharingIDs`, the fallback source of FamilySharing
+    /// access in `GetAccess`).
+    pub fn set_family_sharing_ids(&mut self, ids: std::collections::BTreeSet<u64>) {
+        self.family_sharing_ids = ids;
+    }
+
+    /// ASF's `Bot.GetAccess`: the effective access of a Steam user on
+    /// this bot. The global owner (`GlobalConfig.SteamOwnerID`) is
+    /// Owner; a `SteamUserPermissions` entry maps 1:1 onto the
+    /// `EBotUserAccess` ladder; a family-group member gets at least
+    /// FamilySharing; everyone else gets None. (ASF throws for
+    /// SteamID 0; we answer None.)
+    pub fn get_access(&self, steam_id: u64, owner_id: u64) -> asf_config::EBotUserAccess {
+        use asf_config::{e_bot_access, e_bot_user_access};
+        if steam_id == 0 {
+            return e_bot_user_access::NONE;
+        }
+        if owner_id != 0 && steam_id == owner_id {
+            return e_bot_user_access::OWNER;
+        }
+        if let Some(permission) = self.config.steam_user_permissions.get(&steam_id) {
+            return match *permission {
+                e_bot_access::NONE => e_bot_user_access::NONE,
+                e_bot_access::FAMILY_SHARING => e_bot_user_access::FAMILY_SHARING,
+                e_bot_access::OPERATOR => e_bot_user_access::OPERATOR,
+                e_bot_access::MASTER => e_bot_user_access::MASTER,
+                _ => e_bot_user_access::NONE,
+            };
+        }
+        if self.family_sharing_ids.contains(&steam_id) {
+            return e_bot_user_access::FAMILY_SHARING;
+        }
+        e_bot_user_access::NONE
+    }
+
+    /// Global farming limits (ASF's GlobalConfig `MaxFarmingTime` in
+    /// hours and `FarmingDelay` in minutes).
+    pub fn set_farming_limits(&mut self, max_farming_time_hours: u8, farming_delay_minutes: u8) {
+        self.max_farming_time_hours = max_farming_time_hours;
+        self.farming_delay_minutes = farming_delay_minutes;
+    }
+
+    pub fn farming_delay_minutes(&self) -> u8 {
+        self.farming_delay_minutes
+    }
+
+    /// The current farming queue with real per-game data when badge
+    /// discovery ran; otherwise the owned-apps fallback (names from PICS,
+    /// zeroed card data — badge data is the only source of card counts).
+    pub fn farming_games(&self) -> Vec<FarmGame> {
+        if self.farming.badge_data {
+            return self.farming.games.clone();
+        }
+        let names: std::collections::HashMap<u32, String> =
+            self.client.owned_games().into_iter().collect();
+        self.farming
+            .fallback
+            .iter()
+            .map(|id| FarmGame {
+                app_id: *id,
+                name: names.get(id).cloned().unwrap_or_default(),
+                hours_played: 0.0,
+                cards_remaining: 0,
+                badge_level: 0,
+            })
+            .collect()
+    }
+
+    /// Scrape the badges pages through the web session and rebuild the
+    /// farming queue from real card data (ASF's CardsFarmer discovery).
+    /// Returns false when no web session is available or the scrape
+    /// failed — the caller then keeps the previous queue.
+    pub fn refresh_farming(&mut self) -> bool {
+        let Some(session) = self.web_session() else { return false };
+        let mut games = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for page in 1..=100u32 {
+            let url = format!(
+                "https://steamcommunity.com/profiles/{}/badges/?l=english&p={page}",
+                session.steam_id()
+            );
+            let Ok((status, body)) = session.get(&url) else { return false };
+            if status != 200 || !asf_steam::web::WebSession::looks_logged_in(&body) {
+                return false;
+            }
+            let rows_on_page = body.matches("badge_row_inner").count();
+            let mut added = 0usize;
+            for game in crate::cards::parse_badge_page(&body) {
+                if seen.insert(game.app_id) {
+                    games.push(game);
+                    added += 1;
+                }
+            }
+            // End of the list: an empty page, or a page that adds nothing
+            // new (Steam serves page 1 again past the end in some flows).
+            if rows_on_page == 0 || added == 0 {
+                break;
+            }
+        }
+        eprintln!(
+            "badge discovery for {}: {} game(s) with card drops remaining",
+            self.name,
+            games.len()
+        );
+        // ASF's ShouldIdle filters + FarmingPreferences.
+        let prefs = self.config.farming_preferences;
+        games.retain(|g| !self.idling_blacklist.contains(&g.app_id));
+        if prefs & asf_config::e_farming_preferences::FARM_PRIORITY_QUEUE_ONLY != 0 {
+            games.retain(|g| self.farming_priority.contains(&g.app_id));
+        }
+        if prefs & asf_config::e_farming_preferences::SKIP_UNPLAYED_GAMES != 0 {
+            games.retain(|g| g.hours_played > 0.0);
+        }
+        let ordered = crate::cards::order_games(games, &self.config.farming_orders, &self.farming_priority);
+        self.farming.set_badge_games(ordered);
+        if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
+            self.apply_play_selection();
+        }
+        true
+    }
+
+    /// Periodic farming engine tick (called by the app's farming loop):
+    /// accrues played time onto the current games, enforces
+    /// MaxFarmingTime, and re-evaluates the solo/batch selection.
+    pub fn farming_tick(&mut self, elapsed: std::time::Duration) {
+        if self.state != BotState::Farming || self.paused {
+            return;
+        }
+        self.farming.farmed_total += elapsed;
+        if self.max_farming_time_hours > 0
+            && self.farming.farmed_total
+                >= std::time::Duration::from_secs(u64::from(self.max_farming_time_hours) * 3600)
+        {
+            // ASF stops farming when MaxFarmingTime is reached and falls
+            // back to the idle games until the next farming round.
+            self.play_idle();
+            self.state = BotState::Online;
+            return;
+        }
+        let hours = elapsed.as_secs_f32() / 3600.0;
+        let played = self.played_games.clone();
+        self.farming.add_hours(&played, hours);
+        self.apply_play_selection();
+    }
+
+    pub fn start(&mut self) -> Result<(), BotError> {
+        if self.state == BotState::Disabled {
+            return Err(BotError::Disabled);
+        }
+        self.state = BotState::Connecting;
+        // Persona + logon presentation come from the config (ASF applies
+        // them on every logon): OnlineStatus/OnlineFlags (A1),
+        // GamingDeviceType + MachineName (A3/A4).
+        self.client.set_persona(self.config.online_status, self.config.online_flags);
+        self.client.set_logon_presentation(
+            self.config.gaming_device_type,
+            Some(machine_name_for(self.config.machine_name.as_deref(), &host_name())),
+        );
+        let login = self.config.steam_login.clone().unwrap_or_default();
+        let password = self.config.steam_password.clone().unwrap_or_default();
+        let logged = match self.client.log_on(&login, &password) {
+            Ok(logged) => logged,
+            Err(e) => {
+                // A failed logon must not leave the bot stuck "Connecting"
+                // forever (seen after the InvalidPassword rejection).
+                self.state = BotState::Stopped;
+                return Err(BotError::LogOn(e));
+            }
+        };
+        self.steam_id = Some(logged.steam_id);
+        self.account_name = Some(logged.account_name);
+        self.state = BotState::Online;
+        self.farming.farmed_total = std::time::Duration::ZERO;
+        // Badge discovery first (real card data); falls back silently to
+        // the owned-apps queue when the web session is unavailable.
+        let _ = self.refresh_farming();
+        self.apply_play_selection();
+        Ok(())
+    }
+
+    /// Decide what Steam sees this bot playing, ASF-style: a paused bot (or
+    /// one with nothing to farm) idles `GamesPlayedWhileIdle`; otherwise the
+    /// CardsFarmer queue is played and the bot is Farming.
+    fn apply_play_selection(&mut self) {
+        if let Some(manual) = self.manual_games.clone() {
+            self.play_games(manual);
+            if matches!(self.state, BotState::Online | BotState::Farming) {
+                self.state = BotState::Online;
+            }
+            return;
+        }
+        if !self.paused {
+            if self.farming.badge_data {
+                if !self.farming.games.is_empty() {
+                    let apps = self.farming.select_apps(self.config.hours_until_card_drops);
+                    // ASF's IdleGame(s): the farming custom name is a
+                    // format string over the played games ({0} = app IDs,
+                    // {1} = game names, both comma-joined).
+                    let name = self.config.custom_game_played_while_farming.as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|template| {
+                            let names: Vec<String> = apps
+                                .iter()
+                                .map(|app| {
+                                    self.farming
+                                        .games
+                                        .iter()
+                                        .find(|g| g.app_id == *app)
+                                        .map(|g| g.name.clone())
+                                        .unwrap_or_default()
+                                })
+                                .collect();
+                            format_custom_game_name(template, &apps, &names)
+                        });
+                    self.play_games_named(apps, name);
+                    self.state = BotState::Farming;
+                    return;
+                }
+            } else {
+                let owned = self.client.owned_app_ids();
+                if self.farming.begin_fallback(&owned) {
+                    let apps = self.farming.current_apps();
+                    let name = self.config.custom_game_played_while_farming.as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|template| {
+                            let owned_names: std::collections::HashMap<u32, String> =
+                                self.client.owned_games().into_iter().collect();
+                            let names: Vec<String> = apps
+                                .iter()
+                                .map(|app| owned_names.get(app).cloned().unwrap_or_default())
+                                .collect();
+                            format_custom_game_name(template, &apps, &names)
+                        });
+                    self.play_games_named(apps, name);
+                    self.state = BotState::Farming;
+                    return;
+                }
+            }
+        }
+        self.play_idle();
+        self.state = BotState::Online;
+    }
+
+    /// ASF's idle play: `GamesPlayedWhileIdle` with the verbatim
+    /// `CustomGamePlayedWhileIdle` as the custom game name.
+    fn play_idle(&mut self) {
+        let idle = self.config.games_played_while_idle.clone();
+        let name = self
+            .config
+            .custom_game_played_while_idle
+            .clone()
+            .filter(|s| !s.is_empty());
+        self.play_games_named(idle, name);
+    }
+
+    fn play_games(&mut self, apps: Vec<u32>) {
+        self.client.set_games_played(&apps);
+        self.played_games = apps;
+    }
+
+    fn play_games_named(&mut self, apps: Vec<u32>, custom_name: Option<String>) {
+        self.client.set_games_played_named(&apps, custom_name.as_deref());
+        self.played_games = apps;
+    }
+
+    /// ASF pause semantics: pausing stops farming and switches to the idle
+    /// games; resuming re-evaluates farming.
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if !paused {
+            self.manual_games = None;
+        }
+        if matches!(self.state, BotState::Online | BotState::Farming) {
+            self.apply_play_selection();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// SteamID from the successful logon, once known.
+    pub fn steam_id(&self) -> Option<u64> {
+        self.steam_id
+    }
+
+    /// AppIDs Steam currently sees this bot playing.
+    pub fn played_games(&self) -> &[u32] {
+        &self.played_games
+    }
+
+    /// AppIDs still queued for farming (including the ones being played).
+    pub fn farming_queue(&self) -> Vec<u32> {
+        if self.farming.badge_data {
+            self.farming.games.iter().map(|g| g.app_id).collect()
+        } else {
+            self.farming.fallback.clone()
+        }
+    }
+
+    /// True when the underlying connection dropped unexpectedly.
+    pub fn connection_lost(&self) -> bool {
+        self.client.connection_lost()
+    }
+
+    /// Wallet (balance in cents, currency code) once Steam reported it.
+    pub fn wallet(&self) -> Option<(i64, i32)> {
+        self.client.wallet()
+    }
+
+    /// Request free licenses; returns granted appIDs.
+    pub fn request_free_license(&mut self, app_ids: &[u32]) -> Vec<u32> {
+        self.client.request_free_license(app_ids)
+    }
+
+    /// Set the persona name (ASF's NICKNAME command).
+    pub fn set_nickname(&mut self, name: &str) -> bool {
+        self.client.set_nickname(name)
+    }
+
+    /// ASF's PLAY: play the given games manually, suspending farming
+    /// selection until resume/reset/start re-evaluates it.
+    pub fn play_custom(&mut self, app_ids: Vec<u32>) {
+        self.manual_games = Some(app_ids.clone());
+        self.play_games(app_ids);
+        if matches!(self.state, BotState::Online | BotState::Farming) {
+            self.state = BotState::Online;
+        }
+    }
+
+    /// ASF's RESET: drop the current farming queue and rediscover.
+    pub fn reset_farming(&mut self) {
+        self.manual_games = None;
+        self.farming = CardsFarmer::default();
+        let _ = self.refresh_farming();
+        if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
+            self.apply_play_selection();
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.played_games.clear();
+        self.client.set_games_played(&[]);
+        self.client.log_off();
+        if self.state != BotState::Disabled {
+            self.state = BotState::Stopped;
+        }
+    }
+}
+
+/// Counterpart of ASF's `CardsFarmer`: holds the queue of games that
+/// still have cards to drop (from badge-page discovery) and decides what
+/// is played — solo for games past `HoursUntilCardDrops`, batch-boosting
+/// (up to 32 at once, ASF's MaxGamesPlayedConcurrently) for the rest.
+/// Without badge data it falls back to the owned-apps queue.
+#[derive(Default)]
+pub struct CardsFarmer {
+    games: Vec<FarmGame>,
+    badge_data: bool,
+    fallback: Vec<u32>,
+    farmed_total: std::time::Duration,
+}
+
+impl CardsFarmer {
+    fn set_badge_games(&mut self, games: Vec<FarmGame>) {
+        self.games = games;
+        self.badge_data = true;
+    }
+
+    /// Returns true when there is anything to farm.
+    fn begin_fallback(&mut self, owned_app_ids: &[u32]) -> bool {
+        self.fallback = owned_app_ids.to_vec();
+        !self.fallback.is_empty()
+    }
+
+    fn current_apps(&self) -> Vec<u32> {
+        self.fallback.iter().take(32).copied().collect()
+    }
+
+    /// ASF's farming selection: with a card-drop hour threshold, games at
+    /// or past it are farmed one at a time (first in queue order); games
+    /// below it are boosted together, closest to the threshold first.
+    /// Without a threshold, the first game is farmed solo.
+    fn select_apps(&self, hours_until_card_drops: u8) -> Vec<u32> {
+        let threshold = f32::from(hours_until_card_drops);
+        if threshold > 0.0 {
+            if let Some(game) = self.games.iter().find(|g| g.hours_played >= threshold) {
+                return vec![game.app_id];
+            }
+            let mut below: Vec<&FarmGame> =
+                self.games.iter().filter(|g| g.hours_played < threshold).collect();
+            below.sort_by(|a, b| b.hours_played.total_cmp(&a.hours_played));
+            return below.iter().take(32).map(|g| g.app_id).collect();
+        }
+        self.games.first().map(|g| vec![g.app_id]).unwrap_or_default()
+    }
+
+    fn add_hours(&mut self, app_ids: &[u32], hours: f32) {
+        for game in &mut self.games {
+            if app_ids.contains(&game.app_id) {
+                game.hours_played += hours;
+            }
+        }
+    }
+
+    pub fn on_game_done(&mut self, app_id: u32) {
+        self.games.retain(|g| g.app_id != app_id);
+        self.fallback.retain(|&a| a != app_id);
+    }
+    pub fn is_empty(&self) -> bool {
+        if self.badge_data { self.games.is_empty() } else { self.fallback.is_empty() }
+    }
+}
+
+/// ASF's machine-name computation (`Bot.OnLoggedOn`): the config value
+/// is a format string over `{0}` = the machine's host name, `{1}` = the
+/// program identifier, `{2}` = the program version; when unset, ASF
+/// uses `"{0} ({1}/{2})"`. XinuRustyFarm's identifier/version are its own
+/// ("XinuRustyFarm", workspace version) — the mechanism is ASF's, the
+/// product identity is this program's.
+pub fn machine_name_for(config_value: Option<&str>, host_name: &str) -> String {
+    let template = config_value
+        .filter(|s| !s.is_empty())
+        .unwrap_or("{0} ({1}/{2})");
+    template
+        .replace("{0}", host_name)
+        .replace("{1}", "XinuRustyFarm")
+        .replace("{2}", env!("CARGO_PKG_VERSION"))
+}
+
+/// This machine's host name, the way ASF's `Environment.MachineName`
+/// would see it.
+fn host_name() -> String {
+    if let Ok(text) = std::fs::read_to_string("/etc/hostname") {
+        let name = text.trim();
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+    }
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+/// ASF's `CustomGamePlayedWhileFarming` formatting: the config value is
+/// a format string whose `{0}` is the comma-joined app IDs being played
+/// and `{1}` the comma-joined game names (`string.Format` in ASF's
+/// `IdleGame`/`IdleGames`).
+pub fn format_custom_game_name(template: &str, app_ids: &[u32], game_names: &[String]) -> String {
+    let ids = app_ids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    let names = game_names.join(", ");
+    template.replace("{0}", &ids).replace("{1}", &names)
+}
+
+/// Count-only convenience kept from the skeleton. This is **not** ASF's
+/// trade decision: ASF's pure logic is [`trading::is_fair_exchange`] /
+/// [`trading::is_trade_neutral_or_better`] (ported with ASF's tests in
+/// [`trading`]), and its full `ShouldAcceptTrade` additionally needs live
+/// bot/Steam state, so it is not ported. This helper merely encodes the
+/// naive pre-check shape: never give items for nothing unless donations
+/// are explicitly allowed.
+pub fn should_accept_trade(items_to_give: u32, items_to_receive: u32, is_donation_allowed: bool) -> bool {
+    if items_to_receive == 0 && items_to_give > 0 {
+        return is_donation_allowed;
+    }
+    items_to_receive >= items_to_give
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asf_steam::FakeSteamClient;
+
+    #[test]
+    fn disabled_bot_refuses_to_start() {
+        let mut bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
+        assert!(matches!(bot.start(), Err(BotError::Disabled)));
+    }
+
+    #[test]
+    fn enabled_bot_logs_on_and_farms() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("placeholder".into());
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.start().unwrap();
+        assert_eq!(bot.state, BotState::Farming);
+        bot.stop();
+        assert_eq!(bot.state, BotState::Stopped);
+    }
+
+    #[test]
+    fn parental_resolution_validates_and_recovers() {
+        use asf_steam::ParentalSettings;
+        let salt = b"core-salt".to_vec();
+        let stored = asf_config::crypto::hash_parental(
+            asf_config::e_hashing_method::PBKDF2,
+            b"0007",
+            &salt,
+            32,
+        );
+        let settings = ParentalSettings {
+            is_enabled: true,
+            password_hash: stored,
+            salt,
+            hash_type: 4,
+        };
+        // No config code: ASF brute-force recovers the PIN.
+        let mut client = FakeSteamClient::default();
+        client.set_parental_settings(Some(settings.clone()));
+        let bot = Bot::new("b", BotConfig::default(), client);
+        let resolution = bot.parental_resolution();
+        assert!(resolution.active);
+        assert_eq!(resolution.code.as_deref(), Some("0007"));
+        // A correct config code validates directly.
+        let mut cfg = BotConfig::default();
+        cfg.steam_parental_code = Some("0007".into());
+        let mut client = FakeSteamClient::default();
+        client.set_parental_settings(Some(settings.clone()));
+        let bot = Bot::new("b", cfg, client);
+        assert_eq!(bot.parental_resolution().code.as_deref(), Some("0007"));
+        // Disabled parental (or none reported) stays inactive.
+        let mut client = FakeSteamClient::default();
+        client.set_parental_settings(Some(ParentalSettings {
+            is_enabled: false,
+            ..settings
+        }));
+        let bot = Bot::new("b", BotConfig::default(), client);
+        assert!(!bot.parental_resolution().active);
+        let bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
+        assert!(!bot.parental_resolution().active);
+    }
+
+    #[test]
+    fn friend_invites_follow_bot_behaviour() {
+        use asf_config::{e_bot_access, e_bot_behaviour};
+        // 111 has Operator access (>= FamilySharing) -> accepted.
+        // 222 is a stranger: declined only with the reject flag.
+        // 333 is a clan: declined only with the group reject flag.
+        let mut client = FakeSteamClient::default();
+        client.set_invites(vec![111, 222], vec![333]);
+        let mut cfg = BotConfig::default();
+        cfg.steam_user_permissions.insert(111, e_bot_access::OPERATOR);
+        cfg.bot_behaviour = e_bot_behaviour::REJECT_INVALID_FRIEND_INVITES
+            | e_bot_behaviour::REJECT_INVALID_GROUP_INVITES;
+        let mut bot = Bot::new("b", cfg, client);
+        bot.process_friend_invites(999);
+        assert_eq!(bot.client.accepted_invites(), &[111]);
+        assert_eq!(bot.client.declined_friend_invites(), &[222]);
+        assert_eq!(bot.client.declined_group_invites(), &[333]);
+
+        // Without the flags, strangers and clans are left pending.
+        let mut client = FakeSteamClient::default();
+        client.set_invites(vec![222], vec![333]);
+        let mut bot = Bot::new("b", BotConfig::default(), client);
+        bot.process_friend_invites(999);
+        assert!(bot.client.declined_friend_invites().is_empty());
+        assert!(bot.client.declined_group_invites().is_empty());
+        assert_eq!(bot.client.friend_invites(), vec![222]);
+    }
+
+    #[test]
+    fn should_ack_chat_message_matches_asf() {
+        use asf_config::e_bot_behaviour;
+        let mut cfg = BotConfig::default();
+        cfg.bot_behaviour = e_bot_behaviour::MARK_BOT_MESSAGES_AS_READ;
+        let bot = Bot::new("b", cfg, FakeSteamClient::default());
+        assert!(bot.should_ack_chat_message(555, &[555, 666]));
+        assert!(!bot.should_ack_chat_message(777, &[555, 666]));
+        let mut cfg = BotConfig::default();
+        cfg.bot_behaviour = e_bot_behaviour::MARK_RECEIVED_MESSAGES_AS_READ;
+        let bot = Bot::new("b", cfg, FakeSteamClient::default());
+        assert!(bot.should_ack_chat_message(777, &[]));
+        let bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
+        assert!(!bot.should_ack_chat_message(555, &[555]));
+    }
+
+    #[test]
+    fn get_access_ladder() {
+        use asf_config::{e_bot_access, e_bot_user_access};
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("placeholder".into());
+        cfg.steam_user_permissions.insert(111, e_bot_access::MASTER);
+        cfg.steam_user_permissions.insert(222, e_bot_access::OPERATOR);
+        cfg.steam_user_permissions.insert(333, e_bot_access::NONE);
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.set_family_sharing_ids([444].into_iter().collect());
+        // The global owner outranks every config entry.
+        assert_eq!(bot.get_access(999, 999), e_bot_user_access::OWNER);
+        assert_eq!(bot.get_access(111, 999), e_bot_user_access::MASTER);
+        assert_eq!(bot.get_access(222, 999), e_bot_user_access::OPERATOR);
+        // An explicit None entry wins over family sharing fallback.
+        assert_eq!(bot.get_access(333, 999), e_bot_user_access::NONE);
+        assert_eq!(bot.get_access(444, 999), e_bot_user_access::FAMILY_SHARING);
+        assert_eq!(bot.get_access(555, 999), e_bot_user_access::NONE);
+        assert_eq!(bot.get_access(0, 999), e_bot_user_access::NONE);
+        // No owner configured: nobody is Owner.
+        assert_eq!(bot.get_access(999, 0), e_bot_user_access::NONE);
+    }
+
+    #[test]
+    fn machine_name_formatting() {
+        // ASF default: "{0} ({1}/{2})" with host name + identity.
+        assert_eq!(
+            machine_name_for(None, "serperku"),
+            format!("serperku (XinuRustyFarm/{})", env!("CARGO_PKG_VERSION"))
+        );
+        // A config format string is honored verbatim.
+        assert_eq!(machine_name_for(Some("Bot di {0}"), "serperku"), "Bot di serperku");
+        assert_eq!(machine_name_for(Some("Statis"), "serperku"), "Statis");
+    }
+
+    #[test]
+    fn start_forwards_logon_presentation() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("placeholder".into());
+        cfg.gaming_device_type = 544; // SteamDeck
+        cfg.machine_name = Some("Mesin {0}".into());
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.start().unwrap();
+        let (device, name) = bot.client.logon_presentation().unwrap();
+        assert_eq!(*device, 544);
+        let name = name.as_deref().unwrap();
+        assert!(name.starts_with("Mesin "), "machine name formatted: {name}");
+        assert!(!name.contains("{0}"), "placeholder substituted: {name}");
+        bot.stop();
+    }
+
+    #[test]
+    fn custom_game_names_reach_the_client() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("placeholder".into());
+        cfg.custom_game_played_while_farming = Some("Farming {1} [{0}]".into());
+        cfg.custom_game_played_while_idle = Some("Sedang santai".into());
+        cfg.games_played_while_idle = vec![730];
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.start().unwrap();
+        // Farming (fallback queue): template formatted with IDs + names.
+        let (apps, name) = bot.client.games_played_named().unwrap();
+        assert_eq!(apps, &vec![730, 570]);
+        assert_eq!(name.as_deref(), Some("Farming Counter-Strike 2, Dota 2 [730, 570]"));
+        // Paused: idle games carry the verbatim idle text.
+        bot.set_paused(true);
+        let (apps, name) = bot.client.games_played_named().unwrap();
+        assert_eq!(apps, &vec![730]);
+        assert_eq!(name.as_deref(), Some("Sedang santai"));
+        bot.stop();
+    }
+
+    #[test]
+    fn custom_game_name_format() {
+        assert_eq!(
+            format_custom_game_name("{1} ({0})", &[730, 570], &["CS2".into(), "Dota".into()]),
+            "CS2, Dota (730, 570)"
+        );
+        assert_eq!(format_custom_game_name("plain", &[730], &["CS2".into()]), "plain");
+    }
+
+    #[test]
+    fn start_forwards_config_persona_to_client() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("placeholder".into());
+        cfg.online_status = asf_config::e_persona_state::AWAY;
+        cfg.online_flags = 256;
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.start().unwrap();
+        assert_eq!(bot.client.persona(), Some((3, 256)));
+        bot.stop();
+    }
+
+    #[test]
+    fn trade_master_rule() {
+        assert!(!should_accept_trade(3, 0, false));
+        assert!(should_accept_trade(3, 0, true));
+        assert!(should_accept_trade(2, 2, false));
+        assert!(!should_accept_trade(3, 2, false));
+    }
+}

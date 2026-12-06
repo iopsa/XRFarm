@@ -1,0 +1,13 @@
+[package]
+name = "asf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+asf-config = { path = "../asf-config" }
+asf-steam = { path = "../asf-steam" }
+base64 = "0.22"
+serde_json = { workspace = true }
+hmac = "0.12"
+sha1 = "0.10"

@@ -1,0 +1,7 @@
+{
+  "Enabled": false,
+  "SteamLogin": "example_bot",
+  "SteamPassword": "placeholder-replace-locally-never-commit",
+  "GamesPlayedWhileIdle": [],
+  "AcceptGifts": false
+}

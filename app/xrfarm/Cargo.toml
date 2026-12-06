@@ -1,0 +1,20 @@
+[package]
+name = "xrfarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+steamkit = ["asf-steam/steamkit"]
+
+[dependencies]
+asf-config = { path = "../../crates/asf-config" }
+asf-core = { path = "../../crates/asf-core" }
+asf-steam = { path = "../../crates/asf-steam" }
+asf-ipc = { path = "../../crates/asf-ipc" }
+asf-commands = { path = "../../crates/asf-commands" }
+serde_json = { workspace = true }
+sha1 = "0.10"
+libloading = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }

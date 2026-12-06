@@ -1,0 +1,3001 @@
+//! XinuRustyFarm entry point — the counterpart of ASF's `Program.cs`.
+//!
+//! Modes:
+//!   asf --config <dir>              load ASF config, start enabled bots, serve IPC, run until Ctrl-C
+//!   asf --config <dir> --dry-run    same, but bots use the fake Steam client (no network)
+//!   asf --config <dir> --once       start bots, print status, exit (smoke test / scripting)
+//!
+//! Live Steam logon uses the real steamkit-rs client and needs the `steamkit`
+//! cargo feature plus `--live`; without `--live` the fake client is used, so
+//! the default run can never touch a real Steam account by accident.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+mod plugins;
+
+use asf_commands::{BotApi as CmdBotApi, BotResolver, GlobalApi};
+use asf_core::{Bot, BotState};
+use asf_ipc::{AppState, BotApi as IpcBotApi, BotStatus};
+use asf_steam::FakeSteamClient;
+
+const VERSION: &str = "0.1.0";
+
+// ---------------------------------------------------------------------------
+// Bot handle: one ASF bot, shared between the command system and IPC.
+// ---------------------------------------------------------------------------
+
+/// One inventory asset with the description data ASF's trading and
+/// loot logic needs.
+struct InvItem {
+    asset_id: String,
+    amount: u32,
+    market_fee_app: Option<u32>,
+    tradable: bool,
+    marketable: bool,
+    type_name: String,
+}
+
+impl InvItem {
+    /// ASF's EAssetType for this item, from Steam's description `type`.
+    fn asset_type(&self) -> asf_config::EAssetType {
+        use asf_config::e_asset_type as t;
+        let name = self.type_name.as_str();
+        if name.contains("Booster Pack") {
+            t::BOOSTER_PACK
+        } else if name.contains("Foil") && name.contains("Trading Card") {
+            t::FOIL_TRADING_CARD
+        } else if name.contains("Trading Card") {
+            t::TRADING_CARD
+        } else if name.contains("Emoticon") {
+            t::EMOTICON
+        } else if name.contains("Profile Background") {
+            t::PROFILE_BACKGROUND
+        } else if name.contains("Gems") {
+            t::STEAM_GEMS
+        } else if name.contains("Sticker") {
+            t::STICKER
+        } else if name.contains("Consumable") {
+            t::CONSUMABLE
+        } else {
+            t::UNKNOWN
+        }
+    }
+}
+
+enum Inner {
+    Fake(Mutex<Bot<FakeSteamClient>>),
+    #[cfg(feature = "steamkit")]
+    Live(Mutex<Bot<asf_steam::SteamKitClient>>),
+}
+
+struct BotHandle {
+    name: String,
+    inner: Inner,
+    paused: Mutex<bool>,
+    ma: Mutex<Option<MaData>>,
+    tokens_path: Option<PathBuf>,
+    config_dir: PathBuf,
+    global_blacklist: Mutex<std::collections::BTreeSet<u32>>,
+    farming_loop_started: std::sync::atomic::AtomicBool,
+    self_ref: Mutex<Option<Arc<BotHandle>>>,
+    /// ASF's `Trading.HandledTradeOfferIDs`: offers already decided
+    /// in this process run (retryable outcomes remove themselves).
+    handled_trades: Mutex<std::collections::BTreeSet<u64>>,
+    /// ASF's `Actions.HandledGifts`: guest passes already redeemed.
+    handled_gifts: Mutex<std::collections::BTreeSet<u64>>,
+}
+
+impl BotHandle {
+    fn fake(name: String, config: asf_config::BotConfig, ma: Option<MaData>) -> Arc<Self> {
+        Self::fake_in(name, config, ma, PathBuf::from("config"))
+    }
+
+    fn fake_in(name: String, config: asf_config::BotConfig, ma: Option<MaData>, config_dir: PathBuf) -> Arc<Self> {
+        let handle = Arc::new(Self {
+            name: name.clone(),
+            inner: Inner::Fake(Mutex::new(Bot::new(name, config, FakeSteamClient::default()))),
+            paused: Mutex::new(false),
+            ma: Mutex::new(ma),
+            tokens_path: None,
+            config_dir,
+            global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
+            farming_loop_started: std::sync::atomic::AtomicBool::new(false),
+            self_ref: Mutex::new(None),
+            handled_trades: Mutex::new(std::collections::BTreeSet::new()),
+            handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
+        });
+        *handle.self_ref.lock().unwrap() = Some(handle.clone());
+        handle
+    }
+
+    #[cfg(feature = "steamkit")]
+    fn live(name: String, config: asf_config::BotConfig, ma: Option<MaData>, tokens_path: PathBuf) -> Arc<Self> {
+        let client = asf_steam::SteamKitClient::new().expect("steamkit client init");
+        let config_dir = tokens_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("config"));
+        let handle = Arc::new(Self {
+            name: name.clone(),
+            inner: Inner::Live(Mutex::new(Bot::new(name, config, client))),
+            paused: Mutex::new(false),
+            ma: Mutex::new(ma),
+            tokens_path: Some(tokens_path),
+            config_dir,
+            global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
+            farming_loop_started: std::sync::atomic::AtomicBool::new(false),
+            self_ref: Mutex::new(None),
+            handled_trades: Mutex::new(std::collections::BTreeSet::new()),
+            handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
+        });
+        *handle.self_ref.lock().unwrap() = Some(handle.clone());
+        handle
+    }
+
+    /// Load the bot's farming state sources (execution-plan items 2+10):
+    /// priority queue + farming blacklist from `<bot>.db`, the global
+    /// idling blacklist, and the global farming limits.
+    fn configure_farming(&self, global_blacklist: &std::collections::BTreeSet<u32>, max_farming_time_hours: u8, farming_delay_minutes: u8) {
+        *self.global_blacklist.lock().unwrap() = global_blacklist.clone();
+        let db = asf_config::database::BotDatabase::load(
+            &self.config_dir.join(format!("{}.db", self.name)),
+        )
+        .unwrap_or_default();
+        let mut blacklist = global_blacklist.clone();
+        blacklist.extend(db.farming_blacklist_app_ids.iter().copied());
+        match &self.inner {
+            Inner::Fake(bot) => {
+                let mut b = bot.lock().unwrap();
+                b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
+                b.set_idling_blacklist(blacklist);
+                b.set_farming_limits(max_farming_time_hours, farming_delay_minutes);
+            }
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => {
+                let mut b = bot.lock().unwrap();
+                b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
+                b.set_idling_blacklist(blacklist);
+                b.set_farming_limits(max_farming_time_hours, farming_delay_minutes);
+            }
+        }
+    }
+
+    fn connection_lost(&self) -> bool {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().connection_lost(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().connection_lost(),
+        }
+    }
+
+    fn farming_tick(&self, elapsed: std::time::Duration) {
+        // ASF's OnFriendsList invite handling rides the same loop
+        // (ASF reacts in the CM callback; we poll once a minute).
+        let owner = *STEAM_OWNER_ID.lock().unwrap();
+        match &self.inner {
+            Inner::Fake(bot) => {
+                let mut bot = bot.lock().unwrap();
+                bot.farming_tick(elapsed);
+                bot.process_friend_invites(owner);
+            }
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => {
+                let mut bot = bot.lock().unwrap();
+                bot.farming_tick(elapsed);
+                bot.process_friend_invites(owner);
+            }
+        }
+    }
+
+    fn refresh_farming(&self) -> bool {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().refresh_farming(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().refresh_farming(),
+        }
+    }
+
+    /// ASF's `Bot.GetAccess` for the trading engine.
+    fn get_access(&self, steam_id: u64, owner_id: u64) -> u8 {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().get_access(steam_id, owner_id),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().get_access(steam_id, owner_id),
+        }
+    }
+
+    /// ASF's `Actions.GetFirstSteamMasterID`: the smallest SteamID
+    /// holding an explicit Master permission (never the bot itself),
+    /// falling back to the global SteamOwnerID.
+    fn first_master_id(&self) -> u64 {
+        let cfg = self.config_snapshot();
+        let self_id = self.steam_id().unwrap_or(0);
+        cfg.steam_user_permissions
+            .iter()
+            .filter(|(id, access)| {
+                **id > 0 && **id != self_id && **access == asf_config::e_bot_access::MASTER
+            })
+            .map(|(id, _)| *id)
+            .min()
+            .unwrap_or_else(|| {
+                let owner = *STEAM_OWNER_ID.lock().unwrap();
+                if owner > 0 && owner != self_id {
+                    owner
+                } else {
+                    0
+                }
+            })
+    }
+
+    /// Post a trade offer with the given (asset_id, amount) items to a
+    /// SteamID, ASF's `ArchiWebHandler.SendTradeOffer` core as already
+    /// proven by LOOT/TRANSFER: chunked at ASF's MaxItemsPerTrade,
+    /// mobile-confirmed when needed, inventory notifications dismissed
+    /// when configured.
+    fn send_items_to_id(
+        &self,
+        dest_id: u64,
+        dest_token: Option<String>,
+        items: &[(u64, u32)],
+    ) -> Result<String, String> {
+        if items.is_empty() {
+            return Ok("There is nothing to send.".into());
+        }
+        let session = self
+            .web_session()
+            .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
+        let mut offer_ids: Vec<String> = Vec::new();
+        let mut total: u32 = 0;
+        for chunk in items.chunks(asf_core::trading::MAX_ITEMS_PER_TRADE as usize) {
+            let assets: Vec<serde_json::Value> = chunk
+                .iter()
+                .map(|(asset_id, amount)| {
+                    serde_json::json!({
+                        "appid": 753, "contextid": "6", "amount": amount,
+                        "assetid": asset_id
+                    })
+                })
+                .collect();
+            total += chunk.iter().map(|(_, amount)| amount).sum::<u32>();
+            let offer = serde_json::json!({
+                "newversion": true, "version": 4,
+                "me": { "assets": [], "currency": [], "ready": false },
+                "them": { "assets": assets, "currency": [], "ready": false }
+            });
+            let mut params = vec![
+                ("sessionid".to_owned(), session.session_id().to_owned()),
+                ("serverid".to_owned(), "1".to_owned()),
+                ("partner".to_owned(), dest_id.to_string()),
+                ("tradeoffermessage".to_owned(), String::new()),
+                ("json_tradeoffer".to_owned(), offer.to_string()),
+                ("captcha".to_owned(), String::new()),
+            ];
+            if let Some(token) = &dest_token {
+                params.push((
+                    "trade_offer_create_params".to_owned(),
+                    serde_json::json!({ "trade_offer_access_token": token }).to_string(),
+                ));
+            }
+            let (status, body) =
+                session.post_form("https://steamcommunity.com/tradeoffer/new/send", &params)?;
+            if status != 200 {
+                return Err(format!("Trade offer failed with HTTP {status}."));
+            }
+            let value: serde_json::Value =
+                serde_json::from_str(&body).map_err(|e| format!("Invalid trade response: {e}"))?;
+            if let Some(error) = value.get("strError").and_then(|v| v.as_str()) {
+                return Err(format!("Steam refused the trade offer: {error}"));
+            }
+            let offer_id = value
+                .get("tradeofferid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_owned();
+            if value.get("needs_mobile_confirmation").and_then(|v| v.as_bool()) == Some(true) {
+                if let Ok(offer_num) = offer_id.parse::<u64>() {
+                    let _ = self.handle_confirmations(true, Some(vec![offer_num]), Some(2));
+                }
+            }
+            offer_ids.push(offer_id);
+        }
+        if self.config_snapshot().bot_behaviour
+            & asf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
+            != 0
+        {
+            session.mark_inventory();
+        }
+        Ok(format!(
+            "Sent trade offer(s) {} with {total} item(s) to {dest_id}.",
+            offer_ids.join(", ")
+        ))
+    }
+
+    /// ASF's `Actions.SendInventory` (loot form): every tradable item
+    /// of the given types goes to the first master. The trade token is
+    /// the sender's own `SteamTradeToken`, ASF's primary source.
+    fn send_loot(&self, types: &std::collections::BTreeSet<asf_config::EAssetType>) -> Result<String, String> {
+        let master = self.first_master_id();
+        if master == 0 {
+            return Err("No master is defined for looting.".into());
+        }
+        if master == self.steam_id().unwrap_or(0) {
+            return Err("Refusing to send a trade offer to itself.".into());
+        }
+        let items = self.inventory_items()?;
+        let selected: Vec<(u64, u32)> = items
+            .iter()
+            .filter(|i| i.tradable && types.contains(&i.asset_type()))
+            .filter_map(|i| i.asset_id.parse::<u64>().ok().map(|id| (id, i.amount)))
+            .filter(|(id, _)| *id != 0)
+            .collect();
+        if selected.is_empty() {
+            return Ok("There is nothing to send.".into());
+        }
+        let token = self.config_snapshot().steam_trade_token.clone();
+        self.send_items_to_id(master, token, &selected)
+    }
+
+    /// ASF's `OnSendItemsTimer`: the SendTradePeriod timer exists only
+    /// when the period is set, LootableTypes is non-empty, and some
+    /// user holds Master access; it loots LootableTypes to the master.
+    fn send_loot_scheduled(&self) {
+        let cfg = self.config_snapshot();
+        if cfg.send_trade_period == 0 || cfg.lootable_types.is_empty() {
+            return;
+        }
+        if !cfg
+            .steam_user_permissions
+            .values()
+            .any(|access| *access >= asf_config::e_bot_access::MASTER)
+        {
+            return;
+        }
+        match self.send_loot(&cfg.lootable_types) {
+            Ok(msg) => elog(&format!("Bot {}: scheduled loot: {msg}", self.name)),
+            Err(e) => elog(&format!("Bot {}: scheduled loot failed: {e}", self.name)),
+        }
+    }
+
+    /// ASF's `Bot.SendCompletedSets` for `CompleteTypesToSend`: items
+    /// forming complete badge sets (of the configured types, in games
+    /// Steam shows as craftable) go to the first master. ASF triggers
+    /// this from the inventory-changed CM notification, which
+    /// steamkit-rs does not expose; our trigger is the trade-check
+    /// round (and it runs only when types are configured).
+    fn send_completed_sets(&self) {
+        use asf_core::trading::{complete_set_items, Asset, AssetType};
+        let cfg = self.config_snapshot();
+        if cfg.complete_types_to_send.is_empty() {
+            return;
+        }
+        let master = self.first_master_id();
+        if master == 0 || master == self.steam_id().unwrap_or(0) {
+            return;
+        }
+        let Some(session) = self.web_session() else { return };
+        let Some(craftable) = session.badge_craftable_app_ids() else { return };
+        if craftable.is_empty() {
+            return;
+        }
+        let Ok(items) = session.inventory_trade_items() else { return };
+        let assets: Vec<Asset> = items.iter().map(Asset::from_trade_item).collect();
+        // Card counts per game, cached in the global database (ASF.db)
+        // exactly like ASF's GlobalDatabase.CardCountsPerGame.
+        let gdb_path = self.config_dir.join("ASF.db");
+        let mut gdb = asf_config::database::GlobalDatabase::load(&gdb_path).unwrap_or_default();
+        let mut counts = gdb.card_counts_per_game.clone();
+        let relevant: std::collections::BTreeSet<u32> = assets
+            .iter()
+            .map(|a| a.real_app_id)
+            .filter(|app| craftable.contains(app))
+            .collect();
+        for app in &relevant {
+            if !counts.contains_key(app) {
+                let count = session.card_count_for_game(*app);
+                if count == 0 {
+                    return; // ASF aborts the round on a failed fetch.
+                }
+                counts.insert(*app, count);
+                gdb.card_counts_per_game = counts.clone();
+                let _ = gdb.save(&gdb_path);
+            }
+        }
+        let types: std::collections::BTreeSet<AssetType> = cfg
+            .complete_types_to_send
+            .iter()
+            .map(|t| AssetType::from_u8(*t))
+            .collect();
+        let selected = complete_set_items(&assets, &craftable, &counts, &types);
+        if selected.is_empty() {
+            return;
+        }
+        let send_items: Vec<(u64, u32)> =
+            selected.iter().map(|a| (a.asset_id, a.amount)).collect();
+        match self.send_items_to_id(master, cfg.steam_trade_token.clone(), &send_items) {
+            Ok(msg) => elog(&format!("Bot {}: completed sets: {msg}", self.name)),
+            Err(e) => elog(&format!("Bot {}: completed sets send failed: {e}", self.name)),
+        }
+    }
+
+    /// ASF's `OnGuestPassList` + `Actions.AcceptGuestPasses`: with
+    /// `AcceptGifts` enabled, redeem every guest pass Steam lists for
+    /// redemption, once each (HandledGifts dedupe).
+    fn accept_guest_passes(&self) {
+        if !self.config_snapshot().accept_gifts {
+            return;
+        }
+        let passes = match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().take_guest_passes(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().take_guest_passes(),
+        };
+        for gid in passes {
+            if !self.handled_gifts.lock().unwrap().insert(gid) {
+                continue;
+            }
+            let ok = match &self.inner {
+                Inner::Fake(bot) => bot.lock().unwrap().redeem_guest_pass(gid),
+                #[cfg(feature = "steamkit")]
+                Inner::Live(bot) => bot.lock().unwrap().redeem_guest_pass(gid),
+            };
+            elog(&format!("Bot {}: accepting guest pass {gid}: {ok}.", self.name));
+            if !ok {
+                self.handled_gifts.lock().unwrap().remove(&gid);
+            }
+        }
+    }
+
+    /// ASF's `Trading.ParseTrades` round: fetch the active received
+    /// offers over the web API, decide each with the ported
+    /// `ShouldAcceptTrade`, and act (accept + mobile-confirm, or
+    /// decline for blacklisted partners and — with RejectInvalidTrades
+    /// — rejected ones). Driven by the TradeCheckPeriod timer in the
+    /// bot loop; ASF's additional trigger (the CM trading
+    /// notification) has no steamkit-rs equivalent.
+    fn process_trades(&self) {
+        use asf_core::trading::{
+            should_accept_trade, trade_needs_hold_duration, Asset, TradeContext, TradeOfferView,
+            TradeResult,
+        };
+        let cfg = self.config_snapshot();
+        if cfg.bot_behaviour & asf_config::e_bot_behaviour::DISABLE_INCOMING_TRADES_PARSING != 0 {
+            return;
+        }
+        let Some(session) = self.web_session() else { return };
+        let offers = match session.get_trade_offers() {
+            Ok(offers) => offers,
+            Err(e) => {
+                elog(&format!("Bot {}: trade check failed: {e}", self.name));
+                return;
+            }
+        };
+        let active: Vec<_> = offers
+            .into_iter()
+            .filter(|offer| offer.state == 2 && !offer.is_our_offer)
+            .collect();
+        elog(&format!(
+            "Bot {}: trade check: {} active received offer(s).",
+            self.name,
+            active.len()
+        ));
+        if active.is_empty() {
+            return;
+        }
+        let owner = *STEAM_OWNER_ID.lock().unwrap();
+        let all_bots = ALL_BOT_IDS.lock().unwrap().clone();
+        let db = self.load_db();
+        let mut handled_sets: std::collections::BTreeSet<asf_core::trading::SetKey> =
+            std::collections::BTreeSet::new();
+        let mut inventory: Option<Vec<Asset>> = None;
+        for offer_data in active {
+            if !self.handled_trades.lock().unwrap().insert(offer_data.id) {
+                continue; // Already decided in an earlier round.
+            }
+            let view = TradeOfferView {
+                id: offer_data.id,
+                other_id: offer_data.other_id,
+                items_to_give: offer_data
+                    .items_to_give
+                    .iter()
+                    .map(Asset::from_trade_item)
+                    .collect(),
+                items_to_receive: offer_data
+                    .items_to_receive
+                    .iter()
+                    .map(Asset::from_trade_item)
+                    .collect(),
+            };
+            let context = TradeContext {
+                partner_access: self.get_access(view.other_id, owner),
+                partner_blacklisted: db.trading_blacklist_steam_ids.contains(&view.other_id),
+                partner_is_bot: all_bots.contains(&view.other_id),
+                trading_preferences: cfg.trading_preferences,
+                matchable_types: cfg
+                    .matchable_types
+                    .iter()
+                    .map(|t| asf_core::trading::AssetType::from_u8(*t))
+                    .collect(),
+                max_trade_hold_duration: *MAX_TRADE_HOLD_DURATION.lock().unwrap(),
+            };
+            let hold_duration = if trade_needs_hold_duration(&view, &context) {
+                session
+                    .get_trade_offer(view.id)
+                    .ok()
+                    .flatten()
+                    .map(|offer| escrow_hold_days(offer.escrow_end_date))
+            } else {
+                None
+            };
+            // ASF fetches the inventory only on the neutrality path;
+            // mirror that: fetch once per round, only when an offer
+            // can actually reach the check, filtered to its sets.
+            let needs_inventory = !view.items_to_give.is_empty()
+                && cfg.trading_preferences
+                    & asf_config::e_trading_preferences::STEAM_TRADE_MATCHER
+                    != 0
+                && cfg.trading_preferences & asf_config::e_trading_preferences::MATCH_EVERYTHING
+                    == 0;
+            let offer_inventory: Vec<Asset> = if needs_inventory {
+                if inventory.is_none() {
+                    inventory = session
+                        .inventory_trade_items()
+                        .map(|items| items.iter().map(Asset::from_trade_item).collect())
+                        .ok();
+                }
+                let wanted: std::collections::BTreeSet<asf_core::trading::SetKey> =
+                    view.items_to_give.iter().map(|item| item.key()).collect();
+                inventory
+                    .as_ref()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter(|item| wanted.contains(&item.key()))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let result = should_accept_trade(
+                &view,
+                &context,
+                &offer_inventory,
+                hold_duration,
+                &mut handled_sets,
+            );
+            elog(&format!(
+                "Bot {}: trade offer {} from {}: {result:?}.",
+                self.name, view.id, view.other_id
+            ));
+            match result {
+                TradeResult::Accepted => {
+                    match session.accept_trade_offer(view.id) {
+                        Ok(needs_confirmation) => {
+                            self.handled_trades.lock().unwrap().remove(&view.id);
+                            if needs_confirmation {
+                                let _ = self.handle_confirmations(
+                                    true,
+                                    Some(vec![view.id]),
+                                    Some(2),
+                                );
+                            }
+                            if cfg.bot_behaviour
+                                & asf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
+                                != 0
+                            {
+                                session.mark_inventory();
+                            }
+                        }
+                        Err(e) => {
+                            self.handled_trades.lock().unwrap().remove(&view.id);
+                            elog(&format!(
+                                "Bot {}: accepting trade {} failed: {e}",
+                                self.name, view.id
+                            ));
+                        }
+                    }
+                }
+                TradeResult::Blacklisted => {
+                    if session.decline_trade_offer(view.id) {
+                        self.handled_trades.lock().unwrap().remove(&view.id);
+                    }
+                }
+                TradeResult::Rejected
+                    if cfg.bot_behaviour & asf_config::e_bot_behaviour::REJECT_INVALID_TRADES
+                        != 0 =>
+                {
+                    if session.decline_trade_offer(view.id) {
+                        self.handled_trades.lock().unwrap().remove(&view.id);
+                    }
+                }
+                TradeResult::TryAgain | TradeResult::RetryAfterOthers => {
+                    self.handled_trades.lock().unwrap().remove(&view.id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn farming_delay_minutes(&self) -> u8 {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().farming_delay_minutes(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().farming_delay_minutes(),
+        }
+    }
+
+    /// The background farming engine: every minute the bot accrues played
+    /// time (solo/batch re-evaluation, MaxFarmingTime), and every
+    /// FarmingDelay minutes the badge data is re-scraped (ASF's farming
+    /// loop cadence). Started once per handle, on first successful start.
+    fn ensure_farming_loop(&self) {
+        use std::sync::atomic::Ordering;
+        if self.farming_loop_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(handle) = self.self_ref.lock().unwrap().clone() else { return };
+        std::thread::spawn(move || {
+            let mut minutes: u32 = 0;
+            let mut reconnect_failures: u32 = 0;
+            let mut next_reconnect_at: u32 = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                minutes += 1;
+                if !handle.is_running() {
+                    continue;
+                }
+                // Auto-reconnect (execution-plan item 3): an unexpected
+                // CM disconnect is healed by logging on again with the
+                // stored refresh token, with exponential backoff
+                // (1, 2, 5, 15, 30, ... minutes between attempts).
+                if handle.connection_lost() && minutes >= next_reconnect_at {
+                    elog(&format!(
+                        "Bot {}: connection lost, reconnect attempt {}...",
+                        handle.name,
+                        reconnect_failures + 1
+                    ));
+                    let _ = handle.stop_inner();
+                    match handle.start_inner() {
+                        Ok(_) => {
+                            elog(&format!("Bot {}: reconnected.", handle.name));
+                            reconnect_failures = 0;
+                            next_reconnect_at = 0;
+                        }
+                        Err(e) => {
+                            elog(&format!("Bot {}: reconnect failed: {e}", handle.name));
+                            reconnect_failures += 1;
+                            let backoff = [1u32, 2, 5, 15, 30]
+                                .get(reconnect_failures as usize)
+                                .copied()
+                                .unwrap_or(30);
+                            next_reconnect_at = minutes + backoff;
+                        }
+                    }
+                    continue;
+                }
+                handle.farming_tick(std::time::Duration::from_secs(60));
+                // Register our SteamID for other bots' trading checks.
+                if let Some(id) = handle.steam_id() {
+                    ALL_BOT_IDS.lock().unwrap().insert(id);
+                }
+                // ASF's TradeCheckTimer (TradeCheckPeriod minutes).
+                let trade_period = u32::from(handle.config_snapshot().trade_check_period);
+                if trade_period > 0 && minutes % trade_period == 0 {
+                    handle.process_trades();
+                    handle.send_completed_sets();
+                }
+                // ASF's SendItemsTimer (SendTradePeriod hours).
+                let send_period = u32::from(handle.config_snapshot().send_trade_period);
+                if send_period > 0 && minutes % (send_period * 60) == 0 {
+                    handle.send_loot_scheduled();
+                }
+                handle.accept_guest_passes();
+                let delay = u32::from(handle.farming_delay_minutes().max(1));
+                if minutes % delay == 0 {
+                    handle.refresh_farming();
+                }
+            }
+        });
+    }
+
+    /// ASF's full `Bot` object for the IPC (ASF-ui's dashboard data).
+    fn details(&self) -> serde_json::Value {
+        let game = |g: &asf_core::FarmGame| serde_json::json!({
+            "AppID": g.app_id, "GameName": g.name, "CardsRemaining": g.cards_remaining, "HoursPlayed": g.hours_played
+        });
+        let (state, steam_id, played, games, paused, config_json, avatar_hash, required_input) = match &self.inner {
+            Inner::Fake(bot) => {
+                let b = bot.lock().unwrap();
+                (b.state, b.steam_id(), b.played_games().to_vec(), b.farming_games(), b.is_paused(),
+                 serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input())
+            }
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => {
+                let b = bot.lock().unwrap();
+                (b.state, b.steam_id(), b.played_games().to_vec(), b.farming_games(), b.is_paused(),
+                 serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input())
+            }
+        };
+        let farming = state == asf_core::BotState::Farming;
+        let online = matches!(state, asf_core::BotState::Online | asf_core::BotState::Farming);
+        let current: Vec<&asf_core::FarmGame> =
+            games.iter().filter(|g| played.contains(&g.app_id)).collect();
+        // ASF-style estimate: batch-boost deficit is shared across the
+        // batch; afterwards each remaining card drops roughly every
+        // 30 minutes of solo play.
+        let threshold = config_json.get("HoursUntilCardDrops").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let boost = games.iter()
+            .map(|g| (threshold - f64::from(g.hours_played)).max(0.0))
+            .fold(0.0f64, f64::max);
+        let solo: f64 = games.iter().map(|g| f64::from(g.cards_remaining) * 0.5).sum();
+        let total_secs = ((boost + solo) * 3600.0) as u64;
+        let time_remaining = format!(
+            "{:02}:{:02}:{:02}",
+            total_secs / 3600,
+            (total_secs % 3600) / 60,
+            total_secs % 60
+        );
+        serde_json::json!({
+            "BotName": self.name,
+            "CardsFarmer": {
+                "CurrentGamesFarming": if farming { current.iter().map(|g| game(g)).collect::<Vec<_>>() } else { Vec::new() },
+                "GamesToFarm": games.iter().map(game).collect::<Vec<_>>(),
+                "Paused": paused,
+                "TimeRemaining": time_remaining
+            },
+            "GamesToRedeemInBackgroundCount": 0,
+            "HasMobileAuthenticator": self.ma.lock().unwrap().is_some(),
+            "IsConnectedAndLoggedOn": online,
+            "IsPlayingPossible": true,
+            "PublicIP": null,
+            "s_SteamID": steam_id.map(|id| id.to_string()),
+            "AccountFlags": 0,
+            "AvatarHash": avatar_hash,
+            "RequiredInput": required_input,
+            "BotConfig": config_json,
+            // ASF's KeepRunning means the bot instance is active (enabled
+            // and registered), not "currently connected": ASF-ui renders
+            // !KeepRunning as "Disabled" and KeepRunning + !connected as
+            // "Offline", which is the distinction that matters there.
+            "KeepRunning": config_json.get("Enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "Nickname": null,
+            "QrChallengeURL": null,
+            "RequiredInput": 0,
+            "SteamID": steam_id.unwrap_or(0),
+            "WalletBalance": 0,
+            "WalletBalanceDelayed": 0,
+            "WalletCurrency": 0
+        })
+    }
+
+    fn set_paused_bot(&self, paused: bool) {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().set_paused(paused),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().set_paused(paused),
+        }
+    }
+
+    fn state_text(&self) -> String {
+        let base = match &self.inner {
+            Inner::Fake(bot) => format!("{:?}", bot.lock().unwrap().state),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => format!("{:?}", bot.lock().unwrap().state),
+        };
+        if *self.paused.lock().unwrap() && base == "Farming" {
+            format!("{base} (paused)")
+        } else {
+            base
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self.state_text().as_str(), "Online" | "Farming" | "Farming (paused)")
+    }
+
+    /// ASF behaviour: with a mobile authenticator (.maFile) attached, the bot
+    /// generates its own 2FA code at logon time — no phone needed.
+    fn arm_mafile_code(&self) {
+        let secret = self.ma.lock().unwrap().as_ref().map(|ma| ma.shared_secret.clone());
+        let Some(secret) = secret.as_deref() else { return };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        if let Some(code) = asf_core::ma::generate_token_for_time(&secret, now) {
+            match &self.inner {
+                Inner::Fake(_) => {}
+                #[cfg(feature = "steamkit")]
+                Inner::Live(bot) => bot.lock().unwrap().set_two_factor_code(Some(code)),
+            }
+        }
+    }
+
+    fn steam_id(&self) -> Option<u64> {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().steam_id(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().steam_id(),
+        }
+    }
+
+    fn config_snapshot(&self) -> asf_config::BotConfig {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().config.clone(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().config.clone(),
+        }
+    }
+
+    fn load_db(&self) -> asf_config::database::BotDatabase {
+        asf_config::database::BotDatabase::load(
+            &self.config_dir.join(format!("{}.db", self.name)),
+        )
+        .unwrap_or_default()
+    }
+
+    fn save_db(&self, db: &asf_config::database::BotDatabase) -> Result<(), String> {
+        db.save(&self.config_dir.join(format!("{}.db", self.name)))
+            .map_err(|e| format!("Couldn't save the bot database: {e}"))
+    }
+
+    /// One Steam Community inventory item (app 753, context 6).
+    fn inventory_items(&self) -> Result<Vec<InvItem>, String> {
+        let session = self
+            .web_session()
+            .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
+        let (status, body) = session.get(&format!(
+            "https://steamcommunity.com/profiles/{}/inventory/json/753/6?l=english&count=5000",
+            session.steam_id()
+        ))?;
+        if status != 200 {
+            return Err(format!("Inventory request failed with HTTP {status}."));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| format!("Invalid inventory response: {e}"))?;
+        if value.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("Steam refused the inventory request.".into());
+        }
+        let mut descriptions = std::collections::HashMap::new();
+        if let Some(map) = value.get("rgDescriptions").and_then(|v| v.as_object()) {
+            for (key, desc) in map {
+                descriptions.insert(key.clone(), desc.clone());
+            }
+        }
+        let mut items = Vec::new();
+        // The classic endpoint answers with rgInventory, the newer one
+        // with rgAssets; accept either.
+        let assets = value
+            .get("rgInventory")
+            .or_else(|| value.get("rgAssets"));
+        if let Some(map) = assets.and_then(|v| v.as_object()) {
+            for (_, asset) in map {
+                let classid = asset.get("classid").and_then(|v| v.as_str()).unwrap_or("");
+                let instanceid = asset.get("instanceid").and_then(|v| v.as_str()).unwrap_or("0");
+                let desc = descriptions.get(&format!("{classid}_{instanceid}"));
+                let type_name = desc
+                    .and_then(|d| d.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                items.push(InvItem {
+                    asset_id: asset
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    amount: asset.get("amount").and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok()).unwrap_or(1),
+                    market_fee_app: desc
+                        .and_then(|d| d.get("market_fee_app"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok()),
+                    tradable: desc
+                        .and_then(|d| d.get("tradable"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) == 1,
+                    marketable: desc
+                        .and_then(|d| d.get("marketable"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) == 1,
+                    type_name,
+                });
+            }
+        }
+        Ok(items)
+    }
+
+    fn ma_data(&self) -> Result<MaData, String> {
+        self.ma
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "Mobile authenticator is not enabled on this bot.".to_string())
+    }
+
+    /// ASF's device ID resolution: the maFile's `device_id` when present,
+    /// otherwise one derived from the SteamID (ASF generates it the same
+    /// way when a maFile lacks one).
+    fn device_id(&self, ma: &MaData, steam_id: u64) -> String {
+        if let Some(id) = &ma.device_id {
+            return id.clone();
+        }
+        use sha1::Digest;
+        let digest = sha1::Sha1::digest(steam_id.to_string().as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "android:{}-{}-{}-{}-{}",
+            &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]
+        )
+    }
+
+    fn confirmations_session(
+        &self,
+    ) -> Result<(MaData, asf_steam::web::WebSession, String), String> {
+        let ma = self.ma_data()?;
+        let identity = ma
+            .identity_secret
+            .clone()
+            .ok_or_else(|| "Mobile authenticator has no identity secret.".to_string())?;
+        let session = self
+            .web_session()
+            .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
+        Ok((ma.clone(), session, identity))
+    }
+
+    /// Pending mobile confirmations (mobileconf getlist), ASF shape.
+    fn confirmations(&self) -> Result<Vec<asf_core::mobileconf::Confirmation>, String> {
+        let (ma, session, identity) = self.confirmations_session()?;
+        let steam_id = session.steam_id();
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let hash = asf_core::ma::generate_confirmation_hash(&identity, time, Some("conf"))
+            .ok_or_else(|| "Could not generate a confirmation hash.".to_string())?;
+        let device = self.device_id(&ma, steam_id);
+        let url = asf_core::mobileconf::getlist_url(&device, steam_id, &hash, time);
+        let (status, body) = session.get(&url)?;
+        if status != 200 {
+            return Err(format!("Confirmations request failed with HTTP {status}."));
+        }
+        asf_core::mobileconf::parse_getlist(&body)
+    }
+
+    /// Accept/decline pending confirmations (mobileconf multiajaxop).
+    /// With no creator filter, all pending confirmations are handled —
+    /// ASF's behaviour for 2FAOK/2FANO without arguments.
+    fn handle_confirmations(
+        &self,
+        accept: bool,
+        creator_ids: Option<Vec<u64>>,
+        accepted_type: Option<i32>,
+    ) -> Result<Vec<asf_core::mobileconf::Confirmation>, String> {
+        let (ma, session, identity) = self.confirmations_session()?;
+        let pending = self.confirmations()?;
+        let selected: Vec<_> = pending
+            .into_iter()
+            .filter(|c| {
+                creator_ids.as_ref().map(|ids| ids.is_empty() || ids.contains(&c.creator_id)).unwrap_or(true)
+                    && accepted_type.map(|ty| ty == c.conf_type).unwrap_or(true)
+            })
+            .collect();
+        if selected.is_empty() {
+            return Ok(selected);
+        }
+        let steam_id = session.steam_id();
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let hash = asf_core::ma::generate_confirmation_hash(&identity, time, Some("conf"))
+            .ok_or_else(|| "Could not generate a confirmation hash.".to_string())?;
+        let device = self.device_id(&ma, steam_id);
+        let params = asf_core::mobileconf::multiajaxop_params(
+            &device, steam_id, &hash, time, accept, &selected,
+        );
+        let (status, body) =
+            session.post_form(asf_core::mobileconf::MULTIAJAXOP_URL, &params)?;
+        if status != 200 {
+            return Err(format!("Confirmation handling failed with HTTP {status}."));
+        }
+        asf_core::mobileconf::parse_multiajaxop(&body)?;
+        Ok(selected)
+    }
+
+    /// Import a mobile authenticator (ASF's IPC POST
+    /// TwoFactorAuthentication): validates the maFile JSON, stores it as
+    /// `<bot>.maFile` and activates it for this handle.
+    fn import_authenticator(&self, value: &serde_json::Value) -> Result<bool, String> {
+        let ma = ma_data_from_json(value)
+            .ok_or_else(|| "Invalid mobile authenticator (missing shared_secret).".to_string())?;
+        let path = self.config_dir.join(format!("{}.maFile", self.name));
+        let text = serde_json::to_string_pretty(&ma.raw).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("Couldn't save the authenticator: {e}"))?;
+        *self.ma.lock().unwrap() = Some(ma);
+        self.arm_mafile_code();
+        Ok(true)
+    }
+
+    /// Remove the mobile authenticator (ASF's IPC DELETE
+    /// TwoFactorAuthentication): drops the maFile and deactivates it.
+    fn remove_authenticator(&self) -> Result<String, String> {
+        if self.ma.lock().unwrap().take().is_none() {
+            return Err("Mobile authenticator is not enabled on this bot.".into());
+        }
+        let path = self.config_dir.join(format!("{}.maFile", self.name));
+        let _ = std::fs::remove_file(path);
+        Ok(format!("Mobile authenticator removed from bot {}.", self.name))
+    }
+
+    /// Steam web session for this bot (execution-plan item 1).
+    fn web_session(&self) -> Option<asf_steam::web::WebSession> {
+        let session = match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().web_session(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().web_session(),
+        };
+        // ASF persists a parental code it validated/recovered itself
+        // into the bot config (SetUserInput in OnLoggedOn); mirror that
+        // so the code survives restarts in the config file.
+        if session.is_some() {
+            if let Some(code) = self.parental_code() {
+                if self.config_snapshot().steam_parental_code.as_deref() != Some(code.as_str()) {
+                    let _ = self.input_property("SteamParentalCode", &code);
+                }
+            }
+        }
+        session
+    }
+
+    /// The bot's resolved parental code, when family view is active and
+    /// a code was determined (ASF's `ValidateSteamParental` outcome).
+    fn parental_code(&self) -> Option<String> {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().parental_resolution().code,
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().parental_resolution().code,
+        }
+    }
+
+    /// Drop the bot's cached parental resolution (a fresh
+    /// SteamParentalCode arrived through INPUT and must re-validate).
+    fn reset_parental_cache(&self) {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().reset_parental_cache(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().reset_parental_cache(),
+        }
+    }
+
+    fn set_guard_code(&self, code: Option<String>) {
+        match &self.inner {
+            Inner::Fake(_) => {}
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().set_auth_code(code),
+        }
+    }
+
+    /// ASF's INPUT TwoFactorAuthentication: a one-time 2FA code to use
+    /// at the next logon.
+    fn set_two_factor_code(&self, code: Option<String>) {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().set_two_factor_code(code),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().set_two_factor_code(code),
+        }
+    }
+
+    fn start_inner(&self) -> Result<String, String> {
+        // Reuse a stored refresh token when one exists (ASF behaviour: no
+        // password prompt, no new Steam Guard e-mail on later runs).
+        #[cfg(feature = "steamkit")]
+        if let Inner::Live(bot) = &self.inner {
+            // ASF stores session tokens in the bot database
+            // (BackingRefreshToken); the .tokens.json file is our
+            // fallback for databases written before this wiring.
+            let db = self.load_db();
+            if let Some(token) = db.refresh_token.clone() {
+                bot.lock().unwrap().set_refresh_token(Some(token));
+            } else if let Some(path) = &self.tokens_path {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(token) = v.get("refresh_token").and_then(|x| x.as_str()) {
+                            bot.lock().unwrap().set_refresh_token(Some(token.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+        let result = match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().start().map_err(|e| format!("{e:?}")),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().start().map_err(|e| format!("{e:?}")),
+        };
+        if result.is_ok() {
+            #[cfg(feature = "steamkit")]
+            if let (Inner::Live(bot), Some(path)) = (&self.inner, &self.tokens_path) {
+                if let Some(tokens) = bot.lock().unwrap().session_tokens() {
+                    let json = serde_json::json!({
+                        "refresh_token": tokens.refresh_token,
+                        "access_token": tokens.access_token,
+                        "new_guard_data": tokens.new_guard_data,
+                    });
+                    let _ = std::fs::write(path, json.to_string());
+                    // ASF's canonical store is the bot database.
+                    let mut db = self.load_db();
+                    db.refresh_token = Some(tokens.refresh_token.clone());
+                    db.access_token = Some(tokens.access_token.clone());
+                    let _ = self.save_db(&db);
+                }
+            }
+        }
+        if result.is_ok() {
+            self.ensure_farming_loop();
+        }
+        result.map(|()| format!("Bot {} started, state: {}", self.name, self.state_text()))
+    }
+
+    fn stop_inner(&self) -> Result<String, String> {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().stop(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().stop(),
+        }
+        Ok(format!("Bot {} stopped.", self.name))
+    }
+}
+
+fn format_list<T: std::fmt::Display>(
+    label: &str,
+    values: &std::collections::BTreeSet<T>,
+) -> String {
+    if values.is_empty() {
+        format!("{label} is empty.")
+    } else {
+        format!(
+            "{label}: {}",
+            values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+        )
+    }
+}
+
+/// Process start instant, for the STATS command (set in main).
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// Reply locale from ASF.json's CurrentCulture (set in main).
+static CURRENT_CULTURE: Mutex<Option<String>> = Mutex::new(None);
+
+fn reply_locale() -> asf_commands::Locale {
+    asf_commands::Locale::from_culture(CURRENT_CULTURE.lock().unwrap().as_deref())
+}
+
+/// Global SteamOwnerID from ASF.json, for the LOOT command (set in main).
+static STEAM_OWNER_ID: Mutex<u64> = Mutex::new(0);
+
+/// GlobalConfig.MaxTradeHoldDuration from ASF.json (ASF default 15).
+static MAX_TRADE_HOLD_DURATION: Mutex<u8> = Mutex::new(15);
+
+/// SteamIDs of all bots in this process (self-registered by each bot's
+/// loop), for the trading engine's "is this partner one of our bots".
+static ALL_BOT_IDS: Mutex<std::collections::BTreeSet<u64>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// ASF's effective redeem switches (Commands.cs `ResponseRedeem`):
+/// each behavior is on when its `R^` Skip flag is absent AND (its Force
+/// flag is present OR the bot's `RedeemingPreferences` config sets it).
+/// Of these, the single-bot redeem path consumes `assume_wallet`
+/// directly; `forward`/`distribute` describe ASF's multi-bot
+/// orchestration (our dispatcher fans a redeem out to every targeted
+/// bot with all keys, which is the forwarding outcome; ASF's key
+/// splitting is not replicated), and `keep_missing` awaits a background
+/// redeemer processor (the BGR is storage-only in this build). The
+/// switches are computed faithfully regardless, so the config is read
+/// exactly like ASF reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+struct RedeemSwitches {
+    forward: bool,
+    distribute: bool,
+    keep_missing: bool,
+    assume_wallet: bool,
+}
+
+fn redeem_switches(flags: &[String], preferences: asf_config::ERedeemingPreferences) -> RedeemSwitches {
+    use asf_config::e_redeeming_preferences as p;
+    let has = |names: &[&str]| {
+        flags.iter().any(|f| names.contains(&f.to_ascii_uppercase().as_str()))
+    };
+    let effective = |skip: &[&str], force: &[&str], pref: u8| {
+        !has(skip) && (has(force) || preferences & pref != 0)
+    };
+    RedeemSwitches {
+        forward: effective(&["SF", "SKIPFORWARDING"], &["FF", "FORCEFORWARDING"], p::FORWARDING),
+        distribute: effective(&["SD", "SKIPDISTRIBUTING"], &["FD", "FORCEDISTRIBUTING"], p::DISTRIBUTING),
+        keep_missing: effective(
+            &["SKMG", "SKIPKEEPMISSINGGAMES"],
+            &["FKMG", "FORCEKEEPMISSINGGAMES"],
+            p::KEEP_MISSING_GAMES,
+        ),
+        assume_wallet: effective(
+            &["SAWK", "SKIPASSUMEWALLETKEY"],
+            &["FAWK", "FORCEASSUMEWALLETKEY"],
+            p::ASSUME_WALLET_KEY_ON_BAD_ACTIVATION_CODE,
+        ),
+    }
+}
+
+/// ASF's trade-hold duration in days for an offer, from its escrow
+/// end date (0 when the offer is not held).
+fn escrow_hold_days(escrow_end_date: u64) -> u8 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if escrow_end_date <= now {
+        return 0;
+    }
+    ((escrow_end_date - now).div_ceil(86_400)).min(255) as u8
+}
+
+/// ASF's `ArchiWebHandler.RedeemWalletKey`: try the code as a Steam
+/// wallet code; success requires EResult OK *and* detail NoDetail
+/// (ASF does not trust the result alone), and yields the new balance.
+fn redeem_wallet_key(session: &asf_steam::web::WebSession, key: &str) -> String {
+    let params = vec![
+        ("wallet_code".to_owned(), key.to_owned()),
+        ("sessionid".to_owned(), session.session_id().to_owned()),
+    ];
+    let outcome = session
+        .post_form("https://store.steampowered.com/account/ajaxredeemwalletcode/", &params)
+        .and_then(|(status, body)| {
+            if status != 200 {
+                return Err(format!("HTTP {status}"));
+            }
+            let value: serde_json::Value =
+                serde_json::from_str(&body).map_err(|e| format!("Invalid response: {e}"))?;
+            let result = value.get("success").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let detail = value.get("detail").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if result == 1 && detail == 0 {
+                let balance = value
+                    .get("formattednewwalletbalance")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                Ok(format!("redeemed as wallet key, new balance: {balance}"))
+            } else {
+                Ok(format!("not a wallet key (result {result}, detail {detail})"))
+            }
+        });
+    outcome.unwrap_or_else(|e| format!("wallet attempt failed: {e}"))
+}
+
+impl BotHandle {
+    /// ASF's REDEEM: activate product keys through the store's
+    /// ajaxregisterkey endpoint. Offline bots queue keys into the
+    /// background redeemer (BotDatabase) instead, exactly like ASF;
+    /// R^ (foreground) refuses to queue. R^ flags are validated against
+    /// ASF's ERedeemFlags set; the distribution flags affect only
+    /// multi-bot key distribution and are no-ops for a single bot.
+    fn redeem(
+        &self,
+        keys: &[String],
+        flags: &[String],
+        foreground: bool,
+    ) -> Result<String, String> {
+        const KNOWN_FLAGS: &[&str] = &[
+            "FAWK", "FORCEASSUMEWALLETKEY", "FD", "FORCEDISTRIBUTING", "FF",
+            "FORCEFORWARDING", "FKMG", "FORCEKEEPMISSINGGAMES", "SAWK",
+            "SKIPASSUMEWALLETKEY", "SD", "SKIPDISTRIBUTING", "SF",
+            "SKIPFORWARDING", "SI", "SKIPINITIAL", "SKMG",
+            "SKIPKEEPMISSINGGAMES", "V", "VALIDATE",
+        ];
+        for flag in flags {
+            if !KNOWN_FLAGS.contains(&flag.to_ascii_uppercase().as_str()) {
+                return Err(format!("Invalid flag: {flag}"));
+            }
+        }
+        // ASF's effective redeem switches (Commands.cs): each is
+        // !Skip && (Force || config RedeemingPreferences).
+        let switches = redeem_switches(flags, self.config_snapshot().redeeming_preferences);
+        if keys.is_empty() {
+            return Err("No keys given.".into());
+        }
+        if !self.is_running() {
+            if foreground {
+                return Err("Bot is not connected.".into());
+            }
+            let mut db = self.load_db();
+            for key in keys {
+                db.games_to_redeem_in_background
+                    .push((key.clone(), "Unknown".to_owned()));
+            }
+            self.save_db(&db)?;
+            return Ok(format!(
+                "Bot is offline; {} key(s) queued for background redemption.",
+                keys.len()
+            ));
+        }
+        let session = self
+            .web_session()
+            .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
+        let mut lines = Vec::new();
+        for key in keys {
+            let params = vec![
+                ("product_key".to_owned(), key.clone()),
+                ("sessionid".to_owned(), session.session_id().to_owned()),
+            ];
+            let outcome = session
+                .post_form("https://store.steampowered.com/account/ajaxregisterkey/", &params)
+                .and_then(|(status, body)| {
+                    if status != 200 {
+                        return Err(format!("HTTP {status}"));
+                    }
+                    let value: serde_json::Value = serde_json::from_str(&body)
+                        .map_err(|e| format!("Invalid response: {e}"))?;
+                    let details = value
+                        .get("purchase_result_details")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(-1);
+                    let text = match details {
+                        0 => {
+                            let names: Vec<String> = value
+                                .get("purchase_receipt_info")
+                                .and_then(|r| r.get("line_items"))
+                                .and_then(|l| l.as_array())
+                                .map(|items| {
+                                    items
+                                        .iter()
+                                        .filter_map(|i| {
+                                            i.get("line_item_description")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::to_owned)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if names.is_empty() {
+                                "activated".to_owned()
+                            } else {
+                                format!("activated: {}", names.join(", "))
+                            }
+                        }
+                        9 => "already owned".to_owned(),
+                        13 => "restricted country".to_owned(),
+                        15 => "duplicate key".to_owned(),
+                        14 => "invalid key".to_owned(),
+                        53 => "rate limited, try again later".to_owned(),
+                        other => format!("failed (result {other})"),
+                    };
+                    Ok((details, text))
+                });
+            match outcome {
+                Ok((details, text)) => {
+                    // ASF: a code the client cannot redeem (50), or a
+                    // bad activation code (14) when the wallet-key
+                    // assumption is in effect, is retried as a wallet
+                    // code and the wallet result becomes primary.
+                    if details == 50 || (details == 14 && switches.assume_wallet) {
+                        lines.push(format!("{key} | {}", redeem_wallet_key(&session, key)));
+                    } else {
+                        lines.push(format!("{key} | {text}"));
+                    }
+                }
+                Err(e) => lines.push(format!("{key} | failed: {e}")),
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+
+    /// Send this bot's items (filtered by asset type, ASF's
+    /// LootableTypes/TransferableTypes) to another bot as a trade offer
+    /// through the web session; mobile-confirms the offer when Steam
+    /// asks and this bot has an authenticator (ASF's LOOT/TRANSFER).
+    fn transfer_items_to(
+        &self,
+        destination: &BotHandle,
+        types: &std::collections::BTreeSet<asf_config::EAssetType>,
+        app_filter: Option<&[u32]>,
+    ) -> Result<String, String> {
+        let dest_id = destination
+            .steam_id()
+            .ok_or_else(|| "Destination bot is not logged on.".to_string())?;
+        let dest_token = destination.config_snapshot().steam_trade_token;
+        let items = self.inventory_items()?;
+        let selected: Vec<&InvItem> = items
+            .iter()
+            .filter(|i| i.tradable && types.contains(&i.asset_type()))
+            .filter(|i| {
+                app_filter
+                    .map(|apps| i.market_fee_app.map(|a| apps.contains(&a)).unwrap_or(false))
+                    .unwrap_or(true)
+            })
+            .collect();
+        if selected.is_empty() {
+            return Ok("There is nothing to send.".into());
+        }
+        let session = self
+            .web_session()
+            .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
+        let assets: Vec<serde_json::Value> = selected
+            .iter()
+            .map(|i| {
+                serde_json::json!({
+                    "appid": 753, "contextid": "6", "amount": i.amount,
+                    "assetid": i.asset_id
+                })
+            })
+            .collect();
+        let offer = serde_json::json!({
+            "newversion": true, "version": 4,
+            "me": { "assets": [], "currency": [], "ready": false },
+            "them": { "assets": assets, "currency": [], "ready": false }
+        });
+        let mut params = vec![
+            ("sessionid".to_owned(), session.session_id().to_owned()),
+            ("serverid".to_owned(), "1".to_owned()),
+            ("partner".to_owned(), dest_id.to_string()),
+            ("tradeoffermessage".to_owned(), String::new()),
+            ("json_tradeoffer".to_owned(), offer.to_string()),
+            ("captcha".to_owned(), String::new()),
+        ];
+        if let Some(token) = dest_token {
+            params.push((
+                "trade_offer_create_params".to_owned(),
+                serde_json::json!({ "trade_offer_access_token": token }).to_string(),
+            ));
+        }
+        let (status, body) =
+            session.post_form("https://steamcommunity.com/tradeoffer/new/send", &params)?;
+        if status != 200 {
+            return Err(format!("Trade offer failed with HTTP {status}."));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| format!("Invalid trade response: {e}"))?;
+        if let Some(error) = value.get("strError").and_then(|v| v.as_str()) {
+            return Err(format!("Steam refused the trade offer: {error}"));
+        }
+        let offer_id = value
+            .get("tradeofferid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_owned();
+        let mut note = String::new();
+        if value.get("needs_mobile_confirmation").and_then(|v| v.as_bool()) == Some(true) {
+            if let Ok(offer_num) = offer_id.parse::<u64>() {
+                match self.handle_confirmations(true, Some(vec![offer_num]), Some(2)) {
+                    Ok(handled) if !handled.is_empty() => {
+                        note = " (mobile-confirmed)".to_owned();
+                    }
+                    _ => note = " (confirmation pending)".to_owned(),
+                }
+            }
+        }
+        // The inventory changed: with DismissInventoryNotifications
+        // the bot clears Steam's "new items" notification the way ASF
+        // does from OnInventoryChanged (ours is unobservable — no CM
+        // user-notification callback in steamkit-rs — so completed
+        // sends/accepts are the trigger points we do have).
+        if self.config_snapshot().bot_behaviour
+            & asf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
+            != 0
+        {
+            session.mark_inventory();
+        }
+        Ok(format!(
+            "Sent trade offer {offer_id} with {} item(s) to {}.{note}",
+            selected.len(),
+            destination.name
+        ))
+    }
+
+    /// FB/FQ/MAB/TB list edits (…ADD/…RM), persisted to `<bot>.db`
+    /// (ASF keeps these lists in BotDatabase) and applied live for the
+    /// farming lists.
+    fn edit_list(
+        &self,
+        list: asf_commands::ListKind,
+        add: bool,
+        values: &[String],
+    ) -> Result<String, String> {
+        use asf_commands::ListKind;
+        let mut db = self.load_db();
+        let parse_u32 = |v: &String| v.parse::<u32>().ok();
+        let parse_u64 = |v: &String| v.parse::<u64>().ok();
+        let label = match list {
+            ListKind::FarmingBlacklist => {
+                for v in values.iter().filter_map(parse_u32) {
+                    if add { db.farming_blacklist_app_ids.insert(v); } else { db.farming_blacklist_app_ids.remove(&v); }
+                }
+                "Farming blacklist"
+            }
+            ListKind::FarmingQueue => {
+                for v in values.iter().filter_map(parse_u32) {
+                    if add { db.farming_priority_queue_app_ids.insert(v); } else { db.farming_priority_queue_app_ids.remove(&v); }
+                }
+                "Farming priority queue"
+            }
+            ListKind::MatchActivelyBlacklist => {
+                for v in values.iter().filter_map(parse_u32) {
+                    if add { db.match_actively_blacklist_app_ids.insert(v); } else { db.match_actively_blacklist_app_ids.remove(&v); }
+                }
+                "Match-actively blacklist"
+            }
+            ListKind::TradingBlacklist => {
+                for v in values.iter().filter_map(parse_u64) {
+                    if add { db.trading_blacklist_steam_ids.insert(v); } else { db.trading_blacklist_steam_ids.remove(&v); }
+                }
+                "Trading blacklist"
+            }
+        };
+        self.save_db(&db)?;
+        // Apply the farming lists to the live bot.
+        let mut blacklist = self.global_blacklist.lock().unwrap().clone();
+        blacklist.extend(db.farming_blacklist_app_ids.iter().copied());
+        match &self.inner {
+            Inner::Fake(bot) => {
+                let mut b = bot.lock().unwrap();
+                b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
+                b.set_idling_blacklist(blacklist);
+            }
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => {
+                let mut b = bot.lock().unwrap();
+                b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
+                b.set_idling_blacklist(blacklist);
+            }
+        }
+        Ok(format!(
+            "{label} {}: now {} entr(ies).",
+            if add { "updated (added)" } else { "updated (removed)" },
+            match list {
+                ListKind::FarmingBlacklist => db.farming_blacklist_app_ids.len(),
+                ListKind::FarmingQueue => db.farming_priority_queue_app_ids.len(),
+                ListKind::MatchActivelyBlacklist => db.match_actively_blacklist_app_ids.len(),
+                ListKind::TradingBlacklist => db.trading_blacklist_steam_ids.len(),
+            }
+        ))
+    }
+
+    /// ASF's INPUT command: set one bot config property and persist it.
+    /// Values are never logged (they are usually passwords).
+    fn input_property(&self, property: &str, value: &str) -> Result<String, String> {
+        let apply = |cfg: &mut asf_config::BotConfig| -> Result<(), String> {
+            match property.to_ascii_lowercase().as_str() {
+                "steampassword" => {
+                    cfg.steam_password.replace(value.to_owned());
+                    Ok(())
+                }
+                "steamlogin" => {
+                    cfg.steam_login = Some(value.to_owned());
+                    Ok(())
+                }
+                "steamparentalcode" => {
+                    cfg.steam_parental_code = Some(value.to_owned());
+                    Ok(())
+                }
+                _ => Err(format!("Property {property} can not be set with INPUT.")),
+            }
+        };
+        match &self.inner {
+            Inner::Fake(bot) => apply(&mut bot.lock().unwrap().config)?,
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => apply(&mut bot.lock().unwrap().config)?,
+        }
+        let mut cfg = self.config_snapshot();
+        // The file copy is stored per PasswordFormat (ASF encrypts on
+        // save); the in-memory config keeps the plain value.
+        if cfg.password_format != asf_config::e_crypto_method::PLAIN_TEXT {
+            if let Some(plain) = cfg.steam_password.take() {
+                cfg.steam_password =
+                    asf_config::crypto::encrypt(cfg.password_format, &plain);
+            }
+        }
+        let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        std::fs::write(self.config_dir.join(format!("{}.json", self.name)), text)
+            .map_err(|e| format!("Couldn't save the config: {e}"))?;
+        Ok(format!("Property {property} has been updated."))
+    }
+}
+
+impl CmdBotApi for BotHandle {
+    fn status(&self) -> Result<String, String> {
+        Ok(format!("Bot {} is {}.", self.name, self.state_text()))
+    }
+    fn start(&self) -> Result<String, String> { self.start_inner() }
+    fn stop(&self) -> Result<String, String> { self.stop_inner() }
+    fn pause(&self, permanent: bool) -> Result<String, String> {
+        *self.paused.lock().unwrap() = true;
+        self.set_paused_bot(true);
+        Ok(format!("Bot {} paused{}.", self.name, if permanent { " permanently" } else { "" }))
+    }
+    fn resume(&self) -> Result<String, String> {
+        *self.paused.lock().unwrap() = false;
+        self.set_paused_bot(false);
+        Ok(format!("Bot {} resumed.", self.name))
+    }
+    fn pause_timed(&self, resume_secs: Option<u64>) -> Result<String, String> {
+        CmdBotApi::pause(self, false)?;
+        if let Some(secs) = resume_secs.filter(|s| *s > 0) {
+            if let Some(handle) = self.self_ref.lock().unwrap().clone() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    if *handle.paused.lock().unwrap() {
+                        let _ = CmdBotApi::resume(handle.as_ref());
+                        elog(&format!(
+                            "Bot {} automatically resumed after {secs}s (PAUSE&).",
+                            handle.name
+                        ));
+                    }
+                });
+            }
+            return Ok(format!("Bot {} paused, will resume in {secs} second(s).", self.name));
+        }
+        Ok(format!("Bot {} paused.", self.name))
+    }
+    fn two_factor_auth(&self) -> Result<String, String> {
+        let secret = self.ma.lock().unwrap().as_ref().map(|ma| ma.shared_secret.clone());
+        let secret = secret
+            .ok_or_else(|| "Mobile authenticator is not enabled on this bot.".to_string())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        asf_core::ma::generate_token_for_time(&secret, now)
+            .ok_or_else(|| "Could not generate a token (invalid shared secret).".to_string())
+    }
+    fn handle(&self, cmd: &asf_commands::Command) -> Result<String, String> {
+        match cmd {
+            asf_commands::Command::Owns { query, .. } => {
+                let games = match &self.inner {
+                    Inner::Fake(bot) => bot.lock().unwrap().owned_games(),
+                    #[cfg(feature = "steamkit")]
+                    Inner::Live(bot) => bot.lock().unwrap().owned_games(),
+                };
+                if games.is_empty() {
+                    return Ok(format!("Bot {} owns no apps (or is not online).", self.name));
+                }
+                let line = |id: &u32, name: &str| {
+                    if name.is_empty() {
+                        format!("Owned already: app/{id}")
+                    } else {
+                        format!("Owned already: app/{id} | {name}")
+                    }
+                };
+                let q = query.as_deref().map(str::trim).unwrap_or("");
+                if q.is_empty() || q.starts_with("regex/") {
+                    // ASF-ui's games picker asks for `owns <bot> regex/.` and
+                    // parses one "Owned already: app/<id> | <name>" line per
+                    // game; a bare `owns` lists everything the same way.
+                    return Ok(games.iter().map(|(id, name)| line(id, name)).collect::<Vec<_>>().join("\n"));
+                }
+                if let Ok(want) = q.parse::<u32>() {
+                    return Ok(match games.iter().find(|(id, _)| *id == want) {
+                        Some((id, name)) => line(id, name),
+                        None => format!("Not owned yet: app/{want}"),
+                    });
+                }
+                let needle = q.to_lowercase();
+                let hits: Vec<String> = games.iter()
+                    .filter(|(_, name)| name.to_lowercase().contains(&needle))
+                    .map(|(id, name)| line(id, name))
+                    .collect();
+                if hits.is_empty() {
+                    Ok(format!("Not owned yet: {q}"))
+                } else {
+                    Ok(hits.join("\n"))
+                }
+            }
+            asf_commands::Command::Balance { .. } => {
+                let wallet = match &self.inner {
+                    Inner::Fake(bot) => bot.lock().unwrap().wallet(),
+                    #[cfg(feature = "steamkit")]
+                    Inner::Live(bot) => bot.lock().unwrap().wallet(),
+                };
+                match wallet {
+                    Some((cents, currency)) => Ok(format!(
+                        "Wallet balance: {:.2} (currency {})",
+                        cents as f64 / 100.0,
+                        currency
+                    )),
+                    None => Err("Wallet info is not available yet.".into()),
+                }
+            }
+            asf_commands::Command::Level { .. } => {
+                let session = self.web_session()
+                    .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
+                let url = format!(
+                    "https://steamcommunity.com/profiles/{}/badges/?l=english&p=1",
+                    session.steam_id()
+                );
+                let (_, body) = session.get(&url)?;
+                let from_marker = |marker: &str| -> Option<u32> {
+                    let i = body.find(marker)?;
+                    let rest = &body[i + marker.len()..];
+                    let start = rest.find(|c: char| c.is_ascii_digit())?;
+                    let num: String =
+                        rest[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                    num.parse().ok()
+                };
+                // The badges page carries the level in its meta
+                // description ("Steam Level: 3.") and in the level circle.
+                let level = from_marker("Steam Level:")
+                    .or_else(|| from_marker("friend_player_level_num"))
+                    .ok_or_else(|| "Couldn't read the Steam level.".to_string())?;
+                Ok(format!("Steam level: {level}"))
+            }
+            asf_commands::Command::Points { .. } => {
+                // ASF reads the points balance through the CM unified
+                // LoyaltyRewards service; steamkit-rs ships no LoyaltyRewards
+                // protos, so this data source does not exist here yet.
+                Err("Points balance is not available (no LoyaltyRewards client).".into())
+            }
+            asf_commands::Command::Inventory { .. } => {
+                let items = self.inventory_items()?;
+                let tradable = items.iter().filter(|i| i.tradable).count();
+                let marketable = items.iter().filter(|i| i.marketable).count();
+                let mut by_type: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::new();
+                for item in &items {
+                    *by_type.entry(item.type_name.clone()).or_default() += 1;
+                }
+                let mut lines = vec![format!(
+                    "{} items in the Steam Community inventory ({} tradable, {} marketable):",
+                    items.len(),
+                    tradable,
+                    marketable
+                )];
+                for (name, count) in by_type {
+                    if !name.is_empty() {
+                        lines.push(format!("{name}: {count}"));
+                    }
+                }
+                Ok(lines.join("\n"))
+            }
+            asf_commands::Command::Farm { .. } => {
+                if !self.refresh_farming() {
+                    return Err("Farming discovery failed (no web session).".into());
+                }
+                let games = match &self.inner {
+                    Inner::Fake(bot) => bot.lock().unwrap().farming_games(),
+                    #[cfg(feature = "steamkit")]
+                    Inner::Live(bot) => bot.lock().unwrap().farming_games(),
+                };
+                let cards: u32 = games.iter().map(|g| u32::from(g.cards_remaining)).sum();
+                Ok(format!(
+                    "Farming queue: {} game(s), {} card(s) remaining. State: {}.",
+                    games.len(),
+                    cards,
+                    self.state_text()
+                ))
+            }
+            asf_commands::Command::Reset { .. } => {
+                match &self.inner {
+                    Inner::Fake(bot) => bot.lock().unwrap().reset_farming(),
+                    #[cfg(feature = "steamkit")]
+                    Inner::Live(bot) => bot.lock().unwrap().reset_farming(),
+                }
+                Ok(format!("Bot {} farming state has been reset.", self.name))
+            }
+            asf_commands::Command::Stats { .. } => {
+                let uptime = PROCESS_START
+                    .get()
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                let memory_kb = std::fs::read_to_string("/proc/self/statm")
+                    .ok()
+                    .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+                    .map(|pages| pages * 4)
+                    .unwrap_or(0);
+                Ok(format!(
+                    "XinuRustyFarm {VERSION} uptime {:02}:{:02}:{:02}, memory ~{} MB. Bot {} is {}.",
+                    uptime / 3600,
+                    (uptime % 3600) / 60,
+                    uptime % 60,
+                    memory_kb / 1024,
+                    self.name,
+                    self.state_text()
+                ))
+            }
+            asf_commands::Command::Unpack { .. } => {
+                let session = self.web_session()
+                    .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
+                let items = self.inventory_items()?;
+                let mut unpacked = 0usize;
+                let mut failed = 0usize;
+                for item in items.iter().filter(|i| i.asset_type() == asf_config::e_asset_type::BOOSTER_PACK) {
+                    let Some(app) = item.market_fee_app else { continue };
+                    let params = vec![
+                        ("sessionid".to_owned(), session.session_id().to_owned()),
+                        ("appid".to_owned(), app.to_string()),
+                        ("assetid".to_owned(), item.asset_id.clone()),
+                    ];
+                    match session.post_form("https://steamcommunity.com/my/ajaxunpackbooster/", &params) {
+                        Ok((200, body)) if body.contains("\"success\":1") || body.contains("\"success\": 1") => {
+                            unpacked += 1;
+                        }
+                        _ => failed += 1,
+                    }
+                }
+                Ok(format!("Unpacked {unpacked} booster pack(s), {failed} failed."))
+            }
+            asf_commands::Command::Play { app_ids, .. } => {
+                if app_ids.is_empty() {
+                    return Err("No games given.".into());
+                }
+                match &self.inner {
+                    Inner::Fake(bot) => bot.lock().unwrap().play_custom(app_ids.clone()),
+                    #[cfg(feature = "steamkit")]
+                    Inner::Live(bot) => bot.lock().unwrap().play_custom(app_ids.clone()),
+                }
+                Ok(format!(
+                    "Bot {} is now playing: {}.",
+                    self.name,
+                    app_ids.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+                ))
+            }
+            asf_commands::Command::Nickname { nickname, .. } => {
+                let Some(name) = nickname else {
+                    return Err("No nickname given.".into());
+                };
+                let done = match &self.inner {
+                    Inner::Fake(bot) => bot.lock().unwrap().set_nickname(name),
+                    #[cfg(feature = "steamkit")]
+                    Inner::Live(bot) => bot.lock().unwrap().set_nickname(name),
+                };
+                if done {
+                    Ok(format!("Nickname changed to {name}."))
+                } else {
+                    Err("Couldn't change the nickname (bot offline?).".into())
+                }
+            }
+            asf_commands::Command::Privacy { settings, .. } => {
+                let session = self.web_session()
+                    .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
+                // ASF's argument order: Profile, OwnedGames, Playtime,
+                // FriendsList, Inventory, InventoryGifts, Comments.
+                // ECommunityPrivacy: Private=1, FriendsOnly=2, Public=3;
+                // unspecified settings default to Private, as in ASF.
+                let parse_setting = |s: &str| -> Option<i32> {
+                    match s.to_ascii_lowercase().as_str() {
+                        "private" => Some(1),
+                        "friendsonly" | "friends only" => Some(2),
+                        "public" => Some(3),
+                        _ => s.parse().ok().filter(|v| (1..=3).contains(v)),
+                    }
+                };
+                let fields = [
+                    "PrivacyProfile",
+                    "PrivacyOwnedGames",
+                    "PrivacyPlaytime",
+                    "PrivacyFriendsList",
+                    "PrivacyInventory",
+                    "PrivacyInventoryGifts",
+                ];
+                let mut params = vec![("sessionid".to_owned(), session.session_id().to_owned())];
+                for (i, field) in fields.iter().enumerate() {
+                    let value = match settings.get(i) {
+                        Some(raw) => parse_setting(raw)
+                            .ok_or_else(|| format!("Invalid privacy setting: {raw}"))?,
+                        None => 1,
+                    };
+                    params.push((field.to_string(), value.to_string()));
+                }
+                if let Some(raw) = settings.get(6) {
+                    let value = parse_setting(raw)
+                        .ok_or_else(|| format!("Invalid privacy setting: {raw}"))?;
+                    params.push(("eCommentPermission".to_owned(), value.to_string()));
+                }
+                let url = format!(
+                    "https://steamcommunity.com/profiles/{}/ajaxsetprivacy/",
+                    session.steam_id()
+                );
+                let (status, body) = session.post_form(&url, &params)?;
+                if status == 200 && (body.contains("\"success\":1") || body.contains("\"success\": 1")) {
+                    Ok("Privacy settings updated.".into())
+                } else {
+                    Err(format!("Steam refused the privacy change (HTTP {status})."))
+                }
+            }
+            asf_commands::Command::Input { property, value, .. } => {
+                self.input_property(property, value)
+            }
+            asf_commands::Command::FarmingBlacklist { .. } => {
+                let db = self.load_db();
+                Ok(format_list("Farming blacklist", &db.farming_blacklist_app_ids))
+            }
+            asf_commands::Command::FarmingQueue { .. } => {
+                let db = self.load_db();
+                Ok(format_list("Farming priority queue", &db.farming_priority_queue_app_ids))
+            }
+            asf_commands::Command::MatchActivelyBlacklist { .. } => {
+                let db = self.load_db();
+                Ok(format_list("Match-actively blacklist", &db.match_actively_blacklist_app_ids))
+            }
+            asf_commands::Command::TradingBlacklist { .. } => {
+                let db = self.load_db();
+                Ok(format_list("Trading blacklist", &db.trading_blacklist_steam_ids))
+            }
+            asf_commands::Command::ListEdit { list, add, values, .. } => {
+                self.edit_list(*list, *add, values)
+            }
+            asf_commands::Command::BackgroundGamesRedeemer { .. } => {
+                let db = self.load_db();
+                if db.games_to_redeem_in_background.is_empty() {
+                    Ok("No games are waiting to be redeemed in the background.".into())
+                } else {
+                    // Names only: CD keys are credentials and stay out of
+                    // replies/logs (ASF prints them; we deliberately don't).
+                    let names: Vec<&str> = db
+                        .games_to_redeem_in_background
+                        .iter()
+                        .map(|(_, name)| name.as_str())
+                        .collect();
+                    Ok(format!(
+                        "{} game(s) to redeem in background: {}",
+                        names.len(),
+                        names.join(", ")
+                    ))
+                }
+            }
+            asf_commands::Command::BackgroundGamesRedeemerClear { .. } => {
+                let mut db = self.load_db();
+                let count = db.games_to_redeem_in_background.len();
+                db.games_to_redeem_in_background.clear();
+                self.save_db(&db)?;
+                Ok(format!("Cleared {count} game(s) from the background redeemer."))
+            }
+            asf_commands::Command::Redeem { keys, flags, foreground, .. } => {
+                self.redeem(keys, flags, *foreground)
+            }
+            asf_commands::Command::RedeemPoints { .. } => {
+                // Needs the points-shop item catalog per app (Steam's
+                // LoyaltyRewards definitions); not available in this build.
+                Err("RedeemPoints is not available in this build.".into())
+            }
+            other => Err(format!("Command {} is not available on this bot.", other.name())),
+        }
+    }
+    fn two_factor_auth_confirm(&self, accept: bool) -> Result<String, String> {
+        let handled = self.handle_confirmations(accept, None, None)?;
+        Ok(format!(
+            "{} {} confirmation(s).",
+            if accept { "Accepted" } else { "Declined" },
+            handled.len()
+        ))
+    }
+    fn add_license(&self, app_ids: &[u32]) -> Result<String, String> {
+        if app_ids.is_empty() {
+            return Err("No games given.".into());
+        }
+        let granted = match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().request_free_license(app_ids),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().request_free_license(app_ids),
+        };
+        let lines: Vec<String> = app_ids
+            .iter()
+            .map(|id| {
+                if granted.contains(id) {
+                    format!("app/{id} | license granted")
+                } else {
+                    format!("app/{id} | not granted (already owned or not free)")
+                }
+            })
+            .collect();
+        Ok(lines.join("\n"))
+    }
+    fn remove_license(&self, _app_ids: &[u32]) -> Result<String, String> {
+        // ASF removes licenses through a CM store service that
+        // steamkit-rs does not expose.
+        Err("Removing licenses is not supported by the Steam client library.".into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command resolution across all bots + the global (ASF) target.
+// ---------------------------------------------------------------------------
+
+struct Global;
+impl GlobalApi for Global {
+    fn version(&self) -> Result<String, String> { Ok(format!("XinuRustyFarm {VERSION}")) }
+    fn help(&self) -> Result<String, String> {
+        Ok("Commands: status, start, stop, pause, resume, restart, 2fa, addlicense, owns, version, help, exit, update".into())
+    }
+    fn exit(&self) -> Result<String, String> { Err("Exit is only available from the console.".into()) }
+    fn update(&self) -> Result<String, String> { Err("Self-update is disabled in XinuRustyFarm.".into()) }
+}
+
+struct Resolver<'a> {
+    handles: &'a [Arc<BotHandle>],
+    current: usize,
+    global: Global,
+}
+
+impl BotResolver for Resolver<'_> {
+    fn current(&self) -> (&str, &dyn CmdBotApi) {
+        let h = &self.handles[self.current];
+        (&h.name, h.as_ref())
+    }
+    fn bot(&self, name: &str) -> Option<&dyn CmdBotApi> {
+        self.handles.iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.as_ref() as &dyn CmdBotApi)
+    }
+    fn all_bots(&self) -> Vec<(String, &dyn CmdBotApi)> {
+        self.handles.iter().map(|h| (h.name.clone(), h.as_ref() as &dyn CmdBotApi)).collect()
+    }
+    fn global(&self) -> &dyn GlobalApi { &self.global }
+}
+
+/// LOOT/TRANSFER need two bots at once (sender + destination), which
+/// the per-bot command dispatch cannot express; they are intercepted
+/// here, where all handles are visible.
+fn run_transfer_family(
+    handles: &[Arc<BotHandle>],
+    cmd: &asf_commands::Command,
+) -> Option<String> {
+    use asf_commands::Command;
+    let find = |name: &str| {
+        handles.iter().find(|h| h.name.eq_ignore_ascii_case(name))
+    };
+    let sources = |target: &str, dest: &Arc<BotHandle>| -> Vec<Arc<BotHandle>> {
+        if target.eq_ignore_ascii_case("ASF") {
+            handles
+                .iter()
+                .filter(|h| !h.name.eq_ignore_ascii_case(&dest.name))
+                .cloned()
+                .collect()
+        } else {
+            find(target).into_iter().cloned().collect()
+        }
+    };
+    let run = |source: &BotHandle,
+               dest: &BotHandle,
+               types: &std::collections::BTreeSet<asf_config::EAssetType>,
+               apps: Option<&[u32]>| {
+        let result = source.transfer_items_to(dest, types, apps);
+        let text = result.unwrap_or_else(|e| e);
+        format!("<{}> {text}", source.name)
+    };
+    match cmd {
+        Command::Transfer { target, destination } => {
+            let dest_name = destination.as_deref()?;
+            let Some(dest) = find(dest_name) else {
+                return Some(format!("<ASF> Couldn't find any bot named {dest_name}!"));
+            };
+            let lines: Vec<String> = sources(target, dest)
+                .iter()
+                .map(|s| {
+                    let types = s.config_snapshot().transferable_types;
+                    run(s, dest, &types, None)
+                })
+                .collect();
+            Some(lines.join("\n"))
+        }
+        Command::TransferAdvanced { target, args } => {
+            let dest_name = args.first()?;
+            let Some(dest) = find(dest_name) else {
+                return Some(format!("<ASF> Couldn't find any bot named {dest_name}!"));
+            };
+            let apps: Vec<u32> = args
+                .get(1)
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|p| p.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let apps_ref: Option<&[u32]> =
+                if apps.is_empty() { None } else { Some(&apps) };
+            let lines: Vec<String> = sources(target, dest)
+                .iter()
+                .map(|s| {
+                    let types = s.config_snapshot().transferable_types;
+                    run(s, dest, &types, apps_ref)
+                })
+                .collect();
+            Some(lines.join("\n"))
+        }
+        Command::Loot { target, .. } => {
+            // ASF loots to the master account's bot: the bot whose
+            // SteamID is the configured SteamOwnerID.
+            let owner = *STEAM_OWNER_ID.lock().unwrap();
+            let dest = handles.iter().find(|h| h.steam_id() == Some(owner));
+            let Some(dest) = dest else {
+                return Some(
+                    "<ASF> Couldn't find the master bot (SteamOwnerID) to loot to!".into(),
+                );
+            };
+            let lines: Vec<String> = sources(target, dest)
+                .iter()
+                .map(|s| {
+                    let types = s.config_snapshot().lootable_types;
+                    run(s, dest, &types, None)
+                })
+                .collect();
+            Some(lines.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+fn run_command(handles: &[Arc<BotHandle>], text: &str) -> Result<String, String> {
+    let prefixed = if text.trim_start().starts_with('!') {
+        text.trim().to_owned()
+    } else {
+        format!("!{}", text.trim())
+    };
+    let cmd = match asf_commands::parse(&prefixed) {
+        Some(cmd) => cmd,
+        None => {
+            // ASF offers commands it doesn't recognize to plugins
+            // (IASFPlugin.OnBotCommand) before giving up on them.
+            let bot = handles
+                .first()
+                .map(|h| h.name.clone())
+                .unwrap_or_else(|| "ASF".to_owned());
+            if let Some(reply) = plugins::dispatch(&bot, text.trim().trim_start_matches('!')) {
+                return Ok(format!("<{bot}> {reply}"));
+            }
+            return Err(format!("Couldn't parse command: {text}"));
+        }
+    };
+    if handles.is_empty() {
+        return Ok(format!(
+            "<ASF> {}",
+            asf_commands::tr(reply_locale(), asf_commands::Msg::NoBotsConfigured)
+        ));
+    }
+    if let asf_commands::Command::Unknown { .. } = cmd {
+        // ASF offers unrecognized commands to plugins
+        // (IASFPlugin.OnBotCommand) before answering "Unknown command!".
+        let bot = handles[0].name.clone();
+        if let Some(reply) = plugins::dispatch(&bot, text.trim().trim_start_matches('!')) {
+            return Ok(format!("<{bot}> {reply}"));
+        }
+    }
+    if let Some(reply) = run_transfer_family(handles, &cmd) {
+        return Ok(reply);
+    }
+    let resolver = Resolver { handles, current: 0, global: Global };
+    Ok(asf_commands::execute_localized(&cmd, &resolver, reply_locale()))
+}
+
+// ---------------------------------------------------------------------------
+// IPC surface over the same handles.
+// ---------------------------------------------------------------------------
+
+/// In-memory log ring buffer backing ASF's NLog file endpoint. Lines are
+/// also printed to stdout, exactly like before.
+static LOG_BUFFER: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+
+fn elog(message: &str) {
+    println!("{message}");
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let tod = secs % 86_400;
+    let line = format!("{:02}:{:02}:{:02} {message}", tod / 3600, (tod % 3600) / 60, tod % 60);
+    let mut buffer = LOG_BUFFER.lock().unwrap();
+    buffer.push_back(line);
+    while buffer.len() > 500 {
+        buffer.pop_front();
+    }
+}
+
+/// Process-level action requested over IPC (ASF's Exit/Restart):
+/// 0 = none, 1 = exit, 2 = restart (re-exec self, then exit).
+static PROCESS_ACTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn request_process_action(action: u8) {
+    PROCESS_ACTION.store(action, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// ASF's release version, for the IPC version field (crate version).
+struct IpcBots {
+    handles: Arc<Mutex<Vec<Arc<BotHandle>>>>,
+    config_dir: PathBuf,
+    live: bool,
+    guard_code: Option<String>,
+    global_config: Mutex<serde_json::Value>,
+    process_start_time: String,
+    global_blacklist: std::collections::BTreeSet<u32>,
+    max_farming_time: u8,
+    farming_delay: u8,
+}
+
+impl IpcBots {
+    fn snapshot(&self) -> Vec<Arc<BotHandle>> {
+        self.handles.lock().unwrap().clone()
+    }
+    fn find(&self, name: &str) -> Option<Arc<BotHandle>> {
+        self.snapshot().into_iter().find(|h| h.name.eq_ignore_ascii_case(name))
+    }
+    fn make_handle(&self, name: &str, mut cfg: asf_config::BotConfig) -> Arc<BotHandle> {
+        // ASF decrypts SteamPassword per PasswordFormat when a bot is
+        // loaded (AES / env-var / file via ArchiCryptoHelper).
+        if cfg.password_format != asf_config::e_crypto_method::PLAIN_TEXT {
+            if let Some(stored) = cfg.steam_password.take() {
+                cfg.steam_password =
+                    asf_config::crypto::decrypt(cfg.password_format, &stored);
+            }
+        }
+        let ma = load_ma_data(&self.config_dir, name);
+        let tokens_path = self.config_dir.join(format!("{name}.tokens.json"));
+        let handle = if self.live {
+            #[cfg(feature = "steamkit")]
+            {
+                BotHandle::live(name.to_owned(), cfg, ma, tokens_path)
+            }
+            #[cfg(not(feature = "steamkit"))]
+            {
+                BotHandle::fake_in(name.to_owned(), cfg, ma, self.config_dir.clone())
+            }
+        } else {
+            BotHandle::fake_in(name.to_owned(), cfg, ma, self.config_dir.clone())
+        };
+        handle.configure_farming(&self.global_blacklist, self.max_farming_time, self.farming_delay);
+        handle.set_guard_code(self.guard_code.clone());
+        handle.arm_mafile_code();
+        handle
+    }
+}
+
+/// Minimal RFC 3339 (UTC) formatting without a date library.
+fn rfc3339_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Civil-from-days algorithm (Howard Hinnant).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+/// Undo a gated bot creation that never connected: stop the bot,
+/// unregister it and delete its config/token/database files, so the
+/// bot list and the config directory look like it was never added.
+fn rollback_new_bot(
+    handles: &std::sync::Mutex<Vec<std::sync::Arc<BotHandle>>>,
+    config_dir: &std::path::Path,
+    name: &str,
+    handle: &BotHandle,
+) {
+    let _ = handle.stop_inner();
+    handles
+        .lock()
+        .unwrap()
+        .retain(|h| !h.name.eq_ignore_ascii_case(name));
+    for suffix in ["json", "tokens.json", "db"] {
+        let _ = std::fs::remove_file(config_dir.join(format!("{name}.{suffix}")));
+    }
+    elog(&format!(
+        "Bot {name} creation rolled back: it could not connect, so it was not added."
+    ));
+}
+
+impl IpcBotApi for IpcBots {
+    fn bot_names(&self) -> Vec<String> {
+        self.snapshot().iter().map(|h| h.name.clone()).collect()
+    }
+    fn bot_status(&self, name: &str) -> Option<BotStatus> {
+        self.find(name).map(|h| BotStatus::new(h.name.clone(), h.is_running()))
+    }
+    fn start_bot(&self, name: &str) -> Result<bool, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        let result = h.start_inner().map(|_| true);
+        if result.is_ok() {
+            elog(&format!("Bot {} started.", h.name));
+        }
+        result
+    }
+    fn stop_bot(&self, name: &str) -> Result<bool, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        let result = h.stop_inner().map(|_| true);
+        if result.is_ok() {
+            elog(&format!("Bot {} stopped.", h.name));
+        }
+        result
+    }
+    fn execute_command(&self, command: &str) -> Result<String, String> {
+        run_command(&self.snapshot(), command)
+    }
+    fn bot_details(&self, name: &str) -> Option<serde_json::Value> {
+        self.find(name).map(|h| h.details())
+    }
+    fn pause_bot(&self, name: &str) -> Result<bool, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        CmdBotApi::pause(h.as_ref(), false).map(|_| true)
+    }
+    fn resume_bot(&self, name: &str) -> Result<bool, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        CmdBotApi::resume(h.as_ref()).map(|_| true)
+    }
+    fn upsert_bot(&self, name: &str, config: serde_json::Value) -> Result<bool, String> {
+        if name.eq_ignore_ascii_case("ASF") || name.contains(['/', '\\']) || name.is_empty() {
+            return Err(format!("Invalid bot name: {name}"));
+        }
+        // XinuRustyFarm has no remote-communication feature (removed at the
+        // user's request): a config that does not mention
+        // RemoteCommunication must not fall back to ASF's default (All),
+        // absence here means None (0).
+        let mut config = config;
+        if config.get("RemoteCommunication").is_none() {
+            if let Some(obj) = config.as_object_mut() {
+                obj.insert("RemoteCommunication".into(), serde_json::json!(0));
+            }
+        }
+        // M1 (Program 2): SteamMasterClanID is hidden from the menu and
+        // never implemented — XinuRustyFarm bots must never join a Steam
+        // group. Force 0 when a posted config omits it so ASF's
+        // default can never sneak a clan in.
+        if config.get("SteamMasterClanID").is_none() {
+            if let Some(obj) = config.as_object_mut() {
+                obj.insert("SteamMasterClanID".into(), serde_json::json!(0));
+            }
+        }
+        let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+        let cfg = asf_config::BotConfig::from_json(&text)
+            .map_err(|e| format!("Invalid bot config: {e}"))?;
+        let enabled = cfg.enabled;
+        // ASF stores SteamPassword per PasswordFormat; encrypt the
+        // on-disk copy when the format asks for it.
+        let save_text = if cfg.password_format != asf_config::e_crypto_method::PLAIN_TEXT {
+            let mut save_cfg = cfg.clone();
+            if let Some(plain) = save_cfg.steam_password.take() {
+                save_cfg.steam_password =
+                    asf_config::crypto::encrypt(save_cfg.password_format, &plain);
+            }
+            serde_json::to_string_pretty(&save_cfg).map_err(|e| e.to_string())?
+        } else {
+            text.clone()
+        };
+        std::fs::write(self.config_dir.join(format!("{name}.json")), &save_text)
+            .map_err(|e| format!("Couldn't save the config for {name}: {e}"))?;
+        // A brand-new bot (no handle registered under this name) is
+        // gated on its first logon, per the user's request: the create
+        // call must not report success for a bot that never connects.
+        let is_new = !self
+            .handles
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case(name));
+        let handle = self.make_handle(name, cfg);
+        {
+            let mut handles = self.handles.lock().unwrap();
+            if let Some(pos) = handles.iter().position(|h| h.name.eq_ignore_ascii_case(name)) {
+                let old = handles.remove(pos);
+                let _ = old.stop_inner();
+            }
+            handles.push(handle.clone());
+        }
+        elog(&format!("Bot {name} config saved (created or updated)."));
+        if enabled && is_new {
+            // Wait for the first logon outcome (the ASF-ui create dialog
+            // shows its spinner for exactly this wait). On failure or
+            // timeout the creation is rolled back: a bot that could not
+            // connect is not added.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let start_handle = handle.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(start_handle.start_inner());
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(150)) {
+                Ok(Ok(_)) => Ok(true),
+                Ok(Err(reason)) => {
+                    rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
+                    Err(reason)
+                }
+                Err(_) => {
+                    rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
+                    Err(format!(
+                        "Timed out waiting for bot {name} to connect (Steam Guard not completed in time). The bot was not added."
+                    ))
+                }
+            }
+        } else if enabled {
+            // ASF connects a freshly saved bot in the background; the logon
+            // (with a possible Steam Guard round-trip) must not block the
+            // IPC response.
+            std::thread::spawn(move || {
+                let _ = handle.start_inner();
+            });
+            Ok(true)
+        } else {
+            Ok(true)
+        }
+    }
+    fn delete_bot(&self, name: &str) -> Result<bool, String> {
+        let removed = {
+            let mut handles = self.handles.lock().unwrap();
+            handles.iter().position(|h| h.name.eq_ignore_ascii_case(name))
+                .map(|pos| handles.remove(pos))
+        };
+        let handle = removed.ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        elog(&format!("Bot {} deleted.", handle.name));
+        let _ = handle.stop_inner();
+        for suffix in ["json", "tokens.json", "db"] {
+            let _ = std::fs::remove_file(self.config_dir.join(format!("{name}.{suffix}")));
+        }
+        Ok(true)
+    }
+    fn two_factor_token(&self, name: &str) -> Result<String, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        CmdBotApi::two_factor_auth(h.as_ref())
+    }
+    fn two_factor_confirmations(
+        &self,
+        name: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        Ok(h.confirmations()?.iter().map(|c| c.to_asf_json()).collect())
+    }
+    fn two_factor_handle_confirmations(
+        &self,
+        name: &str,
+        accept: bool,
+        creator_ids: Option<Vec<u64>>,
+        accepted_type: Option<i32>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        Ok(h.handle_confirmations(accept, creator_ids, accepted_type)?
+            .iter()
+            .map(|c| c.to_asf_json())
+            .collect())
+    }
+    fn two_factor_import(
+        &self,
+        name: &str,
+        authenticator: serde_json::Value,
+    ) -> Result<bool, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        h.import_authenticator(&authenticator)
+    }
+    fn two_factor_remove(&self, name: &str) -> Result<String, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        h.remove_authenticator()
+    }
+    fn log_lines(&self) -> Vec<String> {
+        LOG_BUFFER.lock().unwrap().iter().cloned().collect()
+    }
+    fn global_config(&self) -> Option<serde_json::Value> {
+        Some(self.global_config.lock().unwrap().clone())
+    }
+    fn process_start_time(&self) -> Option<String> {
+        Some(self.process_start_time.clone())
+    }
+    fn update_global_config(&self, config: serde_json::Value) -> Result<bool, String> {
+        let text = serde_json::to_string(&config).map_err(|e| e.to_string())?;
+        let mut parsed = asf_config::GlobalConfig::from_json(&text)
+            .map_err(|e| format!("Invalid global config: {e}"))?;
+        // ASF stores IPCPassword hashed per IPCPasswordFormat; the API
+        // receives the plain value and the stored form is the hash.
+        if parsed.ipc_password_format != asf_config::e_hashing_method::PLAIN_TEXT {
+            if let Some(plain) = parsed.ipc_password.take() {
+                parsed.ipc_password = Some(asf_config::crypto::hash(
+                    parsed.ipc_password_format,
+                    &plain,
+                ));
+            }
+        }
+        parsed
+            .save(&self.config_dir.join("ASF.json"))
+            .map_err(|e| format!("Couldn't save ASF.json: {e}"))?;
+        *STEAM_OWNER_ID.lock().unwrap() = parsed.steam_owner_id;
+        *self.global_config.lock().unwrap() =
+            serde_json::to_value(&parsed).unwrap_or(serde_json::Value::Null);
+        elog("Global config updated via IPC (some settings apply after restart).");
+        Ok(true)
+    }
+    fn asf_action(&self, action: &str) -> Result<String, String> {
+        match action {
+            "exit" => {
+                request_process_action(1);
+                Ok("ASF is exiting.".into())
+            }
+            "restart" => {
+                request_process_action(2);
+                Ok("ASF is restarting.".into())
+            }
+            "update" => {
+                // Self-update is fully disabled by the user's decision
+                // (2026-12-06): XinuRustyFarm is a separate project from ASF,
+                // so ASF's release feed must never drive an update here.
+                Err("Self-update is disabled in XinuRustyFarm.".into())
+            }
+            _ => Err(format!("Unknown ASF action: {action}")),
+        }
+    }
+    fn add_license(&self, name: &str, apps: Vec<u32>) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        CmdBotApi::add_license(h.as_ref(), &apps).map(|_| true)
+    }
+    fn remove_license(&self, name: &str, apps: Vec<u32>) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        CmdBotApi::remove_license(h.as_ref(), &apps).map(|_| true)
+    }
+    fn redeem_keys(&self, name: &str, keys: Vec<String>) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        h.redeem(&keys, &[], false).map(|_| true)
+    }
+    fn redeem_points(&self, _name: &str, _definition_id: u32) -> Result<bool, String> {
+        Err("RedeemPoints is not available: the Steam client library has no LoyaltyRewards service.".into())
+    }
+    fn bot_input(&self, name: &str, input_type: i32, value: String) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        match input_type {
+            1 => h.input_property("SteamLogin", &value).map(|_| true),
+            2 => h.input_property("SteamPassword", &value).map(|_| true),
+            3 => {
+                h.set_guard_code(Some(value));
+                Ok(true)
+            }
+            4 => {
+                let result = h.input_property("SteamParentalCode", &value).map(|_| true);
+                if result.is_ok() {
+                    h.reset_parental_cache();
+                }
+                result
+            }
+            5 => {
+                h.set_two_factor_code(Some(value));
+                Ok(true)
+            }
+            6 => {
+                asf_config::crypto::set_encryption_key(&value);
+                Ok(true)
+            }
+            7 => Err("DeviceConfirmation input is not supported by this build.".into()),
+            8 => Err("QrCodeLogin input is not supported by this build.".into()),
+            _ => Err(format!("Invalid input type: {input_type}")),
+        }
+    }
+    fn rename_bot(&self, name: &str, new_name: &str) -> Result<bool, String> {
+        if new_name.is_empty()
+            || new_name.eq_ignore_ascii_case("ASF")
+            || new_name.contains(['/', '\\'])
+        {
+            return Err(format!("Invalid bot name: {new_name}"));
+        }
+        if self.find(new_name).is_some() {
+            return Err(format!("A bot named {new_name} already exists."));
+        }
+        let old = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        let canonical = old.name.clone();
+        let old_path = self.config_dir.join(format!("{canonical}.json"));
+        if !old_path.exists() {
+            return Err(format!("Couldn't find the config file for {canonical}."));
+        }
+        let new_path = self.config_dir.join(format!("{new_name}.json"));
+        if new_path.exists() {
+            return Err(format!("A bot config named {new_name} already exists."));
+        }
+        let was_running = old.is_running();
+        if was_running {
+            let _ = old.stop_inner();
+        }
+        std::fs::rename(&old_path, &new_path)
+            .map_err(|e| format!("Couldn't rename the bot config: {e}"))?;
+        for suffix in ["tokens.json", "db", "maFile"] {
+            let from = self.config_dir.join(format!("{canonical}.{suffix}"));
+            if from.exists() {
+                let to = self.config_dir.join(format!("{new_name}.{suffix}"));
+                let _ = std::fs::rename(from, to);
+            }
+        }
+        let cfg = asf_config::BotConfig::load(&new_path)
+            .map_err(|e| format!("Couldn't load the renamed bot config: {e}"))?
+            .ok_or_else(|| "Couldn't load the renamed bot config.".to_string())?;
+        let enabled = cfg.enabled;
+        let handle = self.make_handle(new_name, cfg);
+        {
+            let mut handles = self.handles.lock().unwrap();
+            if let Some(pos) = handles
+                .iter()
+                .position(|h| h.name.eq_ignore_ascii_case(&canonical))
+            {
+                handles[pos] = handle.clone();
+            } else {
+                handles.push(handle.clone());
+            }
+        }
+        elog(&format!("Bot {canonical} renamed to {new_name}."));
+        if enabled {
+            std::thread::spawn(move || {
+                let _ = handle.start_inner();
+            });
+        }
+        Ok(true)
+    }
+    fn bot_inventory(&self, name: &str) -> Result<serde_json::Value, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        let items = h.inventory_items()?;
+        let values: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "AssetID": item.asset_id.parse::<u64>().unwrap_or(0),
+                    "AppID": 753,
+                    "ContextID": 6,
+                    "Amount": item.amount,
+                    "Tradable": item.tradable,
+                    "Marketable": item.marketable,
+                    "Type": item.asset_type(),
+                    "RealAppID": item.market_fee_app.unwrap_or(0),
+                })
+            })
+            .collect();
+        Ok(serde_json::Value::Array(values))
+    }
+    fn games_to_redeem(&self, name: &str) -> Result<serde_json::Value, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        let db = h.load_db();
+        let mut map = serde_json::Map::new();
+        for (key, game_name) in db.games_to_redeem_in_background {
+            map.insert(key, serde_json::Value::String(game_name));
+        }
+        Ok(serde_json::Value::Object(map))
+    }
+    fn set_games_to_redeem(
+        &self,
+        name: &str,
+        games: Vec<(String, String)>,
+    ) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        let mut db = h.load_db();
+        db.games_to_redeem_in_background = games;
+        h.save_db(&db)?;
+        Ok(true)
+    }
+    fn clear_games_to_redeem(&self, name: &str) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        let mut db = h.load_db();
+        db.games_to_redeem_in_background.clear();
+        h.save_db(&db)?;
+        Ok(true)
+    }
+    fn plugins_list(&self) -> Vec<serde_json::Value> {
+        plugins::list()
+            .iter()
+            .map(|p| serde_json::json!({ "Name": p.name, "Version": p.version }))
+            .collect()
+    }
+    fn plugins_update(&self) -> Result<serde_json::Value, String> {
+        // Native plugins are deployed as files with the binary; there
+        // is no upstream plugin feed to update them from (ASF's feed
+        // serves .NET assemblies, which this runtime cannot load).
+        Ok(serde_json::Value::Array(self.plugins_list()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config loading (ASF layout) and maFile secrets.
+// ---------------------------------------------------------------------------
+
+/// A bot's mobile authenticator data (its `.maFile`): the shared secret
+/// mints Guard tokens, the identity secret signs mobile confirmations.
+#[derive(Clone)]
+struct MaData {
+    shared_secret: String,
+    identity_secret: Option<String>,
+    device_id: Option<String>,
+    raw: serde_json::Value,
+}
+
+fn ma_data_from_json(value: &serde_json::Value) -> Option<MaData> {
+    let shared: String = value.get("shared_secret")?.as_str()?.to_owned();
+    if shared.is_empty() {
+        return None;
+    }
+    let get_secret = |key: &str| -> Option<String> {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let identity_secret = get_secret("identity_secret");
+    let device_id = get_secret("device_id");
+    Some(MaData {
+        shared_secret: shared,
+        identity_secret,
+        device_id,
+        raw: value.clone(),
+    })
+}
+
+fn load_ma_data(config_dir: &Path, bot: &str) -> Option<MaData> {
+    let path = config_dir.join(format!("{bot}.maFile"));
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    ma_data_from_json(&value)
+}
+
+fn load_bots(config_dir: &Path) -> Vec<(String, asf_config::BotConfig)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(config_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+            if name.is_empty() || name == "ASF" || name.ends_with(".tokens") || name.ends_with(".db") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Ok(cfg) = asf_config::BotConfig::from_json(&text) {
+                    out.push((name, cfg));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+// ---------------------------------------------------------------------------
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let config_dir = arg_value(&args, "--config").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("config"));
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let once = args.iter().any(|a| a == "--once");
+    let live = args.iter().any(|a| a == "--live") && !dry_run;
+    let guard_code = arg_value(&args, "--guard-code");
+
+    let _ = PROCESS_START.set(std::time::Instant::now());
+    plugins::init(&config_dir);
+    elog(&format!("XinuRustyFarm {VERSION} — config dir: {}", config_dir.display()));
+
+    let global = asf_config::GlobalConfig::load(&config_dir.join("ASF.json"))
+        .ok().flatten().unwrap_or_default();
+    println!("Global config: headless={} ipc={}", global.headless, global.ipc);
+    // Self-update is fully disabled (user decision, 2026-12-06):
+    // GlobalConfig.UpdatePeriod is still parsed for ASF config
+    // compatibility but never acted on.
+    *STEAM_OWNER_ID.lock().unwrap() = global.steam_owner_id;
+    *MAX_TRADE_HOLD_DURATION.lock().unwrap() = global.max_trade_hold_duration;
+    *CURRENT_CULTURE.lock().unwrap() = global.current_culture.clone();
+
+    // ASF's global database (ASF.db): create-or-load, minting the
+    // Identifier ASF assigns on first run, and persist it back.
+    {
+        let db_path = config_dir.join("ASF.db");
+        let mut gdb = asf_config::database::GlobalDatabase::load(&db_path)
+            .unwrap_or_default();
+        if gdb.identifier.is_none() {
+            let mut raw = [0u8; 16];
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                use std::io::Read;
+                let _ = f.read_exact(&mut raw);
+            }
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            gdb.identifier = Some(format!(
+                "{}-{}-{}-{}-{}",
+                &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]
+            ));
+        }
+        match gdb.save(&db_path) {
+            Ok(()) => elog(&format!("Global database ready ({}).", db_path.display())),
+            Err(e) => eprintln!("Couldn't save ASF.db: {e}"),
+        }
+    }
+
+    let mut handles: Vec<Arc<BotHandle>> = Vec::new();
+    for (name, mut cfg) in load_bots(&config_dir) {
+        if cfg.password_format != asf_config::e_crypto_method::PLAIN_TEXT {
+            if let Some(stored) = cfg.steam_password.take() {
+                cfg.steam_password =
+                    asf_config::crypto::decrypt(cfg.password_format, &stored);
+            }
+        }
+        let ma = load_ma_data(&config_dir, &name);
+        let tokens_path = config_dir.join(format!("{name}.tokens.json"));
+        let handle = if live {
+            #[cfg(feature = "steamkit")]
+            {
+                BotHandle::live(name.clone(), cfg.clone(), ma, tokens_path.clone())
+            }
+            #[cfg(not(feature = "steamkit"))]
+            {
+                println!("--live needs the `steamkit` cargo feature; bot {name} uses the fake client.");
+                BotHandle::fake(name.clone(), cfg.clone(), ma)
+            }
+        } else {
+            BotHandle::fake(name.clone(), cfg.clone(), ma)
+        };
+        handle.configure_farming(&global.blacklist, global.max_farming_time, global.farming_delay);
+        handle.set_guard_code(guard_code.clone());
+        handle.arm_mafile_code();
+        if cfg.enabled {
+            match handle.start_inner() {
+                Ok(msg) => elog(&msg),
+                Err(e) => elog(&format!("Bot {name}: start failed: {e}")),
+            }
+        } else {
+            println!("Bot {name}: disabled in config.");
+        }
+        handles.push(handle);
+    }
+    if handles.is_empty() {
+        println!("No bot configs found in {}.", config_dir.display());
+    }
+
+    let handles = Arc::new(Mutex::new(handles));
+
+    // A one-off command from the CLI: asf --config config --command "status ASF"
+    if let Some(text) = arg_value(&args, "--command") {
+        match run_command(&handles.lock().unwrap().clone(), &text) {
+            Ok(reply) => println!("{reply}"),
+            Err(e) => println!("Command failed: {e}"),
+        }
+    }
+
+    // One-off web-session diagnostic: asf --config <dir> --live --web-check
+    if args.iter().any(|a| a == "--web-check") {
+        for h in handles.lock().unwrap().iter() {
+            match h.web_session() {
+                Some(session) => {
+                    let url = "https://steamcommunity.com/my/badges/?l=english&p=1";
+                    match session.get(url) {
+                        Ok((status, body)) => elog(&format!(
+                            "Web check {}: HTTP {}, logged-in page: {}, badge rows: {}",
+                            h.name,
+                            status,
+                            asf_steam::web::WebSession::looks_logged_in(&body),
+                            body.matches("badge_row_inner").count()
+                        )),
+                        Err(e) => elog(&format!("Web check {}: {e}", h.name)),
+                    }
+                }
+                None => elog(&format!("Web check {}: no web session (not logged on with a token).", h.name)),
+            }
+        }
+    }
+
+    if once {
+        for h in handles.lock().unwrap().iter() {
+            println!("{}: {}", h.name, h.state_text());
+        }
+        return;
+    }
+
+    let mut process_action: u8 = 0;
+    if global.ipc {
+        let start_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let ipc = IpcBots {
+            handles: handles.clone(),
+            config_dir: config_dir.clone(),
+            live,
+            guard_code: guard_code.clone(),
+            global_config: Mutex::new(serde_json::to_value(&global).unwrap_or(serde_json::Value::Null)),
+            process_start_time: rfc3339_utc(start_secs),
+            global_blacklist: global.blacklist.clone(),
+            max_farming_time: global.max_farming_time,
+            farming_delay: global.farming_delay,
+        };
+        let mut state = AppState::new(Arc::new(ipc)).with_version(VERSION);
+        if let Some(pw) = global.ipc_password.clone() {
+            state = state
+                .with_ipc_password(Some(pw))
+                .with_ipc_password_format(global.ipc_password_format);
+            println!("IPC password protection: on");
+        }
+        println!("IPC listening on 0.0.0.0:1242 (all interfaces, ASF's default port)");
+        let server = tokio::spawn(async move {
+            if let Err(e) = asf_ipc::serve("0.0.0.0:1242", state).await {
+                eprintln!("IPC server error: {e}");
+            }
+        });
+        process_action = wait_for_shutdown().await;
+        println!("Shutting down…");
+        server.abort();
+    } else {
+        process_action = wait_for_shutdown().await;
+    }
+
+    for h in handles.lock().unwrap().iter() {
+        let _ = h.stop_inner();
+    }
+    if process_action == 2 {
+        // ASF's Restart: re-exec ourselves with the original arguments;
+        // the new process retries the IPC bind until this one exits.
+        match std::env::current_exe() {
+            Ok(exe) => {
+                let argv: Vec<String> = std::env::args().skip(1).collect();
+                match std::process::Command::new(exe).args(&argv).spawn() {
+                    Ok(_) => elog("Restart: new XinuRustyFarm process spawned."),
+                    Err(e) => eprintln!("Restart failed: {e}"),
+                }
+            }
+            Err(e) => eprintln!("Restart failed: {e}"),
+        }
+    }
+    let _ = BTreeMap::<String, String>::new(); // keep imports stable across feature sets
+    let _ = BotState::Stopped;
+}
+
+
+/// Wait for Ctrl-C or an IPC-requested process action (Exit/Restart).
+/// Returns the PROCESS_ACTION value (0 = plain Ctrl-C shutdown).
+async fn wait_for_shutdown() -> u8 {
+    loop {
+        let action = PROCESS_ACTION.load(std::sync::atomic::Ordering::SeqCst);
+        if action != 0 {
+            return action;
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return 0,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+    }
+}
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redeem_switches;
+    use asf_config::e_redeeming_preferences as p;
+
+    fn flags(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn redeem_switches_follow_asf_formula() {
+        // Nothing set anywhere: all off.
+        let s = redeem_switches(&flags(&[]), 0);
+        assert!(!s.forward && !s.distribute && !s.keep_missing && !s.assume_wallet);
+        // Config preferences alone turn behaviors on.
+        let s = redeem_switches(&flags(&[]), p::FORWARDING | p::ASSUME_WALLET_KEY_ON_BAD_ACTIVATION_CODE);
+        assert!(s.forward && s.assume_wallet && !s.distribute && !s.keep_missing);
+        // Force flags turn behaviors on without config.
+        let s = redeem_switches(&flags(&["FD", "FKMG"]), 0);
+        assert!(s.distribute && s.keep_missing && !s.forward);
+        // Skip beats both Force and config (ASF: !Skip && (Force || pref)).
+        let s = redeem_switches(&flags(&["FF", "SF"]), p::FORWARDING);
+        assert!(!s.forward);
+        let s = redeem_switches(&flags(&["SAWK"]), p::ASSUME_WALLET_KEY_ON_BAD_ACTIVATION_CODE);
+        assert!(!s.assume_wallet);
+        // Long flag names work too, case-insensitively.
+        let s = redeem_switches(&flags(&["forceforwarding"]), 0);
+        assert!(s.forward);
+    }
+}
