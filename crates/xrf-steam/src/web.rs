@@ -63,13 +63,25 @@ fn build_agent(proxy: Option<&ProxyConfig>) -> ureq::Agent {
 }
 
 fn new_session_id() -> String {
-    // 24 hex chars from time/pid entropy — the value only needs to be a
-    // stable, unique-per-session identifier (ASF uses random bytes too).
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut x = nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    // 24 hex chars, seeded from the OS RNG when available: the
+    // sessionid doubles as the CSRF token on every form POST, so it
+    // should be unpredictable (ASF uses random bytes). Time/pid
+    // remains only as a fallback seed.
+    let mut seed = [0u8; 8];
+    let from_os = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| {
+            use std::io::Read;
+            f.read_exact(&mut seed)
+        })
+        .is_ok();
+    let mut x = u64::from_le_bytes(seed);
+    if !from_os || x == 0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        x ^= nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    }
     let mut out = String::with_capacity(24);
     while out.len() < 24 {
         x ^= x << 13;
@@ -198,8 +210,13 @@ impl WebSession {
         let mut rest = body.as_str();
         while let Some(pos) = rest.find("badge_card_set_card") {
             let after = &rest[pos + "badge_card_set_card".len()..];
-            if !after.starts_with('s') {
-                count += 1; // not the "badge_card_set_cards" container
+            if !after
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                .unwrap_or(false)
+            {
+                count += 1; // not the "badge_card_set_cards" container or a longer class name
             }
             rest = after;
         }
@@ -296,7 +313,10 @@ impl WebSession {
     pub fn inventory_trade_items(&self) -> Result<Vec<TradeItem>, String> {
         let mut items = Vec::new();
         let mut start: Option<String> = None;
-        loop {
+        // Page cap (the badge walk uses the same bound): a response
+        // that keeps claiming more_items with a non-advancing cursor
+        // must not loop forever appending duplicates.
+        for _page in 0..40 {
             let mut url = format!(
                 "https://steamcommunity.com/inventory/{}/753/6?l=english&count=5000",
                 self.steam_id
@@ -317,12 +337,17 @@ impl WebSession {
                 }
             }
             if value.get("more_items").and_then(|v| v.as_i64()) == Some(1) {
-                start = value
+                let next = value
                     .get("last_assetid")
                     .and_then(|v| v.as_str())
                     .map(str::to_owned);
-                if start.is_none() {
-                    break;
+                match next {
+                    Some(next) if start.as_deref() != Some(next.as_str()) => {
+                        start = Some(next);
+                    }
+                    // Missing or non-advancing cursor: stop instead
+                    // of refetching the same page forever.
+                    _ => break,
                 }
             } else {
                 break;

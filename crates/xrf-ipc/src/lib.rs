@@ -111,8 +111,15 @@ pub trait BotApi: Send + Sync {
     fn bot_details(&self, _name: &str) -> Option<serde_json::Value> {
         None
     }
-    /// Pause one bot (ASF's POST /Api/Bot/{botNames}/Pause).
-    fn pause_bot(&self, _name: &str) -> Result<bool, String> {
+    /// Pause one bot (ASF's POST /Api/Bot/{botNames}/Pause with a
+    /// BotPauseRequest body: `permanent`, plus `resume_in_seconds > 0`
+    /// for a timed pause that resumes on its own).
+    fn pause_bot(
+        &self,
+        _name: &str,
+        _permanent: bool,
+        _resume_in_seconds: u32,
+    ) -> Result<bool, String> {
         Err("Pause is not available for this bot.".into())
     }
     /// Resume one bot (ASF's POST /Api/Bot/{botNames}/Resume).
@@ -225,8 +232,12 @@ pub trait BotApi: Send + Sync {
     fn clear_games_to_redeem(&self, _name: &str) -> Result<bool, String> {
         Err("GamesToRedeemInBackground is not available for this bot.".into())
     }
-    /// Recent log lines, oldest first (ASF's NLog file source).
-    fn log_lines(&self) -> Vec<String> {
+    /// Recent log entries as (absolute sequence, epoch seconds, line),
+    /// oldest first (ASF's NLog file source). The sequence grows
+    /// monotonically for the whole process run, so pagination indices
+    /// stay stable even though the backing ring buffer evicts old
+    /// lines, and the epoch lets each line be dated correctly.
+    fn log_entries(&self) -> Vec<(u64, u64, String)> {
         Vec::new()
     }
 
@@ -285,33 +296,57 @@ impl AppState {
     }
 
     /// Client IP for ban bookkeeping: the first X-Forwarded-For entry
-    /// when present (this deployment sits behind a reverse proxy),
-    /// otherwise the connection's remote address.
+    /// when the direct peer is the local reverse proxy (loopback);
+    /// otherwise the connection's remote address. Trusting the header
+    /// from arbitrary peers would let a direct client rotate forged
+    /// addresses to dodge the failed-auth ban, or frame another IP.
     fn client_ip(headers: &HeaderMap, remote: Option<std::net::SocketAddr>) -> String {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = xff.split(',').next() {
-                let ip = first.trim();
-                if !ip.is_empty() {
-                    return ip.to_owned();
+        let from_proxy = remote.map(|a| a.ip().is_loopback()).unwrap_or(false);
+        if from_proxy {
+            if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+                if let Some(first) = xff.split(',').next() {
+                    let ip = first.trim();
+                    if !ip.is_empty() {
+                        return ip.to_owned();
+                    }
                 }
             }
         }
         remote.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into())
     }
 
-    /// ASF bans an IP at 5 failed authorization attempts.
+    /// ASF bans an IP at 5 failed authorization attempts; the counters
+    /// are cleared hourly, so a ban (and the count leading to it) only
+    /// lives inside a one-hour window from the first failure.
     fn is_banned(&self, ip: &str) -> bool {
         self.failed_auth
             .lock()
-            .map(|map| map.get(ip).map(|(count, _)| *count >= 5).unwrap_or(false))
+            .map(|map| {
+                map.get(ip)
+                    .map(|(count, since)| {
+                        *count >= 5
+                            && since.elapsed() < std::time::Duration::from_secs(3600)
+                    })
+                    .unwrap_or(false)
+            })
             .unwrap_or(false)
     }
 
     fn note_failed_auth(&self, ip: &str) {
         if let Ok(mut map) = self.failed_auth.lock() {
-            let entry = map.entry(ip.to_owned()).or_insert((0, std::time::Instant::now()));
+            let now = std::time::Instant::now();
+            let entry = map.entry(ip.to_owned()).or_insert((0, now));
+            if entry.1.elapsed() >= std::time::Duration::from_secs(3600) {
+                *entry = (0, now);
+            }
             entry.0 = entry.0.saturating_add(1);
-            entry.1 = std::time::Instant::now();
+        }
+    }
+
+    /// A successful authorization clears the IP's failure counter.
+    fn clear_failed_auth(&self, ip: &str) {
+        if let Ok(mut map) = self.failed_auth.lock() {
+            map.remove(ip);
         }
     }
 
@@ -321,7 +356,10 @@ impl AppState {
             .lock()
             .map(|map| {
                 map.iter()
-                    .filter(|(_, (count, _))| *count >= 5)
+                    .filter(|(_, (count, since))| {
+                        *count >= 5
+                            && since.elapsed() < std::time::Duration::from_secs(3600)
+                    })
                     .map(|(ip, _)| ip.clone())
                     .collect()
             })
@@ -533,8 +571,32 @@ async fn bot_delete(State(state): State<AppState>, Path(bot_names): Path<String>
     bot_action_blocking(&state, &bot_names, |handler, name| handler.delete_bot(name)).await
 }
 
-async fn bot_pause(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
-    bot_action_blocking(&state, &bot_names, |handler, name| handler.pause_bot(name)).await
+async fn bot_pause(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> Envelope {
+    // ASF's BotPauseRequest; ASF-ui posts camelCase keys, ASF's own
+    // clients PascalCase — accept both, defaulting to a plain pause.
+    let (permanent, resume_in_seconds) = body
+        .map(|Json(v)| {
+            let flag = v
+                .get("Permanent")
+                .or_else(|| v.get("permanent"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let secs = v
+                .get("ResumeInSeconds")
+                .or_else(|| v.get("resumeInSeconds"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as u32;
+            (flag, secs)
+        })
+        .unwrap_or((false, 0));
+    bot_action_blocking(&state, &bot_names, move |handler, name| {
+        handler.pause_bot(name, permanent, resume_in_seconds)
+    })
+    .await
 }
 
 async fn bot_resume(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
@@ -755,24 +817,34 @@ async fn nlog_file_get(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Envelope {
-    let lines = state.handler.log_lines();
-    if lines.is_empty() {
+    let entries = state.handler.log_entries();
+    if entries.is_empty() {
         return fail("Log is empty.");
     }
+    // Pagination runs on the entries' absolute sequence numbers, which
+    // never shift when the ring buffer evicts old lines (ASF's file is
+    // append-only, so its indices are stable the same way).
+    let total = entries.last().map(|e| e.0).unwrap_or(0);
     let count: usize = params.get("count").and_then(|v| v.parse().ok()).unwrap_or(100);
-    let mut last_at: usize = params.get("lastAt").and_then(|v| v.parse().ok()).unwrap_or(0);
-    if last_at == 0 || last_at > lines.len() {
-        last_at = lines.len();
+    let mut last_at: u64 = params.get("lastAt").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if last_at == 0 || last_at > total {
+        last_at = total;
     }
-    let start = last_at.saturating_sub(count.max(1));
+    let mut picked: Vec<&(u64, u64, String)> = entries
+        .iter()
+        .filter(|e| e.0 <= last_at)
+        .rev()
+        .take(count.max(1))
+        .collect();
+    picked.reverse();
     ok(serde_json::json!({
         // ASF writes its log file in the same NLog layout it streams, so
         // history lines parse identically to live ones in the panel.
-        "Content": lines[start..last_at]
+        "Content": picked
             .iter()
-            .map(|line| format_nlog_line(line))
+            .map(|e| format_nlog_line(e.1, &e.2))
             .collect::<Vec<String>>(),
-        "TotalLines": lines.len(),
+        "TotalLines": total,
     }))
 }
 
@@ -832,6 +904,62 @@ fn nested_envelope(
     }
 }
 
+/// Like `nested_envelope`, but the success Message carries the number
+/// of handled confirmations, as ASF's
+/// `FormatBotHandledConfirmations(count)` does — ASF-ui extracts that
+/// count from the message text.
+fn nested_envelope_counted(
+    state: &AppState,
+    bot_names: &str,
+    action: impl Fn(&dyn BotApi, &str) -> Result<serde_json::Value, String>,
+) -> Envelope {
+    match state.resolve_bots(bot_names) {
+        Ok(names) => {
+            let mut result = serde_json::Map::new();
+            for name in names {
+                let entry = match action(state.handler.as_ref(), &name) {
+                    Ok(value) => {
+                        let handled = value.as_array().map(|a| a.len()).unwrap_or(0);
+                        serde_json::json!({
+                            "Success": true,
+                            "Message": format!("Handled {handled} confirmations!"),
+                            "Result": value
+                        })
+                    }
+                    Err(message) => serde_json::json!({
+                        "Success": false, "Message": message, "Result": null
+                    }),
+                };
+                result.insert(name, entry);
+            }
+            ok(serde_json::Value::Object(result))
+        }
+        Err(message) => fail(message),
+    }
+}
+
+/// `nested_envelope` on the blocking pool: the confirmation and
+/// authenticator operations perform live Steam web requests, which
+/// must not park Tokio runtime workers (see `bot_action_blocking`).
+async fn nested_envelope_blocking(
+    state: &AppState,
+    bot_names: &str,
+    counted: bool,
+    action: impl Fn(&dyn BotApi, &str) -> Result<serde_json::Value, String> + Send + Sync + 'static,
+) -> Envelope {
+    let state = state.clone();
+    let bot_names = bot_names.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if counted {
+            nested_envelope_counted(&state, &bot_names, action)
+        } else {
+            nested_envelope(&state, &bot_names, action)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| fail("IPC action task failed".to_owned()))
+}
+
 async fn two_factor_token_get(
     State(state): State<AppState>,
     Path(bot_names): Path<String>,
@@ -845,20 +973,25 @@ async fn two_factor_confirmations_get(
     State(state): State<AppState>,
     Path(bot_names): Path<String>,
 ) -> Envelope {
-    nested_envelope(&state, &bot_names, |handler, name| {
+    nested_envelope_blocking(&state, &bot_names, false, |handler, name| {
         handler.two_factor_confirmations(name).map(serde_json::Value::Array)
     })
+    .await
 }
 
 /// Body of ASF's Confirmations POST
 /// (TwoFactorAuthenticationConfirmationsRequest).
 #[derive(Debug, Deserialize)]
 pub struct ConfirmationsRequest {
-    #[serde(rename = "Accept", default)]
+    // ASF's ASP.NET binding is case-insensitive and ASF-ui posts
+    // camelCase keys ({ accept: true }); serde must accept both, or
+    // `accept` silently defaults to false and an Accept click would
+    // decline every pending confirmation.
+    #[serde(rename = "Accept", alias = "accept", default)]
     pub accept: bool,
-    #[serde(rename = "AcceptedCreatorIDs", default)]
+    #[serde(rename = "AcceptedCreatorIDs", alias = "acceptedCreatorIDs", default)]
     pub accepted_creator_ids: Option<Vec<serde_json::Value>>,
-    #[serde(rename = "AcceptedType", default)]
+    #[serde(rename = "AcceptedType", alias = "acceptedType", default)]
     pub accepted_type: Option<i32>,
 }
 
@@ -874,16 +1007,14 @@ async fn two_factor_confirmations_post(
             })
             .collect()
     });
-    nested_envelope(&state, &bot_names, |handler, name| {
+    let accept = request.accept;
+    let accepted_type = request.accepted_type;
+    nested_envelope_blocking(&state, &bot_names, true, move |handler, name| {
         handler
-            .two_factor_handle_confirmations(
-                name,
-                request.accept,
-                creator_ids.clone(),
-                request.accepted_type,
-            )
+            .two_factor_handle_confirmations(name, accept, creator_ids.clone(), accepted_type)
             .map(serde_json::Value::Array)
     })
+    .await
 }
 
 async fn two_factor_post(
@@ -891,20 +1022,23 @@ async fn two_factor_post(
     Path(bot_names): Path<String>,
     Json(authenticator): Json<serde_json::Value>,
 ) -> Envelope {
-    nested_envelope(&state, &bot_names, |handler, name| {
+    let authenticator = authenticator.clone();
+    nested_envelope_blocking(&state, &bot_names, false, move |handler, name| {
         handler
             .two_factor_import(name, authenticator.clone())
             .map(|done| serde_json::Value::Bool(done))
     })
+    .await
 }
 
 async fn two_factor_delete(
     State(state): State<AppState>,
     Path(bot_names): Path<String>,
 ) -> Envelope {
-    nested_envelope(&state, &bot_names, |handler, name| {
+    nested_envelope_blocking(&state, &bot_names, false, |handler, name| {
         handler.two_factor_remove(name).map(serde_json::Value::String)
     })
+    .await
 }
 
 /// POST /Api/ASF — ASF's global-config update (body: { GlobalConfig }).
@@ -1017,7 +1151,10 @@ async fn bot_add_license(
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
     let apps = apps_from_body(&body);
-    bot_action(&state, &bot_names, |handler, name| handler.add_license(name, apps.clone()))
+    bot_action_blocking(&state, &bot_names, move |handler, name| {
+        handler.add_license(name, apps.clone())
+    })
+    .await
 }
 
 async fn bot_remove_license(
@@ -1026,7 +1163,10 @@ async fn bot_remove_license(
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
     let apps = apps_from_body(&body);
-    bot_action(&state, &bot_names, |handler, name| handler.remove_license(name, apps.clone()))
+    bot_action_blocking(&state, &bot_names, move |handler, name| {
+        handler.remove_license(name, apps.clone())
+    })
+    .await
 }
 
 async fn bot_redeem(
@@ -1043,16 +1183,20 @@ async fn bot_redeem(
                 .collect()
         })
         .unwrap_or_default();
-    bot_action(&state, &bot_names, |handler, name| handler.redeem_keys(name, keys.clone()))
+    bot_action_blocking(&state, &bot_names, move |handler, name| {
+        handler.redeem_keys(name, keys.clone())
+    })
+    .await
 }
 
 async fn bot_redeem_points(
     State(state): State<AppState>,
     Path((bot_names, definition_id)): Path<(String, u32)>,
 ) -> Envelope {
-    bot_action(&state, &bot_names, |handler, name| {
+    bot_action_blocking(&state, &bot_names, move |handler, name| {
         handler.redeem_points(name, definition_id)
     })
+    .await
 }
 
 async fn bot_input(
@@ -1060,15 +1204,24 @@ async fn bot_input(
     Path(bot_names): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
-    let input_type = body.get("Type").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    // ASF-ui posts { type, value } in camelCase; ASF's binding accepts
+    // any casing, so read both — PascalCase-only reads made every
+    // panel-typed Guard code arrive as type 0 with an empty value.
+    let input_type = body
+        .get("Type")
+        .or_else(|| body.get("type"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
     let value = body
         .get("Value")
+        .or_else(|| body.get("value"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_owned();
-    bot_action(&state, &bot_names, |handler, name| {
+    bot_action_blocking(&state, &bot_names, move |handler, name| {
         handler.bot_input(name, input_type, value.clone())
     })
+    .await
 }
 
 async fn bot_rename(
@@ -1099,11 +1252,14 @@ async fn bot_inventory_get(
     State(state): State<AppState>,
     Path(bot_names): Path<String>,
 ) -> Envelope {
-    match state.resolve_bots(&bot_names) {
+    // The inventory is a live Steam Community fetch per bot; keep it
+    // off the async workers (see bot_action_blocking).
+    let state2 = state.clone();
+    tokio::task::spawn_blocking(move || match state2.resolve_bots(&bot_names) {
         Ok(names) => {
             let mut result = BTreeMap::new();
             for name in names {
-                match state.handler.bot_inventory(&name) {
+                match state2.handler.bot_inventory(&name) {
                     Ok(items) => {
                         result.insert(name, items);
                     }
@@ -1113,7 +1269,9 @@ async fn bot_inventory_get(
             ok(result)
         }
         Err(message) => fail(message),
-    }
+    })
+    .await
+    .unwrap_or_else(|_| fail("IPC action task failed".to_owned()))
 }
 
 async fn bot_bgr_get(
@@ -1144,6 +1302,7 @@ async fn bot_bgr_post(
 ) -> Envelope {
     let games: Vec<(String, String)> = body
         .get("GamesToRedeemInBackground")
+        .or_else(|| body.get("gamesToRedeemInBackground"))
         .and_then(|v| v.as_object())
         .map(|map| {
             map.iter()
@@ -1214,7 +1373,19 @@ fn class_type_response(defaults: serde_json::Value) -> serde_json::Value {
             body.insert(field.clone(), serde_json::Value::String(value.to_string()));
             let dotnet_type = match value {
                 serde_json::Value::Bool(_) => "System.Boolean",
-                serde_json::Value::Number(_) => "System.UInt32",
+                serde_json::Value::Number(n) => {
+                    if n.is_f64() {
+                        "System.Double"
+                    } else if matches!(field.as_str(), "SteamOwnerID" | "SteamMasterClanID")
+                        || n.as_u64().map(|v| v > u64::from(u32::MAX)).unwrap_or(false)
+                    {
+                        "System.UInt64"
+                    } else if n.as_i64().map(|v| v < 0).unwrap_or(false) {
+                        "System.Int64"
+                    } else {
+                        "System.UInt32"
+                    }
+                }
                 serde_json::Value::String(_) => "System.String",
                 serde_json::Value::Array(_) => "System.Collections.Generic.HashSet",
                 serde_json::Value::Object(_) => "System.Collections.Generic.Dictionary",
@@ -1403,7 +1574,7 @@ async fn github_wiki_history_get(Path(page): Path<String>) -> Envelope {
 /// NLog layout streams it: "yyyy-MM-dd HH:MM:SS|process|level|logger|text".
 /// Lines that do not start with a time pass through unchanged (ASF-ui's
 /// parser tolerates them as plain text).
-fn format_nlog_line(line: &str) -> String {
+fn format_nlog_line(epoch_secs: u64, line: &str) -> String {
     let bytes = line.as_bytes();
     let looks_like_time = bytes.len() > 9
         && bytes[2] == b':'
@@ -1415,11 +1586,9 @@ fn format_nlog_line(line: &str) -> String {
     }
     let (time, message) = line.split_at(8);
     let message = message.trim_start();
-    // UTC calendar date for today (civil-from-days, no chrono dependency).
-    let days = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() / 86_400)
-        .unwrap_or(0)) as i64;
+    // UTC calendar date of the moment the line was logged
+    // (civil-from-days, no chrono dependency).
+    let days = (epoch_secs / 86_400) as i64;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -1444,15 +1613,29 @@ async fn nlog_ws(
         // ASF streams only lines logged after the client connects;
         // history belongs to /Api/NLog/File. Sending the backlog here
         // made every stored line appear twice on the Log page.
-        let mut sent = state.handler.log_lines().len();
+        // Progress is tracked by the entries' absolute sequence
+        // numbers: the ring buffer evicts from the front once full, so
+        // a plain index into it would stall the stream forever at the
+        // cap (and skip or repeat lines around evictions).
+        let mut last_seq = state
+            .handler
+            .log_entries()
+            .last()
+            .map(|e| e.0)
+            .unwrap_or(0);
         loop {
-            let lines = state.handler.log_lines();
-            while sent < lines.len() {
+            let entries = state.handler.log_entries();
+            let pending: Vec<(u64, u64, String)> = entries
+                .iter()
+                .filter(|e| e.0 > last_seq)
+                .cloned()
+                .collect();
+            for entry in &pending {
                 // ASF-ui parses each frame as JSON and reads .Result, then
                 // splits the line as time|process|level|logger|text — raw
                 // text frames make the Log page render nothing at all.
                 let frame = serde_json::json!({
-                    "Result": format_nlog_line(&lines[sent])
+                    "Result": format_nlog_line(entry.1, &entry.2)
                 });
                 if socket
                     .send(Message::Text(frame.to_string().into()))
@@ -1461,7 +1644,7 @@ async fn nlog_ws(
                 {
                     return;
                 }
-                sent += 1;
+                last_seq = entry.0;
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
@@ -1678,6 +1861,7 @@ async fn require_authentication(
             ))
                 .into_response();
         }
+        state.clear_failed_auth(&ip);
     }
     next.run(request).await
 }
@@ -1978,6 +2162,55 @@ mod tests {
         assert_eq!(json["Success"], true);
         assert_eq!(json["Message"], "OK");
         assert_eq!(json["Result"], 1);
+    }
+
+    #[test]
+    fn confirmations_request_accepts_asf_and_panel_casing() {
+        // ASF-ui posts { accept: true }; with PascalCase-only serde
+        // renames that silently parsed as accept = false, turning an
+        // Accept click into a decline of every pending confirmation.
+        let panel: ConfirmationsRequest =
+            serde_json::from_value(serde_json::json!({"accept": true})).unwrap();
+        assert!(panel.accept);
+        let asf: ConfirmationsRequest =
+            serde_json::from_value(serde_json::json!({"Accept": false})).unwrap();
+        assert!(!asf.accept);
+        let full: ConfirmationsRequest = serde_json::from_value(serde_json::json!({
+            "accept": true, "acceptedCreatorIDs": ["42"], "acceptedType": 2
+        }))
+        .unwrap();
+        assert!(full.accept);
+        assert_eq!(full.accepted_type, Some(2));
+        assert_eq!(full.accepted_creator_ids.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn nlog_line_is_dated_by_its_own_epoch() {
+        // 2026-01-01T00:00:00Z: a line logged then must render with
+        // that date even when it is formatted days later.
+        let line = format_nlog_line(1_767_225_600, "00:00:05 hello");
+        assert!(line.starts_with("2026-01-01 00:00:05|"), "{line}");
+    }
+
+    #[test]
+    fn successful_auth_clears_the_failure_counter() {
+        let state = AppState::new(Arc::new(FakeApi::default()));
+        for _ in 0..5 {
+            state.note_failed_auth("203.0.113.7");
+        }
+        assert!(state.is_banned("203.0.113.7"));
+        state.clear_failed_auth("203.0.113.7");
+        assert!(!state.is_banned("203.0.113.7"));
+    }
+
+    #[test]
+    fn forwarded_for_only_counts_from_a_loopback_proxy() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-forwarded-for", "198.51.100.9".parse().unwrap());
+        let direct: Option<std::net::SocketAddr> = Some("203.0.113.7:5000".parse().unwrap());
+        assert_eq!(AppState::client_ip(&headers, direct), "203.0.113.7");
+        let proxied: Option<std::net::SocketAddr> = Some("127.0.0.1:8080".parse().unwrap());
+        assert_eq!(AppState::client_ip(&headers, proxied), "198.51.100.9");
     }
 
     #[test]

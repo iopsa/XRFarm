@@ -48,28 +48,61 @@ struct GuardAuthenticator {
     /// Code submitted while the logon is already waiting (ASF's IPC
     /// Input endpoint writes here via the client's setters).
     manual_code: Arc<Mutex<Option<String>>>,
+    /// The last code this authenticator returned: when Steam reports
+    /// it was incorrect, the same value must never be handed back
+    /// again (the retry has to wait for a genuinely new code).
+    last_code: Mutex<Option<String>>,
     /// EUserInputType currently being waited for (0 = none).
     awaiting: Arc<AtomicU8>,
 }
 
 
 impl GuardAuthenticator {
+    /// The code Steam just rejected, if the previous attempt failed:
+    /// it is banned from being returned again by this authenticator.
+    fn banned_code(&self, previous_code_was_incorrect: bool) -> Option<String> {
+        if previous_code_was_incorrect {
+            self.last_code.lock().ok().and_then(|slot| slot.clone())
+        } else {
+            None
+        }
+    }
+
+    fn remember_code(&self, code: &str) {
+        if let Ok(mut slot) = self.last_code.lock() {
+            *slot = Some(code.to_owned());
+        }
+    }
+
     /// Poll the manually-submitted code slot and the code file for up
     /// to ~10 minutes (the code belongs to the session that just began;
-    /// abandoning it early would invalidate the code).
-    async fn wait_for_submitted_code(&self) -> Option<String> {
+    /// abandoning it early would invalidate the code). A `banned` code
+    /// (the one Steam just rejected) is never returned again, and the
+    /// code file only counts when its content CHANGES after the wait
+    /// begins — whatever a previous session left in it is stale and
+    /// must not be submitted.
+    async fn wait_for_submitted_code(&self, banned: Option<&str>) -> Option<String> {
+        let initial_file = self.code_file.as_ref().and_then(|path| {
+            std::fs::read_to_string(path)
+                .ok()
+                .map(|text| text.trim().to_owned())
+        });
         for _ in 0..200 {
             if let Ok(slot) = self.manual_code.lock() {
                 if let Some(code) = &*slot {
-                    if !code.trim().is_empty() {
-                        return Some(code.trim().to_owned());
+                    let code = code.trim();
+                    if !code.is_empty() && Some(code) != banned {
+                        return Some(code.to_owned());
                     }
                 }
             }
             if let Some(path) = &self.code_file {
                 if let Ok(text) = std::fs::read_to_string(path) {
                     let code = text.trim().to_owned();
-                    if !code.is_empty() {
+                    if !code.is_empty()
+                        && Some(code.as_str()) != banned
+                        && initial_file.as_deref() != Some(code.as_str())
+                    {
                         return Some(code);
                     }
                 }
@@ -85,37 +118,58 @@ impl GuardAuthenticator {
 impl IAuthenticator for GuardAuthenticator {
     async fn get_device_code(
         &self,
-        _previous_code_was_incorrect: bool,
+        previous_code_was_incorrect: bool,
     ) -> Result<String, SteamError> {
+        let banned = self.banned_code(previous_code_was_incorrect);
         if let Some(code) = &self.device_code {
-            return Ok(code.clone());
+            if Some(code.as_str()) != banned.as_deref() {
+                self.remember_code(code);
+                return Ok(code.clone());
+            }
+            // The precomputed code was rejected: fall through and wait
+            // for a submitted one instead of resubmitting it verbatim.
         }
         // No code source: wait for one to be submitted (IPC Input) or
         // dropped into the code file, like the e-mail path below, and
         // advertise the wait as RequiredInput = TwoFactorAuthentication.
         self.awaiting.store(5, Ordering::SeqCst);
-        let result = self.wait_for_submitted_code().await;
+        let result = self.wait_for_submitted_code(banned.as_deref()).await;
         self.awaiting.store(0, Ordering::SeqCst);
-        result.ok_or_else(|| {
-            SteamError::Connection("no device (2FA) code available".to_string())
-        })
+        match result {
+            Some(code) => {
+                self.remember_code(&code);
+                Ok(code)
+            }
+            None => Err(SteamError::Connection(
+                "no device (2FA) code available".to_string(),
+            )),
+        }
     }
 
     async fn get_email_code(
         &self,
         _email: &str,
-        _previous_code_was_incorrect: bool,
+        previous_code_was_incorrect: bool,
     ) -> Result<String, SteamError> {
+        let banned = self.banned_code(previous_code_was_incorrect);
         if let Some(code) = &self.email_code {
-            return Ok(code.clone());
+            if Some(code.as_str()) != banned.as_deref() {
+                self.remember_code(code);
+                return Ok(code.clone());
+            }
+            // The configured code was rejected: wait for a submitted
+            // one instead of resubmitting it verbatim.
         }
         // Advertise the wait as RequiredInput = SteamGuard while polling
         // the submitted-code slot and the code file.
         self.awaiting.store(3, Ordering::SeqCst);
-        let result = self.wait_for_submitted_code().await;
+        let result = self.wait_for_submitted_code(banned.as_deref()).await;
         self.awaiting.store(0, Ordering::SeqCst);
         match result {
-            Some(code) => Ok(code),
+            Some(code) => {
+                self.remember_code(&code);
+                Ok(code)
+            }
             None => Err(SteamError::Connection("no e-mail code available".to_string())),
         }
     }
@@ -154,6 +208,13 @@ pub struct SteamKitClient {
     refresh_token: Option<String>,
     tokens: Arc<Mutex<Option<SessionTokens>>>,
     licenses: Arc<Mutex<Vec<u32>>>,
+    /// Set by the LicenseList callback: distinguishes "the license
+    /// list has not arrived yet" from "the account owns nothing"
+    /// (an arrived, empty list).
+    licenses_received: Arc<AtomicBool>,
+    /// Callback subscriptions live as long as the client, not the
+    /// logon (see the registration site in `log_on`).
+    callbacks_registered: bool,
     personas: Arc<Mutex<std::collections::HashMap<u64, String>>>,
     games_cache: Arc<Mutex<Vec<(u32, String)>>>,
     manual_code: Arc<Mutex<Option<String>>>,
@@ -209,6 +270,8 @@ impl SteamKitClient {
             refresh_token: None,
             tokens: Arc::new(Mutex::new(None)),
             licenses: Arc::new(Mutex::new(Vec::new())),
+            licenses_received: Arc::new(AtomicBool::new(false)),
+            callbacks_registered: false,
             personas: Arc::new(Mutex::new(std::collections::HashMap::new())),
             games_cache: Arc::new(Mutex::new(Vec::new())),
             manual_code: Arc::new(Mutex::new(None)),
@@ -228,9 +291,13 @@ impl SteamKitClient {
     }
 
     fn block_on_fresh_thread<F: FnOnce(&tokio::runtime::Runtime) + Send>(&self, f: F) {
-        let runtime = self.runtime.as_ref().expect("runtime alive");
+        // A panic inside the worker (e.g. the vendored library choking
+        // on a malformed CM message) must not take the calling bot
+        // thread down with it: swallow the join error and let the
+        // caller observe the missing result through its Option.
+        let Some(runtime) = self.runtime.as_ref() else { return };
         std::thread::scope(|scope| {
-            scope.spawn(move || f(runtime)).join().expect("steamkit worker thread");
+            let _ = scope.spawn(move || f(runtime)).join();
         });
     }
 
@@ -367,7 +434,13 @@ impl SteamClient for SteamKitClient {
     fn log_on(&mut self, login: &str, password: &str) -> Result<LoggedOn, LogOnError> {
         use steamkit::base::generated::steam_language::EResult;
 
-        // Callback subscriptions (registered once per logon attempt).
+        // Callback subscriptions (registered once per CLIENT, not per
+        // logon: the SkClient outlives individual logons and the
+        // vendored callback manager only ever adds registrations, so
+        // re-subscribing on every logon stacked duplicate handlers —
+        // after N reconnects, every callback fired N times).
+        if !self.callbacks_registered {
+            self.callbacks_registered = true;
         let flag = Arc::clone(&self.connected_flag);
         self.client.subscribe::<ConnectedCallback>(Box::new(move |_cb| {
             flag.store(true, Ordering::SeqCst);
@@ -379,11 +452,13 @@ impl SteamClient for SteamKitClient {
             }),
         );
         let licenses = Arc::clone(&self.licenses);
+        let licenses_received = Arc::clone(&self.licenses_received);
         self.client.subscribe::<steamkit::steam::handlers::steam_apps::callbacks::LicenseListCallback>(
             Box::new(move |cb| {
                 if let Ok(mut l) = licenses.lock() {
                     *l = cb.license_list().iter().map(|lic| lic.package_id()).collect();
                 }
+                licenses_received.store(true, Ordering::SeqCst);
             }),
         );
         let wallet = Arc::clone(&self.wallet);
@@ -466,6 +541,8 @@ impl SteamClient for SteamKitClient {
             }
         }));
 
+        }
+
         // steamkit-rs's default configuration uses an empty in-memory server
         // list (unlike SteamKit2, which fetches the Steam Directory list), so
         // an explicit CM endpoint is required. WebSocket on 443, Singapore.
@@ -489,6 +566,7 @@ impl SteamClient for SteamKitClient {
             email_code: self.auth_code.clone(),
             device_code: self.two_factor_code.clone(),
             manual_code: Arc::clone(&self.manual_code),
+            last_code: Mutex::new(None),
             awaiting: Arc::clone(&self.awaiting),
             code_file: Some(
                 std::env::var_os("XRF_GUARD_CODE_FILE")
@@ -705,7 +783,12 @@ impl SteamClient for SteamKitClient {
                 }
             }));
         });
-        let logged = out.expect("logon result")?;
+        let logged = match out {
+            Some(result) => result?,
+            None => {
+                return Err(LogOnError::Other("logon worker thread failed".into()));
+            }
+        };
         self.connected = true;
         // ASF sets the persona state right after logon (BotConfig
         // OnlineStatus/OnlineFlags via ResetPersonaState; default
@@ -845,6 +928,7 @@ impl SteamClient for SteamKitClient {
         }
         let client = Arc::clone(&self.client);
         let licenses = Arc::clone(&self.licenses);
+        let licenses_received = Arc::clone(&self.licenses_received);
         let games_cache = Arc::clone(&self.games_cache);
         let mut out: Option<Vec<u32>> = None;
         let out_ref = &mut out;
@@ -859,6 +943,12 @@ impl SteamClient for SteamKitClient {
                             packages = l.clone();
                             break;
                         }
+                    }
+                    // An arrived-but-empty list means the account
+                    // owns nothing: stop waiting instead of burning
+                    // the full 15 s on every owns query.
+                    if licenses_received.load(Ordering::SeqCst) {
+                        break;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -962,7 +1052,7 @@ impl SteamClient for SteamKitClient {
                 owned_ids
             }));
         });
-        out.expect("owned apps result")
+        out.unwrap_or_default()
     }
 
     fn owned_games(&self) -> Vec<(u32, String)> {
@@ -997,7 +1087,7 @@ impl SteamClient for SteamKitClient {
                 }
             }));
         });
-        out.expect("free license result")
+        out.unwrap_or_default()
     }
 
     fn set_nickname(&mut self, name: &str) -> bool {

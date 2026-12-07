@@ -83,9 +83,53 @@ struct BotHandle {
     handled_trades: Mutex<std::collections::BTreeSet<u64>>,
     /// ASF's `Actions.HandledGifts`: guest passes already redeemed.
     handled_gifts: Mutex<std::collections::BTreeSet<u64>>,
+    /// Guest passes whose redemption failed: `take_guest_passes`
+    /// drains the client's list, so failures are kept here and merged
+    /// back into the next round (otherwise they could never retry).
+    guest_pass_retries: Mutex<std::collections::BTreeSet<u64>>,
+    /// Serializes load-modify-save sequences against `<bot>.db`.
+    db_lock: Mutex<()>,
+    /// Cleared when this handle is replaced or deleted: its farming
+    /// loop thread holds the handle alive and must stop acting.
+    loop_alive: std::sync::atomic::AtomicBool,
     /// Lock-free Guard wait probe (live bots only): lets the creation
     /// gate poll the logon wait state without touching the bot mutex.
     awaiting_probe: Option<Arc<std::sync::atomic::AtomicU8>>,
+}
+
+/// Weak registry of every live handle, so a bot can find a peer bot
+/// by SteamID: the loot paths need the RECIPIENT's trade token, which
+/// lives in the recipient bot's own config.
+static PEER_HANDLES: Mutex<Vec<std::sync::Weak<BotHandle>>> = Mutex::new(Vec::new());
+
+fn register_peer(handle: &Arc<BotHandle>) {
+    let mut peers = PEER_HANDLES.lock().unwrap();
+    peers.retain(|w| w.strong_count() > 0);
+    if !peers.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(handle))) {
+        peers.push(Arc::downgrade(handle));
+    }
+}
+
+fn peer_handle(steam_id: u64) -> Option<Arc<BotHandle>> {
+    let peers = PEER_HANDLES.lock().unwrap();
+    peers
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .find(|h| h.steam_id() == Some(steam_id))
+}
+
+/// The trade token an offer to `steam_id` must carry: the recipient's
+/// own token when the recipient is one of our bots. (ASF fetches a
+/// foreign account's token from Steam; what must never happen is
+/// sending the SENDER's token, which the old loot paths did — Steam
+/// validates the token against the recipient.)
+fn peer_trade_token(steam_id: u64) -> Option<String> {
+    let token = peer_handle(steam_id)?.config_snapshot().steam_trade_token?;
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
 }
 
 impl BotHandle {
@@ -104,6 +148,9 @@ impl BotHandle {
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
+            guest_pass_retries: Mutex::new(std::collections::BTreeSet::new()),
+            db_lock: Mutex::new(()),
+            loop_alive: std::sync::atomic::AtomicBool::new(true),
             self_ref: Mutex::new(None),
             handled_trades: Mutex::new(std::collections::BTreeSet::new()),
             handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
@@ -127,6 +174,9 @@ impl BotHandle {
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
+            guest_pass_retries: Mutex::new(std::collections::BTreeSet::new()),
+            db_lock: Mutex::new(()),
+            loop_alive: std::sync::atomic::AtomicBool::new(true),
             self_ref: Mutex::new(None),
             handled_trades: Mutex::new(std::collections::BTreeSet::new()),
             handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
@@ -314,8 +364,9 @@ impl BotHandle {
     }
 
     /// ASF's `Actions.SendInventory` (loot form): every tradable item
-    /// of the given types goes to the first master. The trade token is
-    /// the sender's own `SteamTradeToken`, ASF's primary source.
+    /// of the given types goes to the first master, carrying the
+    /// MASTER's trade token (Steam validates it against the
+    /// recipient).
     fn send_loot(&self, types: &std::collections::BTreeSet<xrf_config::EAssetType>) -> Result<String, String> {
         let master = self.first_master_id();
         if master == 0 {
@@ -334,7 +385,7 @@ impl BotHandle {
         if selected.is_empty() {
             return Ok("There is nothing to send.".into());
         }
-        let token = self.config_snapshot().steam_trade_token.clone();
+        let token = peer_trade_token(master);
         self.send_items_to_id(master, token, &selected)
     }
 
@@ -346,11 +397,11 @@ impl BotHandle {
         if cfg.send_trade_period == 0 || cfg.lootable_types.is_empty() {
             return;
         }
-        if !cfg
-            .steam_user_permissions
-            .values()
-            .any(|access| *access >= xrf_config::e_bot_access::MASTER)
-        {
+        // ASF's timer gate is "a master exists"; first_master_id
+        // (which send_loot uses) also falls back to the global
+        // SteamOwnerID, so gating only on SteamUserPermissions made
+        // the timer never fire for owner-only setups.
+        if self.first_master_id() == 0 {
             return;
         }
         match self.send_loot(&cfg.lootable_types) {
@@ -414,7 +465,7 @@ impl BotHandle {
         }
         let send_items: Vec<(u64, u32)> =
             selected.iter().map(|a| (a.asset_id, a.amount)).collect();
-        match self.send_items_to_id(master, cfg.steam_trade_token.clone(), &send_items) {
+        match self.send_items_to_id(master, peer_trade_token(master), &send_items) {
             Ok(msg) => elog(&format!("Bot {}: completed sets: {msg}", self.name)),
             Err(e) => elog(&format!("Bot {}: completed sets send failed: {e}", self.name)),
         }
@@ -427,11 +478,18 @@ impl BotHandle {
         if !self.config_snapshot().accept_gifts {
             return;
         }
-        let passes = match &self.inner {
+        let mut passes = match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap().take_guest_passes(),
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock().unwrap().take_guest_passes(),
         };
+        // take_guest_passes drains the client's list, so a pass whose
+        // redemption failed would be gone for the rest of the session
+        // even though it leaves the handled set below for a retry:
+        // failed passes wait in a retry set and merge back in here.
+        passes.extend(self.guest_pass_retries.lock().unwrap().iter().copied());
+        passes.sort_unstable();
+        passes.dedup();
         for gid in passes {
             if !self.handled_gifts.lock().unwrap().insert(gid) {
                 continue;
@@ -444,6 +502,9 @@ impl BotHandle {
             elog(&format!("Bot {}: accepting guest pass {gid}: {ok}.", self.name));
             if !ok {
                 self.handled_gifts.lock().unwrap().remove(&gid);
+                self.guest_pass_retries.lock().unwrap().insert(gid);
+            } else {
+                self.guest_pass_retries.lock().unwrap().remove(&gid);
             }
         }
     }
@@ -600,17 +661,30 @@ impl BotHandle {
                     }
                 }
                 TradeResult::Blacklisted => {
-                    if session.decline_trade_offer(view.id) {
-                        self.handled_trades.lock().unwrap().remove(&view.id);
+                    // ASF converts a failed decline into TryAgain:
+                    // the ID leaves the handled set either way, so a
+                    // failed decline retries next round instead of
+                    // stranding the offer as already decided.
+                    if !session.decline_trade_offer(view.id) {
+                        elog(&format!(
+                            "Bot {}: declining trade {} failed, will retry.",
+                            self.name, view.id
+                        ));
                     }
+                    self.handled_trades.lock().unwrap().remove(&view.id);
                 }
                 TradeResult::Rejected
                     if cfg.bot_behaviour & xrf_config::e_bot_behaviour::REJECT_INVALID_TRADES
                         != 0 =>
                 {
-                    if session.decline_trade_offer(view.id) {
-                        self.handled_trades.lock().unwrap().remove(&view.id);
+                    // Same TryAgain conversion as the Blacklisted arm.
+                    if !session.decline_trade_offer(view.id) {
+                        elog(&format!(
+                            "Bot {}: declining trade {} failed, will retry.",
+                            self.name, view.id
+                        ));
                     }
+                    self.handled_trades.lock().unwrap().remove(&view.id);
                 }
                 TradeResult::TryAgain | TradeResult::RetryAfterOthers => {
                     self.handled_trades.lock().unwrap().remove(&view.id);
@@ -642,17 +716,44 @@ impl BotHandle {
             let mut minutes: u32 = 0;
             let mut reconnect_failures: u32 = 0;
             let mut next_reconnect_at: u32 = 0;
+            let mut trade_acc_secs: u64 = 0;
+            let mut send_acc_secs: u64 = 0;
+            let mut refresh_acc_secs: u64 = 0;
+            let mut last_tick = std::time::Instant::now();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
-                minutes += 1;
-                if !handle.is_running() {
-                    continue;
+                // The handle was replaced (config save, rename) or the
+                // bot was deleted: this loop belongs to a dead handle
+                // and must stop acting for it.
+                if !handle.loop_alive.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
                 }
+                // Credit real elapsed time: a trade round or a badge
+                // refresh can take minutes of HTTP work, and crediting
+                // a flat 60 s per iteration made every period timer
+                // (and the played-hours accrual) drift behind the
+                // wall clock.
+                let elapsed = last_tick.elapsed();
+                last_tick = std::time::Instant::now();
+                let elapsed_secs = elapsed.as_secs().max(1);
+                minutes += (elapsed_secs / 60) as u32;
                 // Auto-reconnect (execution-plan item 3): an unexpected
                 // CM disconnect is healed by logging on again with the
                 // stored refresh token, with exponential backoff
-                // (1, 2, 5, 15, 30, ... minutes between attempts).
-                if handle.connection_lost() && minutes >= next_reconnect_at {
+                // (1, 2, 5, 15, 30, ... minutes between attempts). The
+                // attempt also runs when the bot is DOWN after a failed
+                // (re)start: gating it on is_running() made one
+                // transient failure permanent, because the failed start
+                // left the bot Stopped and the retry branch sat below
+                // the gate. Bots the user stopped (persistent marker)
+                // or disabled are always left alone.
+                let down = !handle.is_running();
+                let lost = handle.connection_lost();
+                if (lost || down)
+                    && minutes >= next_reconnect_at
+                    && handle.config_snapshot().enabled
+                    && !handle.is_stopped_by_user()
+                {
                     elog(&format!(
                         "Bot {}: connection lost, reconnect attempt {}...",
                         handle.name,
@@ -669,7 +770,7 @@ impl BotHandle {
                             elog(&format!("Bot {}: reconnect failed: {e}", handle.name));
                             reconnect_failures += 1;
                             let backoff = [1u32, 2, 5, 15, 30]
-                                .get(reconnect_failures as usize)
+                                .get((reconnect_failures - 1) as usize)
                                 .copied()
                                 .unwrap_or(30);
                             next_reconnect_at = minutes + backoff;
@@ -677,25 +778,38 @@ impl BotHandle {
                     }
                     continue;
                 }
-                handle.farming_tick(std::time::Duration::from_secs(60));
+                if down {
+                    continue;
+                }
+                // Played time only accrues on a live connection.
+                if !lost {
+                    handle.farming_tick(elapsed.min(std::time::Duration::from_secs(300)));
+                }
                 // Register our SteamID for other bots' trading checks.
                 if let Some(id) = handle.steam_id() {
                     ALL_BOT_IDS.lock().unwrap().insert(id);
                 }
-                // ASF's TradeCheckTimer (TradeCheckPeriod minutes).
-                let trade_period = u32::from(handle.config_snapshot().trade_check_period);
-                if trade_period > 0 && minutes % trade_period == 0 {
+                // ASF's TradeCheckTimer (TradeCheckPeriod minutes),
+                // driven by accumulated real time, not tick counts.
+                trade_acc_secs += elapsed_secs;
+                let trade_period = u64::from(handle.config_snapshot().trade_check_period);
+                if trade_period > 0 && trade_acc_secs >= trade_period * 60 {
+                    trade_acc_secs = 0;
                     handle.process_trades();
                     handle.send_completed_sets();
                 }
                 // ASF's SendItemsTimer (SendTradePeriod hours).
-                let send_period = u32::from(handle.config_snapshot().send_trade_period);
-                if send_period > 0 && minutes % (send_period * 60) == 0 {
+                send_acc_secs += elapsed_secs;
+                let send_period = u64::from(handle.config_snapshot().send_trade_period);
+                if send_period > 0 && send_acc_secs >= send_period * 3600 {
+                    send_acc_secs = 0;
                     handle.send_loot_scheduled();
                 }
                 handle.accept_guest_passes();
-                let delay = u32::from(handle.farming_delay_minutes().max(1));
-                if minutes % delay == 0 {
+                refresh_acc_secs += elapsed_secs;
+                let delay = u64::from(handle.farming_delay_minutes().max(1));
+                if refresh_acc_secs >= delay * 60 {
+                    refresh_acc_secs = 0;
                     handle.refresh_farming();
                 }
             }
@@ -747,7 +861,7 @@ impl BotHandle {
                 "Paused": paused,
                 "TimeRemaining": time_remaining
             },
-            "GamesToRedeemInBackgroundCount": 0,
+            "GamesToRedeemInBackgroundCount": self.load_db().games_to_redeem_in_background.len(),
             "HasMobileAuthenticator": self.ma.lock().unwrap().is_some(),
             "IsConnectedAndLoggedOn": online,
             "IsPlayingPossible": true,
@@ -764,7 +878,6 @@ impl BotHandle {
             "KeepRunning": config_json.get("Enabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "Nickname": null,
             "QrChallengeURL": null,
-            "RequiredInput": 0,
             "SteamID": steam_id.unwrap_or(0),
             "WalletBalance": 0,
             "WalletBalanceDelayed": 0,
@@ -827,6 +940,16 @@ impl BotHandle {
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock().unwrap().config.clone(),
         }
+    }
+
+    /// Serialize load-modify-save sequences against the bot database:
+    /// token persistence, the stopped-by-user marker, list edits and
+    /// the background-redeemer queue used to race each other and
+    /// silently overwrite concurrent updates (a lost refresh token
+    /// forced a fresh Guard logon; a lost stop marker resurrected a
+    /// stopped bot after a restart).
+    fn db_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.db_lock.lock().unwrap()
     }
 
     fn load_db(&self) -> xrf_config::database::BotDatabase {
@@ -1125,6 +1248,7 @@ impl BotHandle {
                     });
                     let _ = std::fs::write(path, json.to_string());
                     // ASF's canonical store is the bot database.
+                    let _db_guard = self.db_guard();
                     let mut db = self.load_db();
                     db.refresh_token = Some(tokens.refresh_token.clone());
                     db.access_token = Some(tokens.access_token.clone());
@@ -1133,6 +1257,13 @@ impl BotHandle {
             }
         }
         if result.is_ok() {
+            self.ensure_farming_loop();
+        } else if self.config_snapshot().enabled && !self.is_stopped_by_user() {
+            // A failed start (Steam unreachable at boot, a transient
+            // logon error) still arms the loop: its reconnect branch
+            // retries with backoff instead of leaving the bot dead
+            // until a manual Start or a process restart. (A rolled-back
+            // creation kills the loop again in rollback_new_bot.)
             self.ensure_farming_loop();
         }
         result.map(|()| format!("Bot {} started, state: {}", self.name, self.state_text()))
@@ -1163,11 +1294,20 @@ impl BotHandle {
             .unwrap_or(0)
     }
 
+    /// End this handle's farming loop: the handle was replaced
+    /// (config save, rename) or the bot was deleted, and the loop
+    /// thread holds the handle alive — without this it kept waking
+    /// every minute against a dead bot for the process lifetime.
+    fn kill_loop(&self) {
+        self.loop_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn is_stopped_by_user(&self) -> bool {
         self.load_db().stopped_by_user
     }
 
     fn set_stopped_by_user(&self, stopped: bool) {
+        let _db_guard = self.db_guard();
         let mut db = self.load_db();
         if db.stopped_by_user != stopped {
             db.stopped_by_user = stopped;
@@ -1362,6 +1502,7 @@ impl BotHandle {
             if foreground {
                 return Err("Bot is not connected.".into());
             }
+            let _db_guard = self.db_guard();
             let mut db = self.load_db();
             for key in keys {
                 db.games_to_redeem_in_background
@@ -1457,6 +1598,9 @@ impl BotHandle {
         let dest_id = destination
             .steam_id()
             .ok_or_else(|| "Destination bot is not logged on.".to_string())?;
+        if dest_id == self.steam_id().unwrap_or(0) {
+            return Err("Refusing to send a trade offer to itself.".into());
+        }
         let dest_token = destination.config_snapshot().steam_trade_token;
         let items = self.inventory_items()?;
         let selected: Vec<&InvItem> = items
@@ -1471,79 +1615,15 @@ impl BotHandle {
         if selected.is_empty() {
             return Ok("There is nothing to send.".into());
         }
-        let session = self
-            .web_session()
-            .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
-        let assets: Vec<serde_json::Value> = selected
+        let items: Vec<(u64, u32)> = selected
             .iter()
-            .map(|i| {
-                serde_json::json!({
-                    "appid": 753, "contextid": "6", "amount": i.amount,
-                    "assetid": i.asset_id
-                })
-            })
+            .filter_map(|i| i.asset_id.parse::<u64>().ok().map(|id| (id, i.amount)))
+            .filter(|(id, _)| *id != 0)
             .collect();
-        let offer = serde_json::json!({
-            "newversion": true, "version": 4,
-            "me": { "assets": [], "currency": [], "ready": false },
-            "them": { "assets": assets, "currency": [], "ready": false }
-        });
-        let mut params = vec![
-            ("sessionid".to_owned(), session.session_id().to_owned()),
-            ("serverid".to_owned(), "1".to_owned()),
-            ("partner".to_owned(), dest_id.to_string()),
-            ("tradeoffermessage".to_owned(), String::new()),
-            ("json_tradeoffer".to_owned(), offer.to_string()),
-            ("captcha".to_owned(), String::new()),
-        ];
-        if let Some(token) = dest_token {
-            params.push((
-                "trade_offer_create_params".to_owned(),
-                serde_json::json!({ "trade_offer_access_token": token }).to_string(),
-            ));
-        }
-        let (status, body) =
-            session.post_form("https://steamcommunity.com/tradeoffer/new/send", &params)?;
-        if status != 200 {
-            return Err(format!("Trade offer failed with HTTP {status}."));
-        }
-        let value: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| format!("Invalid trade response: {e}"))?;
-        if let Some(error) = value.get("strError").and_then(|v| v.as_str()) {
-            return Err(format!("Steam refused the trade offer: {error}"));
-        }
-        let offer_id = value
-            .get("tradeofferid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?")
-            .to_owned();
-        let mut note = String::new();
-        if value.get("needs_mobile_confirmation").and_then(|v| v.as_bool()) == Some(true) {
-            if let Ok(offer_num) = offer_id.parse::<u64>() {
-                match self.handle_confirmations(true, Some(vec![offer_num]), Some(2)) {
-                    Ok(handled) if !handled.is_empty() => {
-                        note = " (mobile-confirmed)".to_owned();
-                    }
-                    _ => note = " (confirmation pending)".to_owned(),
-                }
-            }
-        }
-        // The inventory changed: with DismissInventoryNotifications
-        // the bot clears Steam's "new items" notification the way ASF
-        // does from OnInventoryChanged (ours is unobservable — no CM
-        // user-notification callback in steamkit-rs — so completed
-        // sends/accepts are the trigger points we do have).
-        if self.config_snapshot().bot_behaviour
-            & xrf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
-            != 0
-        {
-            session.mark_inventory();
-        }
-        Ok(format!(
-            "Sent trade offer {offer_id} with {} item(s) to {}.{note}",
-            selected.len(),
-            destination.name
-        ))
+        // send_items_to_id chunks to ASF's MaxItemsPerTrade and
+        // mobile-confirms each offer; building one oversized offer
+        // here made Steam reject any transfer of more than 255 items.
+        self.send_items_to_id(dest_id, dest_token, &items)
     }
 
     /// FB/FQ/MAB/TB list edits (…ADD/…RM), persisted to `<bot>.db`
@@ -1556,6 +1636,7 @@ impl BotHandle {
         values: &[String],
     ) -> Result<String, String> {
         use xrf_commands::ListKind;
+        let _db_guard = self.db_guard();
         let mut db = self.load_db();
         let parse_u32 = |v: &String| v.parse::<u32>().ok();
         let parse_u64 = |v: &String| v.parse::<u64>().ok();
@@ -1994,6 +2075,7 @@ impl CmdBotApi for BotHandle {
                 }
             }
             xrf_commands::Command::BackgroundGamesRedeemerClear { .. } => {
+                let _db_guard = self.db_guard();
                 let mut db = self.load_db();
                 let count = db.games_to_redeem_in_background.len();
                 db.games_to_redeem_in_background.clear();
@@ -2076,6 +2158,11 @@ impl BotResolver for Resolver<'_> {
         self.handles.iter()
             .find(|h| h.name.eq_ignore_ascii_case(name))
             .map(|h| h.as_ref() as &dyn CmdBotApi)
+    }
+    fn bot_with_name(&self, name: &str) -> Option<(String, &dyn CmdBotApi)> {
+        self.handles.iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| (h.name.clone(), h.as_ref() as &dyn CmdBotApi))
     }
     fn all_bots(&self) -> Vec<(String, &dyn CmdBotApi)> {
         self.handles.iter().map(|h| (h.name.clone(), h.as_ref() as &dyn CmdBotApi)).collect()
@@ -2206,7 +2293,9 @@ fn run_command(handles: &[Arc<BotHandle>], text: &str) -> Result<String, String>
 
 /// In-memory log ring buffer backing ASF's NLog file endpoint. Lines are
 /// also printed to stdout, exactly like before.
-static LOG_BUFFER: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+static LOG_BUFFER: Mutex<std::collections::VecDeque<(u64, u64, String)>> =
+    Mutex::new(std::collections::VecDeque::new());
+static LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn elog(message: &str) {
     println!("{message}");
@@ -2214,8 +2303,9 @@ fn elog(message: &str) {
         .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let tod = secs % 86_400;
     let line = format!("{:02}:{:02}:{:02} {message}", tod / 3600, (tod % 3600) / 60, tod % 60);
+    let seq = LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let mut buffer = LOG_BUFFER.lock().unwrap();
-    buffer.push_back(line);
+    buffer.push_back((seq, secs, line));
     while buffer.len() > 500 {
         buffer.pop_front();
     }
@@ -2272,6 +2362,7 @@ impl IpcBots {
         } else {
             BotHandle::fake_in(name.to_owned(), cfg, ma, self.config_dir.clone())
         };
+        register_peer(&handle);
         handle.configure_farming(&self.global_blacklist, self.max_farming_time, self.farming_delay);
         handle.set_guard_code(self.guard_code.clone());
         handle.arm_mafile_code();
@@ -2308,11 +2399,12 @@ fn rollback_new_bot(
     handle: &BotHandle,
 ) {
     let _ = handle.stop_inner();
+    handle.kill_loop();
     handles
         .lock()
         .unwrap()
         .retain(|h| !h.name.eq_ignore_ascii_case(name));
-    for suffix in ["json", "tokens.json", "db"] {
+    for suffix in ["json", "tokens.json", "db", "maFile"] {
         let _ = std::fs::remove_file(config_dir.join(format!("{name}.{suffix}")));
     }
     elog(&format!(
@@ -2355,10 +2447,19 @@ impl IpcBotApi for IpcBots {
     fn bot_details(&self, name: &str) -> Option<serde_json::Value> {
         self.find(name).map(|h| h.details())
     }
-    fn pause_bot(&self, name: &str) -> Result<bool, String> {
+    fn pause_bot(
+        &self,
+        name: &str,
+        permanent: bool,
+        resume_in_seconds: u32,
+    ) -> Result<bool, String> {
         let h = self.find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        CmdBotApi::pause(h.as_ref(), false).map(|_| true)
+        if resume_in_seconds > 0 {
+            CmdBotApi::pause_timed(h.as_ref(), Some(u64::from(resume_in_seconds))).map(|_| true)
+        } else {
+            CmdBotApi::pause(h.as_ref(), permanent).map(|_| true)
+        }
     }
     fn resume_bot(&self, name: &str) -> Result<bool, String> {
         let h = self.find(name)
@@ -2416,13 +2517,24 @@ impl IpcBotApi for IpcBots {
             .iter()
             .any(|h| h.name.eq_ignore_ascii_case(name));
         let handle = self.make_handle(name, cfg);
+        let mut carry_pause = false;
         {
             let mut handles = self.handles.lock().unwrap();
             if let Some(pos) = handles.iter().position(|h| h.name.eq_ignore_ascii_case(name)) {
                 let old = handles.remove(pos);
                 let _ = old.stop_inner();
+                old.kill_loop();
+                if *old.paused.lock().unwrap() {
+                    carry_pause = true;
+                }
             }
             handles.push(handle.clone());
+        }
+        if carry_pause {
+            // A config save replaces the handle; ASF keeps a paused
+            // bot paused, so the pause carries over to the new handle
+            // instead of silently resuming the bot.
+            let _ = CmdBotApi::pause(handle.as_ref(), false);
         }
         elog(&format!("Bot {name} config saved (created or updated)."));
         if enabled && is_new {
@@ -2507,8 +2619,13 @@ impl IpcBotApi for IpcBots {
         };
         let handle = removed.ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         elog(&format!("Bot {} deleted.", handle.name));
+        let sid = handle.steam_id();
         let _ = handle.stop_inner();
-        for suffix in ["json", "tokens.json", "db"] {
+        handle.kill_loop();
+        if let Some(id) = sid {
+            ALL_BOT_IDS.lock().unwrap().remove(&id);
+        }
+        for suffix in ["json", "tokens.json", "db", "maFile"] {
             let _ = std::fs::remove_file(self.config_dir.join(format!("{name}.{suffix}")));
         }
         Ok(true)
@@ -2554,7 +2671,7 @@ impl IpcBotApi for IpcBots {
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         h.remove_authenticator()
     }
-    fn log_lines(&self) -> Vec<String> {
+    fn log_entries(&self) -> Vec<(u64, u64, String)> {
         LOG_BUFFER.lock().unwrap().iter().cloned().collect()
     }
     fn global_config(&self) -> Option<serde_json::Value> {
@@ -2683,6 +2800,7 @@ impl IpcBotApi for IpcBots {
         if was_running {
             let _ = old.stop_inner();
         }
+        old.kill_loop();
         std::fs::rename(&old_path, &new_path)
             .map_err(|e| format!("Couldn't rename the bot config: {e}"))?;
         for suffix in ["tokens.json", "db", "maFile"] {
@@ -2765,6 +2883,7 @@ impl IpcBotApi for IpcBots {
         let h = self
             .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        let _db_guard = h.db_guard();
         let mut db = h.load_db();
         db.games_to_redeem_in_background = games;
         h.save_db(&db)?;
@@ -2774,6 +2893,7 @@ impl IpcBotApi for IpcBots {
         let h = self
             .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        let _db_guard = h.db_guard();
         let mut db = h.load_db();
         db.games_to_redeem_in_background.clear();
         h.save_db(&db)?;

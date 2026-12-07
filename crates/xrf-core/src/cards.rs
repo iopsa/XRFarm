@@ -76,6 +76,11 @@ fn first_number(text: &str) -> Option<f32> {
         if c.is_ascii_digit() || (c == '.' && seen_digit && !num.contains('.')) {
             num.push(c);
             seen_digit = true;
+        } else if c == ',' && seen_digit {
+            // Thousands separator ("1,234 hrs on record"): skip it
+            // instead of ending the number at the comma (which used
+            // to parse 1,234 hours as 1.0).
+            continue;
         } else if seen_digit {
             break;
         }

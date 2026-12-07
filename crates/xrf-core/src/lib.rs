@@ -48,6 +48,11 @@ pub struct Bot<C: SteamClient> {
     idling_blacklist: std::collections::BTreeSet<u32>,
     family_sharing_ids: std::collections::BTreeSet<u64>,
     max_farming_time_hours: u8,
+    /// Latched when MaxFarmingTime trips: the budget is per logon
+    /// session, so the periodic badge refresh must not re-enter
+    /// farming (and trip the limit again) every cycle. Cleared by
+    /// `Bot::start` together with the farmed-time counter.
+    max_farming_exhausted: bool,
     farming_delay_minutes: u8,
     parental_cache: std::sync::Mutex<Option<ParentalResolution>>,
 }
@@ -80,6 +85,7 @@ impl<C: SteamClient> Bot<C> {
             idling_blacklist: std::collections::BTreeSet::new(),
             family_sharing_ids: std::collections::BTreeSet::new(),
             max_farming_time_hours: 10,
+            max_farming_exhausted: false,
             farming_delay_minutes: 15,
             parental_cache: std::sync::Mutex::new(None),
         }
@@ -431,8 +437,13 @@ impl<C: SteamClient> Bot<C> {
             && self.farming.farmed_total
                 >= std::time::Duration::from_secs(u64::from(self.max_farming_time_hours) * 3600)
         {
-            // ASF stops farming when MaxFarmingTime is reached and falls
-            // back to the idle games until the next farming round.
+            // ASF stops farming when MaxFarmingTime is reached and
+            // falls back to the idle games. Latch the exhaustion: the
+            // budget covers the whole logon session, and without the
+            // latch the next badge refresh re-entered farming and
+            // tripped the limit again a minute later, flip-flopping
+            // the bot between Farming and Online until relog.
+            self.max_farming_exhausted = true;
             self.play_idle();
             self.state = BotState::Online;
             return;
@@ -480,6 +491,7 @@ impl<C: SteamClient> Bot<C> {
         self.account_name = Some(logged.account_name);
         self.state = BotState::Online;
         self.farming.farmed_total = std::time::Duration::ZERO;
+        self.max_farming_exhausted = false;
         // Badge discovery first (real card data); falls back silently to
         // the owned-apps queue when the web session is unavailable.
         let _ = self.refresh_farming();
@@ -498,7 +510,7 @@ impl<C: SteamClient> Bot<C> {
             }
             return;
         }
-        if !self.paused {
+        if !self.paused && !self.max_farming_exhausted {
             if self.farming.badge_data {
                 if !self.farming.games.is_empty() {
                     let apps = self.farming.select_apps(self.config.hours_until_card_drops);

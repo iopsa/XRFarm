@@ -329,6 +329,12 @@ pub trait BotResolver {
     fn current(&self) -> (&str, &dyn BotApi);
     /// A bot by name (ASF bot names are case-insensitive).
     fn bot(&self, name: &str) -> Option<&dyn BotApi>;
+    /// A bot by name, together with its canonical (config-cased) name:
+    /// ASF prefixes replies with the bot's real name, not with the
+    /// caller's spelling of it.
+    fn bot_with_name(&self, name: &str) -> Option<(String, &dyn BotApi)> {
+        self.bot(name).map(|bot| (name.to_owned(), bot))
+    }
     /// All bots, for the special `ASF` target and `SA`.
     fn all_bots(&self) -> Vec<(String, &dyn BotApi)>;
     /// The ASF process, for global commands.
@@ -580,6 +586,27 @@ pub fn execute_with_access(
         _ => {}
     }
 
+    // Resolve one target bot and run the command against it, with
+    // ASF's reply shape. Shared by the single-target and the
+    // comma-list paths below.
+    let resolve_and_run = |target: &str| -> String {
+        match resolver.bot_with_name(target) {
+            Some((canonical, bot)) => {
+                let effective = if target.eq_ignore_ascii_case(current_name) {
+                    receiving_access
+                } else {
+                    proxy_access(receiving_access, access_of(target))
+                };
+                if effective < min_access(cmd) {
+                    denied(&canonical)
+                } else {
+                    bot_reply(&canonical, dispatch_bot(cmd, bot))
+                }
+            }
+            None => static_reply(&bot_not_found(target)),
+        }
+    };
+
     // Per-bot commands: resolve the target and apply the proxy rule.
     match cmd.target() {
         // Bare form: the receiving bot.
@@ -613,21 +640,24 @@ pub fn execute_with_access(
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        Some(name) => match resolver.bot(name) {
-            Some(bot) => {
-                let effective = if name.eq_ignore_ascii_case(current_name) {
-                    receiving_access
-                } else {
-                    proxy_access(receiving_access, access_of(name))
-                };
-                if effective < min_access(cmd) {
-                    denied(name)
-                } else {
-                    bot_reply(name, dispatch_bot(cmd, bot))
-                }
+        Some(name) => {
+            // ASF accepts a comma-separated list of target bots; each
+            // entry is resolved and answered in turn, the replies
+            // joined by newlines like the all-bots target above.
+            let parts: Vec<&str> = name
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect();
+            if parts.len() > 1 {
+                return parts
+                    .iter()
+                    .map(|part| resolve_and_run(part))
+                    .collect::<Vec<_>>()
+                    .join("\n");
             }
-            None => static_reply(&bot_not_found(name)),
-        },
+            resolve_and_run(parts.first().copied().unwrap_or(name))
+        }
     }
 }
 
