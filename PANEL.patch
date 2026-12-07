@@ -512,7 +512,7 @@ index 65390b0..fd1ef49 100644
    "none": "Ništa",
    "other": "Drugo",
 diff --git a/src/i18n/locale/cs-CZ.json b/src/i18n/locale/cs-CZ.json
-index 5942e21..b20fb60 100644
+index 5942e21..c94b4eb 100644
 --- a/src/i18n/locale/cs-CZ.json
 +++ b/src/i18n/locale/cs-CZ.json
 @@ -2,12 +2,12 @@
@@ -533,17 +533,33 @@ index 5942e21..b20fb60 100644
    "2fa-reject": "Odmítnout všechna potvrzení",
    "2fa-reject-not-found": "Neexistují žádná potvrzení k odmítnutí!",
    "2fa-reject-success": "{PLURAL:n|{n} potvrzení bylo|{n} potvrzení bylo} odmítnuto} pro {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Přidat",
    "advanced": "Rozšířené",
    "all": "Vše",
 -  "asf-config": "ASF Config",
 -  "asf-bans": "IP Bany",
+-  "asf-bans-deleted": "Odstraněno zabanované IP: {ip}",
+-  "asf-bans-deleted-all": "Ostraněny všechny zabanované IP adresy",
+-  "asf-bans-empty": "Žádné zakázané IP adresy k zobrazení",
+-  "asf-bans-refresh": "Obnovit",
+-  "asf-bans-copied": "IP zkopírována do schránky!",
+-  "asf-bans-copy": "Zkopírovat IP do schránky",
+-  "asf-bans-remove": "Odstranit ban",
+-  "asf-bans-remove-all": "Odstranit všechny bany",
 +  "xrf-config": "XRF Config",
 +  "xrf-bans": "IP Bany",
-   "asf-bans-deleted": "Odstraněno zabanované IP: {ip}",
-   "asf-bans-deleted-all": "Ostraněny všechny zabanované IP adresy",
-   "asf-bans-empty": "Žádné zakázané IP adresy k zobrazení",
++  "xrf-bans-deleted": "Odstraněno zabanované IP: {ip}",
++  "xrf-bans-deleted-all": "Ostraněny všechny zabanované IP adresy",
++  "xrf-bans-empty": "Žádné zakázané IP adresy k zobrazení",
++  "xrf-bans-refresh": "Obnovit",
++  "xrf-bans-copied": "IP zkopírována do schránky!",
++  "xrf-bans-copy": "Zkopírovat IP do schránky",
++  "xrf-bans-remove": "Odstranit ban",
++  "xrf-bans-remove-all": "Odstranit všechny bany",
+   "back": "Zpět",
+   "basic": "Základní",
+   "bgr-background-queue": "Ve frontě na pozadí zbývá {n} her.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} použito|{n} použito}",
    "bot-copy": "Kopírovat bota",
@@ -639,7 +655,7 @@ index 5942e21..b20fb60 100644
    "welcome-message-todo": "Je třeba udělat tyto kroky:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/da-DK.json b/src/i18n/locale/da-DK.json
-index a18d623..d78f133 100644
+index a18d623..e5e7db5 100644
 --- a/src/i18n/locale/da-DK.json
 +++ b/src/i18n/locale/da-DK.json
 @@ -2,12 +2,12 @@
@@ -660,17 +676,33 @@ index a18d623..d78f133 100644
    "2fa-reject": "Afvise alle bekræftelser",
    "2fa-reject-not-found": "Der er ingen bekræftelser, der skal afvises!",
    "2fa-reject-success": "{PLURAL:nţ{n} bekræftelse blev afvist{n} bekræftelser var} for {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Tilføj",
    "advanced": "Avanceret",
    "all": "Alle",
 -  "asf-config": "ASF-konfiguration",
 -  "asf-bans": "Ip Udelukkelse",
+-  "asf-bans-deleted": "Fjernet blokeret IP: {ip}",
+-  "asf-bans-deleted-all": "Fjernet alle bandlyste IP'er",
+-  "asf-bans-empty": "Ingen udelukkede IP'er at vise",
+-  "asf-bans-refresh": "Opdater",
+-  "asf-bans-copied": "IP kopieret til udklipsholder!",
+-  "asf-bans-copy": "Kopiér IP til udklipsholder",
+-  "asf-bans-remove": "Remove ban",
+-  "asf-bans-remove-all": "Fjern alle bans",
 +  "xrf-config": "XRF-konfiguration",
 +  "xrf-bans": "Ip Udelukkelse",
-   "asf-bans-deleted": "Fjernet blokeret IP: {ip}",
-   "asf-bans-deleted-all": "Fjernet alle bandlyste IP'er",
-   "asf-bans-empty": "Ingen udelukkede IP'er at vise",
++  "xrf-bans-deleted": "Fjernet blokeret IP: {ip}",
++  "xrf-bans-deleted-all": "Fjernet alle bandlyste IP'er",
++  "xrf-bans-empty": "Ingen udelukkede IP'er at vise",
++  "xrf-bans-refresh": "Opdater",
++  "xrf-bans-copied": "IP kopieret til udklipsholder!",
++  "xrf-bans-copy": "Kopiér IP til udklipsholder",
++  "xrf-bans-remove": "Remove ban",
++  "xrf-bans-remove-all": "Fjern alle bans",
+   "back": "Tilbage",
+   "basic": "Grundlæggende",
+   "bgr-background-queue": "Der er {n} spil tilbage i baggrundskøen.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:nţ{n} usedţ{n} used}",
    "bot-copy": "Kopiér bot",
@@ -766,7 +798,7 @@ index a18d623..d78f133 100644
    "welcome-message-todo": "Følgende ting skal gøres:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/de-DE.json b/src/i18n/locale/de-DE.json
-index 7e57a46..29fba2f 100644
+index 7e57a46..71cdbe1 100644
 --- a/src/i18n/locale/de-DE.json
 +++ b/src/i18n/locale/de-DE.json
 @@ -2,12 +2,12 @@
@@ -787,17 +819,33 @@ index 7e57a46..29fba2f 100644
    "2fa-reject": "Alle Bestätigungen ablehnen",
    "2fa-reject-not-found": "Es gibt keine Bestätigungen zum Ablehnen!",
    "2fa-reject-success": "{PLURAL:n|{n} Bestätigung wurde|{n} Bestätigungen wurden} für {bot} abgelehnt!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Hinzufügen",
    "advanced": "Erweitert",
    "all": "Alle(s)",
 -  "asf-config": "ASF-Einstellungen",
 -  "asf-bans": "IP-Sperren",
+-  "asf-bans-deleted": "Gesperrte IP entfernt: {ip}",
+-  "asf-bans-deleted-all": "Alle gesperrten IPs entfernt",
+-  "asf-bans-empty": "Keine gesperrten IPs zum Anzeigen",
+-  "asf-bans-refresh": "Aktualisieren",
+-  "asf-bans-copied": "IP zur Zwischenablage kopiert!",
+-  "asf-bans-copy": "Kopiere IP zur Zwischenablage",
+-  "asf-bans-remove": "Sperrung aufheben",
+-  "asf-bans-remove-all": "Alle Sperren aufheben",
 +  "xrf-config": "XRF-Einstellungen",
 +  "xrf-bans": "IP-Sperren",
-   "asf-bans-deleted": "Gesperrte IP entfernt: {ip}",
-   "asf-bans-deleted-all": "Alle gesperrten IPs entfernt",
-   "asf-bans-empty": "Keine gesperrten IPs zum Anzeigen",
++  "xrf-bans-deleted": "Gesperrte IP entfernt: {ip}",
++  "xrf-bans-deleted-all": "Alle gesperrten IPs entfernt",
++  "xrf-bans-empty": "Keine gesperrten IPs zum Anzeigen",
++  "xrf-bans-refresh": "Aktualisieren",
++  "xrf-bans-copied": "IP zur Zwischenablage kopiert!",
++  "xrf-bans-copy": "Kopiere IP zur Zwischenablage",
++  "xrf-bans-remove": "Sperrung aufheben",
++  "xrf-bans-remove-all": "Alle Sperren aufheben",
+   "back": "Zurück",
+   "basic": "Grundlagen",
+   "bgr-background-queue": "Es {PLURAL:n|verbleibt {n} Spiel|verbleiben {n} Spiele} in der Hintergrundwarteschlange.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} verwendet|{n} verwendet}",
    "bot-copy": "Bot kopieren",
@@ -893,7 +941,7 @@ index 7e57a46..29fba2f 100644
    "welcome-message-todo": "Die folgenden Dinge sollten erledigt werden:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..db48f61 100644
+index d25fe57..9bda3ee 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -2,12 +2,12 @@
@@ -914,17 +962,33 @@ index d25fe57..db48f61 100644
    "2fa-reject": "Reject all confirmations",
    "2fa-reject-not-found": "There are no confirmations to reject!",
    "2fa-reject-success": "{PLURAL:n|{n} confirmation was|{n} confirmations were} rejected for {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Add",
    "advanced": "Advanced",
    "all": "All",
 -  "asf-config": "ASF Config",
 -  "asf-bans": "IP Bans",
+-  "asf-bans-deleted": "Removed banned IP: {ip}",
+-  "asf-bans-deleted-all": "Removed all banned IPs",
+-  "asf-bans-empty": "No banned IPs to show",
+-  "asf-bans-refresh": "Refresh",
+-  "asf-bans-copied": "Copied IP to clipboard!",
+-  "asf-bans-copy": "Copy IP to clipboard",
+-  "asf-bans-remove": "Remove ban",
+-  "asf-bans-remove-all": "Remove all bans",
 +  "xrf-config": "XRF Config",
 +  "xrf-bans": "IP Bans",
-   "asf-bans-deleted": "Removed banned IP: {ip}",
-   "asf-bans-deleted-all": "Removed all banned IPs",
-   "asf-bans-empty": "No banned IPs to show",
++  "xrf-bans-deleted": "Removed banned IP: {ip}",
++  "xrf-bans-deleted-all": "Removed all banned IPs",
++  "xrf-bans-empty": "No banned IPs to show",
++  "xrf-bans-refresh": "Refresh",
++  "xrf-bans-copied": "Copied IP to clipboard!",
++  "xrf-bans-copy": "Copy IP to clipboard",
++  "xrf-bans-remove": "Remove ban",
++  "xrf-bans-remove-all": "Remove all bans",
+   "back": "Back",
+   "basic": "Basic",
+   "bgr-background-queue": "There {PLURAL:n|is {n} game|are {n} games} remaining in the background queue.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} used|{n} used}",
    "bot-copy": "Copy bot",
@@ -1020,7 +1084,7 @@ index d25fe57..db48f61 100644
    "welcome-message-todo": "The following things should be done:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/el-GR.json b/src/i18n/locale/el-GR.json
-index 367b135..9c1f9bd 100644
+index 367b135..c18a0be 100644
 --- a/src/i18n/locale/el-GR.json
 +++ b/src/i18n/locale/el-GR.json
 @@ -2,12 +2,12 @@
@@ -1041,17 +1105,31 @@ index 367b135..9c1f9bd 100644
    "2fa-reject": "Απόρριψη όλων των επιβεβαιώσεων",
    "2fa-reject-not-found": "Δεν υπάρχουν επιβεβαιώσεις προς απόρριψη!",
    "2fa-reject-success": "{PLURAL:n|{n} επιβεβαίωση που απορρίφθηκε|{n} επιβεβαιώσεις που απορρίφθηκαν} για {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,15 +18,15 @@
    "add": "Προσθήκη",
    "advanced": "Προχωρημένες",
    "all": "Όλα",
 -  "asf-config": "ASF Config",
 -  "asf-bans": "Απαγορεύσεις IP",
+-  "asf-bans-deleted-all": "Αφαιρέθηκαν όλες οι αποκλεισμένες IPs",
+-  "asf-bans-empty": "Δεν υπάρχουν αποκλεισμένα IPs για εμφάνιση",
+-  "asf-bans-refresh": "Ανανέωση",
+-  "asf-bans-copied": "Αντιγράφηκε IP στο πρόχειρο!",
+-  "asf-bans-copy": "Αντιγραφή IP στο πρόχειρο",
+-  "asf-bans-remove": "Κατάργηση Απαγόρευσης",
+-  "asf-bans-remove-all": "Κατάργηση όλων των απαγορεύσεων",
 +  "xrf-config": "XRF Config",
 +  "xrf-bans": "Απαγορεύσεις IP",
-   "asf-bans-deleted-all": "Αφαιρέθηκαν όλες οι αποκλεισμένες IPs",
-   "asf-bans-empty": "Δεν υπάρχουν αποκλεισμένα IPs για εμφάνιση",
-   "asf-bans-refresh": "Ανανέωση",
++  "xrf-bans-deleted-all": "Αφαιρέθηκαν όλες οι αποκλεισμένες IPs",
++  "xrf-bans-empty": "Δεν υπάρχουν αποκλεισμένα IPs για εμφάνιση",
++  "xrf-bans-refresh": "Ανανέωση",
++  "xrf-bans-copied": "Αντιγράφηκε IP στο πρόχειρο!",
++  "xrf-bans-copy": "Αντιγραφή IP στο πρόχειρο",
++  "xrf-bans-remove": "Κατάργηση Απαγόρευσης",
++  "xrf-bans-remove-all": "Κατάργηση όλων των απαγορεύσεων",
+   "back": "Πίσω",
+   "basic": "Βασικά",
+   "bgr-background-queue": "{PLURAL:n|Υπάρχει {n} παιχνίδι που απομένει|Υπάρχουν {n} παιχνίδια που απομένουν} στην ουρά στο παρασκήνιο.",
 @@ -42,7 +42,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} χρησιμοποιήθηκε|{n} χρησιμοποιήθηκαν}",
    "bot-copy": "Αντιγραφή bot",
@@ -1147,7 +1225,7 @@ index 367b135..9c1f9bd 100644
    "welcome-message-todo": "Πρέπει να γίνουν τα εξής:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/es-ES.json b/src/i18n/locale/es-ES.json
-index 5eaa614..61c611f 100644
+index 5eaa614..7dea113 100644
 --- a/src/i18n/locale/es-ES.json
 +++ b/src/i18n/locale/es-ES.json
 @@ -2,12 +2,12 @@
@@ -1168,17 +1246,33 @@ index 5eaa614..61c611f 100644
    "2fa-reject": "Rechazar todas las confirmaciones",
    "2fa-reject-not-found": "¡No hay confirmaciones para rechazar!",
    "2fa-reject-success": "¡{PLURAL:n|{n} confirmación fue rechazada|{n} confirmaciones fueron rechazadas} por {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Añadir",
    "advanced": "Avanzado",
    "all": "Todo",
 -  "asf-config": "Configuración de ASF",
 -  "asf-bans": "Bloqueos de IP",
+-  "asf-bans-deleted": "Se eliminó la IP bloqueada: {ip}",
+-  "asf-bans-deleted-all": "Se eliminaron todas las IP bloqueadas",
+-  "asf-bans-empty": "No hay IP bloqueadas para mostrar",
+-  "asf-bans-refresh": "Actualizar",
+-  "asf-bans-copied": "¡IP copiada al portapapeles!",
+-  "asf-bans-copy": "Copiar IP al portapapeles",
+-  "asf-bans-remove": "Eliminar bloqueo",
+-  "asf-bans-remove-all": "Eliminar todos los bloqueos",
 +  "xrf-config": "Configuración de XRF",
 +  "xrf-bans": "Bloqueos de IP",
-   "asf-bans-deleted": "Se eliminó la IP bloqueada: {ip}",
-   "asf-bans-deleted-all": "Se eliminaron todas las IP bloqueadas",
-   "asf-bans-empty": "No hay IP bloqueadas para mostrar",
++  "xrf-bans-deleted": "Se eliminó la IP bloqueada: {ip}",
++  "xrf-bans-deleted-all": "Se eliminaron todas las IP bloqueadas",
++  "xrf-bans-empty": "No hay IP bloqueadas para mostrar",
++  "xrf-bans-refresh": "Actualizar",
++  "xrf-bans-copied": "¡IP copiada al portapapeles!",
++  "xrf-bans-copy": "Copiar IP al portapapeles",
++  "xrf-bans-remove": "Eliminar bloqueo",
++  "xrf-bans-remove-all": "Eliminar todos los bloqueos",
+   "back": "Atrás",
+   "basic": "Básico",
+   "bgr-background-queue": "Hay {PLURAL:n|{n} juego restante|{n} juegos restantes} en la cola en segundo plano.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} usada|{n} usadas}",
    "bot-copy": "Copiar bot",
@@ -1274,7 +1368,7 @@ index 5eaa614..61c611f 100644
    "welcome-message-todo": "Deben realizarse las siguientes acciones:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/fa-IR.json b/src/i18n/locale/fa-IR.json
-index 30d2991..2d9a057 100644
+index 30d2991..645e31e 100644
 --- a/src/i18n/locale/fa-IR.json
 +++ b/src/i18n/locale/fa-IR.json
 @@ -2,12 +2,12 @@
@@ -1295,17 +1389,33 @@ index 30d2991..2d9a057 100644
    "2fa-reject": "رد کردن همه ی تاییدیه ها",
    "2fa-reject-not-found": "هیچ تاییدیه ای برای رد کردن وجود ندارد!",
    "2fa-reject-success": "تعداد {n} تاییدیه برای ربات {bot} رد شد!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "افزودن",
    "advanced": "پیشرفته",
    "all": "همه",
 -  "asf-config": "کانفیگ ASF",
 -  "asf-bans": "مسدودیت IP ها",
+-  "asf-bans-deleted": "آیپی بن شده پاک شد: {ip}",
+-  "asf-bans-deleted-all": "همه ی آیپی های بن شده پاک شدند",
+-  "asf-bans-empty": "آیپی بن شده ای وجود ندارد",
+-  "asf-bans-refresh": "رفرش",
+-  "asf-bans-copied": "آیپی در کلیپ بورد ذخیره شد!",
+-  "asf-bans-copy": "کپی کردن آیپی در کلیپ بورد",
+-  "asf-bans-remove": "حذف بن",
+-  "asf-bans-remove-all": "حذف تمامی بن ها",
 +  "xrf-config": "کانفیگ XRF",
 +  "xrf-bans": "مسدودیت IP ها",
-   "asf-bans-deleted": "آیپی بن شده پاک شد: {ip}",
-   "asf-bans-deleted-all": "همه ی آیپی های بن شده پاک شدند",
-   "asf-bans-empty": "آیپی بن شده ای وجود ندارد",
++  "xrf-bans-deleted": "آیپی بن شده پاک شد: {ip}",
++  "xrf-bans-deleted-all": "همه ی آیپی های بن شده پاک شدند",
++  "xrf-bans-empty": "آیپی بن شده ای وجود ندارد",
++  "xrf-bans-refresh": "رفرش",
++  "xrf-bans-copied": "آیپی در کلیپ بورد ذخیره شد!",
++  "xrf-bans-copy": "کپی کردن آیپی در کلیپ بورد",
++  "xrf-bans-remove": "حذف بن",
++  "xrf-bans-remove-all": "حذف تمامی بن ها",
+   "back": "برگشت",
+   "basic": "پایه",
+   "bgr-background-queue": "در صف پس زمینه {n} بازی ذخیره شده است.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{n} استفاده شده",
    "bot-copy": "کپی کردن ربات",
@@ -1392,7 +1502,7 @@ index 30d2991..2d9a057 100644
    "welcome-message-todo": "این چیز ها باید انجام شوند:",
    "wiki": "ویکی(راهنما)"
 diff --git a/src/i18n/locale/fi-FI.json b/src/i18n/locale/fi-FI.json
-index dbd5068..acc3efa 100644
+index dbd5068..91a5c11 100644
 --- a/src/i18n/locale/fi-FI.json
 +++ b/src/i18n/locale/fi-FI.json
 @@ -2,12 +2,12 @@
@@ -1413,17 +1523,33 @@ index dbd5068..acc3efa 100644
    "2fa-reject": "Hylkää kaikki vahvistukset",
    "2fa-reject-not-found": "Ei ole mitään vahvistusta hylättäväksi!",
    "2fa-reject-success": "{PLURAL:n|{n} vahvistus|{n} vahvistusta} hylättiin botille {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Lisää",
    "advanced": "Edistynyt",
    "all": "Kaikki",
 -  "asf-config": "ASF-asetukset",
 -  "asf-bans": "IP Estot",
+-  "asf-bans-deleted": "Poistettu estetty IP: {ip}",
+-  "asf-bans-deleted-all": "Kaikki estetyt IP-osoitteet poistettu",
+-  "asf-bans-empty": "Ei estettyjä IP-osoitteita näytettäväksi",
+-  "asf-bans-refresh": "Päivitä",
+-  "asf-bans-copied": "IP-osoite kopioitu leikepöydälle!",
+-  "asf-bans-copy": "Kopioi IP-osoite leikepöydälle",
+-  "asf-bans-remove": "Poista esto",
+-  "asf-bans-remove-all": "Poista kaikki estot",
 +  "xrf-config": "XRF-asetukset",
 +  "xrf-bans": "IP Estot",
-   "asf-bans-deleted": "Poistettu estetty IP: {ip}",
-   "asf-bans-deleted-all": "Kaikki estetyt IP-osoitteet poistettu",
-   "asf-bans-empty": "Ei estettyjä IP-osoitteita näytettäväksi",
++  "xrf-bans-deleted": "Poistettu estetty IP: {ip}",
++  "xrf-bans-deleted-all": "Kaikki estetyt IP-osoitteet poistettu",
++  "xrf-bans-empty": "Ei estettyjä IP-osoitteita näytettäväksi",
++  "xrf-bans-refresh": "Päivitä",
++  "xrf-bans-copied": "IP-osoite kopioitu leikepöydälle!",
++  "xrf-bans-copy": "Kopioi IP-osoite leikepöydälle",
++  "xrf-bans-remove": "Poista esto",
++  "xrf-bans-remove-all": "Poista kaikki estot",
+   "back": "Takaisin",
+   "basic": "Perus",
+   "bgr-background-queue": "Taustajonossa on jäljellä {PLURAL:n|{n} peli|{n} peliä}.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL: n·{n} käytetty}{n} käytettyä}",
    "bot-copy": "Kopioi botti",
@@ -1519,7 +1645,7 @@ index dbd5068..acc3efa 100644
    "welcome-message-todo": "Seuraavat asiat on tehtävä:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/fr-FR.json b/src/i18n/locale/fr-FR.json
-index 62f9375..d661257 100644
+index 62f9375..70ff318 100644
 --- a/src/i18n/locale/fr-FR.json
 +++ b/src/i18n/locale/fr-FR.json
 @@ -2,12 +2,12 @@
@@ -1540,17 +1666,33 @@ index 62f9375..d661257 100644
    "2fa-reject": "Rejeter toutes les confirmations",
    "2fa-reject-not-found": "Il n'y a pas de confirmation à rejeter !",
    "2fa-reject-success": "{PLURAL:n|{n} confirmation a été rejetée|{n} confirmations ont été rejetées} pour {bot} !",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Ajouter",
    "advanced": "Configuration avancée",
    "all": "Tout",
 -  "asf-config": "Configuration d'ASF",
 -  "asf-bans": "Interdiction IP",
+-  "asf-bans-deleted": "IP anciennement bannie : {ip}",
+-  "asf-bans-deleted-all": "Toutes les adresses IP ont été débannie",
+-  "asf-bans-empty": "Aucun IP bannie à afficher",
+-  "asf-bans-refresh": "Actualiser",
+-  "asf-bans-copied": "IP copiée dans le presse-papier !",
+-  "asf-bans-copy": "Copier l'IP dans le presse-papier",
+-  "asf-bans-remove": "Levée du bannissement",
+-  "asf-bans-remove-all": "Retirer tous les bannissements",
 +  "xrf-config": "Configuration d'XRF",
 +  "xrf-bans": "Interdiction IP",
-   "asf-bans-deleted": "IP anciennement bannie : {ip}",
-   "asf-bans-deleted-all": "Toutes les adresses IP ont été débannie",
-   "asf-bans-empty": "Aucun IP bannie à afficher",
++  "xrf-bans-deleted": "IP anciennement bannie : {ip}",
++  "xrf-bans-deleted-all": "Toutes les adresses IP ont été débannie",
++  "xrf-bans-empty": "Aucun IP bannie à afficher",
++  "xrf-bans-refresh": "Actualiser",
++  "xrf-bans-copied": "IP copiée dans le presse-papier !",
++  "xrf-bans-copy": "Copier l'IP dans le presse-papier",
++  "xrf-bans-remove": "Levée du bannissement",
++  "xrf-bans-remove-all": "Retirer tous les bannissements",
+   "back": "Précédent",
+   "basic": "Basique",
+   "bgr-background-queue": "Il y {PLURAL:n|a {n} jeu restant|a {n} jeux restants} dans la file d'attente en arrière-plan.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} utilisée|{n} utilisées}",
    "bot-copy": "Copier le bot",
@@ -1646,7 +1788,7 @@ index 62f9375..d661257 100644
    "welcome-message-todo": "Les choses suivantes devraient être faites :",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/he-IL.json b/src/i18n/locale/he-IL.json
-index 8b32651..8847ca6 100644
+index 8b32651..1b79ad6 100644
 --- a/src/i18n/locale/he-IL.json
 +++ b/src/i18n/locale/he-IL.json
 @@ -2,12 +2,12 @@
@@ -1667,17 +1809,33 @@ index 8b32651..8847ca6 100644
    "2fa-reject": "דחה את כל האישורים",
    "2fa-reject-not-found": "אין אישורים לדחות!",
    "2fa-reject-success": "{PLURAL:n|{n} אישור נדחה|{n} אישורים נדחו} עבור {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "הוסף",
    "advanced": "מתקדם",
    "all": "הכל",
 -  "asf-config": "תצורת ASF",
 -  "asf-bans": "חסימות IP",
+-  "asf-bans-deleted": "כתובת ה־IP החסומה הוסרה: {ip}",
+-  "asf-bans-deleted-all": "הוסרו כל כתובות ה־IP החסומות",
+-  "asf-bans-empty": "אין כתובות IP חסומות",
+-  "asf-bans-refresh": "רענן",
+-  "asf-bans-copied": "כתובת ה־IP הועתקה ללוח ההעתקה!",
+-  "asf-bans-copy": "כתובת ה־IP הועתקה ללוח ההעתקה",
+-  "asf-bans-remove": "הסר חסימה",
+-  "asf-bans-remove-all": "הסר את כל החסימות",
 +  "xrf-config": "תצורת XRF",
 +  "xrf-bans": "חסימות IP",
-   "asf-bans-deleted": "כתובת ה־IP החסומה הוסרה: {ip}",
-   "asf-bans-deleted-all": "הוסרו כל כתובות ה־IP החסומות",
-   "asf-bans-empty": "אין כתובות IP חסומות",
++  "xrf-bans-deleted": "כתובת ה־IP החסומה הוסרה: {ip}",
++  "xrf-bans-deleted-all": "הוסרו כל כתובות ה־IP החסומות",
++  "xrf-bans-empty": "אין כתובות IP חסומות",
++  "xrf-bans-refresh": "רענן",
++  "xrf-bans-copied": "כתובת ה־IP הועתקה ללוח ההעתקה!",
++  "xrf-bans-copy": "כתובת ה־IP הועתקה ללוח ההעתקה",
++  "xrf-bans-remove": "הסר חסימה",
++  "xrf-bans-remove-all": "הסר את כל החסימות",
+   "back": "חזרה",
+   "basic": "בסיסי",
+   "bgr-background-queue": "נותר {PLURAL:{n}|משחק אחד|{n} משחקים} בתור המשימות ברקע.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} בשימוש|{n} נמצאים בשימוש}",
    "bot-copy": "העתק בוט",
@@ -1764,7 +1922,7 @@ index 8b32651..8847ca6 100644
    "welcome-message-todo": "יש להשלים את הדברים הבאים:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/hu-HU.json b/src/i18n/locale/hu-HU.json
-index 3d1f4b7..becdb94 100644
+index 3d1f4b7..91d13ca 100644
 --- a/src/i18n/locale/hu-HU.json
 +++ b/src/i18n/locale/hu-HU.json
 @@ -2,12 +2,12 @@
@@ -1785,17 +1943,33 @@ index 3d1f4b7..becdb94 100644
    "2fa-reject": "Minden megerősítés elutasítása",
    "2fa-reject-not-found": "Nincsen elutasítható megerősítés!",
    "2fa-reject-success": "{PLURAL:n|{n} megerősítés|{n} megerősítések} vissza lettek utasítva {bot} számára!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Hozzáadás",
    "advanced": "Haladó beállítások",
    "all": "Összes",
 -  "asf-config": "ASF Beállítások",
 -  "asf-bans": "IP tiltások",
+-  "asf-bans-deleted": "Tiltott IP eltávolítva: {ip}",
+-  "asf-bans-deleted-all": "Minden tiltott IP eltávolítva",
+-  "asf-bans-empty": "Nincs megjeleníthető tiltott IP",
+-  "asf-bans-refresh": "Frissítés",
+-  "asf-bans-copied": "IP vágólapra másolva!",
+-  "asf-bans-copy": "IP másolása vágólapra",
+-  "asf-bans-remove": "Tiltás eltávolítása",
+-  "asf-bans-remove-all": "Minden tiltás eltávolítása",
 +  "xrf-config": "XRF Beállítások",
 +  "xrf-bans": "IP tiltások",
-   "asf-bans-deleted": "Tiltott IP eltávolítva: {ip}",
-   "asf-bans-deleted-all": "Minden tiltott IP eltávolítva",
-   "asf-bans-empty": "Nincs megjeleníthető tiltott IP",
++  "xrf-bans-deleted": "Tiltott IP eltávolítva: {ip}",
++  "xrf-bans-deleted-all": "Minden tiltott IP eltávolítva",
++  "xrf-bans-empty": "Nincs megjeleníthető tiltott IP",
++  "xrf-bans-refresh": "Frissítés",
++  "xrf-bans-copied": "IP vágólapra másolva!",
++  "xrf-bans-copy": "IP másolása vágólapra",
++  "xrf-bans-remove": "Tiltás eltávolítása",
++  "xrf-bans-remove-all": "Minden tiltás eltávolítása",
+   "back": "Vissza",
+   "basic": "Alap",
+   "bgr-background-queue": "{PLURAL:n|{n} játék|{n} játék} maradt a várólistán.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} használt|{n} használt}",
    "bot-copy": "Bot másolása",
@@ -1891,7 +2065,7 @@ index 3d1f4b7..becdb94 100644
    "welcome-message-todo": "A következő dolgokat kell tenni:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/id-ID.json b/src/i18n/locale/id-ID.json
-index bce098d..66d075e 100644
+index bce098d..8b39ed2 100644
 --- a/src/i18n/locale/id-ID.json
 +++ b/src/i18n/locale/id-ID.json
 @@ -2,12 +2,12 @@
@@ -1912,17 +2086,33 @@ index bce098d..66d075e 100644
    "2fa-reject": "Tolak semua konfirmasi",
    "2fa-reject-not-found": "Tidak ada konfirmasi untuk ditolak!",
    "2fa-reject-success": "{PLURAL:n|{n} konfirmasi telah|{n} konfirmasi telah} ditolak untuk {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Tambahkan",
    "advanced": "Tingkat lanjut",
    "all": "Semua",
 -  "asf-config": "Konfigurasi ASF",
 -  "asf-bans": "IP yang Diblokir",
+-  "asf-bans-deleted": "IP yang diblokir telah dihapus: {ip}",
+-  "asf-bans-deleted-all": "Semua IP yang diblokir telah dihapus",
+-  "asf-bans-empty": "Tidak ada IP yang diblokir untuk ditampilkan",
+-  "asf-bans-refresh": "Segarkan",
+-  "asf-bans-copied": "IP telah disalin ke clipboard!",
+-  "asf-bans-copy": "Salin IP ke clipboard",
+-  "asf-bans-remove": "Hapus blokir",
+-  "asf-bans-remove-all": "Hapus semua blokir",
 +  "xrf-config": "Konfigurasi XRF",
 +  "xrf-bans": "IP yang Diblokir",
-   "asf-bans-deleted": "IP yang diblokir telah dihapus: {ip}",
-   "asf-bans-deleted-all": "Semua IP yang diblokir telah dihapus",
-   "asf-bans-empty": "Tidak ada IP yang diblokir untuk ditampilkan",
++  "xrf-bans-deleted": "IP yang diblokir telah dihapus: {ip}",
++  "xrf-bans-deleted-all": "Semua IP yang diblokir telah dihapus",
++  "xrf-bans-empty": "Tidak ada IP yang diblokir untuk ditampilkan",
++  "xrf-bans-refresh": "Segarkan",
++  "xrf-bans-copied": "IP telah disalin ke clipboard!",
++  "xrf-bans-copy": "Salin IP ke clipboard",
++  "xrf-bans-remove": "Hapus blokir",
++  "xrf-bans-remove-all": "Hapus semua blokir",
+   "back": "Kembali",
+   "basic": "Dasar",
+   "bgr-background-queue": "Ada {PLURAL:n|{n} game|{n} game} tersisa dalam antrian latar belakang.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} terpakai|{n} terpakai}",
    "bot-copy": "Salin bot",
@@ -2018,7 +2208,7 @@ index bce098d..66d075e 100644
    "welcome-message-todo": "Hal-hal berikut harus diselesaikan:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/it-IT.json b/src/i18n/locale/it-IT.json
-index 3992666..6484063 100644
+index 3992666..b970ca0 100644
 --- a/src/i18n/locale/it-IT.json
 +++ b/src/i18n/locale/it-IT.json
 @@ -2,12 +2,12 @@
@@ -2039,17 +2229,33 @@ index 3992666..6484063 100644
    "2fa-reject": "Rifiuta tutte le conferme",
    "2fa-reject-not-found": "Nessuna conferma da rifiutare!",
    "2fa-reject-success": "{PLURAL:n|{n} conferma è stata|{n} conferme sono state} rifiutate per {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Aggiungi",
    "advanced": "Avanzato",
    "all": "Tutto",
 -  "asf-config": "Configurazione ASF",
 -  "asf-bans": "IP Bannati",
+-  "asf-bans-deleted": "IP bannati rimossi: {ip}",
+-  "asf-bans-deleted-all": "Rimossi tutti gli IP bannati",
+-  "asf-bans-empty": "Nessun IP bannato da mostrare",
+-  "asf-bans-refresh": "Ricarica",
+-  "asf-bans-copied": "IP copiato negli appunti!",
+-  "asf-bans-copy": "Copia IP negli appunti",
+-  "asf-bans-remove": "Rimuovi ban",
+-  "asf-bans-remove-all": "Rimuovi tutti i ban",
 +  "xrf-config": "Configurazione XRF",
 +  "xrf-bans": "IP Bannati",
-   "asf-bans-deleted": "IP bannati rimossi: {ip}",
-   "asf-bans-deleted-all": "Rimossi tutti gli IP bannati",
-   "asf-bans-empty": "Nessun IP bannato da mostrare",
++  "xrf-bans-deleted": "IP bannati rimossi: {ip}",
++  "xrf-bans-deleted-all": "Rimossi tutti gli IP bannati",
++  "xrf-bans-empty": "Nessun IP bannato da mostrare",
++  "xrf-bans-refresh": "Ricarica",
++  "xrf-bans-copied": "IP copiato negli appunti!",
++  "xrf-bans-copy": "Copia IP negli appunti",
++  "xrf-bans-remove": "Rimuovi ban",
++  "xrf-bans-remove-all": "Rimuovi tutti i ban",
+   "back": "Indietro",
+   "basic": "Di base",
+   "bgr-background-queue": "{PLURAL:n|C'è un gioco restante|Ci sono {n} giochi restanti} nella coda di background.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} usato|{n} usati}",
    "bot-copy": "Copia bot",
@@ -2145,7 +2351,7 @@ index 3992666..6484063 100644
    "welcome-message-todo": "Dovrebbero essere fatte le seguenti cose:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/ja-JP.json b/src/i18n/locale/ja-JP.json
-index 559b7b8..e8d1f64 100644
+index 559b7b8..f0c2b65 100644
 --- a/src/i18n/locale/ja-JP.json
 +++ b/src/i18n/locale/ja-JP.json
 @@ -2,12 +2,12 @@
@@ -2166,17 +2372,33 @@ index 559b7b8..e8d1f64 100644
    "2fa-reject": "すべての確認を拒否",
    "2fa-reject-not-found": "拒否する確認はありません！",
    "2fa-reject-success": "{bot}に対する{PLURAL:n|{n}件の確認項目が|{n}件の確認項目が}拒否されました！",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "追加",
    "advanced": "高度",
    "all": "すべて",
 -  "asf-config": "ASF 設定",
 -  "asf-bans": "IP アドレスのブロック",
+-  "asf-bans-deleted": "ブロックされたIPアドレスを削除しました: {ip}",
+-  "asf-bans-deleted-all": "すべてのブロック済みIPを削除しました",
+-  "asf-bans-empty": "表示するブロック済みIPがありません",
+-  "asf-bans-refresh": "更新",
+-  "asf-bans-copied": "IPアドレスをクリップボードにコピーしました！",
+-  "asf-bans-copy": "IPアドレスをクリップボードにコピー",
+-  "asf-bans-remove": "ブロックを解除",
+-  "asf-bans-remove-all": "すべてのブロックを解除",
 +  "xrf-config": "XRF 設定",
 +  "xrf-bans": "IP アドレスのブロック",
-   "asf-bans-deleted": "ブロックされたIPアドレスを削除しました: {ip}",
-   "asf-bans-deleted-all": "すべてのブロック済みIPを削除しました",
-   "asf-bans-empty": "表示するブロック済みIPがありません",
++  "xrf-bans-deleted": "ブロックされたIPアドレスを削除しました: {ip}",
++  "xrf-bans-deleted-all": "すべてのブロック済みIPを削除しました",
++  "xrf-bans-empty": "表示するブロック済みIPがありません",
++  "xrf-bans-refresh": "更新",
++  "xrf-bans-copied": "IPアドレスをクリップボードにコピーしました！",
++  "xrf-bans-copy": "IPアドレスをクリップボードにコピー",
++  "xrf-bans-remove": "ブロックを解除",
++  "xrf-bans-remove-all": "すべてのブロックを解除",
+   "back": "戻る",
+   "basic": "基本",
+   "bgr-background-queue": "バックグラウンド・キューに {n} つのゲームがある。",
 @@ -94,7 +94,7 @@
    "create": "作成",
    "customization": "カスタマイズ",
@@ -2316,7 +2538,7 @@ index 3280600..a33e2c7 100644
    "shutdown-message": "ითიშება, კარგად!",
    "sidebar-dark-mode": "მუქი რეჟიმი",
 diff --git a/src/i18n/locale/ko-KR.json b/src/i18n/locale/ko-KR.json
-index c278c3b..590b71a 100644
+index c278c3b..cea2be6 100644
 --- a/src/i18n/locale/ko-KR.json
 +++ b/src/i18n/locale/ko-KR.json
 @@ -2,12 +2,12 @@
@@ -2337,17 +2559,33 @@ index c278c3b..590b71a 100644
    "2fa-reject": "모든 확인 요청 거부",
    "2fa-reject-not-found": "거부할 확인 요청이 없습니다!",
    "2fa-reject-success": "{bot}에 대해 {PLURAL:n|{n}개의 확인 요청이|{n}개의 확인 요청이} 거부되었습니다!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "추가",
    "advanced": "고급",
    "all": "전체",
 -  "asf-config": "ASF 설정",
 -  "asf-bans": "IP 차단 목록",
+-  "asf-bans-deleted": "차단된 IP 삭제됨: {ip}",
+-  "asf-bans-deleted-all": "모든 차단된 IP 삭제됨",
+-  "asf-bans-empty": "표시할 차단된 IP가 없습니다",
+-  "asf-bans-refresh": "새로고침",
+-  "asf-bans-copied": "IP가 클립보드에 복사되었습니다!",
+-  "asf-bans-copy": "IP를 클립보드에 복사",
+-  "asf-bans-remove": "차단 해제",
+-  "asf-bans-remove-all": "모든 차단 해제",
 +  "xrf-config": "XRF 설정",
 +  "xrf-bans": "IP 차단 목록",
-   "asf-bans-deleted": "차단된 IP 삭제됨: {ip}",
-   "asf-bans-deleted-all": "모든 차단된 IP 삭제됨",
-   "asf-bans-empty": "표시할 차단된 IP가 없습니다",
++  "xrf-bans-deleted": "차단된 IP 삭제됨: {ip}",
++  "xrf-bans-deleted-all": "모든 차단된 IP 삭제됨",
++  "xrf-bans-empty": "표시할 차단된 IP가 없습니다",
++  "xrf-bans-refresh": "새로고침",
++  "xrf-bans-copied": "IP가 클립보드에 복사되었습니다!",
++  "xrf-bans-copy": "IP를 클립보드에 복사",
++  "xrf-bans-remove": "차단 해제",
++  "xrf-bans-remove-all": "모든 차단 해제",
+   "back": "돌아가기",
+   "basic": "기본",
+   "bgr-background-queue": "{PLURAL:n|{n}} 개의 게임이 백그라운드 큐에 남아있습니다.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|사용됨 {n}개|사용됨 {n}개}",
    "bot-copy": "봇 복사",
@@ -2443,7 +2681,7 @@ index c278c3b..590b71a 100644
    "welcome-message-todo": "다음과 같은 것들을 작성하셔야 합니다:",
    "wiki": "위키"
 diff --git a/src/i18n/locale/lol-US.json b/src/i18n/locale/lol-US.json
-index ae6ddfc..2f118c8 100644
+index ae6ddfc..7c77c2f 100644
 --- a/src/i18n/locale/lol-US.json
 +++ b/src/i18n/locale/lol-US.json
 @@ -2,12 +2,12 @@
@@ -2464,17 +2702,33 @@ index ae6ddfc..2f118c8 100644
    "2fa-reject": "REJECT ALL CONFIRMASHUNS",
    "2fa-reject-not-found": "THAR R NO CONFIRMASHUNS 2 REJECT!",
    "2fa-reject-success": "{PLURAL:n|{n} CONFIRMASHUN WUZ|{n} CONFIRMASHUNS WUZ} REJECTD 4 {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "ADD",
    "advanced": "ADVANCD",
    "all": "ALL",
 -  "asf-config": "ASF CONFIG",
 -  "asf-bans": "IP BANZ",
+-  "asf-bans-deleted": "REMOVD BANND IP: {ip}",
+-  "asf-bans-deleted-all": "REMOVD ALL BANND IPS",
+-  "asf-bans-empty": "NO BANND IPS 2 SHOW",
+-  "asf-bans-refresh": "REFRESH",
+-  "asf-bans-copied": "COPID IP 2 CLIPBORD!",
+-  "asf-bans-copy": "COPY IP 2 CLIPBORD",
+-  "asf-bans-remove": "REMOOV BAN",
+-  "asf-bans-remove-all": "REMOOV ALL BANZ",
 +  "xrf-config": "XRF CONFIG",
 +  "xrf-bans": "IP BANZ",
-   "asf-bans-deleted": "REMOVD BANND IP: {ip}",
-   "asf-bans-deleted-all": "REMOVD ALL BANND IPS",
-   "asf-bans-empty": "NO BANND IPS 2 SHOW",
++  "xrf-bans-deleted": "REMOVD BANND IP: {ip}",
++  "xrf-bans-deleted-all": "REMOVD ALL BANND IPS",
++  "xrf-bans-empty": "NO BANND IPS 2 SHOW",
++  "xrf-bans-refresh": "REFRESH",
++  "xrf-bans-copied": "COPID IP 2 CLIPBORD!",
++  "xrf-bans-copy": "COPY IP 2 CLIPBORD",
++  "xrf-bans-remove": "REMOOV BAN",
++  "xrf-bans-remove-all": "REMOOV ALL BANZ",
+   "back": "BAK",
+   "basic": "BASIC",
+   "bgr-background-queue": "THAR {PLURAL:n|IZ {n} GAME|R {n} GAMEZ} REMAININ IN DA BAKGROUND KEW.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} USD|{n} USD}",
    "bot-copy": "COPY BOT",
@@ -2570,7 +2824,7 @@ index ae6ddfc..2f118c8 100644
    "welcome-message-todo": "TEH FOLLOWIN THINGS SHUD BE DUN:",
    "wiki": "WIKI"
 diff --git a/src/i18n/locale/lt-LT.json b/src/i18n/locale/lt-LT.json
-index f8a83c1..7733ff6 100644
+index f8a83c1..e50e9b7 100644
 --- a/src/i18n/locale/lt-LT.json
 +++ b/src/i18n/locale/lt-LT.json
 @@ -2,12 +2,12 @@
@@ -2591,17 +2845,33 @@ index f8a83c1..7733ff6 100644
    "2fa-reject": "Atšaukti visus patvirtinimus",
    "2fa-reject-not-found": "Nėra jokių atmetamų patvirtinimų!",
    "2fa-reject-success": "{PLURAL:n|{n} patvirtinimas buvo{n} patvirtinimai buvo} atmesti robotui {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Pridėti",
    "advanced": "Papildoma",
    "all": "Viskas",
 -  "asf-config": "ASF konfigūracija",
 -  "asf-bans": "IP Banai",
+-  "asf-bans-deleted": "Užblokuotas IP pašalintas: {ip}",
+-  "asf-bans-deleted-all": "Pašalinti visi užblokuoti IP adresai",
+-  "asf-bans-empty": "Nėra užblokuotų IP adresų",
+-  "asf-bans-refresh": "Atnaujinti",
+-  "asf-bans-copied": "IP nukopijuotas į iškarpinę!",
+-  "asf-bans-copy": "Kopijuoti IP į iškarpinę",
+-  "asf-bans-remove": "Pašalinti blokavimą",
+-  "asf-bans-remove-all": "Pašalinti visus blokavimus",
 +  "xrf-config": "XRF konfigūracija",
 +  "xrf-bans": "IP Banai",
-   "asf-bans-deleted": "Užblokuotas IP pašalintas: {ip}",
-   "asf-bans-deleted-all": "Pašalinti visi užblokuoti IP adresai",
-   "asf-bans-empty": "Nėra užblokuotų IP adresų",
++  "xrf-bans-deleted": "Užblokuotas IP pašalintas: {ip}",
++  "xrf-bans-deleted-all": "Pašalinti visi užblokuoti IP adresai",
++  "xrf-bans-empty": "Nėra užblokuotų IP adresų",
++  "xrf-bans-refresh": "Atnaujinti",
++  "xrf-bans-copied": "IP nukopijuotas į iškarpinę!",
++  "xrf-bans-copy": "Kopijuoti IP į iškarpinę",
++  "xrf-bans-remove": "Pašalinti blokavimą",
++  "xrf-bans-remove-all": "Pašalinti visus blokavimus",
+   "back": "Atgal",
+   "basic": "Paprastas",
+   "bgr-background-queue": "Likę {PLURAL:n|yra {n} žaidimas|yra {n} žaidimai} likę fono eilėje.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{DAUGISKAITA:n|{n} panaudota|{n} panaudota}",
    "bot-copy": "Kopijuoti robotą",
@@ -2697,7 +2967,7 @@ index f8a83c1..7733ff6 100644
    "welcome-message-todo": "Pateikti dalykai turėtų būti padaryti:",
    "wiki": "Vikipedija"
 diff --git a/src/i18n/locale/lv-LV.json b/src/i18n/locale/lv-LV.json
-index 9ddc891..b7bf01e 100644
+index 9ddc891..a4b3589 100644
 --- a/src/i18n/locale/lv-LV.json
 +++ b/src/i18n/locale/lv-LV.json
 @@ -2,12 +2,12 @@
@@ -2718,17 +2988,33 @@ index 9ddc891..b7bf01e 100644
    "2fa-reject": "Noraidīt visus apstiprinājumus",
    "2fa-reject-not-found": "Nav apstiprinājumu, ko noraidīt!",
    "2fa-reject-success": "{PLURAL:n|{n} apstiprinājums ir{n} apstiprinājumi bija} noraidīts priekš {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Pievienot",
    "advanced": "Papildu opcijas",
    "all": "Visi",
 -  "asf-config": "ASF konfigurācija",
 -  "asf-bans": "IP aizliegumi",
+-  "asf-bans-deleted": "Noņemts aizliegtais IP: {ip}",
+-  "asf-bans-deleted-all": "Noņemti visi aizliegtie IP",
+-  "asf-bans-empty": "Nav aizliegtu IP, ko parādīt",
+-  "asf-bans-refresh": "Atjaunot",
+-  "asf-bans-copied": "IP nokopēts starpliktuvē!",
+-  "asf-bans-copy": "Kopējiet IP starpliktuvē",
+-  "asf-bans-remove": "Noņemt aizliegumu",
+-  "asf-bans-remove-all": "Noņemt visus aizliegumus",
 +  "xrf-config": "XRF konfigurācija",
 +  "xrf-bans": "IP aizliegumi",
-   "asf-bans-deleted": "Noņemts aizliegtais IP: {ip}",
-   "asf-bans-deleted-all": "Noņemti visi aizliegtie IP",
-   "asf-bans-empty": "Nav aizliegtu IP, ko parādīt",
++  "xrf-bans-deleted": "Noņemts aizliegtais IP: {ip}",
++  "xrf-bans-deleted-all": "Noņemti visi aizliegtie IP",
++  "xrf-bans-empty": "Nav aizliegtu IP, ko parādīt",
++  "xrf-bans-refresh": "Atjaunot",
++  "xrf-bans-copied": "IP nokopēts starpliktuvē!",
++  "xrf-bans-copy": "Kopējiet IP starpliktuvē",
++  "xrf-bans-remove": "Noņemt aizliegumu",
++  "xrf-bans-remove-all": "Noņemt visus aizliegumus",
+   "back": "Atpakaļ",
+   "basic": "Pamata",
+   "bgr-background-queue": "Ir {PLURAL:n|palikusi {n} spēle|palikušas {n} spēles} rindā.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} izmantotas|{n} used}",
    "bot-copy": "Kopēt botu",
@@ -2824,7 +3110,7 @@ index 9ddc891..b7bf01e 100644
    "welcome-message-todo": "Jāizdara sekojošās lietas:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/nl-NL.json b/src/i18n/locale/nl-NL.json
-index adb0795..6828f38 100644
+index adb0795..790146e 100644
 --- a/src/i18n/locale/nl-NL.json
 +++ b/src/i18n/locale/nl-NL.json
 @@ -2,12 +2,12 @@
@@ -2845,17 +3131,33 @@ index adb0795..6828f38 100644
    "2fa-reject": "Weiger alle bevestigingen",
    "2fa-reject-not-found": "Er zijn geen bevestigingen om te weigeren!",
    "2fa-reject-success": "{PLURAL:n|{n} bevestiging was|{n} bevestigingen waren} afgewezen voor {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Toevoegen",
    "advanced": "Geavanceerd",
    "all": "All",
 -  "asf-config": "ASF-configuratie",
 -  "asf-bans": "IP Verbannen",
+-  "asf-bans-deleted": "Verbannen IP verwijderd: {ip}",
+-  "asf-bans-deleted-all": "Alle verbannen IP-adressen verwijderd",
+-  "asf-bans-empty": "Geen verbannen IP's om te tonen",
+-  "asf-bans-refresh": "Vernieuwen",
+-  "asf-bans-copied": "IP is gekopieerd naar klembord!",
+-  "asf-bans-copy": "Kopieer IP naar klembord",
+-  "asf-bans-remove": "Remove ban",
+-  "asf-bans-remove-all": "Alle bans verwijderen",
 +  "xrf-config": "XRF-configuratie",
 +  "xrf-bans": "IP Verbannen",
-   "asf-bans-deleted": "Verbannen IP verwijderd: {ip}",
-   "asf-bans-deleted-all": "Alle verbannen IP-adressen verwijderd",
-   "asf-bans-empty": "Geen verbannen IP's om te tonen",
++  "xrf-bans-deleted": "Verbannen IP verwijderd: {ip}",
++  "xrf-bans-deleted-all": "Alle verbannen IP-adressen verwijderd",
++  "xrf-bans-empty": "Geen verbannen IP's om te tonen",
++  "xrf-bans-refresh": "Vernieuwen",
++  "xrf-bans-copied": "IP is gekopieerd naar klembord!",
++  "xrf-bans-copy": "Kopieer IP naar klembord",
++  "xrf-bans-remove": "Remove ban",
++  "xrf-bans-remove-all": "Alle bans verwijderen",
+   "back": "Vorige",
+   "basic": "Basis",
+   "bgr-background-queue": "Er {PLURAL:n|is {n} spel|zijn {n} spellen} resterend in de achtergrondwachtrij.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} gebruikt|{n} gebruikt}",
    "bot-copy": "Bot kopiëren",
@@ -2951,7 +3253,7 @@ index adb0795..6828f38 100644
    "welcome-message-todo": "Dingen die gedaan moeten worden:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/no-NO.json b/src/i18n/locale/no-NO.json
-index c7b3b28..44fec01 100644
+index c7b3b28..9fb0574 100644
 --- a/src/i18n/locale/no-NO.json
 +++ b/src/i18n/locale/no-NO.json
 @@ -2,12 +2,12 @@
@@ -2972,17 +3274,33 @@ index c7b3b28..44fec01 100644
    "2fa-reject": "Avvis alle bekreftelser",
    "2fa-reject-not-found": "Det er ingen bekreftelser å avvise!",
    "2fa-reject-success": "{PLURAL:n∞{n} bekreftelse var:{n} bekreftelser varer} avvist for {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Legg til",
    "advanced": "Avansert",
    "all": "Alle",
 -  "asf-config": "ASF Config",
 -  "asf-bans": "IP forbud",
+-  "asf-bans-deleted": "Fjernet utestengt IP-addresse: {ip}",
+-  "asf-bans-deleted-all": "Fjernet alle utestengte IP-adresser",
+-  "asf-bans-empty": "Ingen utestengte IP-adresser å vise",
+-  "asf-bans-refresh": "Oppdater",
+-  "asf-bans-copied": "Kopierte IP til utklippstavlen!",
+-  "asf-bans-copy": "Kopier IP-adressen til utklippstavlen",
+-  "asf-bans-remove": "Remove ban",
+-  "asf-bans-remove-all": "Fjern alle utestengelser",
 +  "xrf-config": "XRF Config",
 +  "xrf-bans": "IP forbud",
-   "asf-bans-deleted": "Fjernet utestengt IP-addresse: {ip}",
-   "asf-bans-deleted-all": "Fjernet alle utestengte IP-adresser",
-   "asf-bans-empty": "Ingen utestengte IP-adresser å vise",
++  "xrf-bans-deleted": "Fjernet utestengt IP-addresse: {ip}",
++  "xrf-bans-deleted-all": "Fjernet alle utestengte IP-adresser",
++  "xrf-bans-empty": "Ingen utestengte IP-adresser å vise",
++  "xrf-bans-refresh": "Oppdater",
++  "xrf-bans-copied": "Kopierte IP til utklippstavlen!",
++  "xrf-bans-copy": "Kopier IP-adressen til utklippstavlen",
++  "xrf-bans-remove": "Remove ban",
++  "xrf-bans-remove-all": "Fjern alle utestengelser",
+   "back": "Tilbake",
+   "basic": "Grunnleggende",
+   "bgr-check": "Vil du legge til følgende {PLURAL:nεkeyε{n} nøkler} til BGR?",
 @@ -42,7 +42,7 @@
    "bgr-used-keys-count": "{PLURAL:nε{n} brukt°{n} brukt}",
    "bot-copy": "Kopier bot",
@@ -3078,7 +3396,7 @@ index c7b3b28..44fec01 100644
    "welcome-message-todo": "Følgende ting skal gjøres:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/pl-PL.json b/src/i18n/locale/pl-PL.json
-index 420d35e..5a9cba1 100644
+index 420d35e..0581a61 100644
 --- a/src/i18n/locale/pl-PL.json
 +++ b/src/i18n/locale/pl-PL.json
 @@ -2,12 +2,12 @@
@@ -3099,17 +3417,33 @@ index 420d35e..5a9cba1 100644
    "2fa-reject": "Odrzuć wszystkie potwierdzenia",
    "2fa-reject-not-found": "Brak potwierdzeń do odrzucenia!",
    "2fa-reject-success": "{PLURAL:n|{n} potwierdzenie zostało|{n} potwierdzenia zostały} odrzucone dla {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Dodaj",
    "advanced": "Zaawansowane",
    "all": "Wszystko",
 -  "asf-config": "Konfiguracja ASF",
 -  "asf-bans": "Bany adresów IP",
+-  "asf-bans-deleted": "Usunięto zbanowany adres IP: {ip}",
+-  "asf-bans-deleted-all": "Usunięto wszystkie zbanowane adresy IP",
+-  "asf-bans-empty": "Brak zbanowanych adresów IP do wyświetlenia",
+-  "asf-bans-refresh": "Odśwież",
+-  "asf-bans-copied": "Skopiowano adres IP do schowka!",
+-  "asf-bans-copy": "Skopiuj adres IP do schowka",
+-  "asf-bans-remove": "Usuń ban",
+-  "asf-bans-remove-all": "Usuń wszystkie bany",
 +  "xrf-config": "Konfiguracja XRF",
 +  "xrf-bans": "Bany adresów IP",
-   "asf-bans-deleted": "Usunięto zbanowany adres IP: {ip}",
-   "asf-bans-deleted-all": "Usunięto wszystkie zbanowane adresy IP",
-   "asf-bans-empty": "Brak zbanowanych adresów IP do wyświetlenia",
++  "xrf-bans-deleted": "Usunięto zbanowany adres IP: {ip}",
++  "xrf-bans-deleted-all": "Usunięto wszystkie zbanowane adresy IP",
++  "xrf-bans-empty": "Brak zbanowanych adresów IP do wyświetlenia",
++  "xrf-bans-refresh": "Odśwież",
++  "xrf-bans-copied": "Skopiowano adres IP do schowka!",
++  "xrf-bans-copy": "Skopiuj adres IP do schowka",
++  "xrf-bans-remove": "Usuń ban",
++  "xrf-bans-remove-all": "Usuń wszystkie bany",
+   "back": "Wstecz",
+   "basic": "Podstawowe",
+   "bgr-background-queue": "{PLURAL:n|Pozostała {n} gra|Pozostały {n} gry|Pozostało {n} gier} w kolejce aktywacji w tle.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} użyty|{n} użyte|{n} użytych}",
    "bot-copy": "Skopiuj bota",
@@ -3205,7 +3539,7 @@ index 420d35e..5a9cba1 100644
    "welcome-message-todo": "Należy wykonać następujące czynności:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/pt-BR.json b/src/i18n/locale/pt-BR.json
-index 85ad6ec..0410fd2 100644
+index 85ad6ec..53a54a4 100644
 --- a/src/i18n/locale/pt-BR.json
 +++ b/src/i18n/locale/pt-BR.json
 @@ -2,12 +2,12 @@
@@ -3226,17 +3560,33 @@ index 85ad6ec..0410fd2 100644
    "2fa-reject": "Rejeitar todas as confirmações",
    "2fa-reject-not-found": "Não há confirmações para rejeitar!",
    "2fa-reject-success": "{PLURAL:n|{n} confirmação foi rejeitada|{n} confirmações foram rejeitadas} para o {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Adicionar",
    "advanced": "Avançado",
    "all": "Todos",
 -  "asf-config": "Configuração do ASF",
 -  "asf-bans": "Banimentos IP",
+-  "asf-bans-deleted": "Endereço IP banido removido: {ip}",
+-  "asf-bans-deleted-all": "Todos os endereços IP banidos foram removidos",
+-  "asf-bans-empty": "Não há endereços IP banidos para mostrar",
+-  "asf-bans-refresh": "Atualizar",
+-  "asf-bans-copied": "Endereço IP copiado para a área de transferência!",
+-  "asf-bans-copy": "Copiar endereço IP para a área de transferência",
+-  "asf-bans-remove": "Remover banimento",
+-  "asf-bans-remove-all": "Remover todos os banimentos",
 +  "xrf-config": "Configuração do XRF",
 +  "xrf-bans": "Banimentos IP",
-   "asf-bans-deleted": "Endereço IP banido removido: {ip}",
-   "asf-bans-deleted-all": "Todos os endereços IP banidos foram removidos",
-   "asf-bans-empty": "Não há endereços IP banidos para mostrar",
++  "xrf-bans-deleted": "Endereço IP banido removido: {ip}",
++  "xrf-bans-deleted-all": "Todos os endereços IP banidos foram removidos",
++  "xrf-bans-empty": "Não há endereços IP banidos para mostrar",
++  "xrf-bans-refresh": "Atualizar",
++  "xrf-bans-copied": "Endereço IP copiado para a área de transferência!",
++  "xrf-bans-copy": "Copiar endereço IP para a área de transferência",
++  "xrf-bans-remove": "Remover banimento",
++  "xrf-bans-remove-all": "Remover todos os banimentos",
+   "back": "Voltar",
+   "basic": "Básico",
+   "bgr-background-queue": "Há {PLURAL:n| {n} jogo| {n} jogos} restantes na lista de ativação em segundo plano.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} usada|{n} usadas}",
    "bot-copy": "Copiar bot",
@@ -3332,7 +3682,7 @@ index 85ad6ec..0410fd2 100644
    "welcome-message-todo": "As seguintes coisas devem ser feitas:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/pt-PT.json b/src/i18n/locale/pt-PT.json
-index 770178f..7a53df4 100644
+index 770178f..2d1327a 100644
 --- a/src/i18n/locale/pt-PT.json
 +++ b/src/i18n/locale/pt-PT.json
 @@ -2,12 +2,12 @@
@@ -3353,17 +3703,33 @@ index 770178f..7a53df4 100644
    "2fa-reject": "Rejeitar todas as confirmações",
    "2fa-reject-not-found": "Não há confirmações para rejeitar!",
    "2fa-reject-success": "{PLURAL:n|{n} confirmação foi|{n} confiramações foram} rejeitadas pelo {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Adicionar",
    "advanced": "Avançado",
    "all": "Todos",
 -  "asf-config": "ASF Config",
 -  "asf-bans": "Banimentos IP",
+-  "asf-bans-deleted": "IP banido removido: {ip}",
+-  "asf-bans-deleted-all": "Todos os IPs banidos foram removidos",
+-  "asf-bans-empty": "Nenhum IP banido para mostrar",
+-  "asf-bans-refresh": "atualizar",
+-  "asf-bans-copied": "IP copiado para área de transferência!",
+-  "asf-bans-copy": "Copiar IP para área de transferência",
+-  "asf-bans-remove": "Remove ban",
+-  "asf-bans-remove-all": "Remover todos os banimentos",
 +  "xrf-config": "XRF Config",
 +  "xrf-bans": "Banimentos IP",
-   "asf-bans-deleted": "IP banido removido: {ip}",
-   "asf-bans-deleted-all": "Todos os IPs banidos foram removidos",
-   "asf-bans-empty": "Nenhum IP banido para mostrar",
++  "xrf-bans-deleted": "IP banido removido: {ip}",
++  "xrf-bans-deleted-all": "Todos os IPs banidos foram removidos",
++  "xrf-bans-empty": "Nenhum IP banido para mostrar",
++  "xrf-bans-refresh": "atualizar",
++  "xrf-bans-copied": "IP copiado para área de transferência!",
++  "xrf-bans-copy": "Copiar IP para área de transferência",
++  "xrf-bans-remove": "Remove ban",
++  "xrf-bans-remove-all": "Remover todos os banimentos",
+   "back": "Voltar",
+   "basic": "Básico",
+   "bgr-background-queue": "Há {PLURAL:n├is {n} game├está com {n} jogos} restantes na fila em segundo plano.",
 @@ -94,7 +94,7 @@
    "create": "Criar",
    "customization": "Personalização",
@@ -3450,7 +3816,7 @@ index 770178f..7a53df4 100644
    "welcome-message-todo": "As seguintes coisas devem ser feitas:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/ro-RO.json b/src/i18n/locale/ro-RO.json
-index 93f6d28..bdaae7a 100644
+index 93f6d28..6d70f9b 100644
 --- a/src/i18n/locale/ro-RO.json
 +++ b/src/i18n/locale/ro-RO.json
 @@ -2,12 +2,12 @@
@@ -3471,17 +3837,33 @@ index 93f6d28..bdaae7a 100644
    "2fa-reject": "Respinge toate confirmările",
    "2fa-reject-not-found": "Nu există nici o confirmare de respins!",
    "2fa-reject-success": "{PLURAL:n|{n} confirmare a fost respinsă|{n} confirmări au fost respinse} pentru {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Adaugă",
    "advanced": "Setări avansate",
    "all": "Toate",
 -  "asf-config": "ASF Config",
 -  "asf-bans": "Interdicţii de IP",
+-  "asf-bans-deleted": "IP interzis eliminat: {ip}",
+-  "asf-bans-deleted-all": "S-au eliminat toate IP-urile interzise",
+-  "asf-bans-empty": "Niciun IP interzis de afișat",
+-  "asf-bans-refresh": "Reîmprospătează",
+-  "asf-bans-copied": "IP copiat în clipboard!",
+-  "asf-bans-copy": "Copiază IP în clipboard",
+-  "asf-bans-remove": "Eliminare interdicție",
+-  "asf-bans-remove-all": "Elimină toate interdicțiile",
 +  "xrf-config": "XRF Config",
 +  "xrf-bans": "Interdicţii de IP",
-   "asf-bans-deleted": "IP interzis eliminat: {ip}",
-   "asf-bans-deleted-all": "S-au eliminat toate IP-urile interzise",
-   "asf-bans-empty": "Niciun IP interzis de afișat",
++  "xrf-bans-deleted": "IP interzis eliminat: {ip}",
++  "xrf-bans-deleted-all": "S-au eliminat toate IP-urile interzise",
++  "xrf-bans-empty": "Niciun IP interzis de afișat",
++  "xrf-bans-refresh": "Reîmprospătează",
++  "xrf-bans-copied": "IP copiat în clipboard!",
++  "xrf-bans-copy": "Copiază IP în clipboard",
++  "xrf-bans-remove": "Eliminare interdicție",
++  "xrf-bans-remove-all": "Elimină toate interdicțiile",
+   "back": "Înapoi",
+   "basic": "De bază",
+   "bgr-background-queue": "Acolo {PLURAL:n|este {n} joc| sunt {n} jocuri} rămase în fundal.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} utilizate|{n} utilizate}",
    "bot-copy": "Copiază botul",
@@ -3568,7 +3950,7 @@ index 93f6d28..bdaae7a 100644
    "welcome-message-todo": "Ar trebui făcute următoarele lucruri:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/ru-RU.json b/src/i18n/locale/ru-RU.json
-index 735b261..c23cca4 100644
+index 735b261..e7c7876 100644
 --- a/src/i18n/locale/ru-RU.json
 +++ b/src/i18n/locale/ru-RU.json
 @@ -2,12 +2,12 @@
@@ -3589,17 +3971,33 @@ index 735b261..c23cca4 100644
    "2fa-reject": "Отклонить все подтверждения",
    "2fa-reject-not-found": "Нет подтверждений для отклонения!",
    "2fa-reject-success": "{PLURAL:n|{n} подтверждение было |{n} из подтверждений} отклонено для {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Добавить",
    "advanced": "Дополнительно",
    "all": "Все",
 -  "asf-config": "Глобальная конфигурация",
 -  "asf-bans": "Баны IP",
+-  "asf-bans-deleted": "Удален запрещенный IP: {ip}",
+-  "asf-bans-deleted-all": "Удалены все запрещенные IP-адреса",
+-  "asf-bans-empty": "Нет запрещенных IP для отображения",
+-  "asf-bans-refresh": "Обновить",
+-  "asf-bans-copied": "IP скопирован в буфер обмена!",
+-  "asf-bans-copy": "Скопировать IP в буфер обмена",
+-  "asf-bans-remove": "Снять бан",
+-  "asf-bans-remove-all": "Снять все баны",
 +  "xrf-config": "Глобальная конфигурация",
 +  "xrf-bans": "Баны IP",
-   "asf-bans-deleted": "Удален запрещенный IP: {ip}",
-   "asf-bans-deleted-all": "Удалены все запрещенные IP-адреса",
-   "asf-bans-empty": "Нет запрещенных IP для отображения",
++  "xrf-bans-deleted": "Удален запрещенный IP: {ip}",
++  "xrf-bans-deleted-all": "Удалены все запрещенные IP-адреса",
++  "xrf-bans-empty": "Нет запрещенных IP для отображения",
++  "xrf-bans-refresh": "Обновить",
++  "xrf-bans-copied": "IP скопирован в буфер обмена!",
++  "xrf-bans-copy": "Скопировать IP в буфер обмена",
++  "xrf-bans-remove": "Снять бан",
++  "xrf-bans-remove-all": "Снять все баны",
+   "back": "Назад",
+   "basic": "Основные",
+   "bgr-background-queue": "В фоновой очереди {PLURAL:n|осталась {n} игра|осталось {n} игры|осталось {n} игр|осталось {n} игры}.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} использовано|{n} использовано}",
    "bot-copy": "Копия бота",
@@ -3853,7 +4251,7 @@ index 172185f..787f146 100644
    "welcome-message-todo": "Naredne stavke bi trebalo završiti:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/sv-SE.json b/src/i18n/locale/sv-SE.json
-index a30aac4..a7b5cc4 100644
+index a30aac4..ce3403c 100644
 --- a/src/i18n/locale/sv-SE.json
 +++ b/src/i18n/locale/sv-SE.json
 @@ -2,12 +2,12 @@
@@ -3874,17 +4272,33 @@ index a30aac4..a7b5cc4 100644
    "2fa-reject": "Avvisa alla bekräftelser",
    "2fa-reject-not-found": "Det finns inga bekräftelser att avvisa!",
    "2fa-reject-success": "{PLURAL:n|{n} bekräftelsen har|{n} bekräftelser var} avvisats för {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Lägg till",
    "advanced": "Avancerat",
    "all": "Alla",
 -  "asf-config": "ASF Config",
 -  "asf-bans": "IP-Bannlysningar",
+-  "asf-bans-deleted": "Borttagen bannad IP: {ip}",
+-  "asf-bans-deleted-all": "Ta bort alla bannlysta IP-adresser",
+-  "asf-bans-empty": "Inga bannlysta IP-adresser att visa",
+-  "asf-bans-refresh": "Ladda om",
+-  "asf-bans-copied": "Kopierade IP till urklipp!",
+-  "asf-bans-copy": "Kopiera IP till urklipp",
+-  "asf-bans-remove": "Ta bort Bannlysning",
+-  "asf-bans-remove-all": "Ta bort alla bannlysningar",
 +  "xrf-config": "XRF Config",
 +  "xrf-bans": "IP-Bannlysningar",
-   "asf-bans-deleted": "Borttagen bannad IP: {ip}",
-   "asf-bans-deleted-all": "Ta bort alla bannlysta IP-adresser",
-   "asf-bans-empty": "Inga bannlysta IP-adresser att visa",
++  "xrf-bans-deleted": "Borttagen bannad IP: {ip}",
++  "xrf-bans-deleted-all": "Ta bort alla bannlysta IP-adresser",
++  "xrf-bans-empty": "Inga bannlysta IP-adresser att visa",
++  "xrf-bans-refresh": "Ladda om",
++  "xrf-bans-copied": "Kopierade IP till urklipp!",
++  "xrf-bans-copy": "Kopiera IP till urklipp",
++  "xrf-bans-remove": "Ta bort Bannlysning",
++  "xrf-bans-remove-all": "Ta bort alla bannlysningar",
+   "back": "Tillbaka",
+   "basic": "Enkel",
+   "bgr-background-queue": "Där {PLURAL:n|är {n} spel|är {n} spel} kvar i bakgrunds-kön",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} använda |{n} användande}",
    "bot-copy": "Kopiera bot",
@@ -3980,7 +4394,7 @@ index a30aac4..a7b5cc4 100644
    "welcome-message-todo": "Följande saker bör göras:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/th-TH.json b/src/i18n/locale/th-TH.json
-index 95793cb..6d08761 100644
+index 95793cb..44d9cbd 100644
 --- a/src/i18n/locale/th-TH.json
 +++ b/src/i18n/locale/th-TH.json
 @@ -1,12 +1,12 @@
@@ -4000,18 +4414,31 @@ index 95793cb..6d08761 100644
    "2fa-reject": "ปฏิเสธการยืนยันทั้งหมด",
    "2fa-reject-not-found": "ไม่มีรายการยืนยันให้ปฏิเสธ!",
    "2fa-token-copied": "คัดลอกโทเคนไปยังคลิปบอร์ดแล้ว!",
-@@ -16,8 +16,8 @@
+@@ -16,21 +16,21 @@
    "add": "เพิ่ม",
    "advanced": "ขั้นสูง",
    "all": "ทั้งหมด",
 -  "asf-config": "ตั้งค่า ASF",
 -  "asf-bans": "แบน IP",
+-  "asf-bans-deleted": "ลบ IP ที่ถูกแบน: {ip}",
+-  "asf-bans-deleted-all": "ลบ IP ที่ถูกแบนทั้งหมด",
+-  "asf-bans-empty": "ไม่มี IP ที่ถูกแบนให้แสดง",
+-  "asf-bans-refresh": "รีเฟรช",
+-  "asf-bans-copied": "คัดลอก IP ไปยังคลิปบอร์ดแล้ว!",
+-  "asf-bans-copy": "คัดลอก IP ไปยังคลิปบอร์ด",
+-  "asf-bans-remove": "ลบการแบน",
+-  "asf-bans-remove-all": "ลบการแบนทั้งหมด",
 +  "xrf-config": "ตั้งค่า XRF",
 +  "xrf-bans": "แบน IP",
-   "asf-bans-deleted": "ลบ IP ที่ถูกแบน: {ip}",
-   "asf-bans-deleted-all": "ลบ IP ที่ถูกแบนทั้งหมด",
-   "asf-bans-empty": "ไม่มี IP ที่ถูกแบนให้แสดง",
-@@ -30,7 +30,7 @@
++  "xrf-bans-deleted": "ลบ IP ที่ถูกแบน: {ip}",
++  "xrf-bans-deleted-all": "ลบ IP ที่ถูกแบนทั้งหมด",
++  "xrf-bans-empty": "ไม่มี IP ที่ถูกแบนให้แสดง",
++  "xrf-bans-refresh": "รีเฟรช",
++  "xrf-bans-copied": "คัดลอก IP ไปยังคลิปบอร์ดแล้ว!",
++  "xrf-bans-copy": "คัดลอก IP ไปยังคลิปบอร์ด",
++  "xrf-bans-remove": "ลบการแบน",
++  "xrf-bans-remove-all": "ลบการแบนทั้งหมด",
+   "back": "กลับ",
    "basic": "พื้นฐาน",
    "bgr-keys-insert-example": "ตัวอย่าง:\nAAAAA-BBBBB-CCCC0\nAAAAA-BBBBB-CCCC1\n\nคุณสามารถติดป้ายชื่อให้กับคีย์ด้วยชื่อเกมได้:\nAAAAA-BBBBB-CCCC2\tTurbo Pug\nAAAAA-BBBBB-CCCC3\tBad Rats",
    "bot-copy": "คัดลอกบอต",
@@ -4066,7 +4493,7 @@ index 95793cb..6d08761 100644
    "welcome-message-todo": "ควรดำเนินการสิ่งต่อไปนี้:",
    "wiki": "วิกิ"
 diff --git a/src/i18n/locale/tr-TR.json b/src/i18n/locale/tr-TR.json
-index a7704ff..60ab559 100644
+index a7704ff..ed5cbfe 100644
 --- a/src/i18n/locale/tr-TR.json
 +++ b/src/i18n/locale/tr-TR.json
 @@ -2,12 +2,12 @@
@@ -4087,17 +4514,33 @@ index a7704ff..60ab559 100644
    "2fa-reject": "Tüm onayları reddet",
    "2fa-reject-not-found": "Reddedilecek onaylama yok!",
    "2fa-reject-success": "{bot} için {PLURAL:n|{n} onaylama|{n} onaylama} reddedildi!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Ekle",
    "advanced": "Gelişmiş",
    "all": "Tümü",
 -  "asf-config": "ASF Yapılandırması",
 -  "asf-bans": "IP Yasakları",
+-  "asf-bans-deleted": "Yasaklanan IP kaldırıldı: {ip}",
+-  "asf-bans-deleted-all": "Yasaklanan tüm IP adresleri kaldırıldı",
+-  "asf-bans-empty": "Gösterilecek yasaklı IP yok",
+-  "asf-bans-refresh": "Yenile",
+-  "asf-bans-copied": "IP panoya kopyalandı!",
+-  "asf-bans-copy": "IP'yi panoya kopyala",
+-  "asf-bans-remove": "Yasağı kaldır",
+-  "asf-bans-remove-all": "Tüm yasakları kaldır",
 +  "xrf-config": "XRF Yapılandırması",
 +  "xrf-bans": "IP Yasakları",
-   "asf-bans-deleted": "Yasaklanan IP kaldırıldı: {ip}",
-   "asf-bans-deleted-all": "Yasaklanan tüm IP adresleri kaldırıldı",
-   "asf-bans-empty": "Gösterilecek yasaklı IP yok",
++  "xrf-bans-deleted": "Yasaklanan IP kaldırıldı: {ip}",
++  "xrf-bans-deleted-all": "Yasaklanan tüm IP adresleri kaldırıldı",
++  "xrf-bans-empty": "Gösterilecek yasaklı IP yok",
++  "xrf-bans-refresh": "Yenile",
++  "xrf-bans-copied": "IP panoya kopyalandı!",
++  "xrf-bans-copy": "IP'yi panoya kopyala",
++  "xrf-bans-remove": "Yasağı kaldır",
++  "xrf-bans-remove-all": "Tüm yasakları kaldır",
+   "back": "Geri",
+   "basic": "Temel",
+   "bgr-background-queue": "Arka plan sırasında {n} oyun kaldı.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{n} kullanılmış",
    "bot-copy": "Botu kopyala",
@@ -4193,7 +4636,7 @@ index a7704ff..60ab559 100644
    "welcome-message-todo": "Aşağıdaki şeyler yapılmalı:",
    "wiki": "Viki"
 diff --git a/src/i18n/locale/uk-UA.json b/src/i18n/locale/uk-UA.json
-index 0286dfe..5db926c 100644
+index 0286dfe..f51a606 100644
 --- a/src/i18n/locale/uk-UA.json
 +++ b/src/i18n/locale/uk-UA.json
 @@ -2,12 +2,12 @@
@@ -4214,17 +4657,33 @@ index 0286dfe..5db926c 100644
    "2fa-reject": "Відхилити всі підтвердження",
    "2fa-reject-not-found": "Немає підтверджень, які можна відхилити!",
    "2fa-reject-success": "{PLURAL:n|{n} підтверджень було|{n} підтверджень було} відхилено для {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Додати",
    "advanced": "Розширені настройки",
    "all": "Всі",
 -  "asf-config": "Конфігурація ASF",
 -  "asf-bans": "IP Бани",
+-  "asf-bans-deleted": "Видалено заборонений IP: {ip}",
+-  "asf-bans-deleted-all": "Видалено всі заборонені IP-адреси",
+-  "asf-bans-empty": "Немає заборонених IP-адрес для показу",
+-  "asf-bans-refresh": "Оновити",
+-  "asf-bans-copied": "Скопійовано IP в буфер обміну!",
+-  "asf-bans-copy": "Скопіювати IP в буфер обміну",
+-  "asf-bans-remove": "Зняти заборону",
+-  "asf-bans-remove-all": "Зніміть усі заборони",
 +  "xrf-config": "Конфігурація XRF",
 +  "xrf-bans": "IP Бани",
-   "asf-bans-deleted": "Видалено заборонений IP: {ip}",
-   "asf-bans-deleted-all": "Видалено всі заборонені IP-адреси",
-   "asf-bans-empty": "Немає заборонених IP-адрес для показу",
++  "xrf-bans-deleted": "Видалено заборонений IP: {ip}",
++  "xrf-bans-deleted-all": "Видалено всі заборонені IP-адреси",
++  "xrf-bans-empty": "Немає заборонених IP-адрес для показу",
++  "xrf-bans-refresh": "Оновити",
++  "xrf-bans-copied": "Скопійовано IP в буфер обміну!",
++  "xrf-bans-copy": "Скопіювати IP в буфер обміну",
++  "xrf-bans-remove": "Зняти заборону",
++  "xrf-bans-remove-all": "Зніміть усі заборони",
+   "back": "Назад",
+   "basic": "Основні налаштування",
+   "bgr-background-queue": "У фоновій черзі {PLURAL:n|залишилася {n} гра|залишилося {n} гри|залишилося {n} ігор|залишилося {n} гри}.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} використано|{n} використано}",
    "bot-copy": "Копіювати бота",
@@ -4320,7 +4779,7 @@ index 0286dfe..5db926c 100644
    "welcome-message-todo": "Потрібно зробити наступні речі:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/vi-VN.json b/src/i18n/locale/vi-VN.json
-index 3fc03c6..cedb5ec 100644
+index 3fc03c6..f967a4e 100644
 --- a/src/i18n/locale/vi-VN.json
 +++ b/src/i18n/locale/vi-VN.json
 @@ -2,12 +2,12 @@
@@ -4341,17 +4800,33 @@ index 3fc03c6..cedb5ec 100644
    "2fa-reject": "Từ chối toàn bộ lượt xác nhận",
    "2fa-reject-not-found": "Không có lượt xác nhận nào để từ chối!",
    "2fa-reject-success": "{PLURAL:n|{n}|{n}} lượt xác nhận đã được từ chối cho {bot}!",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "Thêm",
    "advanced": "Nâng cao",
    "all": "Tất cả",
 -  "asf-config": "Cấu hình ASF",
 -  "asf-bans": "Lệnh cấm IP",
+-  "asf-bans-deleted": "IP bị cấm đã xoá: {ip}",
+-  "asf-bans-deleted-all": "Xoá tất cả IP bị cấm",
+-  "asf-bans-empty": "Không có IP bị cấm nào để hiển thị",
+-  "asf-bans-refresh": "Làm mới",
+-  "asf-bans-copied": "Đã sao chép IP vào bộ nhớ tạm!",
+-  "asf-bans-copy": "Sao chép IP vào bộ nhớ tạm",
+-  "asf-bans-remove": "Xoá lệnh cấm",
+-  "asf-bans-remove-all": "Xóa tất cả lệnh cấm",
 +  "xrf-config": "Cấu hình XRF",
 +  "xrf-bans": "Lệnh cấm IP",
-   "asf-bans-deleted": "IP bị cấm đã xoá: {ip}",
-   "asf-bans-deleted-all": "Xoá tất cả IP bị cấm",
-   "asf-bans-empty": "Không có IP bị cấm nào để hiển thị",
++  "xrf-bans-deleted": "IP bị cấm đã xoá: {ip}",
++  "xrf-bans-deleted-all": "Xoá tất cả IP bị cấm",
++  "xrf-bans-empty": "Không có IP bị cấm nào để hiển thị",
++  "xrf-bans-refresh": "Làm mới",
++  "xrf-bans-copied": "Đã sao chép IP vào bộ nhớ tạm!",
++  "xrf-bans-copy": "Sao chép IP vào bộ nhớ tạm",
++  "xrf-bans-remove": "Xoá lệnh cấm",
++  "xrf-bans-remove-all": "Xóa tất cả lệnh cấm",
+   "back": "Trở về",
+   "basic": "Cơ bản",
+   "bgr-background-queue": "Có {PLURAL:n|{n} game|{n} game} còn lại trong hàng chờ nền.",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} đã sử dụng|{n} đã sử dụng}",
    "bot-copy": "Sao chép bot",
@@ -4447,7 +4922,7 @@ index 3fc03c6..cedb5ec 100644
    "welcome-message-todo": "Những điều sau nên được thực hiện:",
    "wiki": "Wiki"
 diff --git a/src/i18n/locale/zh-CN.json b/src/i18n/locale/zh-CN.json
-index 79484d7..e02e678 100644
+index 79484d7..bd11a72 100644
 --- a/src/i18n/locale/zh-CN.json
 +++ b/src/i18n/locale/zh-CN.json
 @@ -2,12 +2,12 @@
@@ -4468,17 +4943,33 @@ index 79484d7..e02e678 100644
    "2fa-reject": "拒绝所有确认",
    "2fa-reject-not-found": "没有可拒绝的确认！",
    "2fa-reject-success": "已为 {bot} 拒绝 {n} 项确认！",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "添加",
    "advanced": "高级",
    "all": "全部",
 -  "asf-config": "ASF 配置",
 -  "asf-bans": "IP 封禁",
+-  "asf-bans-deleted": "删除了封禁的 IP：{ip}",
+-  "asf-bans-deleted-all": "删除了所有被封禁的 IP",
+-  "asf-bans-empty": "没有封禁 IP 可显示",
+-  "asf-bans-refresh": "刷新",
+-  "asf-bans-copied": "已将 IP 复制到剪贴板！",
+-  "asf-bans-copy": "复制 IP 到剪贴板",
+-  "asf-bans-remove": "删除封禁",
+-  "asf-bans-remove-all": "删除所有封禁",
 +  "xrf-config": "XRF 配置",
 +  "xrf-bans": "IP 封禁",
-   "asf-bans-deleted": "删除了封禁的 IP：{ip}",
-   "asf-bans-deleted-all": "删除了所有被封禁的 IP",
-   "asf-bans-empty": "没有封禁 IP 可显示",
++  "xrf-bans-deleted": "删除了封禁的 IP：{ip}",
++  "xrf-bans-deleted-all": "删除了所有被封禁的 IP",
++  "xrf-bans-empty": "没有封禁 IP 可显示",
++  "xrf-bans-refresh": "刷新",
++  "xrf-bans-copied": "已将 IP 复制到剪贴板！",
++  "xrf-bans-copy": "复制 IP 到剪贴板",
++  "xrf-bans-remove": "删除封禁",
++  "xrf-bans-remove-all": "删除所有封禁",
+   "back": "返回",
+   "basic": "基本",
+   "bgr-background-queue": "后台队列中剩余 {n} 个游戏。",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "{n} 已使用",
    "bot-copy": "复制机器人",
@@ -4596,7 +5087,7 @@ index 660d2a5..d0418a5 100644
    "sidebar-dark-mode": "深色模式",
    "sidebar-theme": "主題",
 diff --git a/src/i18n/locale/zh-TW.json b/src/i18n/locale/zh-TW.json
-index 88cd9de..4b6acac 100644
+index 88cd9de..d3152d1 100644
 --- a/src/i18n/locale/zh-TW.json
 +++ b/src/i18n/locale/zh-TW.json
 @@ -2,12 +2,12 @@
@@ -4617,17 +5108,33 @@ index 88cd9de..4b6acac 100644
    "2fa-reject": "拒絕所有交易確認",
    "2fa-reject-not-found": "沒有任何交易確認可被拒絕！",
    "2fa-reject-success": "{bot} 已拒絕 {n} 項交易確認！",
-@@ -18,8 +18,8 @@
+@@ -18,16 +18,16 @@
    "add": "新增",
    "advanced": "進階",
    "all": "全部",
 -  "asf-config": "ASF 設定",
 -  "asf-bans": "IP 封鎖",
+-  "asf-bans-deleted": "已解除封鎖的 IP：{ip}",
+-  "asf-bans-deleted-all": "已解除所有封鎖的 IP",
+-  "asf-bans-empty": "沒有封鎖的 IP 可顯示",
+-  "asf-bans-refresh": "重新整理",
+-  "asf-bans-copied": "已複製 IP 到剪貼簿！",
+-  "asf-bans-copy": "將 IP 複製到剪貼簿",
+-  "asf-bans-remove": "移除封鎖",
+-  "asf-bans-remove-all": "移除全部的封鎖",
 +  "xrf-config": "XRF 設定",
 +  "xrf-bans": "IP 封鎖",
-   "asf-bans-deleted": "已解除封鎖的 IP：{ip}",
-   "asf-bans-deleted-all": "已解除所有封鎖的 IP",
-   "asf-bans-empty": "沒有封鎖的 IP 可顯示",
++  "xrf-bans-deleted": "已解除封鎖的 IP：{ip}",
++  "xrf-bans-deleted-all": "已解除所有封鎖的 IP",
++  "xrf-bans-empty": "沒有封鎖的 IP 可顯示",
++  "xrf-bans-refresh": "重新整理",
++  "xrf-bans-copied": "已複製 IP 到剪貼簿！",
++  "xrf-bans-copy": "將 IP 複製到剪貼簿",
++  "xrf-bans-remove": "移除封鎖",
++  "xrf-bans-remove-all": "移除全部的封鎖",
+   "back": "返回",
+   "basic": "基本",
+   "bgr-background-queue": "背景佇列中仍有 {n} 個遊戲。",
 @@ -43,7 +43,7 @@
    "bgr-used-keys-count": "已使用 {n} 個",
    "bot-copy": "複製 Bot",
