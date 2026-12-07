@@ -181,43 +181,351 @@ index 69201a8..0000000
 -    }
 -  }
 -</style>
+diff --git a/src/components/ASF/Releases.vue b/src/components/ASF/Releases.vue
+deleted file mode 100644
+index f9a2f92..0000000
+--- a/src/components/ASF/Releases.vue
++++ /dev/null
+@@ -1,258 +0,0 @@
+-<template>
+-  <div class="releases">
+-    <h3 v-if="loading && !statusText" class="subtitle">
+-      <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
+-    </h3>
+-
+-    <h3 v-if="statusText" class="subtitle">
+-      {{ statusText }}
+-    </h3>
+-
+-    <div v-for="(release, i) in releases" v-else :key="i" class="release">
+-      <div class="release__title">
+-        <span class="release__version">v{{ release.version }}</span>
+-        <span class="release__badge" :class="[release.stable ? 'release__badge--stable' : 'release__badge--prerelease']">{{ release.stable ? $t('stable') : $t('pre-release') }}</span>
+-        <span v-if="updatesEnabled && canUpdate && isLatestForUpdateChannel(i) && isNewer(release.version)" class="release__badge release__badge--install" @click="update">{{ $t('releases-install') }}</span>
+-        <span class="release__time">{{ getTimeText(release.publishedAt) }}</span>
+-      </div>
+-
+-      <div class="release__changes" v-html="release.changelog"></div>
+-
+-      <a class="release__changelog-link" target="_blank" rel="noreferrer noopener" :href="`https://github.com/JustArchiNET/ArchiSteamFarm/releases/tag/${release.version}`">{{ $t('changelog-full') }}</a>
+-    </div>
+-  </div>
+-</template>
+-
+-<script>
+-  import { mapGetters } from 'vuex';
+-  import humanizeDuration from 'humanize-duration';
+-  import linkifyHtml from 'linkify-html';
+-  import getLocaleForHD from '../../utils/getLocaleForHD';
+-  import * as storage from '../../utils/storage';
+-  import compareVersion from '../../utils/compareVersion';
+-  import { UPDATECHANNEL } from '../../store/modules/asf';
+-
+-  export default {
+-    name: 'AsfReleases',
+-    data() {
+-      return {
+-        loading: true,
+-        error: null,
+-        releases: [],
+-        releaseCount: 5,
+-        updating: false,
+-      };
+-    },
+-    computed: {
+-      ...mapGetters({
+-        version: 'asf/version',
+-        updateChannel: 'asf/updateChannel',
+-        updatesEnabled: 'asf/updatesEnabled',
+-        canUpdate: 'asf/canUpdate',
+-      }),
+-      statusText() {
+-        if (this.error) return this.error;
+-        if (!this.loading && !this.releases.length) return this.$t('releases-not-found');
+-      },
+-    },
+-    async created() {
+-      try {
+-        this.releases = await this.loadReleases();
+-        this.loading = false;
+-      } catch (err) {
+-        this.error = err.message;
+-      }
+-    },
+-    methods: {
+-      getTimeText(releaseDate) {
+-        const language = getLocaleForHD();
+-        const releasedSeconds = new Date() - new Date(releaseDate);
+-        const time = humanizeDuration(releasedSeconds, {
+-          language,
+-          largest: 2,
+-          maxDecimalPoints: 0,
+-          conjunction: this.$t('released-ago-conjunction'),
+-        });
+-        return this.$t('released-ago', { time });
+-      },
+-      isLatestForUpdateChannel(i) {
+-        if (this.updateChannel === UPDATECHANNEL.PRERELEASE && i === 0) return true;
+-        if (this.updateChannel === UPDATECHANNEL.STABLE && i === 1) return true;
+-        return false;
+-      },
+-      isNewer(version) {
+-        if (version > this.version) return true;
+-        return false;
+-      },
+-      async update() {
+-        if (this.updating) return;
+-        this.updating = true;
+-
+-        const notification = this.$snotify.info(this.$t('update-trying'), this.$t('info'));
+-        notification.on('click', toast => this.$router.push({ name: 'log' }));
+-
+-        try {
+-          await this.$http.post('asf/update', {});
+-          this.$router.push({ name: 'setup', params: { update: true } });
+-        } catch (err) {
+-          if (!err.result && !err.message.includes('≥')) throw err;
+-          const { remoteVersion, localVersion } = this.extractVersions(err);
+-          if (localVersion === remoteVersion) this.$info(this.$t('update-is-up-to-date'));
+-          else this.$info(this.$t('update-is-newest'));
+-        } finally {
+-          this.updating = false;
+-        }
+-      },
+-      async loadReleases() {
+-        const releasesCache = storage.get('cache:releases');
+-
+-        if (releasesCache) {
+-          const { timestamp, releases, version } = releasesCache;
+-          const currentTimestamp = Date.now() - 60 * 60 * 1000;
+-          let isReadable = true;
+-
+-          releases.forEach(r => {
+-            const cl = r.changelog;
+-            if (!cl || !cl.startsWith('<p>Changes since')) isReadable = false;
+-          });
+-
+-          if (version === this.version && timestamp > currentTimestamp && isReadable) return releases;
+-        }
+-
+-        const releases = await this.fetchReleases();
+-        storage.set('cache:releases', { timestamp: Date.now(), releases, version: this.version });
+-        return releases;
+-      },
+-      async fetchReleases() {
+-        const releases = [];
+-
+-        releases.push(await this.fetchRelease()); // Fetch latest release
+-        if (!releases[0] || !releases[0].stable) releases.push(await this.fetchRelease('latest')); // If the latest releases is not stable, fetch latest stable release
+-        if (!releases.some(release => release.version === this.version)
+-          && this.version <= releases[0].version) releases.push(await this.fetchRelease(this.version)); // If current version is neither latest nor latest stable but not newer than latest, fetch it
+-
+-        return releases
+-          .filter((value, index) => !!value && releases.findIndex(release => release.version === value.version) === index) // Clean the list in case any of the fetches failed, remove any duplicates
+-          .sort((lhs, rhs) => compareVersion(rhs.version, lhs.version)); // Order the releases descending by version
+-      },
+-      async fetchRelease(version = '') {
+-        try {
+-          const release = await this.$http.get(`www/github/release/${version}`);
+-          const publishedAt = new Date(release.ReleasedAt);
+-          const linkifyOptions = { ignoreTags: ['code'] };
+-          let changelog = linkifyHtml(release.ChangelogHTML, linkifyOptions).replace(/<a href="/g, '<a target="_blank" rel="noreferrer noopener" href="');
+-          if (!changelog) changelog = this.$t('releases-changelog');
+-          return {
+-            changelog,
+-            stable: release.Stable,
+-            version: release.Version,
+-            publishedAt,
+-          };
+-        } catch (err) {
+-          console.warn(err.message);
+-        }
+-      },
+-    },
+-  };
+-</script>
+-
+-<style lang="scss">
+-  .releases {
+-    word-break: break-word;
+-  }
+-
+-  .release {
+-    border-bottom: 1px solid var(--color-background);
+-    margin-bottom: 1em;
+-    padding-bottom: 1em;
+-
+-    &:last-child {
+-      border-bottom: none;
+-      margin-bottom: 0;
+-      padding-bottom: 0;
+-    }
+-  }
+-
+-  .release__title {
+-    align-items: center;
+-    display: flex;
+-    margin-top: 0;
+-
+-    @media screen and (max-width: 400px) {
+-      align-items: flex-start;
+-      flex-direction: column;
+-      gap: 4px;
+-    }
+-  }
+-
+-  .release__version {
+-    font-size: 1.3em;
+-    font-weight: bold;
+-  }
+-
+-  .release__time {
+-    margin-left: auto;
+-
+-    @media screen and (max-width: 400px) {
+-      margin-left: 0;
+-    }
+-  }
+-
+-  .release__badge {
+-    background-color: var(--color-background-light);
+-    border: 2px solid currentColor;
+-    border-radius: 4px;
+-    display: inline-block;
+-    line-height: 1;
+-    margin-left: 0.5em;
+-    padding: 0.25em 0.5em;
+-
+-    @media screen and (max-width: 400px) {
+-      margin-left: 0;
+-    }
+-  }
+-
+-  .release__badge--prerelease {
+-    color: #a92616;
+-  }
+-
+-  .release__badge--stable {
+-    color: #00a65a;
+-  }
+-
+-  .release__badge--install {
+-    color: var(--color-text-info);
+-    cursor: pointer;
+-  }
+-
+-  .release__changelog-link {
+-    color: var(--color-theme);
+-    font-weight: 600;
+-    text-decoration: none;
+-  }
+-
+-  .release__changes {
+-    font-family: monospace, monospace;
+-
+-    a {
+-      color: var(--color-theme);
+-      text-decoration: none;
+-    }
+-
+-    ul {
+-      @media screen and (max-width: 450px) {
+-        margin-inline-end: 0.2em;
+-        margin-inline-start: 0.2em;
+-        padding-inline-start: 1.2em;
+-      }
+-    }
+-
+-    details {
+-      margin-bottom: 1em;
+-    }
+-
+-    summary {
+-      cursor: pointer;
+-    }
+-  }
+-</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..cd16653 100644
+index 67648d2..01250c5 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
-@@ -8,7 +8,7 @@
+@@ -7,8 +7,7 @@
+     </div>
  
      <div v-if="authenticated" class="footer__statistic">
-       <FontAwesomeIcon v-if="newReleaseAvailable" v-tooltip="$t('update-available')" class="footer__statistic-notify" icon="exclamation" size="sm" @click="redirectToReleases"></FontAwesomeIcon>
+-      <FontAwesomeIcon v-if="newReleaseAvailable" v-tooltip="$t('update-available')" class="footer__statistic-notify" icon="exclamation" size="sm" @click="redirectToReleases"></FontAwesomeIcon>
 -      <span class="footer__statistic-name">ASF</span>
 +      <span class="footer__statistic-name">XRF</span>
        <span class="footer__statistic-value">{{ versionString }}</span>
      </div>
    </footer>
-@@ -32,11 +32,11 @@
+@@ -17,26 +16,21 @@
+ <script>
+   import { mapGetters } from 'vuex';
+   import FooterLink from './partials/FooterLink.vue';
+-  import { ui, isReleaseAvailable } from '../../utils/ui';
+-  import delay from '../../utils/delay';
++  import { ui } from '../../utils/ui';
+ 
+   export default {
+     name: 'AppFooter',
+     components: { FooterLink },
+     data() {
+       return {
+-        newReleaseAvailable: false,
+         uiHash: ui.gitCommitHash,
+       };
+     },
      computed: {
        ...mapGetters({
          authenticated: 'auth/authenticated',
 -        version: 'asf/version',
 -        buildVariant: 'asf/buildVariant',
-+        version: 'xrf/version',
-+        buildVariant: 'xrf/buildVariant',
-         notifyRelease: 'settings/notifyRelease',
+-        notifyRelease: 'settings/notifyRelease',
 -        updatesEnabled: 'asf/updatesEnabled',
 -        canUpdate: 'asf/canUpdate',
-+        updatesEnabled: 'xrf/updatesEnabled',
-+        canUpdate: 'xrf/canUpdate',
++        version: 'xrf/version',
++        buildVariant: 'xrf/buildVariant',
        }),
        versionString() {
          return `${this.version} - ${this.buildVariant} - ${this.uiHash}`;
+@@ -48,27 +42,6 @@
+         return 'https://github.com/JustArchiNET/ASF-ui/wiki';
+       },
+     },
+-    async mounted() {
+-      await delay(3000);
+-      if (this.authenticated && this.updatesEnabled && this.canUpdate) this.checkForNewRelease();
+-    },
+-    methods: {
+-      async checkForNewRelease() {
+-        try {
+-          this.newReleaseAvailable = await isReleaseAvailable();
+-          if (this.newReleaseAvailable && this.notifyRelease && this.$route.name !== 'releases') {
+-            const notification = this.$snotify.info(this.$t('update-available'), this.$t('info'));
+-            notification.on('click', toast => this.redirectToReleases());
+-          }
+-        } catch (err) {
+-          if (err.message === 'HTTP Error 504') return;
+-          this.$error(err.message);
+-        }
+-      },
+-      redirectToReleases() {
+-        if (this.$route.name !== 'releases') this.$router.push({ name: 'releases' });
+-      },
+-    },
+   };
+ </script>
+ 
 diff --git a/src/components/App/Navigation.vue b/src/components/App/Navigation.vue
-index 144e732..32755bd 100644
+index 144e732..e4fd383 100644
 --- a/src/components/App/Navigation.vue
 +++ b/src/components/App/Navigation.vue
-@@ -6,14 +6,13 @@
+@@ -5,15 +5,13 @@
+         <NavigationCategoryTitle :name="$t('control')"></NavigationCategoryTitle>
          <NavigationLink :name="$t('bots')" icon="users" :to="{ name: 'bots' }"></NavigationLink>
          <NavigationLink :name="$t('commands')" icon="laptop" :to="{ name: 'commands' }"></NavigationLink>
-         <NavigationLink :name="$t('releases')" icon="code-branch" :to="{ name: 'releases' }"></NavigationLink>
+-        <NavigationLink :name="$t('releases')" icon="code-branch" :to="{ name: 'releases' }"></NavigationLink>
 -        <NavigationLink :name="$t('plugins')" icon="puzzle-piece" :to="{ name: 'plugins' }"></NavigationLink>
          <NavigationLink :name="$t('log')" icon="file-alt" :to="{ name: 'log' }"></NavigationLink>
        </div>
@@ -356,46 +664,6 @@ diff --git a/src/components/ASF/Log.vue b/src/components/XRF/Log.vue
 similarity index 100%
 rename from src/components/ASF/Log.vue
 rename to src/components/XRF/Log.vue
-diff --git a/src/components/ASF/Releases.vue b/src/components/XRF/Releases.vue
-similarity index 96%
-rename from src/components/ASF/Releases.vue
-rename to src/components/XRF/Releases.vue
-index f9a2f92..0c56e82 100644
---- a/src/components/ASF/Releases.vue
-+++ b/src/components/XRF/Releases.vue
-@@ -30,7 +30,7 @@
-   import getLocaleForHD from '../../utils/getLocaleForHD';
-   import * as storage from '../../utils/storage';
-   import compareVersion from '../../utils/compareVersion';
--  import { UPDATECHANNEL } from '../../store/modules/asf';
-+  import { UPDATECHANNEL } from '../../store/modules/xrf';
- 
-   export default {
-     name: 'AsfReleases',
-@@ -45,10 +45,10 @@
-     },
-     computed: {
-       ...mapGetters({
--        version: 'asf/version',
--        updateChannel: 'asf/updateChannel',
--        updatesEnabled: 'asf/updatesEnabled',
--        canUpdate: 'asf/canUpdate',
-+        version: 'xrf/version',
-+        updateChannel: 'xrf/updateChannel',
-+        updatesEnabled: 'xrf/updatesEnabled',
-+        canUpdate: 'xrf/canUpdate',
-       }),
-       statusText() {
-         if (this.error) return this.error;
-@@ -92,7 +92,7 @@
-         notification.on('click', toast => this.$router.push({ name: 'log' }));
- 
-         try {
--          await this.$http.post('asf/update', {});
-+          await this.$http.post('xrf/update', {});
-           this.$router.push({ name: 'setup', params: { update: true } });
-         } catch (err) {
-           if (!err.result && !err.message.includes('≥')) throw err;
 diff --git a/src/i18n/locale/bg-BG.json b/src/i18n/locale/bg-BG.json
 index 05ad9e4..a7b8286 100644
 --- a/src/i18n/locale/bg-BG.json
@@ -5291,7 +5559,7 @@ index 7f1840e..975561e 100644
      acceptedLanguages.push(language);
    }
 diff --git a/src/router/routes.js b/src/router/routes.js
-index 4336414..9ce98c9 100644
+index 4336414..b5a77e1 100644
 --- a/src/router/routes.js
 +++ b/src/router/routes.js
 @@ -2,8 +2,8 @@ import store from '../store';
@@ -5305,18 +5573,24 @@ index 4336414..9ce98c9 100644
    bot: 'bot',
    bot2fa: 'bot-2fa',
    bot2faDelete: 'bot-2fa-delete',
-@@ -21,7 +21,6 @@ const routes = {
+@@ -21,8 +21,6 @@ const routes = {
    notFound: '404',
    passwordEncrypt: 'password-encrypt',
    passwordHash: 'password-hash',
 -  plugins: 'plugins',
-   releases: 'releases',
+-  releases: 'releases',
    setup: 'setup',
    uiConfig: 'ui-config',
-@@ -95,11 +94,6 @@ export default [
-     name: routes.releases,
-     component: () => import('../views/Releases.vue'),
+   welcome: 'welcome',
+@@ -90,16 +88,6 @@ export default [
+     component: () => import('../views/Welcome.vue'),
+     meta: { noPasswordRequired: true },
    },
+-  {
+-    path: '/releases',
+-    name: routes.releases,
+-    component: () => import('../views/Releases.vue'),
+-  },
 -  {
 -    path: '/plugins',
 -    name: routes.plugins,
@@ -5325,7 +5599,7 @@ index 4336414..9ce98c9 100644
    {
      path: '/bots',
      name: routes.bots,
-@@ -245,20 +239,20 @@ export default [
+@@ -245,20 +233,20 @@ export default [
      component: () => import('../views/Log.vue'),
    },
    {
@@ -5619,26 +5893,41 @@ index afec399..0000000
 -  };
 -</script>
 diff --git a/src/views/Releases.vue b/src/views/Releases.vue
-index 34dd9d9..c2fe4b4 100644
+deleted file mode 100644
+index 34dd9d9..0000000
 --- a/src/views/Releases.vue
-+++ b/src/views/Releases.vue
-@@ -7,7 +7,7 @@
- </template>
- 
- <script>
++++ /dev/null
+@@ -1,21 +0,0 @@
+-<template>
+-  <main class="main-container main-container--fullheight">
+-    <div class="container">
+-      <AsfReleases></AsfReleases>
+-    </div>
+-  </main>
+-</template>
+-
+-<script>
 -  import AsfReleases from '../components/ASF/Releases.vue';
-+  import AsfReleases from '../components/XRF/Releases.vue';
- 
-   export default {
-     name: 'Releases',
+-
+-  export default {
+-    name: 'Releases',
+-    metaInfo() {
+-      return {
+-        title: this.$t('releases'),
+-      };
+-    },
+-    components: { AsfReleases },
+-  };
+-</script>
 diff --git a/src/views/UIConfig.vue b/src/views/UIConfig.vue
-index b28a355..4d25272 100644
+index b28a355..422b403 100644
 --- a/src/views/UIConfig.vue
 +++ b/src/views/UIConfig.vue
-@@ -35,9 +35,8 @@
+@@ -34,10 +34,8 @@
+           values: {
              [this.$t('bots')]: 'bots',
              [this.$t('commands')]: 'commands',
-             [this.$t('releases')]: 'releases',
+-            [this.$t('releases')]: 'releases',
 -            [this.$t('plugins')]: 'plugins',
              [this.$t('log')]: 'log',
 -            [this.$t('asf-config')]: 'asf-config',

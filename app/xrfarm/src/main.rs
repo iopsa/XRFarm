@@ -2749,7 +2749,13 @@ impl IpcBotApi for IpcBots {
         for (key, game_name) in db.games_to_redeem_in_background {
             map.insert(key, serde_json::Value::String(game_name));
         }
-        Ok(serde_json::Value::Object(map))
+        // ASF's GamesToRedeemInBackgroundResponse shape: the panel
+        // destructures { UnusedKeys, UsedKeys } per bot. Only the unused
+        // queue is tracked here; used keys are not recorded.
+        Ok(serde_json::json!({
+            "UnusedKeys": serde_json::Value::Object(map),
+            "UsedKeys": {},
+        }))
     }
     fn set_games_to_redeem(
         &self,

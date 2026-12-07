@@ -414,12 +414,30 @@ pub struct XrfInfo {
     pub memory_usage: u64,
 }
 
+/// Process resident memory in kibibytes (ASF's MemoryUsage unit: the
+/// panel divides by 1024 and shows MB). Linux reads /proc/self/statm
+/// (resident pages x 4 KB on 4K-page platforms); elsewhere 0.
+fn memory_usage_kb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            let resident_pages: u64 = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            return resident_pages * 4;
+        }
+    }
+    0
+}
+
 async fn xrf_get(State(state): State<AppState>) -> Envelope {
     ok(serde_json::json!({
         "BuildVariant": "Generic",
         "CanUpdate": false,
         "GlobalConfig": state.handler.global_config(),
-        "MemoryUsage": 0,
+        "MemoryUsage": memory_usage_kb(),
         "ProcessStartTime": state.handler.process_start_time(),
         "Service": false,
         "Version": state.version,
@@ -748,7 +766,12 @@ async fn nlog_file_get(
     }
     let start = last_at.saturating_sub(count.max(1));
     ok(serde_json::json!({
-        "Content": lines[start..last_at],
+        // ASF writes its log file in the same NLog layout it streams, so
+        // history lines parse identically to live ones in the panel.
+        "Content": lines[start..last_at]
+            .iter()
+            .map(|line| format_nlog_line(line))
+            .collect::<Vec<String>>(),
         "TotalLines": lines.len(),
     }))
 }
@@ -1418,7 +1441,10 @@ async fn nlog_ws(
 ) -> Response {
     ws.on_upgrade(move |mut socket| async move {
         use axum::extract::ws::Message;
-        let mut sent = 0usize;
+        // ASF streams only lines logged after the client connects;
+        // history belongs to /Api/NLog/File. Sending the backlog here
+        // made every stored line appear twice on the Log page.
+        let mut sent = state.handler.log_lines().len();
         loop {
             let lines = state.handler.log_lines();
             while sent < lines.len() {
