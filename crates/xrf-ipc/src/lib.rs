@@ -427,7 +427,16 @@ async fn xrf_get(State(state): State<AppState>) -> Envelope {
 }
 
 async fn bot_get(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
-    match state.resolve_bots(&bot_names) {
+    // Bot details read the bot mutex, which a running logon holds for
+    // its whole duration: on a runtime worker, status polls would park
+    // workers until the panel stalls. The blocking pool absorbs it.
+    tokio::task::spawn_blocking(move || bot_get_sync(&state, &bot_names))
+        .await
+        .unwrap_or_else(|_| fail("IPC bot query task failed".to_owned()))
+}
+
+fn bot_get_sync(state: &AppState, bot_names: &str) -> Envelope {
+    match state.resolve_bots(bot_names) {
         Ok(names) => {
             let mut result = BTreeMap::new();
             for name in names {
@@ -449,11 +458,11 @@ async fn bot_get(State(state): State<AppState>, Path(bot_names): Path<String>) -
 }
 
 async fn bot_start(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
-    bot_action(&state, &bot_names, |handler, name| handler.start_bot(name))
+    bot_action_blocking(&state, &bot_names, |handler, name| handler.start_bot(name)).await
 }
 
 async fn bot_stop(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
-    bot_action(&state, &bot_names, |handler, name| handler.stop_bot(name))
+    bot_action_blocking(&state, &bot_names, |handler, name| handler.stop_bot(name)).await
 }
 
 /// POST /Api/Bot/{botNames}: with a `{ botConfig }` body this is ASF's
@@ -473,35 +482,45 @@ async fn bot_post(
     });
     match config {
         Some(config) => {
-            let mut results = serde_json::Map::new();
-            for name in bot_names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-                match state.handler.upsert_bot(name, config.clone()) {
-                    Ok(done) => {
-                        results.insert(name.to_owned(), serde_json::Value::Bool(done));
+            // The creation gate waits for a first logon (up to 150 s):
+            // that wait belongs on the blocking pool, not a runtime
+            // worker, or a single Guard-protected creation can stall
+            // the whole panel.
+            let state2 = state.clone();
+            let names = bot_names.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut results = serde_json::Map::new();
+                for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                    match state2.handler.upsert_bot(name, config.clone()) {
+                        Ok(done) => {
+                            results.insert(name.to_owned(), serde_json::Value::Bool(done));
+                        }
+                        Err(e) => return fail(e),
                     }
-                    Err(e) => return fail(e),
                 }
-            }
-            if results.is_empty() {
-                return fail(format!("Couldn't find any bot named {bot_names}!"));
-            }
-            ok(serde_json::Value::Object(results))
+                if results.is_empty() {
+                    return fail(format!("Couldn't find any bot named {names}!"));
+                }
+                ok(serde_json::Value::Object(results))
+            })
+            .await
+            .unwrap_or_else(|_| fail("IPC upsert task failed".to_owned()))
         }
-        None => bot_action(&state, &bot_names, |handler, name| handler.start_bot(name)),
+        None => bot_action_blocking(&state, &bot_names, |handler, name| handler.start_bot(name)).await,
     }
 }
 
 /// DELETE /Api/Bot/{botNames}: ASF deletes the bot (config included).
 async fn bot_delete(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
-    bot_action(&state, &bot_names, |handler, name| handler.delete_bot(name))
+    bot_action_blocking(&state, &bot_names, |handler, name| handler.delete_bot(name)).await
 }
 
 async fn bot_pause(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
-    bot_action(&state, &bot_names, |handler, name| handler.pause_bot(name))
+    bot_action_blocking(&state, &bot_names, |handler, name| handler.pause_bot(name)).await
 }
 
 async fn bot_resume(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
-    bot_action(&state, &bot_names, |handler, name| handler.resume_bot(name))
+    bot_action_blocking(&state, &bot_names, |handler, name| handler.resume_bot(name)).await
 }
 
 fn bot_action(
@@ -526,6 +545,23 @@ fn bot_action(
     }
 }
 
+/// bot_action on the blocking pool: bot operations can wait a long time
+/// (a Start that runs into a Steam Guard round-trip holds the bot for
+/// minutes). On a runtime worker that wait would park the worker, and
+/// enough parked workers stall the whole panel — observed live when a
+/// Guard-waiting bot made every page time out.
+async fn bot_action_blocking(
+    state: &AppState,
+    bot_names: &str,
+    action: impl Fn(&dyn BotApi, &str) -> Result<bool, String> + Send + Sync + 'static,
+) -> Envelope {
+    let state = state.clone();
+    let bot_names = bot_names.to_owned();
+    tokio::task::spawn_blocking(move || bot_action(&state, &bot_names, action))
+        .await
+        .unwrap_or_else(|_| fail("IPC action task failed".to_owned()))
+}
+
 /// Body of ASF's POST /Api/Command: `{ "Command": "..." }`.
 #[derive(Debug, Deserialize)]
 pub struct CommandRequest {
@@ -542,10 +578,13 @@ async fn command_post(
         // ASF: Strings.FormatErrorIsEmpty(nameof(Command))
         return fail("\"Command\" is empty!");
     }
-    match state.handler.execute_command(&command) {
+    let state2 = state.clone();
+    tokio::task::spawn_blocking(move || match state2.handler.execute_command(&command) {
         Ok(reply) => ok(reply),
         Err(message) => fail(message),
-    }
+    })
+    .await
+    .unwrap_or_else(|_| fail("IPC command task failed".to_owned()))
 }
 
 /// GET Api/WWW/GitHub/Release — ASF-ui compares our version against the

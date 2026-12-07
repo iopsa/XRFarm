@@ -313,6 +313,15 @@ impl SteamKitClient {
     }
 }
 
+impl SteamKitClient {
+    /// Lock-free handle to the Guard wait state, for callers that must
+    /// not block on the bot mutex while a logon is in progress (the
+    /// IPC creation gate polls this).
+    pub fn awaiting_probe(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.awaiting)
+    }
+}
+
 impl SteamClient for SteamKitClient {
     fn set_auth_code(&mut self, code: Option<String>) {
         // Also feed the in-flight slot: an Input submission during a
@@ -521,6 +530,22 @@ impl SteamClient for SteamKitClient {
                     s.steam_id = None;
                 }
 
+                // A previous attempt may have left the CM connection up
+                // (the failure paths used to skip disconnecting): connect()
+                // would then be rejected with "a connection is already in
+                // progress" forever, poisoning every later retry until a
+                // process restart. Drop any leftover connection first.
+                if client.is_connected() {
+                    client.disconnect().await;
+                    let clear_deadline =
+                        tokio::time::Instant::now() + Duration::from_secs(5);
+                    while client.is_connected()
+                        && tokio::time::Instant::now() < clear_deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+
                 if let Err(e) = client.connect(Some(record)) {
                     pump.abort();
                     return Err(LogOnError::Network(e.to_string()));
@@ -529,6 +554,7 @@ impl SteamClient for SteamKitClient {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                 while !connected_flag.load(Ordering::SeqCst) {
                     if tokio::time::Instant::now() >= deadline {
+                        client.disconnect().await;
                         pump.abort();
                         return Err(LogOnError::Network("connect timed out".into()));
                     }
@@ -557,6 +583,7 @@ impl SteamClient for SteamKitClient {
                     {
                         Ok(s) => s,
                         Err(e) => {
+                            client.disconnect().await;
                             pump.abort();
                             return Err(Self::map_auth_error(e));
                         }
@@ -564,6 +591,7 @@ impl SteamClient for SteamKitClient {
                     let poll = match session.polling_wait_for_result(tokio_util::sync::CancellationToken::new()).await {
                         Ok(p) => p,
                         Err(e) => {
+                            client.disconnect().await;
                             pump.abort();
                             return Err(Self::map_auth_error(e));
                         }
@@ -597,6 +625,7 @@ impl SteamClient for SteamKitClient {
                     logon.machine_name = Some(name.clone());
                 }
                 if let Err(e) = user.log_on(&logon) {
+                    client.disconnect().await;
                     pump.abort();
                     return Err(LogOnError::Other(e.to_string()));
                 }
@@ -646,6 +675,7 @@ impl SteamClient for SteamKitClient {
                                 *slot = Some(pump);
                             }
                         } else {
+                            client.disconnect().await;
                             pump.abort();
                         }
                         return match result {
@@ -667,6 +697,7 @@ impl SteamClient for SteamKitClient {
                         };
                     }
                     if tokio::time::Instant::now() >= deadline {
+                        client.disconnect().await;
                         pump.abort();
                         return Err(LogOnError::Network("logon timed out".into()));
                     }

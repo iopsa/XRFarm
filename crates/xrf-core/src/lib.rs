@@ -447,6 +447,15 @@ impl<C: SteamClient> Bot<C> {
         if self.state == BotState::Disabled {
             return Err(BotError::Disabled);
         }
+        // Starting an already-live bot is a no-op (ASF semantics): a
+        // second logon attempt against the live session is rejected by
+        // SteamKit ("a connection is already in progress") and must
+        // never tear the healthy session down.
+        if (self.state == BotState::Online || self.state == BotState::Farming)
+            && !self.connection_lost()
+        {
+            return Ok(());
+        }
         self.state = BotState::Connecting;
         // Persona + logon presentation come from the config (ASF applies
         // them on every logon): OnlineStatus/OnlineFlags (A1),

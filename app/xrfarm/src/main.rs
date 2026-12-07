@@ -83,6 +83,9 @@ struct BotHandle {
     handled_trades: Mutex<std::collections::BTreeSet<u64>>,
     /// ASF's `Actions.HandledGifts`: guest passes already redeemed.
     handled_gifts: Mutex<std::collections::BTreeSet<u64>>,
+    /// Lock-free Guard wait probe (live bots only): lets the creation
+    /// gate poll the logon wait state without touching the bot mutex.
+    awaiting_probe: Option<Arc<std::sync::atomic::AtomicU8>>,
 }
 
 impl BotHandle {
@@ -97,6 +100,7 @@ impl BotHandle {
             paused: Mutex::new(false),
             ma: Mutex::new(ma),
             tokens_path: None,
+            awaiting_probe: None,
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -111,6 +115,7 @@ impl BotHandle {
     #[cfg(feature = "steamkit")]
     fn live(name: String, config: xrf_config::BotConfig, ma: Option<MaData>, tokens_path: PathBuf) -> Arc<Self> {
         let client = xrf_steam::SteamKitClient::new().expect("steamkit client init");
+        let awaiting_probe = client.awaiting_probe();
         let config_dir = tokens_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("config"));
         let handle = Arc::new(Self {
             name: name.clone(),
@@ -118,6 +123,7 @@ impl BotHandle {
             paused: Mutex::new(false),
             ma: Mutex::new(ma),
             tokens_path: Some(tokens_path),
+            awaiting_probe: Some(awaiting_probe),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -1148,6 +1154,15 @@ impl BotHandle {
     /// and survives process restarts; only an explicit Start clears
     /// it. Internal stops (shutdown, config replacement, delete,
     /// reconnect) go through `stop_inner` and never touch the marker.
+    /// Guard wait state of the current logon (0 = not waiting), read
+    /// without locking the bot: safe to poll while a start is running.
+    fn awaiting_input_probe(&self) -> u8 {
+        self.awaiting_probe
+            .as_ref()
+            .map(|a| a.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
     fn is_stopped_by_user(&self) -> bool {
         self.load_db().stopped_by_user
     }
@@ -2420,17 +2435,46 @@ impl IpcBotApi for IpcBots {
             std::thread::spawn(move || {
                 let _ = tx.send(start_handle.start_inner());
             });
-            match rx.recv_timeout(std::time::Duration::from_secs(150)) {
-                Ok(Ok(_)) => Ok(true),
-                Ok(Err(reason)) => {
-                    rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
-                    Err(reason)
+            // The wait also ends early, as a success, when the logon
+            // reaches the Steam Guard step: reaching it proves the
+            // credentials are right, and the code itself can only be
+            // entered once the bot exists (the panel input prompt, the
+            // IPC input endpoint, or the headless code file) — the
+            // start thread keeps running in the background meanwhile.
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(150);
+            let mut gate_outcome: Option<Result<String, String>> = None;
+            while gate_outcome.is_none() {
+                match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    Ok(result) => gate_outcome = Some(result),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if handle.awaiting_input_probe() != 0 {
+                            elog(&format!(
+                                "Bot {name} is waiting for Steam Guard input: credentials accepted, creation approved."
+                            ));
+                            gate_outcome = Some(Ok(String::new()));
+                        } else if std::time::Instant::now() >= deadline {
+                            gate_outcome = Some(Err(String::from("timeout")));
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        gate_outcome = Some(Err(String::from(
+                            "The start attempt ended unexpectedly.",
+                        )));
+                    }
                 }
-                Err(_) => {
+            }
+            match gate_outcome.unwrap() {
+                Ok(_) => Ok(true),
+                Err(reason) if reason == "timeout" => {
                     rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
                     Err(format!(
                         "Timed out waiting for bot {name} to connect (Steam Guard not completed in time). The bot was not added."
                     ))
+                }
+                Err(reason) => {
+                    rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
+                    Err(reason)
                 }
             }
         } else if enabled {
@@ -2845,7 +2889,41 @@ async fn main() {
         }
     }
 
-    let mut handles: Vec<Arc<BotHandle>> = Vec::new();
+    let handles: Arc<Mutex<Vec<Arc<BotHandle>>>> = Arc::new(Mutex::new(Vec::new()));
+    // The IPC panel starts listening BEFORE any bot starts: a bot that
+    // waits on Steam Guard (or fails slowly) must never make the panel
+    // look dead — the old order (bots first, IPC last) caused exactly
+    // that, twice. Bots register into the shared list as they start.
+    let ipc_server = if global.ipc {
+        let start_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let ipc = IpcBots {
+            handles: handles.clone(),
+            config_dir: config_dir.clone(),
+            live,
+            guard_code: guard_code.clone(),
+            global_config: Mutex::new(serde_json::to_value(&global).unwrap_or(serde_json::Value::Null)),
+            process_start_time: rfc3339_utc(start_secs),
+            global_blacklist: global.blacklist.clone(),
+            max_farming_time: global.max_farming_time,
+            farming_delay: global.farming_delay,
+        };
+        let mut state = AppState::new(Arc::new(ipc)).with_version(VERSION);
+        if let Some(pw) = global.ipc_password.clone() {
+            state = state
+                .with_ipc_password(Some(pw))
+                .with_ipc_password_format(global.ipc_password_format);
+            println!("IPC password protection: on");
+        }
+        println!("IPC listening on 0.0.0.0:1242 (all interfaces, XRF's default port)");
+        Some(tokio::spawn(async move {
+            if let Err(e) = xrf_ipc::serve("0.0.0.0:1242", state).await {
+                eprintln!("IPC server error: {e}");
+            }
+        }))
+    } else {
+        None
+    };
     for (name, mut cfg) in load_bots(&config_dir) {
         if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             if let Some(stored) = cfg.steam_password.take() {
@@ -2871,27 +2949,29 @@ async fn main() {
         handle.configure_farming(&global.blacklist, global.max_farming_time, global.farming_delay);
         handle.set_guard_code(guard_code.clone());
         handle.arm_mafile_code();
+        handles.lock().unwrap().push(handle.clone());
         if cfg.enabled {
             // Process startup is a background start: a bot carrying
             // the persistent stopped-by-user marker stays stopped
-            // (deviation from ASF, user decision 2026-12-06).
-            match handle.start_background() {
+            // (deviation from ASF, user decision 2026-12-06). Each bot
+            // starts on its own thread, so one bot waiting on Steam
+            // Guard cannot delay the others.
+            let start_handle = handle.clone();
+            let start_name = name.clone();
+            std::thread::spawn(move || match start_handle.start_background() {
                 Some(Ok(msg)) => elog(&msg),
-                Some(Err(e)) => elog(&format!("Bot {name}: start failed: {e}")),
+                Some(Err(e)) => elog(&format!("Bot {start_name}: start failed: {e}")),
                 None => elog(&format!(
-                    "Bot {name}: stopped by the user, not starting (it stays stopped until Start)."
+                    "Bot {start_name}: stopped by the user, not starting (it stays stopped until Start)."
                 )),
-            }
+            });
         } else {
             println!("Bot {name}: disabled in config.");
         }
-        handles.push(handle);
     }
-    if handles.is_empty() {
+    if handles.lock().unwrap().is_empty() {
         println!("No bot configs found in {}.", config_dir.display());
     }
-
-    let handles = Arc::new(Mutex::new(handles));
 
     // A one-off command from the CLI: asf --config config --command "status ASF"
     if let Some(text) = arg_value(&args, "--command") {
@@ -2930,39 +3010,10 @@ async fn main() {
         return;
     }
 
-    let mut process_action: u8 = 0;
-    if global.ipc {
-        let start_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let ipc = IpcBots {
-            handles: handles.clone(),
-            config_dir: config_dir.clone(),
-            live,
-            guard_code: guard_code.clone(),
-            global_config: Mutex::new(serde_json::to_value(&global).unwrap_or(serde_json::Value::Null)),
-            process_start_time: rfc3339_utc(start_secs),
-            global_blacklist: global.blacklist.clone(),
-            max_farming_time: global.max_farming_time,
-            farming_delay: global.farming_delay,
-        };
-        let mut state = AppState::new(Arc::new(ipc)).with_version(VERSION);
-        if let Some(pw) = global.ipc_password.clone() {
-            state = state
-                .with_ipc_password(Some(pw))
-                .with_ipc_password_format(global.ipc_password_format);
-            println!("IPC password protection: on");
-        }
-        println!("IPC listening on 0.0.0.0:1242 (all interfaces, XRF's default port)");
-        let server = tokio::spawn(async move {
-            if let Err(e) = xrf_ipc::serve("0.0.0.0:1242", state).await {
-                eprintln!("IPC server error: {e}");
-            }
-        });
-        process_action = wait_for_shutdown().await;
+    let process_action = wait_for_shutdown().await;
+    if let Some(server) = ipc_server {
         println!("Shutting down…");
         server.abort();
-    } else {
-        process_action = wait_for_shutdown().await;
     }
 
     for h in handles.lock().unwrap().iter() {
