@@ -565,6 +565,34 @@ index c18e604..6feb80d 100644
            || this.label === 'SteamPassword' && this.$route.name === 'bot-config';
        },
      },
+diff --git a/src/components/Config/Fields/InputString.vue b/src/components/Config/Fields/InputString.vue
+index 1c0965e..c59d91d 100644
+--- a/src/components/Config/Fields/InputString.vue
++++ b/src/components/Config/Fields/InputString.vue
+@@ -3,7 +3,7 @@
+     <input-label :label="label" :hasDescription="hasDescription"></input-label>
+ 
+     <div class="form-item__value">
+-      <input :id="field" v-model="value" class="form-item__input" type="text" :name="field" :placeholder="placeholder" @blur="onBlur" @keypress="onKeyPress">
++      <input :id="field" v-model="value" class="form-item__input" :type="inputType" :name="field" :placeholder="placeholder" @blur="onBlur" @keypress="onKeyPress">
+       <span v-if="hasErrors" class="form-item__error">{{ errorText }}</span>
+     </div>
+ 
+@@ -17,6 +17,14 @@
+   export default {
+     name: 'InputString',
+     mixins: [Input],
++    computed: {
++      // Mask stored secrets (SteamPassword, IPCPassword, ...) instead of
++      // showing them in clear text. Only the rendering changes; the bound
++      // value is untouched, so saving works exactly as before.
++      inputType() {
++        return /password/i.test(this.field) ? 'password' : 'text';
++      },
++    },
+     methods: {
+       onBlur() {
+         if (this.value === '') this.value = this.defaultValue;
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
 index 3525596..aa29ad4 100644
 --- a/src/components/Navigation/Brand.vue
