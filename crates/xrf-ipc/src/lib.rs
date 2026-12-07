@@ -1741,6 +1741,14 @@ pub fn router(state: AppState) -> Router {
             get(two_factor_token_get),
         )
         .route(
+            "/api/bot/{botNames}/twoFactorAuthentication/token",
+            get(two_factor_token_get),
+        )
+        .route(
+            "/Api/Bot/{botNames}/twoFactorAuthentication/token",
+            get(two_factor_token_get),
+        )
+        .route(
             "/Api/Bot/{botNames}/TwoFactorAuthentication/Confirmations",
             get(two_factor_confirmations_get).post(two_factor_confirmations_post),
         )
@@ -1749,11 +1757,27 @@ pub fn router(state: AppState) -> Router {
             get(two_factor_confirmations_get).post(two_factor_confirmations_post),
         )
         .route(
+            "/api/bot/{botNames}/twoFactorAuthentication/confirmations",
+            get(two_factor_confirmations_get).post(two_factor_confirmations_post),
+        )
+        .route(
+            "/Api/Bot/{botNames}/twoFactorAuthentication/confirmations",
+            get(two_factor_confirmations_get).post(two_factor_confirmations_post),
+        )
+        .route(
             "/Api/Bot/{botNames}/TwoFactorAuthentication",
             post(two_factor_post).delete(two_factor_delete),
         )
         .route(
             "/api/bot/{botNames}/twofactorauthentication",
+            post(two_factor_post).delete(two_factor_delete),
+        )
+        .route(
+            "/api/bot/{botNames}/twoFactorAuthentication",
+            post(two_factor_post).delete(two_factor_delete),
+        )
+        .route(
+            "/Api/Bot/{botNames}/twoFactorAuthentication",
             post(two_factor_post).delete(two_factor_delete),
         )
         .route("/Api/NLog/File", get(nlog_file_get))
@@ -1794,6 +1818,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/bot/{botNames}/gamestoredeeminbackground",
+            get(bot_bgr_get).post(bot_bgr_post).delete(bot_bgr_delete),
+        )
+        .route(
+            "/api/bot/{botNames}/gamesToRedeemInBackground",
+            get(bot_bgr_get).post(bot_bgr_post).delete(bot_bgr_delete),
+        )
+        .route(
+            "/Api/Bot/{botNames}/gamesToRedeemInBackground",
             get(bot_bgr_get).post(bot_bgr_post).delete(bot_bgr_delete),
         )
         .route("/api/ipc/bans", get(bans_list).delete(bans_delete_all))
