@@ -251,9 +251,10 @@ impl WebSession {
             ("tradeofferid".to_owned(), trade_offer_id.to_string()),
             ("sessionid".to_owned(), self.session_id.clone()),
         ];
-        let (status, body) = self.post_form(
+        let (status, body) = self.post_form_with_referer(
             &format!("https://steamcommunity.com/tradeoffer/{trade_offer_id}/accept"),
             &params,
+            &format!("https://steamcommunity.com/tradeoffer/{trade_offer_id}"),
         )?;
         if status != 200 {
             return Err(format!("AcceptTradeOffer failed with HTTP {status}"));
@@ -376,6 +377,27 @@ impl WebSession {
         url: &str,
         params: &[(String, String)],
     ) -> Result<(u16, String), String> {
+        self.post_form_impl(url, params, None)
+    }
+
+    /// `post_form` with a `Referer` header. Steam Community's trade
+    /// accept endpoint rejects POSTs without one (HTTP 403); ASF's
+    /// `AcceptTradeOffer` passes the trade offer page as the referer.
+    pub fn post_form_with_referer(
+        &self,
+        url: &str,
+        params: &[(String, String)],
+        referer: &str,
+    ) -> Result<(u16, String), String> {
+        self.post_form_impl(url, params, Some(referer))
+    }
+
+    fn post_form_impl(
+        &self,
+        url: &str,
+        params: &[(String, String)],
+        referer: Option<&str>,
+    ) -> Result<(u16, String), String> {
         let encode = |s: &str| -> String {
             let mut out = String::new();
             for b in s.bytes() {
@@ -392,12 +414,17 @@ impl WebSession {
         let body: Vec<String> =
             params.iter().map(|(k, v)| format!("{}={}", encode(k), encode(v))).collect();
         let body = body.join("&");
-        let mut response = self
+        let request = self
             .agent
             .post(url)
             .header("Cookie", self.cookie_header())
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm");
+        let request = match referer {
+            Some(referer) => request.header("Referer", referer),
+            None => request,
+        };
+        let mut response = request
             .send(body.as_bytes())
             .map_err(|e| format!("web POST failed: {e}"))?;
         let status = response.status().as_u16();
