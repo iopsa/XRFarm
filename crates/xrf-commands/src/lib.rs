@@ -178,14 +178,14 @@ pub fn parse(input: &str) -> Option<Command> {
             app_ids: csv(&args, 1),
         },
         // ALA: add license on all bots (ASF target), apps follow immediately
-        "ala" => Command::AddLicense { target: "ASF".into(), app_ids: csv(&args, 0) },
+        "ala" => Command::AddLicense { target: "XRF".into(), app_ids: csv(&args, 0) },
         "rl" | "rmlicence" | "rmlicense" => Command::RemoveLicense {
             target: target?,
             app_ids: csv(&args, 1),
         },
         "owns" => Command::Owns { target: target?, query: tail(&args, 1) },
         // OA: owns on all bots, the whole tail is the query
-        "oa" => Command::Owns { target: "ASF".into(), query: tail(&args, 0) },
+        "oa" => Command::Owns { target: "XRF".into(), query: tail(&args, 0) },
         "play" => Command::Play { target: target?, app_ids: csv(&args, 1) },
         "r" | "redeem" => Command::Redeem {
             target: target?,
@@ -392,7 +392,7 @@ impl Command {
 
 /// ASF's static reply format: `<ASF> …` (`Commands.FormatStaticResponse`).
 fn static_reply(text: &str) -> String {
-    format!("<ASF> {text}")
+    format!("<XRF> {text}")
 }
 
 /// ASF's bot reply format: `<BotName> …` (`Commands.FormatBotResponse`).
@@ -590,10 +590,10 @@ pub fn execute_with_access(
             bot_reply(current_name, dispatch_bot(cmd, current_bot))
         }
         // ASF's special target: every bot, replies joined like ASF does.
-        Some(name) if name.eq_ignore_ascii_case("ASF") => {
+        Some(name) if name.eq_ignore_ascii_case("XRF") => {
             let bots = resolver.all_bots();
             if bots.is_empty() {
-                return static_reply(&bot_not_found("ASF"));
+                return static_reply(&bot_not_found("XRF"));
             }
             bots.iter()
                 .map(|(bot_name, bot)| {
@@ -637,11 +637,11 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
-    fn parses_asf_commands() {
+    fn parses_xrf_commands() {
         assert_eq!(parse("!status"), Some(Command::Status { target: None }));
         assert_eq!(parse("!start bot1"), Some(Command::Start { target: "bot1".into() }));
-        assert_eq!(parse("!addlicense ASF 730,570"),
-            Some(Command::AddLicense { target: "ASF".into(), app_ids: vec![730, 570] }));
+        assert_eq!(parse("!addlicense XRF 730,570"),
+            Some(Command::AddLicense { target: "XRF".into(), app_ids: vec![730, 570] }));
         assert_eq!(parse("hello there"), None);
         assert_eq!(parse("!bogus x"), Some(Command::Unknown { name: "bogus".into() }));
     }
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(parse("!al bot1 730"),
             Some(Command::AddLicense { target: "bot1".into(), app_ids: vec![730] }));
         assert_eq!(parse("!ala 730,570"),
-            Some(Command::AddLicense { target: "ASF".into(), app_ids: vec![730, 570] }));
+            Some(Command::AddLicense { target: "XRF".into(), app_ids: vec![730, 570] }));
         assert_eq!(parse("!rl bot1 730"),
             Some(Command::RemoveLicense { target: "bot1".into(), app_ids: vec![730] }));
         assert_eq!(parse("!rmlicense bot1 730"),
@@ -676,7 +676,7 @@ mod tests {
         assert_eq!(parse("!owns bot1 portal"),
             Some(Command::Owns { target: "bot1".into(), query: Some("portal".into()) }));
         assert_eq!(parse("!oa portal"),
-            Some(Command::Owns { target: "ASF".into(), query: Some("portal".into()) }));
+            Some(Command::Owns { target: "XRF".into(), query: Some("portal".into()) }));
         assert_eq!(parse("!play bot1 730,570"),
             Some(Command::Play { target: "bot1".into(), app_ids: vec![730, 570] }));
         assert_eq!(parse("!r bot1 AAAAA-BBBBB-CCCCC"),
@@ -810,9 +810,9 @@ mod tests {
     }
 
     #[test]
-    fn execute_asf_target_fans_out_to_all_bots() {
+    fn execute_xrf_target_fans_out_to_all_bots() {
         let r = FakeResolver::new();
-        let reply = execute(&parse("!status ASF").unwrap(), &r);
+        let reply = execute(&parse("!status XRF").unwrap(), &r);
         assert_eq!(reply, "<bot1> did status\n<bot2> did status");
     }
 
@@ -828,7 +828,7 @@ mod tests {
         let reply = execute_with_access(&parse("!status").unwrap(), &r, FAMILY_SHARING, &no_access);
         assert_eq!(reply, "<bot1> did status");
         let reply = execute_with_access(&parse("!version").unwrap(), &r, FAMILY_SHARING, &no_access);
-        assert_eq!(reply, "<ASF> XinuRustyFarm 0.1.0");
+        assert_eq!(reply, "<XRF> XinuRustyFarm 0.1.0");
         let reply = execute_with_access(&parse("!start bot1").unwrap(), &r, FAMILY_SHARING, &no_access);
         assert_eq!(reply, "<bot1> Access denied!");
         // Operator unlocks REDEEM/OWNS/INVENTORY tier, not Master tier.
@@ -868,9 +868,9 @@ mod tests {
     #[test]
     fn execute_global_commands() {
         let r = FakeResolver::new();
-        assert_eq!(execute(&parse("!version").unwrap(), &r), "<ASF> XinuRustyFarm 0.1.0");
-        assert_eq!(execute(&parse("!update").unwrap(), &r), "<ASF> up to date");
-        assert_eq!(execute(&parse("!encrypt SHA512 x").unwrap(), &r), "<ASF> global ENCRYPT");
+        assert_eq!(execute(&parse("!version").unwrap(), &r), "<XRF> XinuRustyFarm 0.1.0");
+        assert_eq!(execute(&parse("!update").unwrap(), &r), "<XRF> up to date");
+        assert_eq!(execute(&parse("!encrypt SHA512 x").unwrap(), &r), "<XRF> global ENCRYPT");
         let reply = execute(&parse("!sa").unwrap(), &r);
         assert!(reply.contains("<bot1> did status") && reply.contains("<bot2> did status"));
     }
@@ -882,7 +882,7 @@ mod tests {
         assert_eq!(execute(&parse("!bogus").unwrap(), &r), "<bot1> Unknown command!");
         // missing bot, ASF wording
         assert_eq!(execute(&parse("!start nobody").unwrap(), &r),
-            "<ASF> Couldn't find any bot named nobody!");
+            "<XRF> Couldn't find any bot named nobody!");
     }
 
     #[test]
@@ -897,7 +897,7 @@ mod tests {
         let r = FakeResolver::new();
         assert_eq!(
             execute(&parse("!status nobody").unwrap(), &r),
-            "<ASF> Couldn't find any bot named nobody!"
+            "<XRF> Couldn't find any bot named nobody!"
         );
     }
 

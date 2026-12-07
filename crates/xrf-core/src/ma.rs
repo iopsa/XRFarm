@@ -227,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_secret_yields_none_like_asf_null() {
+    fn invalid_secret_yields_none_like_xrf_null() {
         assert_eq!(generate_token_for_time("!!!not-base64!!!", 1337), None);
         assert_eq!(generate_confirmation_hash("!!!not-base64!!!", 1337, None), None);
     }

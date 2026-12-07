@@ -57,14 +57,14 @@ impl<T: Serialize> ApiResponse<T> {
 /// (method, route) pairs, mirroring ASF's Api controllers.
 pub fn routes() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("GET", "/Api/ASF"),
-        ("POST", "/Api/ASF"),
+        ("GET", "/Api/XRF"),
+        ("POST", "/Api/XRF"),
         ("GET", "/Api/Bot/{botNames}"),
         ("POST", "/Api/Bot/{botNames}"),
         ("DELETE", "/Api/Bot/{botNames}"),
         ("POST", "/Api/Command"),
         ("GET", "/Api/Type/{type}"),
-        ("GET", "/swagger/ASF/swagger.json"),
+        ("GET", "/swagger/XRF/swagger.json"),
     ]
 }
 
@@ -177,8 +177,8 @@ pub trait BotApi: Send + Sync {
     }
     /// Process-level ASF actions: "exit", "restart", "update"
     /// (ASF's POST /Api/ASF/Exit|Restart|Update).
-    fn asf_action(&self, _action: &str) -> Result<String, String> {
-        Err("This ASF action is not supported by this IPC handler.".into())
+    fn xrf_action(&self, _action: &str) -> Result<String, String> {
+        Err("This XRF action is not supported by this IPC handler.".into())
     }
     /// ASF's POST /Api/Bot/{botNames}/AddLicense.
     fn add_license(&self, _name: &str, _apps: Vec<u32>) -> Result<bool, String> {
@@ -361,7 +361,7 @@ impl AppState {
         // OrdinalIgnoreCase), and ASF-ui asks for `bot/asf` in lowercase.
         // Consult the handler live: bots can be created/deleted at runtime.
         let known = self.handler.bot_names();
-        if bot_names.eq_ignore_ascii_case("ASF") {
+        if bot_names.eq_ignore_ascii_case("XRF") {
             return Ok(known);
         }
         let mut resolved = Vec::new();
@@ -403,7 +403,7 @@ fn fail(message: impl Into<String>) -> Envelope {
 /// Info object for GET /Api/ASF, mirroring ASF's `ASFResponse`
 /// (version / variant / can-update / memory usage).
 #[derive(Debug, Serialize)]
-pub struct AsfInfo {
+pub struct XrfInfo {
     #[serde(rename = "Version")]
     pub version: String,
     #[serde(rename = "BuildVariant")]
@@ -414,7 +414,7 @@ pub struct AsfInfo {
     pub memory_usage: u64,
 }
 
-async fn asf_get(State(state): State<AppState>) -> Envelope {
+async fn xrf_get(State(state): State<AppState>) -> Envelope {
     ok(serde_json::json!({
         "BuildVariant": "Generic",
         "CanUpdate": false,
@@ -846,7 +846,7 @@ async fn two_factor_delete(
 }
 
 /// POST /Api/ASF — ASF's global-config update (body: { GlobalConfig }).
-async fn asf_post(
+async fn xrf_post(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
@@ -875,14 +875,14 @@ fn enum_value(value: Option<&serde_json::Value>, names: &[&str]) -> Option<u8> {
 }
 
 /// POST /Api/ASF/Encrypt — ASF's ArchiCryptoHelper.Encrypt over IPC.
-async fn asf_encrypt(Json(body): Json<serde_json::Value>) -> Envelope {
+async fn xrf_encrypt(Json(body): Json<serde_json::Value>) -> Envelope {
     let method = enum_value(
         body.get("CryptoMethod"),
         &["PlainText", "AES", "ProtectedDataForCurrentUser", "EnvironmentVariable", "File"],
     );
     let text = body.get("StringToEncrypt").and_then(|v| v.as_str()).unwrap_or("");
     match method {
-        Some(method) => match asf_config::crypto::encrypt(method, text) {
+        Some(method) => match xrf_config::crypto::encrypt(method, text) {
             Some(out) => ok(out),
             None => fail("Encryption failed for the given method."),
         },
@@ -891,34 +891,34 @@ async fn asf_encrypt(Json(body): Json<serde_json::Value>) -> Envelope {
 }
 
 /// POST /Api/ASF/Hash — ASF's ArchiCryptoHelper.Hash over IPC.
-async fn asf_hash(Json(body): Json<serde_json::Value>) -> Envelope {
+async fn xrf_hash(Json(body): Json<serde_json::Value>) -> Envelope {
     let method = enum_value(
         body.get("HashingMethod"),
         &["PlainText", "SCrypt", "Pbkdf2"],
     );
     let text = body.get("StringToHash").and_then(|v| v.as_str()).unwrap_or("");
     match method {
-        Some(method) => ok(asf_config::crypto::hash(method, text)),
+        Some(method) => ok(xrf_config::crypto::hash(method, text)),
         None => fail("\"HashingMethod\" is invalid!"),
     }
 }
 
-async fn asf_exit(State(state): State<AppState>) -> Envelope {
-    match state.handler.asf_action("exit") {
+async fn xrf_exit(State(state): State<AppState>) -> Envelope {
+    match state.handler.xrf_action("exit") {
         Ok(message) => ok(message),
         Err(message) => fail(message),
     }
 }
 
-async fn asf_restart(State(state): State<AppState>) -> Envelope {
-    match state.handler.asf_action("restart") {
+async fn xrf_restart(State(state): State<AppState>) -> Envelope {
+    match state.handler.xrf_action("restart") {
         Ok(message) => ok(message),
         Err(message) => fail(message),
     }
 }
 
-async fn asf_update(State(state): State<AppState>) -> Envelope {
-    match state.handler.asf_action("update") {
+async fn xrf_update(State(state): State<AppState>) -> Envelope {
+    match state.handler.xrf_action("update") {
         Ok(message) => ok(message),
         Err(message) => fail(message),
     }
@@ -1220,10 +1220,10 @@ fn type_response(name: &str) -> Option<serde_json::Value> {
             ("StartupVideo", 16),
         ]),
         "BotConfig" => {
-            class_type_response(serde_json::to_value(asf_config::BotConfig::default()).ok()?)
+            class_type_response(serde_json::to_value(xrf_config::BotConfig::default()).ok()?)
         }
         "GlobalConfig" => {
-            class_type_response(serde_json::to_value(asf_config::GlobalConfig::default()).ok()?)
+            class_type_response(serde_json::to_value(xrf_config::GlobalConfig::default()).ok()?)
         }
         "Game" => class_type_response(serde_json::json!({
             "AppID": 0, "GameName": "", "CardsRemaining": 0,
@@ -1481,7 +1481,7 @@ pub fn swagger_document() -> serde_json::Value {
 #[allow(dead_code)]
 fn minimal_swagger_document() -> serde_json::Value {
     let envelope_response = serde_json::json!({
-        "description": "ASF envelope: { Success, Message, Result }",
+        "description": "XRF envelope: { Success, Message, Result }",
         "content": {
             "application/json": {
                 "schema": {
@@ -1500,16 +1500,16 @@ fn minimal_swagger_document() -> serde_json::Value {
         "name": "botNames",
         "in": "path",
         "required": true,
-        "description": "Comma-separated bot names, or ASF for all bots",
+        "description": "Comma-separated bot names, or XRF for all bots",
         "schema": { "type": "string" }
     });
     serde_json::json!({
         "openapi": "3.0.1",
-        "info": { "title": "ASF", "version": "1.0" },
+        "info": { "title": "XRF", "version": "1.0" },
         "paths": {
-            "/Api/ASF": {
+            "/Api/XRF": {
                 "get": {
-                    "summary": "Fetches common info related to ASF as a whole",
+                    "summary": "Fetches common info related to XRF as a whole",
                     "responses": { "200": envelope_response }
                 }
             },
@@ -1580,7 +1580,7 @@ async fn require_authentication(
             if state.ipc_password_format == 0 {
                 candidate == password
             } else {
-                asf_config::crypto::verify_hash(state.ipc_password_format, candidate, password)
+                xrf_config::crypto::verify_hash(state.ipc_password_format, candidate, password)
             }
         };
         let mut valid = provided.map(&check).unwrap_or(false);
@@ -1620,18 +1620,18 @@ pub fn router(state: AppState) -> Router {
     // in lowercase (`/api/asf`, `/api/bot/{name}/pause`, ...). Axum is
     // case-sensitive, so every route is registered in both casings.
     let api = Router::new()
-        .route("/Api/ASF", get(asf_get).post(asf_post))
-        .route("/api/asf", get(asf_get).post(asf_post))
-        .route("/Api/ASF/Encrypt", post(asf_encrypt))
-        .route("/api/asf/encrypt", post(asf_encrypt))
-        .route("/Api/ASF/Hash", post(asf_hash))
-        .route("/api/asf/hash", post(asf_hash))
-        .route("/Api/ASF/Exit", post(asf_exit))
-        .route("/api/asf/exit", post(asf_exit))
-        .route("/Api/ASF/Restart", post(asf_restart))
-        .route("/api/asf/restart", post(asf_restart))
-        .route("/Api/ASF/Update", post(asf_update))
-        .route("/api/asf/update", post(asf_update))
+        .route("/Api/XRF", get(xrf_get).post(xrf_post))
+        .route("/api/xrf", get(xrf_get).post(xrf_post))
+        .route("/Api/XRF/Encrypt", post(xrf_encrypt))
+        .route("/api/xrf/encrypt", post(xrf_encrypt))
+        .route("/Api/XRF/Hash", post(xrf_hash))
+        .route("/api/xrf/hash", post(xrf_hash))
+        .route("/Api/XRF/Exit", post(xrf_exit))
+        .route("/api/xrf/exit", post(xrf_exit))
+        .route("/Api/XRF/Restart", post(xrf_restart))
+        .route("/api/xrf/restart", post(xrf_restart))
+        .route("/Api/XRF/Update", post(xrf_update))
+        .route("/api/xrf/update", post(xrf_update))
         .route("/Api/Type/{type_name}", get(type_get))
         .route("/api/type/{type_name}", get(type_get))
         .route("/Api/Structure/{structure_name}", get(structure_get))
@@ -1744,7 +1744,7 @@ pub fn router(state: AppState) -> Router {
         .route("/HealthCheck", get(health_check))
         .route("/healthcheck", get(health_check))
         .merge(api)
-        .route("/swagger/ASF/swagger.json", get(swagger_get))
+        .route("/swagger/XRF/swagger.json", get(swagger_get))
         .fallback(static_fallback)
         .with_state(state)
 }
@@ -1758,7 +1758,7 @@ fn www_dir() -> Option<std::path::PathBuf> {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
         let candidates = [
-            std::env::var_os("ASF_WWW_DIR").map(std::path::PathBuf::from),
+            std::env::var_os("XRF_WWW_DIR").map(std::path::PathBuf::from),
             std::env::current_exe()
                 .ok()
                 .and_then(|e| e.parent().map(|d| d.join("www"))),
@@ -1871,7 +1871,7 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
-    fn envelope_matches_asf_shape() {
+    fn envelope_matches_xrf_shape() {
         let json = serde_json::to_value(ApiResponse::ok(1u8)).unwrap();
         assert_eq!(json["Success"], true);
         assert_eq!(json["Message"], "OK");
@@ -1984,8 +1984,8 @@ mod tests {
     // -- Endpoint tests -----------------------------------------------------
 
     #[tokio::test]
-    async fn asf_get_returns_version_in_envelope() {
-        let (status, json) = call(router(test_state()), get("/Api/ASF")).await;
+    async fn xrf_get_returns_version_in_envelope() {
+        let (status, json) = call(router(test_state()), get("/Api/XRF")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["Success"], true);
         assert_eq!(json["Message"], "OK");
@@ -2002,7 +2002,7 @@ mod tests {
         assert_eq!(json["Result"]["bot1"]["BotName"], "bot1");
         assert_eq!(json["Result"]["bot1"]["Running"], false);
 
-        let (_, json) = call(app.clone(), get("/Api/Bot/ASF")).await;
+        let (_, json) = call(app.clone(), get("/Api/Bot/XRF")).await;
         assert_eq!(json["Success"], true);
         assert!(json["Result"].get("bot1").is_some());
         assert!(json["Result"].get("bot2").is_some());
@@ -2059,7 +2059,7 @@ mod tests {
     async fn command_post_executes_and_rejects_empty() {
         let app = router(test_state());
 
-        let body = serde_json::json!({ "Command": "status ASF" }).to_string();
+        let body = serde_json::json!({ "Command": "status XRF" }).to_string();
         let request = Request::builder()
             .method("POST")
             .uri("/Api/Command")
@@ -2069,7 +2069,7 @@ mod tests {
         let (status, json) = call(app.clone(), request).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["Success"], true);
-        assert_eq!(json["Result"], "executed: status ASF");
+        assert_eq!(json["Result"], "executed: status XRF");
 
         let body = serde_json::json!({ "Command": "" }).to_string();
         let request = Request::builder()
@@ -2084,10 +2084,10 @@ mod tests {
 
     #[tokio::test]
     async fn swagger_document_is_valid_openapi() {
-        let (status, json) = call(router(test_state()), get("/swagger/ASF/swagger.json")).await;
+        let (status, json) = call(router(test_state()), get("/swagger/XRF/swagger.json")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(json["openapi"].as_str().unwrap().starts_with("3."));
-        for path in ["/Api/ASF", "/Api/Bot/{botNames}", "/Api/Command"] {
+        for path in ["/Api/XRF", "/Api/Bot/{botNames}", "/Api/Command"] {
             assert!(json["paths"].get(path).is_some(), "missing path {path}");
         }
     }
@@ -2102,7 +2102,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_mode_needs_no_header() {
-        let (status, json) = call(router(test_state()), get("/Api/ASF")).await;
+        let (status, json) = call(router(test_state()), get("/Api/XRF")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["Success"], true);
     }
@@ -2113,14 +2113,14 @@ mod tests {
         let app = router(state);
 
         // No header at all.
-        let (status, json) = call(app.clone(), get("/Api/ASF")).await;
+        let (status, json) = call(app.clone(), get("/Api/XRF")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(json["Success"], false);
 
         // Wrong password.
         let request = Request::builder()
             .method("GET")
-            .uri("/Api/ASF")
+            .uri("/Api/XRF")
             .header("Authentication", "wrong")
             .body(Body::empty())
             .unwrap();
@@ -2131,7 +2131,7 @@ mod tests {
         // Correct password passes.
         let request = Request::builder()
             .method("GET")
-            .uri("/Api/ASF")
+            .uri("/Api/XRF")
             .header("Authentication", "s3cret")
             .body(Body::empty())
             .unwrap();
@@ -2140,7 +2140,7 @@ mod tests {
         assert_eq!(json["Success"], true);
 
         // Swagger stays reachable without a password, as in ASF.
-        let (status, _) = call(app, get("/swagger/ASF/swagger.json")).await;
+        let (status, _) = call(app, get("/swagger/XRF/swagger.json")).await;
         assert_eq!(status, StatusCode::OK);
     }
 }

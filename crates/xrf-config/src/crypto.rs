@@ -235,7 +235,7 @@ mod tests {
         "a2o41PuPdZNDLw9AT6dZt5pLVC23MN9O7NfKI4a0MWJgWWIAVGt3naYiIA0BhPel";
 
     #[test]
-    fn hash_matches_asf_test_vectors() {
+    fn hash_matches_xrf_test_vectors() {
         // Expected values are ASF's CanHash DataRows.
         assert_eq!(
             hash(e_hashing_method::PBKDF2, TEST_PASSWORD),

@@ -1,7 +1,7 @@
 {
   "openapi": "3.2.0",
   "info": {
-    "title": "ArchiSteamFarm API",
+    "title": "XinuRustyFarm API",
     "contact": {
       "name": "JustArchiNET/ArchiSteamFarm",
       "url": "https://github.com/JustArchiNET/ArchiSteamFarm"
@@ -18,27 +18,27 @@
     }
   ],
   "paths": {
-    "/Api/ASF/Encrypt": {
+    "/Api/XRF/Encrypt": {
       "post": {
         "tags": [
-          "ASF"
+          "XRF"
         ],
         "summary": "Encrypts data with ASF encryption mechanisms using provided details.",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ASFEncryptRequest"
+                "$ref": "#/components/schemas/XRFEncryptRequest"
               }
             },
             "text/json": {
               "schema": {
-                "$ref": "#/components/schemas/ASFEncryptRequest"
+                "$ref": "#/components/schemas/XRFEncryptRequest"
               }
             },
             "application/*+json": {
               "schema": {
-                "$ref": "#/components/schemas/ASFEncryptRequest"
+                "$ref": "#/components/schemas/XRFEncryptRequest"
               }
             }
           },
@@ -105,10 +105,10 @@
         ]
       }
     },
-    "/Api/ASF": {
+    "/Api/XRF": {
       "get": {
         "tags": [
-          "ASF"
+          "XRF"
         ],
         "summary": "Fetches common info related to ASF as a whole",
         "responses": {
@@ -117,7 +117,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfASFResponse"
+                  "$ref": "#/components/schemas/GenericResponseOfXRFResponse"
                 }
               }
             }
@@ -173,24 +173,24 @@
       },
       "post": {
         "tags": [
-          "ASF"
+          "XRF"
         ],
         "summary": "Updates ASF's global config",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ASFRequest"
+                "$ref": "#/components/schemas/XRFRequest"
               }
             },
             "text/json": {
               "schema": {
-                "$ref": "#/components/schemas/ASFRequest"
+                "$ref": "#/components/schemas/XRFRequest"
               }
             },
             "application/*+json": {
               "schema": {
-                "$ref": "#/components/schemas/ASFRequest"
+                "$ref": "#/components/schemas/XRFRequest"
               }
             }
           },
@@ -257,27 +257,27 @@
         ]
       }
     },
-    "/Api/ASF/Hash": {
+    "/Api/XRF/Hash": {
       "post": {
         "tags": [
-          "ASF"
+          "XRF"
         ],
         "summary": "Hashes data with ASF hashing mechanisms using provided details",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ASFHashRequest"
+                "$ref": "#/components/schemas/XRFHashRequest"
               }
             },
             "text/json": {
               "schema": {
-                "$ref": "#/components/schemas/ASFHashRequest"
+                "$ref": "#/components/schemas/XRFHashRequest"
               }
             },
             "application/*+json": {
               "schema": {
-                "$ref": "#/components/schemas/ASFHashRequest"
+                "$ref": "#/components/schemas/XRFHashRequest"
               }
             }
           },
@@ -344,10 +344,10 @@
         ]
       }
     },
-    "/Api/ASF/Exit": {
+    "/Api/XRF/Exit": {
       "post": {
         "tags": [
-          "ASF"
+          "XRF"
         ],
         "summary": "Makes ASF shutdown itself",
         "responses": {
@@ -411,10 +411,10 @@
         ]
       }
     },
-    "/Api/ASF/Restart": {
+    "/Api/XRF/Restart": {
       "post": {
         "tags": [
-          "ASF"
+          "XRF"
         ],
         "summary": "Makes ASF restart itself",
         "responses": {
@@ -478,10 +478,10 @@
         ]
       }
     },
-    "/Api/ASF/Update": {
+    "/Api/XRF/Update": {
       "post": {
         "tags": [
-          "ASF"
+          "XRF"
         ],
         "summary": "Makes ASF update itself",
         "requestBody": {
@@ -2182,7 +2182,7 @@
           "Command"
         ],
         "summary": "Executes a command",
-        "description": "This API endpoint is supposed to be entirely replaced by ASF actions available under /Api/ASF/{action} and /Api/Bot/{bot}/{action}. You should use \"given bot\" commands when executing this endpoint, omitting targets of the command will cause the command to be executed on DefaultBot",
+        "description": "This API endpoint is supposed to be entirely replaced by ASF actions available under /Api/XRF/{action} and /Api/Bot/{bot}/{action}. You should use \"given bot\" commands when executing this endpoint, omitting targets of the command will cause the command to be executed on DefaultBot",
         "requestBody": {
           "content": {
             "application/json": {
@@ -4436,7 +4436,7 @@
           }
         }
       },
-      "ASFEncryptRequest": {
+      "XRFEncryptRequest": {
         "required": [
           "CryptoMethod",
           "StringToEncrypt"
@@ -4454,7 +4454,7 @@
           }
         }
       },
-      "ASFHashRequest": {
+      "XRFHashRequest": {
         "required": [
           "HashingMethod",
           "StringToHash"
@@ -4472,7 +4472,7 @@
           }
         }
       },
-      "ASFRequest": {
+      "XRFRequest": {
         "required": [
           "GlobalConfig"
         ],
@@ -4817,7 +4817,7 @@
           }
         }
       },
-      "ASFResponse": {
+      "XRFResponse": {
         "required": [
           "BuildVariant",
           "CanUpdate",
@@ -8103,7 +8103,7 @@
           }
         }
       },
-      "GenericResponseOfASFResponse": {
+      "GenericResponseOfXRFResponse": {
         "required": [
           "Success"
         ],
@@ -8116,7 +8116,7 @@
               },
               {
                 "description": "The actual result of the request, if available. The type of the result depends on the API endpoint that you've called",
-                "$ref": "#/components/schemas/ASFResponse"
+                "$ref": "#/components/schemas/XRFResponse"
               }
             ]
           },
@@ -9779,7 +9779,7 @@
   },
   "tags": [
     {
-      "name": "ASF"
+      "name": "XRF"
     },
     {
       "name": "Bot"

@@ -1,12 +1,12 @@
 [package]
-name = "asf-core"
+name = "xrf-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-asf-config = { path = "../asf-config" }
-asf-steam = { path = "../asf-steam" }
+xrf-config = { path = "../xrf-config" }
+xrf-steam = { path = "../xrf-steam" }
 base64 = "0.22"
 serde_json = { workspace = true }
 hmac = "0.12"

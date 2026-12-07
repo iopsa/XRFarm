@@ -357,7 +357,7 @@ impl Asset {
     /// Build the decision-layer asset from a web-layer trade item
     /// (asf-steam's `TradeItem`, whose derivations mirror ASF's
     /// `InventoryDescription`).
-    pub fn from_trade_item(item: &asf_steam::web::TradeItem) -> Self {
+    pub fn from_trade_item(item: &xrf_steam::web::TradeItem) -> Self {
         Asset {
             app_id: item.app_id,
             context_id: item.context_id,
@@ -447,7 +447,7 @@ pub fn should_accept_trade(
     hold_duration: Option<u8>,
     handled_sets: &mut std::collections::BTreeSet<SetKey>,
 ) -> TradeResult {
-    use asf_config::e_trading_preferences as prefs;
+    use xrf_config::e_trading_preferences as prefs;
     // ASF: EBotUserAccess::Master = 100.
     if offer.other_id != 0 {
         if ctx.partner_blacklisted {
@@ -1001,7 +1001,7 @@ mod tests {
 
     #[test]
     fn should_accept_blacklist_and_master_first() {
-        use asf_config::e_trading_preferences as p;
+        use xrf_config::e_trading_preferences as p;
         let mut handled = std::collections::BTreeSet::new();
         let mut c = ctx(0);
         c.partner_blacklisted = true;
@@ -1021,7 +1021,7 @@ mod tests {
 
     #[test]
     fn should_accept_donation_matrix() {
-        use asf_config::e_trading_preferences as p;
+        use xrf_config::e_trading_preferences as p;
         let mut handled = std::collections::BTreeSet::new();
         let donation = || offer(vec![], vec![card(2, 730)]);
         // No preferences: donations off, bot trades on -> a human
@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn should_accept_matcher_rules() {
-        use asf_config::e_trading_preferences as p;
+        use xrf_config::e_trading_preferences as p;
         let mut handled = std::collections::BTreeSet::new();
         let fair = || offer(vec![card(1, 730)], vec![card(2, 730)]);
         // Without SteamTradeMatcher, regular trades are rejected.
@@ -1077,7 +1077,7 @@ mod tests {
 
     #[test]
     fn should_accept_hold_duration_rules() {
-        use asf_config::e_trading_preferences as p;
+        use xrf_config::e_trading_preferences as p;
         let mut handled = std::collections::BTreeSet::new();
         let c = ctx(p::STEAM_TRADE_MATCHER | p::MATCH_EVERYTHING);
         // 267420 is on ASF's sales blacklist: any hold rejects, an
@@ -1091,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn should_accept_neutrality_and_retry_after_others() {        use asf_config::e_trading_preferences as p;
+    fn should_accept_neutrality_and_retry_after_others() {        use xrf_config::e_trading_preferences as p;
         let c = ctx(p::STEAM_TRADE_MATCHER);
         // Two copies of class 1, one of class 2: trading a spare class 1
         // for a second class 2 keeps the set's sorted amounts [1, 2].

@@ -14,8 +14,8 @@ pub mod trading;
 pub use cards::FarmGame;
 pub use trading::{is_fair_exchange, is_trade_neutral_or_better, Asset, AssetRarity, AssetType};
 
-use asf_config::BotConfig;
-use asf_steam::{LogOnError, SessionTokens, SteamClient};
+use xrf_config::BotConfig;
+use xrf_steam::{LogOnError, SessionTokens, SteamClient};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotState {
@@ -116,7 +116,7 @@ impl<C: SteamClient> Bot<C> {
     /// with a token-backed session. When family view is active, ASF's
     /// Init unlocks it with the parental code first — and fails without
     /// a code — so the same happens here.
-    pub fn web_session(&self) -> Option<asf_steam::web::WebSession> {
+    pub fn web_session(&self) -> Option<xrf_steam::web::WebSession> {
         let steam_id = self.steam_id?;
         let token = self.client.access_token()?;
         // ASF's BotConfig.WebProxy cluster: the bot's web traffic (and
@@ -126,14 +126,14 @@ impl<C: SteamClient> Bot<C> {
             .web_proxy_text
             .as_deref()
             .filter(|text| !text.is_empty())
-            .map(|text| asf_steam::web::ProxyConfig {
+            .map(|text| xrf_steam::web::ProxyConfig {
                 url: text.to_owned(),
                 username: self.config.web_proxy_username.clone().filter(|v| !v.is_empty()),
                 password: self.config.web_proxy_password.clone().filter(|v| !v.is_empty()),
             });
         let session = match &proxy {
-            Some(proxy) => asf_steam::web::WebSession::new_proxied(steam_id, token, proxy),
-            None => asf_steam::web::WebSession::new(steam_id, token),
+            Some(proxy) => xrf_steam::web::WebSession::new_proxied(steam_id, token, proxy),
+            None => xrf_steam::web::WebSession::new(steam_id, token),
         };
         let resolution = self.parental_resolution();
         if resolution.active {
@@ -176,12 +176,12 @@ impl<C: SteamClient> Bot<C> {
             return inactive;
         }
         let method = match settings.hash_type {
-            4 => asf_config::e_hashing_method::PBKDF2,
-            6 => asf_config::e_hashing_method::S_CRYPT,
+            4 => xrf_config::e_hashing_method::PBKDF2,
+            6 => xrf_config::e_hashing_method::S_CRYPT,
             _ => return ParentalResolution { active: true, code: None },
         };
         if let Some(code) = &self.config.steam_parental_code {
-            if asf_config::crypto::parental_code_matches(
+            if xrf_config::crypto::parental_code_matches(
                 code,
                 &settings.password_hash,
                 &settings.salt,
@@ -190,7 +190,7 @@ impl<C: SteamClient> Bot<C> {
                 return ParentalResolution { active: true, code: Some(code.clone()) };
             }
         }
-        let code = asf_config::crypto::recover_parental_code(
+        let code = xrf_config::crypto::recover_parental_code(
             &settings.password_hash,
             &settings.salt,
             method,
@@ -224,7 +224,7 @@ impl<C: SteamClient> Bot<C> {
     /// accepted: ASF accepts only its configured master clan, and
     /// XinuRustyFarm never configures one (SteamMasterClanID stays 0).
     pub fn process_friend_invites(&mut self, owner_id: u64) {
-        use asf_config::{e_bot_behaviour as behaviour, e_bot_user_access};
+        use xrf_config::{e_bot_behaviour as behaviour, e_bot_user_access};
         for steam_id in self.client.friend_invites() {
             if self.get_access(steam_id, owner_id) >= e_bot_user_access::FAMILY_SHARING {
                 self.client.accept_friend_invite(steam_id);
@@ -244,7 +244,7 @@ impl<C: SteamClient> Bot<C> {
     /// (No Steam chat ingress exists yet to consume this; the predicate
     /// is ASF's, ready for it.)
     pub fn should_ack_chat_message(&self, steam_id: u64, bot_steam_ids: &[u64]) -> bool {
-        use asf_config::e_bot_behaviour as behaviour;
+        use xrf_config::e_bot_behaviour as behaviour;
         if self.config.bot_behaviour & behaviour::MARK_RECEIVED_MESSAGES_AS_READ != 0 {
             return true;
         }
@@ -310,8 +310,8 @@ impl<C: SteamClient> Bot<C> {
     /// `EBotUserAccess` ladder; a family-group member gets at least
     /// FamilySharing; everyone else gets None. (ASF throws for
     /// SteamID 0; we answer None.)
-    pub fn get_access(&self, steam_id: u64, owner_id: u64) -> asf_config::EBotUserAccess {
-        use asf_config::{e_bot_access, e_bot_user_access};
+    pub fn get_access(&self, steam_id: u64, owner_id: u64) -> xrf_config::EBotUserAccess {
+        use xrf_config::{e_bot_access, e_bot_user_access};
         if steam_id == 0 {
             return e_bot_user_access::NONE;
         }
@@ -380,7 +380,7 @@ impl<C: SteamClient> Bot<C> {
                 session.steam_id()
             );
             let Ok((status, body)) = session.get(&url) else { return false };
-            if status != 200 || !asf_steam::web::WebSession::looks_logged_in(&body) {
+            if status != 200 || !xrf_steam::web::WebSession::looks_logged_in(&body) {
                 return false;
             }
             let rows_on_page = body.matches("badge_row_inner").count();
@@ -405,10 +405,10 @@ impl<C: SteamClient> Bot<C> {
         // ASF's ShouldIdle filters + FarmingPreferences.
         let prefs = self.config.farming_preferences;
         games.retain(|g| !self.idling_blacklist.contains(&g.app_id));
-        if prefs & asf_config::e_farming_preferences::FARM_PRIORITY_QUEUE_ONLY != 0 {
+        if prefs & xrf_config::e_farming_preferences::FARM_PRIORITY_QUEUE_ONLY != 0 {
             games.retain(|g| self.farming_priority.contains(&g.app_id));
         }
-        if prefs & asf_config::e_farming_preferences::SKIP_UNPLAYED_GAMES != 0 {
+        if prefs & xrf_config::e_farming_preferences::SKIP_UNPLAYED_GAMES != 0 {
             games.retain(|g| g.hours_played > 0.0);
         }
         let ordered = crate::cards::order_games(games, &self.config.farming_orders, &self.farming_priority);
@@ -772,7 +772,7 @@ pub fn should_accept_trade(items_to_give: u32, items_to_receive: u32, is_donatio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asf_steam::FakeSteamClient;
+    use xrf_steam::FakeSteamClient;
 
     #[test]
     fn disabled_bot_refuses_to_start() {
@@ -795,10 +795,10 @@ mod tests {
 
     #[test]
     fn parental_resolution_validates_and_recovers() {
-        use asf_steam::ParentalSettings;
+        use xrf_steam::ParentalSettings;
         let salt = b"core-salt".to_vec();
-        let stored = asf_config::crypto::hash_parental(
-            asf_config::e_hashing_method::PBKDF2,
+        let stored = xrf_config::crypto::hash_parental(
+            xrf_config::e_hashing_method::PBKDF2,
             b"0007",
             &salt,
             32,
@@ -837,7 +837,7 @@ mod tests {
 
     #[test]
     fn friend_invites_follow_bot_behaviour() {
-        use asf_config::{e_bot_access, e_bot_behaviour};
+        use xrf_config::{e_bot_access, e_bot_behaviour};
         // 111 has Operator access (>= FamilySharing) -> accepted.
         // 222 is a stranger: declined only with the reject flag.
         // 333 is a clan: declined only with the group reject flag.
@@ -865,7 +865,7 @@ mod tests {
 
     #[test]
     fn should_ack_chat_message_matches_asf() {
-        use asf_config::e_bot_behaviour;
+        use xrf_config::e_bot_behaviour;
         let mut cfg = BotConfig::default();
         cfg.bot_behaviour = e_bot_behaviour::MARK_BOT_MESSAGES_AS_READ;
         let bot = Bot::new("b", cfg, FakeSteamClient::default());
@@ -881,7 +881,7 @@ mod tests {
 
     #[test]
     fn get_access_ladder() {
-        use asf_config::{e_bot_access, e_bot_user_access};
+        use xrf_config::{e_bot_access, e_bot_user_access};
         let mut cfg = BotConfig::default();
         cfg.enabled = true;
         cfg.steam_login = Some("example_bot".into());
@@ -972,7 +972,7 @@ mod tests {
         cfg.enabled = true;
         cfg.steam_login = Some("example_bot".into());
         cfg.steam_password = Some("placeholder".into());
-        cfg.online_status = asf_config::e_persona_state::AWAY;
+        cfg.online_status = xrf_config::e_persona_state::AWAY;
         cfg.online_flags = 256;
         let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
         bot.start().unwrap();

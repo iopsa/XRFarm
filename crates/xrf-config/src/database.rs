@@ -411,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_databases_use_asf_defaults() {
+    fn empty_databases_use_xrf_defaults() {
         let global = GlobalDatabase::from_json("{}").unwrap();
         assert_eq!(global, GlobalDatabase::default());
         assert_eq!(global.cell_id, 0);
@@ -453,13 +453,13 @@ mod tests {
     #[test]
     fn database_load_save_to_disk() {
         let dir = std::env::temp_dir().join(format!(
-            "asf-config-db-test-{}",
+            "xrf-config-db-test-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
         // Missing file → fresh default database, like ASF's CreateOrLoad.
-        let global_path = dir.join("ASF.db");
+        let global_path = dir.join("XRF.db");
         let mut global = GlobalDatabase::load(&global_path).unwrap();
         assert_eq!(global, GlobalDatabase::default());
         global.cell_id = 7;

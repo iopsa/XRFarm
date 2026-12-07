@@ -160,7 +160,7 @@ pub fn order_games(
     farming_orders: &[u8],
     priority: &BTreeSet<u32>,
 ) -> Vec<FarmGame> {
-    use asf_config::e_farming_order as o;
+    use xrf_config::e_farming_order as o;
     use std::cmp::Ordering;
     // ASF's SortGamesToFarm: OrderByDescending(IsPriorityIdling) first,
     // then every FarmingOrder as a ThenBy tiebreaker.

@@ -55,64 +55,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "asf-commands"
-version = "0.1.0"
-
-[[package]]
-name = "asf-config"
-version = "0.1.0"
-dependencies = [
- "aes 0.8.4",
- "base64 0.22.1",
- "cbc 0.1.2",
- "ecb 0.1.2",
- "pbkdf2",
- "scrypt",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "asf-core"
-version = "0.1.0"
-dependencies = [
- "asf-config",
- "asf-steam",
- "base64 0.22.1",
- "hmac 0.12.1",
- "serde_json",
- "sha1 0.10.7",
-]
-
-[[package]]
-name = "asf-ipc"
-version = "0.1.0"
-dependencies = [
- "asf-config",
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "tower",
- "ureq",
-]
-
-[[package]]
-name = "asf-steam"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "prost",
- "serde_json",
- "steamkit-rs",
- "steamkit-rs-protos",
- "tokio",
- "tokio-util",
- "ureq",
-]
-
-[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3190,17 +3132,75 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "xrf-commands"
+version = "0.1.0"
+
+[[package]]
+name = "xrf-config"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "base64 0.22.1",
+ "cbc 0.1.2",
+ "ecb 0.1.2",
+ "pbkdf2",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "xrf-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hmac 0.12.1",
+ "serde_json",
+ "sha1 0.10.7",
+ "xrf-config",
+ "xrf-steam",
+]
+
+[[package]]
+name = "xrf-ipc"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "ureq",
+ "xrf-config",
+]
+
+[[package]]
+name = "xrf-steam"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "prost",
+ "serde_json",
+ "steamkit-rs",
+ "steamkit-rs-protos",
+ "tokio",
+ "tokio-util",
+ "ureq",
+]
+
+[[package]]
 name = "xrfarm"
 version = "0.1.0"
 dependencies = [
- "asf-commands",
- "asf-config",
- "asf-core",
- "asf-ipc",
- "asf-steam",
  "serde_json",
  "sha1 0.10.7",
  "tokio",
+ "xrf-commands",
+ "xrf-config",
+ "xrf-core",
+ "xrf-ipc",
+ "xrf-steam",
 ]
 
 [[package]]

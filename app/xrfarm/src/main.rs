@@ -13,10 +13,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use asf_commands::{BotApi as CmdBotApi, BotResolver, GlobalApi};
-use asf_core::{Bot, BotState};
-use asf_ipc::{AppState, BotApi as IpcBotApi, BotStatus};
-use asf_steam::FakeSteamClient;
+use xrf_commands::{BotApi as CmdBotApi, BotResolver, GlobalApi};
+use xrf_core::{Bot, BotState};
+use xrf_ipc::{AppState, BotApi as IpcBotApi, BotStatus};
+use xrf_steam::FakeSteamClient;
 
 const VERSION: &str = "0.1.0";
 
@@ -37,8 +37,8 @@ struct InvItem {
 
 impl InvItem {
     /// ASF's EAssetType for this item, from Steam's description `type`.
-    fn asset_type(&self) -> asf_config::EAssetType {
-        use asf_config::e_asset_type as t;
+    fn asset_type(&self) -> xrf_config::EAssetType {
+        use xrf_config::e_asset_type as t;
         let name = self.type_name.as_str();
         if name.contains("Booster Pack") {
             t::BOOSTER_PACK
@@ -65,7 +65,7 @@ impl InvItem {
 enum Inner {
     Fake(Mutex<Bot<FakeSteamClient>>),
     #[cfg(feature = "steamkit")]
-    Live(Mutex<Bot<asf_steam::SteamKitClient>>),
+    Live(Mutex<Bot<xrf_steam::SteamKitClient>>),
 }
 
 struct BotHandle {
@@ -86,11 +86,11 @@ struct BotHandle {
 }
 
 impl BotHandle {
-    fn fake(name: String, config: asf_config::BotConfig, ma: Option<MaData>) -> Arc<Self> {
+    fn fake(name: String, config: xrf_config::BotConfig, ma: Option<MaData>) -> Arc<Self> {
         Self::fake_in(name, config, ma, PathBuf::from("config"))
     }
 
-    fn fake_in(name: String, config: asf_config::BotConfig, ma: Option<MaData>, config_dir: PathBuf) -> Arc<Self> {
+    fn fake_in(name: String, config: xrf_config::BotConfig, ma: Option<MaData>, config_dir: PathBuf) -> Arc<Self> {
         let handle = Arc::new(Self {
             name: name.clone(),
             inner: Inner::Fake(Mutex::new(Bot::new(name, config, FakeSteamClient::default()))),
@@ -109,8 +109,8 @@ impl BotHandle {
     }
 
     #[cfg(feature = "steamkit")]
-    fn live(name: String, config: asf_config::BotConfig, ma: Option<MaData>, tokens_path: PathBuf) -> Arc<Self> {
-        let client = asf_steam::SteamKitClient::new().expect("steamkit client init");
+    fn live(name: String, config: xrf_config::BotConfig, ma: Option<MaData>, tokens_path: PathBuf) -> Arc<Self> {
+        let client = xrf_steam::SteamKitClient::new().expect("steamkit client init");
         let config_dir = tokens_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("config"));
         let handle = Arc::new(Self {
             name: name.clone(),
@@ -134,7 +134,7 @@ impl BotHandle {
     /// idling blacklist, and the global farming limits.
     fn configure_farming(&self, global_blacklist: &std::collections::BTreeSet<u32>, max_farming_time_hours: u8, farming_delay_minutes: u8) {
         *self.global_blacklist.lock().unwrap() = global_blacklist.clone();
-        let db = asf_config::database::BotDatabase::load(
+        let db = xrf_config::database::BotDatabase::load(
             &self.config_dir.join(format!("{}.db", self.name)),
         )
         .unwrap_or_default();
@@ -210,7 +210,7 @@ impl BotHandle {
         cfg.steam_user_permissions
             .iter()
             .filter(|(id, access)| {
-                **id > 0 && **id != self_id && **access == asf_config::e_bot_access::MASTER
+                **id > 0 && **id != self_id && **access == xrf_config::e_bot_access::MASTER
             })
             .map(|(id, _)| *id)
             .min()
@@ -243,7 +243,7 @@ impl BotHandle {
             .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
         let mut offer_ids: Vec<String> = Vec::new();
         let mut total: u32 = 0;
-        for chunk in items.chunks(asf_core::trading::MAX_ITEMS_PER_TRADE as usize) {
+        for chunk in items.chunks(xrf_core::trading::MAX_ITEMS_PER_TRADE as usize) {
             let assets: Vec<serde_json::Value> = chunk
                 .iter()
                 .map(|(asset_id, amount)| {
@@ -296,7 +296,7 @@ impl BotHandle {
             offer_ids.push(offer_id);
         }
         if self.config_snapshot().bot_behaviour
-            & asf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
+            & xrf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
             != 0
         {
             session.mark_inventory();
@@ -310,7 +310,7 @@ impl BotHandle {
     /// ASF's `Actions.SendInventory` (loot form): every tradable item
     /// of the given types goes to the first master. The trade token is
     /// the sender's own `SteamTradeToken`, ASF's primary source.
-    fn send_loot(&self, types: &std::collections::BTreeSet<asf_config::EAssetType>) -> Result<String, String> {
+    fn send_loot(&self, types: &std::collections::BTreeSet<xrf_config::EAssetType>) -> Result<String, String> {
         let master = self.first_master_id();
         if master == 0 {
             return Err("No master is defined for looting.".into());
@@ -343,7 +343,7 @@ impl BotHandle {
         if !cfg
             .steam_user_permissions
             .values()
-            .any(|access| *access >= asf_config::e_bot_access::MASTER)
+            .any(|access| *access >= xrf_config::e_bot_access::MASTER)
         {
             return;
         }
@@ -360,7 +360,7 @@ impl BotHandle {
     /// steamkit-rs does not expose; our trigger is the trade-check
     /// round (and it runs only when types are configured).
     fn send_completed_sets(&self) {
-        use asf_core::trading::{complete_set_items, Asset, AssetType};
+        use xrf_core::trading::{complete_set_items, Asset, AssetType};
         let cfg = self.config_snapshot();
         if cfg.complete_types_to_send.is_empty() {
             return;
@@ -378,8 +378,8 @@ impl BotHandle {
         let assets: Vec<Asset> = items.iter().map(Asset::from_trade_item).collect();
         // Card counts per game, cached in the global database (ASF.db)
         // exactly like ASF's GlobalDatabase.CardCountsPerGame.
-        let gdb_path = self.config_dir.join("ASF.db");
-        let mut gdb = asf_config::database::GlobalDatabase::load(&gdb_path).unwrap_or_default();
+        let gdb_path = self.config_dir.join("XRF.db");
+        let mut gdb = xrf_config::database::GlobalDatabase::load(&gdb_path).unwrap_or_default();
         let mut counts = gdb.card_counts_per_game.clone();
         let relevant: std::collections::BTreeSet<u32> = assets
             .iter()
@@ -450,12 +450,12 @@ impl BotHandle {
     /// bot loop; ASF's additional trigger (the CM trading
     /// notification) has no steamkit-rs equivalent.
     fn process_trades(&self) {
-        use asf_core::trading::{
+        use xrf_core::trading::{
             should_accept_trade, trade_needs_hold_duration, Asset, TradeContext, TradeOfferView,
             TradeResult,
         };
         let cfg = self.config_snapshot();
-        if cfg.bot_behaviour & asf_config::e_bot_behaviour::DISABLE_INCOMING_TRADES_PARSING != 0 {
+        if cfg.bot_behaviour & xrf_config::e_bot_behaviour::DISABLE_INCOMING_TRADES_PARSING != 0 {
             return;
         }
         let Some(session) = self.web_session() else { return };
@@ -481,7 +481,7 @@ impl BotHandle {
         let owner = *STEAM_OWNER_ID.lock().unwrap();
         let all_bots = ALL_BOT_IDS.lock().unwrap().clone();
         let db = self.load_db();
-        let mut handled_sets: std::collections::BTreeSet<asf_core::trading::SetKey> =
+        let mut handled_sets: std::collections::BTreeSet<xrf_core::trading::SetKey> =
             std::collections::BTreeSet::new();
         let mut inventory: Option<Vec<Asset>> = None;
         for offer_data in active {
@@ -510,7 +510,7 @@ impl BotHandle {
                 matchable_types: cfg
                     .matchable_types
                     .iter()
-                    .map(|t| asf_core::trading::AssetType::from_u8(*t))
+                    .map(|t| xrf_core::trading::AssetType::from_u8(*t))
                     .collect(),
                 max_trade_hold_duration: *MAX_TRADE_HOLD_DURATION.lock().unwrap(),
             };
@@ -528,9 +528,9 @@ impl BotHandle {
             // can actually reach the check, filtered to its sets.
             let needs_inventory = !view.items_to_give.is_empty()
                 && cfg.trading_preferences
-                    & asf_config::e_trading_preferences::STEAM_TRADE_MATCHER
+                    & xrf_config::e_trading_preferences::STEAM_TRADE_MATCHER
                     != 0
-                && cfg.trading_preferences & asf_config::e_trading_preferences::MATCH_EVERYTHING
+                && cfg.trading_preferences & xrf_config::e_trading_preferences::MATCH_EVERYTHING
                     == 0;
             let offer_inventory: Vec<Asset> = if needs_inventory {
                 if inventory.is_none() {
@@ -539,7 +539,7 @@ impl BotHandle {
                         .map(|items| items.iter().map(Asset::from_trade_item).collect())
                         .ok();
                 }
-                let wanted: std::collections::BTreeSet<asf_core::trading::SetKey> =
+                let wanted: std::collections::BTreeSet<xrf_core::trading::SetKey> =
                     view.items_to_give.iter().map(|item| item.key()).collect();
                 inventory
                     .as_ref()
@@ -578,7 +578,7 @@ impl BotHandle {
                                 );
                             }
                             if cfg.bot_behaviour
-                                & asf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
+                                & xrf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
                                 != 0
                             {
                                 session.mark_inventory();
@@ -599,7 +599,7 @@ impl BotHandle {
                     }
                 }
                 TradeResult::Rejected
-                    if cfg.bot_behaviour & asf_config::e_bot_behaviour::REJECT_INVALID_TRADES
+                    if cfg.bot_behaviour & xrf_config::e_bot_behaviour::REJECT_INVALID_TRADES
                         != 0 =>
                 {
                     if session.decline_trade_offer(view.id) {
@@ -698,7 +698,7 @@ impl BotHandle {
 
     /// ASF's full `Bot` object for the IPC (ASF-ui's dashboard data).
     fn details(&self) -> serde_json::Value {
-        let game = |g: &asf_core::FarmGame| serde_json::json!({
+        let game = |g: &xrf_core::FarmGame| serde_json::json!({
             "AppID": g.app_id, "GameName": g.name, "CardsRemaining": g.cards_remaining, "HoursPlayed": g.hours_played
         });
         let (state, steam_id, played, games, paused, config_json, avatar_hash, required_input) = match &self.inner {
@@ -714,9 +714,9 @@ impl BotHandle {
                  serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input())
             }
         };
-        let farming = state == asf_core::BotState::Farming;
-        let online = matches!(state, asf_core::BotState::Online | asf_core::BotState::Farming);
-        let current: Vec<&asf_core::FarmGame> =
+        let farming = state == xrf_core::BotState::Farming;
+        let online = matches!(state, xrf_core::BotState::Online | xrf_core::BotState::Farming);
+        let current: Vec<&xrf_core::FarmGame> =
             games.iter().filter(|g| played.contains(&g.app_id)).collect();
         // ASF-style estimate: batch-boost deficit is shared across the
         // batch; afterwards each remaining card drops roughly every
@@ -798,7 +798,7 @@ impl BotHandle {
         let Some(secret) = secret.as_deref() else { return };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if let Some(code) = asf_core::ma::generate_token_for_time(&secret, now) {
+        if let Some(code) = xrf_core::ma::generate_token_for_time(&secret, now) {
             match &self.inner {
                 Inner::Fake(_) => {}
                 #[cfg(feature = "steamkit")]
@@ -815,7 +815,7 @@ impl BotHandle {
         }
     }
 
-    fn config_snapshot(&self) -> asf_config::BotConfig {
+    fn config_snapshot(&self) -> xrf_config::BotConfig {
         match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap().config.clone(),
             #[cfg(feature = "steamkit")]
@@ -823,14 +823,14 @@ impl BotHandle {
         }
     }
 
-    fn load_db(&self) -> asf_config::database::BotDatabase {
-        asf_config::database::BotDatabase::load(
+    fn load_db(&self) -> xrf_config::database::BotDatabase {
+        xrf_config::database::BotDatabase::load(
             &self.config_dir.join(format!("{}.db", self.name)),
         )
         .unwrap_or_default()
     }
 
-    fn save_db(&self, db: &asf_config::database::BotDatabase) -> Result<(), String> {
+    fn save_db(&self, db: &xrf_config::database::BotDatabase) -> Result<(), String> {
         db.save(&self.config_dir.join(format!("{}.db", self.name)))
             .map_err(|e| format!("Couldn't save the bot database: {e}"))
     }
@@ -927,7 +927,7 @@ impl BotHandle {
 
     fn confirmations_session(
         &self,
-    ) -> Result<(MaData, asf_steam::web::WebSession, String), String> {
+    ) -> Result<(MaData, xrf_steam::web::WebSession, String), String> {
         let ma = self.ma_data()?;
         let identity = ma
             .identity_secret
@@ -940,22 +940,22 @@ impl BotHandle {
     }
 
     /// Pending mobile confirmations (mobileconf getlist), ASF shape.
-    fn confirmations(&self) -> Result<Vec<asf_core::mobileconf::Confirmation>, String> {
+    fn confirmations(&self) -> Result<Vec<xrf_core::mobileconf::Confirmation>, String> {
         let (ma, session, identity) = self.confirmations_session()?;
         let steam_id = session.steam_id();
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let hash = asf_core::ma::generate_confirmation_hash(&identity, time, Some("conf"))
+        let hash = xrf_core::ma::generate_confirmation_hash(&identity, time, Some("conf"))
             .ok_or_else(|| "Could not generate a confirmation hash.".to_string())?;
         let device = self.device_id(&ma, steam_id);
-        let url = asf_core::mobileconf::getlist_url(&device, steam_id, &hash, time);
+        let url = xrf_core::mobileconf::getlist_url(&device, steam_id, &hash, time);
         let (status, body) = session.get(&url)?;
         if status != 200 {
             return Err(format!("Confirmations request failed with HTTP {status}."));
         }
-        asf_core::mobileconf::parse_getlist(&body)
+        xrf_core::mobileconf::parse_getlist(&body)
     }
 
     /// Accept/decline pending confirmations (mobileconf multiajaxop).
@@ -966,7 +966,7 @@ impl BotHandle {
         accept: bool,
         creator_ids: Option<Vec<u64>>,
         accepted_type: Option<i32>,
-    ) -> Result<Vec<asf_core::mobileconf::Confirmation>, String> {
+    ) -> Result<Vec<xrf_core::mobileconf::Confirmation>, String> {
         let (ma, session, identity) = self.confirmations_session()?;
         let pending = self.confirmations()?;
         let selected: Vec<_> = pending
@@ -984,18 +984,18 @@ impl BotHandle {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let hash = asf_core::ma::generate_confirmation_hash(&identity, time, Some("conf"))
+        let hash = xrf_core::ma::generate_confirmation_hash(&identity, time, Some("conf"))
             .ok_or_else(|| "Could not generate a confirmation hash.".to_string())?;
         let device = self.device_id(&ma, steam_id);
-        let params = asf_core::mobileconf::multiajaxop_params(
+        let params = xrf_core::mobileconf::multiajaxop_params(
             &device, steam_id, &hash, time, accept, &selected,
         );
         let (status, body) =
-            session.post_form(asf_core::mobileconf::MULTIAJAXOP_URL, &params)?;
+            session.post_form(xrf_core::mobileconf::MULTIAJAXOP_URL, &params)?;
         if status != 200 {
             return Err(format!("Confirmation handling failed with HTTP {status}."));
         }
-        asf_core::mobileconf::parse_multiajaxop(&body)?;
+        xrf_core::mobileconf::parse_multiajaxop(&body)?;
         Ok(selected)
     }
 
@@ -1025,7 +1025,7 @@ impl BotHandle {
     }
 
     /// Steam web session for this bot (execution-plan item 1).
-    fn web_session(&self) -> Option<asf_steam::web::WebSession> {
+    fn web_session(&self) -> Option<xrf_steam::web::WebSession> {
         let session = match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap().web_session(),
             #[cfg(feature = "steamkit")]
@@ -1244,8 +1244,8 @@ struct RedeemSwitches {
     assume_wallet: bool,
 }
 
-fn redeem_switches(flags: &[String], preferences: asf_config::ERedeemingPreferences) -> RedeemSwitches {
-    use asf_config::e_redeeming_preferences as p;
+fn redeem_switches(flags: &[String], preferences: xrf_config::ERedeemingPreferences) -> RedeemSwitches {
+    use xrf_config::e_redeeming_preferences as p;
     let has = |names: &[&str]| {
         flags.iter().any(|f| names.contains(&f.to_ascii_uppercase().as_str()))
     };
@@ -1284,7 +1284,7 @@ fn escrow_hold_days(escrow_end_date: u64) -> u8 {
 /// ASF's `ArchiWebHandler.RedeemWalletKey`: try the code as a Steam
 /// wallet code; success requires EResult OK *and* detail NoDetail
 /// (ASF does not trust the result alone), and yields the new balance.
-fn redeem_wallet_key(session: &asf_steam::web::WebSession, key: &str) -> String {
+fn redeem_wallet_key(session: &xrf_steam::web::WebSession, key: &str) -> String {
     let params = vec![
         ("wallet_code".to_owned(), key.to_owned()),
         ("sessionid".to_owned(), session.session_id().to_owned()),
@@ -1436,7 +1436,7 @@ impl BotHandle {
     fn transfer_items_to(
         &self,
         destination: &BotHandle,
-        types: &std::collections::BTreeSet<asf_config::EAssetType>,
+        types: &std::collections::BTreeSet<xrf_config::EAssetType>,
         app_filter: Option<&[u32]>,
     ) -> Result<String, String> {
         let dest_id = destination
@@ -1519,7 +1519,7 @@ impl BotHandle {
         // user-notification callback in steamkit-rs — so completed
         // sends/accepts are the trigger points we do have).
         if self.config_snapshot().bot_behaviour
-            & asf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
+            & xrf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
             != 0
         {
             session.mark_inventory();
@@ -1536,11 +1536,11 @@ impl BotHandle {
     /// farming lists.
     fn edit_list(
         &self,
-        list: asf_commands::ListKind,
+        list: xrf_commands::ListKind,
         add: bool,
         values: &[String],
     ) -> Result<String, String> {
-        use asf_commands::ListKind;
+        use xrf_commands::ListKind;
         let mut db = self.load_db();
         let parse_u32 = |v: &String| v.parse::<u32>().ok();
         let parse_u64 = |v: &String| v.parse::<u64>().ok();
@@ -1602,7 +1602,7 @@ impl BotHandle {
     /// ASF's INPUT command: set one bot config property and persist it.
     /// Values are never logged (they are usually passwords).
     fn input_property(&self, property: &str, value: &str) -> Result<String, String> {
-        let apply = |cfg: &mut asf_config::BotConfig| -> Result<(), String> {
+        let apply = |cfg: &mut xrf_config::BotConfig| -> Result<(), String> {
             match property.to_ascii_lowercase().as_str() {
                 "steampassword" => {
                     cfg.steam_password.replace(value.to_owned());
@@ -1627,10 +1627,10 @@ impl BotHandle {
         let mut cfg = self.config_snapshot();
         // The file copy is stored per PasswordFormat (ASF encrypts on
         // save); the in-memory config keeps the plain value.
-        if cfg.password_format != asf_config::e_crypto_method::PLAIN_TEXT {
+        if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             if let Some(plain) = cfg.steam_password.take() {
                 cfg.steam_password =
-                    asf_config::crypto::encrypt(cfg.password_format, &plain);
+                    xrf_config::crypto::encrypt(cfg.password_format, &plain);
             }
         }
         let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -1681,12 +1681,12 @@ impl CmdBotApi for BotHandle {
             .ok_or_else(|| "Mobile authenticator is not enabled on this bot.".to_string())?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        asf_core::ma::generate_token_for_time(&secret, now)
+        xrf_core::ma::generate_token_for_time(&secret, now)
             .ok_or_else(|| "Could not generate a token (invalid shared secret).".to_string())
     }
-    fn handle(&self, cmd: &asf_commands::Command) -> Result<String, String> {
+    fn handle(&self, cmd: &xrf_commands::Command) -> Result<String, String> {
         match cmd {
-            asf_commands::Command::Owns { query, .. } => {
+            xrf_commands::Command::Owns { query, .. } => {
                 let games = match &self.inner {
                     Inner::Fake(bot) => bot.lock().unwrap().owned_games(),
                     #[cfg(feature = "steamkit")]
@@ -1726,7 +1726,7 @@ impl CmdBotApi for BotHandle {
                     Ok(hits.join("\n"))
                 }
             }
-            asf_commands::Command::Balance { .. } => {
+            xrf_commands::Command::Balance { .. } => {
                 let wallet = match &self.inner {
                     Inner::Fake(bot) => bot.lock().unwrap().wallet(),
                     #[cfg(feature = "steamkit")]
@@ -1741,7 +1741,7 @@ impl CmdBotApi for BotHandle {
                     None => Err("Wallet info is not available yet.".into()),
                 }
             }
-            asf_commands::Command::Level { .. } => {
+            xrf_commands::Command::Level { .. } => {
                 let session = self.web_session()
                     .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
                 let url = format!(
@@ -1764,13 +1764,13 @@ impl CmdBotApi for BotHandle {
                     .ok_or_else(|| "Couldn't read the Steam level.".to_string())?;
                 Ok(format!("Steam level: {level}"))
             }
-            asf_commands::Command::Points { .. } => {
+            xrf_commands::Command::Points { .. } => {
                 // ASF reads the points balance through the CM unified
                 // LoyaltyRewards service; steamkit-rs ships no LoyaltyRewards
                 // protos, so this data source does not exist here yet.
                 Err("Points balance is not available (no LoyaltyRewards client).".into())
             }
-            asf_commands::Command::Inventory { .. } => {
+            xrf_commands::Command::Inventory { .. } => {
                 let items = self.inventory_items()?;
                 let tradable = items.iter().filter(|i| i.tradable).count();
                 let marketable = items.iter().filter(|i| i.marketable).count();
@@ -1792,7 +1792,7 @@ impl CmdBotApi for BotHandle {
                 }
                 Ok(lines.join("\n"))
             }
-            asf_commands::Command::Farm { .. } => {
+            xrf_commands::Command::Farm { .. } => {
                 if !self.refresh_farming() {
                     return Err("Farming discovery failed (no web session).".into());
                 }
@@ -1809,7 +1809,7 @@ impl CmdBotApi for BotHandle {
                     self.state_text()
                 ))
             }
-            asf_commands::Command::Reset { .. } => {
+            xrf_commands::Command::Reset { .. } => {
                 match &self.inner {
                     Inner::Fake(bot) => bot.lock().unwrap().reset_farming(),
                     #[cfg(feature = "steamkit")]
@@ -1817,7 +1817,7 @@ impl CmdBotApi for BotHandle {
                 }
                 Ok(format!("Bot {} farming state has been reset.", self.name))
             }
-            asf_commands::Command::Stats { .. } => {
+            xrf_commands::Command::Stats { .. } => {
                 let uptime = PROCESS_START
                     .get()
                     .map(|t| t.elapsed().as_secs())
@@ -1837,13 +1837,13 @@ impl CmdBotApi for BotHandle {
                     self.state_text()
                 ))
             }
-            asf_commands::Command::Unpack { .. } => {
+            xrf_commands::Command::Unpack { .. } => {
                 let session = self.web_session()
                     .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
                 let items = self.inventory_items()?;
                 let mut unpacked = 0usize;
                 let mut failed = 0usize;
-                for item in items.iter().filter(|i| i.asset_type() == asf_config::e_asset_type::BOOSTER_PACK) {
+                for item in items.iter().filter(|i| i.asset_type() == xrf_config::e_asset_type::BOOSTER_PACK) {
                     let Some(app) = item.market_fee_app else { continue };
                     let params = vec![
                         ("sessionid".to_owned(), session.session_id().to_owned()),
@@ -1859,7 +1859,7 @@ impl CmdBotApi for BotHandle {
                 }
                 Ok(format!("Unpacked {unpacked} booster pack(s), {failed} failed."))
             }
-            asf_commands::Command::Play { app_ids, .. } => {
+            xrf_commands::Command::Play { app_ids, .. } => {
                 if app_ids.is_empty() {
                     return Err("No games given.".into());
                 }
@@ -1874,7 +1874,7 @@ impl CmdBotApi for BotHandle {
                     app_ids.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
                 ))
             }
-            asf_commands::Command::Nickname { nickname, .. } => {
+            xrf_commands::Command::Nickname { nickname, .. } => {
                 let Some(name) = nickname else {
                     return Err("No nickname given.".into());
                 };
@@ -1889,7 +1889,7 @@ impl CmdBotApi for BotHandle {
                     Err("Couldn't change the nickname (bot offline?).".into())
                 }
             }
-            asf_commands::Command::Privacy { settings, .. } => {
+            xrf_commands::Command::Privacy { settings, .. } => {
                 let session = self.web_session()
                     .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
                 // ASF's argument order: Profile, OwnedGames, Playtime,
@@ -1937,29 +1937,29 @@ impl CmdBotApi for BotHandle {
                     Err(format!("Steam refused the privacy change (HTTP {status})."))
                 }
             }
-            asf_commands::Command::Input { property, value, .. } => {
+            xrf_commands::Command::Input { property, value, .. } => {
                 self.input_property(property, value)
             }
-            asf_commands::Command::FarmingBlacklist { .. } => {
+            xrf_commands::Command::FarmingBlacklist { .. } => {
                 let db = self.load_db();
                 Ok(format_list("Farming blacklist", &db.farming_blacklist_app_ids))
             }
-            asf_commands::Command::FarmingQueue { .. } => {
+            xrf_commands::Command::FarmingQueue { .. } => {
                 let db = self.load_db();
                 Ok(format_list("Farming priority queue", &db.farming_priority_queue_app_ids))
             }
-            asf_commands::Command::MatchActivelyBlacklist { .. } => {
+            xrf_commands::Command::MatchActivelyBlacklist { .. } => {
                 let db = self.load_db();
                 Ok(format_list("Match-actively blacklist", &db.match_actively_blacklist_app_ids))
             }
-            asf_commands::Command::TradingBlacklist { .. } => {
+            xrf_commands::Command::TradingBlacklist { .. } => {
                 let db = self.load_db();
                 Ok(format_list("Trading blacklist", &db.trading_blacklist_steam_ids))
             }
-            asf_commands::Command::ListEdit { list, add, values, .. } => {
+            xrf_commands::Command::ListEdit { list, add, values, .. } => {
                 self.edit_list(*list, *add, values)
             }
-            asf_commands::Command::BackgroundGamesRedeemer { .. } => {
+            xrf_commands::Command::BackgroundGamesRedeemer { .. } => {
                 let db = self.load_db();
                 if db.games_to_redeem_in_background.is_empty() {
                     Ok("No games are waiting to be redeemed in the background.".into())
@@ -1978,17 +1978,17 @@ impl CmdBotApi for BotHandle {
                     ))
                 }
             }
-            asf_commands::Command::BackgroundGamesRedeemerClear { .. } => {
+            xrf_commands::Command::BackgroundGamesRedeemerClear { .. } => {
                 let mut db = self.load_db();
                 let count = db.games_to_redeem_in_background.len();
                 db.games_to_redeem_in_background.clear();
                 self.save_db(&db)?;
                 Ok(format!("Cleared {count} game(s) from the background redeemer."))
             }
-            asf_commands::Command::Redeem { keys, flags, foreground, .. } => {
+            xrf_commands::Command::Redeem { keys, flags, foreground, .. } => {
                 self.redeem(keys, flags, *foreground)
             }
-            asf_commands::Command::RedeemPoints { .. } => {
+            xrf_commands::Command::RedeemPoints { .. } => {
                 // Needs the points-shop item catalog per app (Steam's
                 // LoyaltyRewards definitions); not available in this build.
                 Err("RedeemPoints is not available in this build.".into())
@@ -2073,14 +2073,14 @@ impl BotResolver for Resolver<'_> {
 /// here, where all handles are visible.
 fn run_transfer_family(
     handles: &[Arc<BotHandle>],
-    cmd: &asf_commands::Command,
+    cmd: &xrf_commands::Command,
 ) -> Option<String> {
-    use asf_commands::Command;
+    use xrf_commands::Command;
     let find = |name: &str| {
         handles.iter().find(|h| h.name.eq_ignore_ascii_case(name))
     };
     let sources = |target: &str, dest: &Arc<BotHandle>| -> Vec<Arc<BotHandle>> {
-        if target.eq_ignore_ascii_case("ASF") {
+        if target.eq_ignore_ascii_case("XRF") {
             handles
                 .iter()
                 .filter(|h| !h.name.eq_ignore_ascii_case(&dest.name))
@@ -2092,7 +2092,7 @@ fn run_transfer_family(
     };
     let run = |source: &BotHandle,
                dest: &BotHandle,
-               types: &std::collections::BTreeSet<asf_config::EAssetType>,
+               types: &std::collections::BTreeSet<xrf_config::EAssetType>,
                apps: Option<&[u32]>| {
         let result = source.transfer_items_to(dest, types, apps);
         let text = result.unwrap_or_else(|e| e);
@@ -2102,7 +2102,7 @@ fn run_transfer_family(
         Command::Transfer { target, destination } => {
             let dest_name = destination.as_deref()?;
             let Some(dest) = find(dest_name) else {
-                return Some(format!("<ASF> Couldn't find any bot named {dest_name}!"));
+                return Some(format!("<XRF> Couldn't find any bot named {dest_name}!"));
             };
             let lines: Vec<String> = sources(target, dest)
                 .iter()
@@ -2116,7 +2116,7 @@ fn run_transfer_family(
         Command::TransferAdvanced { target, args } => {
             let dest_name = args.first()?;
             let Some(dest) = find(dest_name) else {
-                return Some(format!("<ASF> Couldn't find any bot named {dest_name}!"));
+                return Some(format!("<XRF> Couldn't find any bot named {dest_name}!"));
             };
             let apps: Vec<u32> = args
                 .get(1)
@@ -2144,7 +2144,7 @@ fn run_transfer_family(
             let dest = handles.iter().find(|h| h.steam_id() == Some(owner));
             let Some(dest) = dest else {
                 return Some(
-                    "<ASF> Couldn't find the master bot (SteamOwnerID) to loot to!".into(),
+                    "<XRF> Couldn't find the master bot (SteamOwnerID) to loot to!".into(),
                 );
             };
             let lines: Vec<String> = sources(target, dest)
@@ -2166,7 +2166,7 @@ fn run_command(handles: &[Arc<BotHandle>], text: &str) -> Result<String, String>
     } else {
         format!("!{}", text.trim())
     };
-    let cmd = match asf_commands::parse(&prefixed) {
+    let cmd = match xrf_commands::parse(&prefixed) {
         Some(cmd) => cmd,
         None => {
             return Err(format!("Couldn't parse command: {text}"));
@@ -2174,15 +2174,15 @@ fn run_command(handles: &[Arc<BotHandle>], text: &str) -> Result<String, String>
     };
     if handles.is_empty() {
         return Ok(format!(
-            "<ASF> {}",
-            asf_commands::tr(asf_commands::Msg::NoBotsConfigured)
+            "<XRF> {}",
+            xrf_commands::tr(xrf_commands::Msg::NoBotsConfigured)
         ));
     }
     if let Some(reply) = run_transfer_family(handles, &cmd) {
         return Ok(reply);
     }
     let resolver = Resolver { handles, current: 0, global: Global };
-    Ok(asf_commands::execute(&cmd, &resolver))
+    Ok(xrf_commands::execute(&cmd, &resolver))
 }
 
 // ---------------------------------------------------------------------------
@@ -2234,13 +2234,13 @@ impl IpcBots {
     fn find(&self, name: &str) -> Option<Arc<BotHandle>> {
         self.snapshot().into_iter().find(|h| h.name.eq_ignore_ascii_case(name))
     }
-    fn make_handle(&self, name: &str, mut cfg: asf_config::BotConfig) -> Arc<BotHandle> {
+    fn make_handle(&self, name: &str, mut cfg: xrf_config::BotConfig) -> Arc<BotHandle> {
         // ASF decrypts SteamPassword per PasswordFormat when a bot is
         // loaded (AES / env-var / file via ArchiCryptoHelper).
-        if cfg.password_format != asf_config::e_crypto_method::PLAIN_TEXT {
+        if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             if let Some(stored) = cfg.steam_password.take() {
                 cfg.steam_password =
-                    asf_config::crypto::decrypt(cfg.password_format, &stored);
+                    xrf_config::crypto::decrypt(cfg.password_format, &stored);
             }
         }
         let ma = load_ma_data(&self.config_dir, name);
@@ -2351,7 +2351,7 @@ impl IpcBotApi for IpcBots {
         CmdBotApi::resume(h.as_ref()).map(|_| true)
     }
     fn upsert_bot(&self, name: &str, config: serde_json::Value) -> Result<bool, String> {
-        if name.eq_ignore_ascii_case("ASF") || name.contains(['/', '\\']) || name.is_empty() {
+        if name.eq_ignore_ascii_case("XRF") || name.contains(['/', '\\']) || name.is_empty() {
             return Err(format!("Invalid bot name: {name}"));
         }
         // XinuRustyFarm has no remote-communication feature (removed at the
@@ -2374,16 +2374,16 @@ impl IpcBotApi for IpcBots {
             }
         }
         let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-        let cfg = asf_config::BotConfig::from_json(&text)
+        let cfg = xrf_config::BotConfig::from_json(&text)
             .map_err(|e| format!("Invalid bot config: {e}"))?;
         let enabled = cfg.enabled;
         // ASF stores SteamPassword per PasswordFormat; encrypt the
         // on-disk copy when the format asks for it.
-        let save_text = if cfg.password_format != asf_config::e_crypto_method::PLAIN_TEXT {
+        let save_text = if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             let mut save_cfg = cfg.clone();
             if let Some(plain) = save_cfg.steam_password.take() {
                 save_cfg.steam_password =
-                    asf_config::crypto::encrypt(save_cfg.password_format, &plain);
+                    xrf_config::crypto::encrypt(save_cfg.password_format, &plain);
             }
             serde_json::to_string_pretty(&save_cfg).map_err(|e| e.to_string())?
         } else {
@@ -2480,7 +2480,7 @@ impl IpcBotApi for IpcBots {
     ) -> Result<Vec<serde_json::Value>, String> {
         let h = self.find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        Ok(h.confirmations()?.iter().map(|c| c.to_asf_json()).collect())
+        Ok(h.confirmations()?.iter().map(|c| c.to_xrf_json()).collect())
     }
     fn two_factor_handle_confirmations(
         &self,
@@ -2493,7 +2493,7 @@ impl IpcBotApi for IpcBots {
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         Ok(h.handle_confirmations(accept, creator_ids, accepted_type)?
             .iter()
-            .map(|c| c.to_asf_json())
+            .map(|c| c.to_xrf_json())
             .collect())
     }
     fn two_factor_import(
@@ -2521,36 +2521,36 @@ impl IpcBotApi for IpcBots {
     }
     fn update_global_config(&self, config: serde_json::Value) -> Result<bool, String> {
         let text = serde_json::to_string(&config).map_err(|e| e.to_string())?;
-        let mut parsed = asf_config::GlobalConfig::from_json(&text)
+        let mut parsed = xrf_config::GlobalConfig::from_json(&text)
             .map_err(|e| format!("Invalid global config: {e}"))?;
         // ASF stores IPCPassword hashed per IPCPasswordFormat; the API
         // receives the plain value and the stored form is the hash.
-        if parsed.ipc_password_format != asf_config::e_hashing_method::PLAIN_TEXT {
+        if parsed.ipc_password_format != xrf_config::e_hashing_method::PLAIN_TEXT {
             if let Some(plain) = parsed.ipc_password.take() {
-                parsed.ipc_password = Some(asf_config::crypto::hash(
+                parsed.ipc_password = Some(xrf_config::crypto::hash(
                     parsed.ipc_password_format,
                     &plain,
                 ));
             }
         }
         parsed
-            .save(&self.config_dir.join("ASF.json"))
-            .map_err(|e| format!("Couldn't save ASF.json: {e}"))?;
+            .save(&self.config_dir.join("XRF.json"))
+            .map_err(|e| format!("Couldn't save XRF.json: {e}"))?;
         *STEAM_OWNER_ID.lock().unwrap() = parsed.steam_owner_id;
         *self.global_config.lock().unwrap() =
             serde_json::to_value(&parsed).unwrap_or(serde_json::Value::Null);
         elog("Global config updated via IPC (some settings apply after restart).");
         Ok(true)
     }
-    fn asf_action(&self, action: &str) -> Result<String, String> {
+    fn xrf_action(&self, action: &str) -> Result<String, String> {
         match action {
             "exit" => {
                 request_process_action(1);
-                Ok("ASF is exiting.".into())
+                Ok("XRF is exiting.".into())
             }
             "restart" => {
                 request_process_action(2);
-                Ok("ASF is restarting.".into())
+                Ok("XRF is restarting.".into())
             }
             "update" => {
                 // Self-update is fully disabled by the user's decision
@@ -2558,7 +2558,7 @@ impl IpcBotApi for IpcBots {
                 // so ASF's release feed must never drive an update here.
                 Err("Self-update is disabled in XinuRustyFarm.".into())
             }
-            _ => Err(format!("Unknown ASF action: {action}")),
+            _ => Err(format!("Unknown XRF action: {action}")),
         }
     }
     fn add_license(&self, name: &str, apps: Vec<u32>) -> Result<bool, String> {
@@ -2605,7 +2605,7 @@ impl IpcBotApi for IpcBots {
                 Ok(true)
             }
             6 => {
-                asf_config::crypto::set_encryption_key(&value);
+                xrf_config::crypto::set_encryption_key(&value);
                 Ok(true)
             }
             7 => Err("DeviceConfirmation input is not supported by this build.".into()),
@@ -2615,7 +2615,7 @@ impl IpcBotApi for IpcBots {
     }
     fn rename_bot(&self, name: &str, new_name: &str) -> Result<bool, String> {
         if new_name.is_empty()
-            || new_name.eq_ignore_ascii_case("ASF")
+            || new_name.eq_ignore_ascii_case("XRF")
             || new_name.contains(['/', '\\'])
         {
             return Err(format!("Invalid bot name: {new_name}"));
@@ -2648,7 +2648,7 @@ impl IpcBotApi for IpcBots {
                 let _ = std::fs::rename(from, to);
             }
         }
-        let cfg = asf_config::BotConfig::load(&new_path)
+        let cfg = xrf_config::BotConfig::load(&new_path)
             .map_err(|e| format!("Couldn't load the renamed bot config: {e}"))?
             .ok_or_else(|| "Couldn't load the renamed bot config.".to_string())?;
         let enabled = cfg.enabled;
@@ -2774,7 +2774,7 @@ fn load_ma_data(config_dir: &Path, bot: &str) -> Option<MaData> {
     ma_data_from_json(&value)
 }
 
-fn load_bots(config_dir: &Path) -> Vec<(String, asf_config::BotConfig)> {
+fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(config_dir) {
         for e in entries.flatten() {
@@ -2783,11 +2783,11 @@ fn load_bots(config_dir: &Path) -> Vec<(String, asf_config::BotConfig)> {
                 continue;
             }
             let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
-            if name.is_empty() || name == "ASF" || name.ends_with(".tokens") || name.ends_with(".db") {
+            if name.is_empty() || name == "XRF" || name.ends_with(".tokens") || name.ends_with(".db") {
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(&p) {
-                if let Ok(cfg) = asf_config::BotConfig::from_json(&text) {
+                if let Ok(cfg) = xrf_config::BotConfig::from_json(&text) {
                     out.push((name, cfg));
                 }
             }
@@ -2812,7 +2812,7 @@ async fn main() {
     let _ = PROCESS_START.set(std::time::Instant::now());
     elog(&format!("XinuRustyFarm {VERSION} — config dir: {}", config_dir.display()));
 
-    let global = asf_config::GlobalConfig::load(&config_dir.join("ASF.json"))
+    let global = xrf_config::GlobalConfig::load(&config_dir.join("XRF.json"))
         .ok().flatten().unwrap_or_default();
     println!("Global config: headless={} ipc={}", global.headless, global.ipc);
     // Self-update is fully disabled (user decision, 2026-12-06):
@@ -2824,8 +2824,8 @@ async fn main() {
     // ASF's global database (ASF.db): create-or-load, minting the
     // Identifier ASF assigns on first run, and persist it back.
     {
-        let db_path = config_dir.join("ASF.db");
-        let mut gdb = asf_config::database::GlobalDatabase::load(&db_path)
+        let db_path = config_dir.join("XRF.db");
+        let mut gdb = xrf_config::database::GlobalDatabase::load(&db_path)
             .unwrap_or_default();
         if gdb.identifier.is_none() {
             let mut raw = [0u8; 16];
@@ -2841,16 +2841,16 @@ async fn main() {
         }
         match gdb.save(&db_path) {
             Ok(()) => elog(&format!("Global database ready ({}).", db_path.display())),
-            Err(e) => eprintln!("Couldn't save ASF.db: {e}"),
+            Err(e) => eprintln!("Couldn't save XRF.db: {e}"),
         }
     }
 
     let mut handles: Vec<Arc<BotHandle>> = Vec::new();
     for (name, mut cfg) in load_bots(&config_dir) {
-        if cfg.password_format != asf_config::e_crypto_method::PLAIN_TEXT {
+        if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             if let Some(stored) = cfg.steam_password.take() {
                 cfg.steam_password =
-                    asf_config::crypto::decrypt(cfg.password_format, &stored);
+                    xrf_config::crypto::decrypt(cfg.password_format, &stored);
             }
         }
         let ma = load_ma_data(&config_dir, &name);
@@ -2912,7 +2912,7 @@ async fn main() {
                             "Web check {}: HTTP {}, logged-in page: {}, badge rows: {}",
                             h.name,
                             status,
-                            asf_steam::web::WebSession::looks_logged_in(&body),
+                            xrf_steam::web::WebSession::looks_logged_in(&body),
                             body.matches("badge_row_inner").count()
                         )),
                         Err(e) => elog(&format!("Web check {}: {e}", h.name)),
@@ -2952,9 +2952,9 @@ async fn main() {
                 .with_ipc_password_format(global.ipc_password_format);
             println!("IPC password protection: on");
         }
-        println!("IPC listening on 0.0.0.0:1242 (all interfaces, ASF's default port)");
+        println!("IPC listening on 0.0.0.0:1242 (all interfaces, XRF's default port)");
         let server = tokio::spawn(async move {
-            if let Err(e) = asf_ipc::serve("0.0.0.0:1242", state).await {
+            if let Err(e) = xrf_ipc::serve("0.0.0.0:1242", state).await {
                 eprintln!("IPC server error: {e}");
             }
         });
@@ -3009,7 +3009,7 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{redeem_switches, BotHandle};
-    use asf_config::e_redeeming_preferences as p;
+    use xrf_config::e_redeeming_preferences as p;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -3018,7 +3018,7 @@ mod tests {
     }
 
     #[test]
-    fn redeem_switches_follow_asf_formula() {
+    fn redeem_switches_follow_xrf_formula() {
         // Nothing set anywhere: all off.
         let s = redeem_switches(&flags(&[]), 0);
         assert!(!s.forward && !s.distribute && !s.keep_missing && !s.assume_wallet);
@@ -3047,7 +3047,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut config = asf_config::BotConfig::default();
+        let mut config = xrf_config::BotConfig::default();
         config.enabled = true;
         // The fake client rejects an empty login, like Steam would.
         config.steam_login = Some("test".to_owned());
@@ -3066,7 +3066,7 @@ mod tests {
         assert!(!handle.is_running());
         assert!(handle.is_stopped_by_user());
         // The marker is really on disk, in the bot database.
-        let db = asf_config::database::BotDatabase::load(&dir.join("StopMark.db")).unwrap();
+        let db = xrf_config::database::BotDatabase::load(&dir.join("StopMark.db")).unwrap();
         assert!(db.stopped_by_user);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3079,7 +3079,7 @@ mod tests {
         handle.start_by_user().unwrap();
         assert!(handle.is_running());
         assert!(!handle.is_stopped_by_user());
-        let db = asf_config::database::BotDatabase::load(&dir.join("StartClear.db")).unwrap();
+        let db = xrf_config::database::BotDatabase::load(&dir.join("StartClear.db")).unwrap();
         assert!(!db.stopped_by_user);
         let _ = std::fs::remove_dir_all(&dir);
     }

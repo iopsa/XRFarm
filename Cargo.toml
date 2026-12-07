@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/asf-config",
-    "crates/asf-core",
-    "crates/asf-commands",
-    "crates/asf-ipc",
-    "crates/asf-steam",
+    "crates/xrf-config",
+    "crates/xrf-core",
+    "crates/xrf-commands",
+    "crates/xrf-ipc",
+    "crates/xrf-steam",
     "app/xrfarm",
 ]
 

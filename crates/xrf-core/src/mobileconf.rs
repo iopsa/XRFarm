@@ -23,7 +23,7 @@ pub struct Confirmation {
 }
 
 impl Confirmation {
-    pub fn to_asf_json(&self) -> serde_json::Value {
+    pub fn to_xrf_json(&self) -> serde_json::Value {
         serde_json::json!({
             "type": self.conf_type,
             "type_name": self.type_name,
@@ -146,7 +146,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_getlist_into_asf_shape() {
+    fn parses_getlist_into_xrf_shape() {
         let body = r#"{"success": true, "conf": [
             {"id": "12345678901", "key": "987654321", "title": "Trade with x",
              "type": 2, "type_name": "Trade", "creator_id": "555444333"}
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(c.nonce, 987654321);
         assert_eq!(c.creator_id, 555444333);
         assert_eq!(c.conf_type, 2);
-        let json = c.to_asf_json();
+        let json = c.to_xrf_json();
         assert_eq!(json["type"], 2);
         assert_eq!(json["id"], 12345678901u64);
         assert_eq!(json["nonce"], 987654321u64);

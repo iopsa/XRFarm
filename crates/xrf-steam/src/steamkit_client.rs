@@ -482,7 +482,7 @@ impl SteamClient for SteamKitClient {
             manual_code: Arc::clone(&self.manual_code),
             awaiting: Arc::clone(&self.awaiting),
             code_file: Some(
-                std::env::var_os("ASF_GUARD_CODE_FILE")
+                std::env::var_os("XRF_GUARD_CODE_FILE")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("/tmp/guard.txt")),
             ),

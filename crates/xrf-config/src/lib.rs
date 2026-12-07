@@ -619,7 +619,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_real_asf_bot_config_shape() {
+    fn parses_real_xrf_bot_config_shape() {
         // Shape taken from ASF's documented bot config (placeholder values).
         let json = r#"{
             "Enabled": true,
@@ -627,20 +627,20 @@ mod tests {
             "SteamPassword": "placeholder",
             "GamesPlayedWhileIdle": [730, 570],
             "AcceptGifts": true,
-            "SomeFutureAsfField": 42
+            "SomeFutureXrfField": 42
         }"#;
         let cfg = BotConfig::from_json(json).unwrap();
         assert!(cfg.enabled);
         assert_eq!(cfg.steam_login.as_deref(), Some("example_bot"));
         assert_eq!(cfg.games_played_while_idle, vec![730, 570]);
         // Forward compatibility: unknown ASF fields are kept, not dropped.
-        assert_eq!(cfg.extra.get("SomeFutureAsfField").unwrap(), 42);
+        assert_eq!(cfg.extra.get("SomeFutureXrfField").unwrap(), 42);
         let back = cfg.to_json().unwrap();
-        assert!(back.contains("SomeFutureAsfField"));
+        assert!(back.contains("SomeFutureXrfField"));
     }
 
     #[test]
-    fn empty_config_uses_asf_defaults() {
+    fn empty_config_uses_xrf_defaults() {
         let cfg = BotConfig::from_json("{}").unwrap();
         assert!(!cfg.enabled); // ASF default: a bot is disabled until enabled
     }
@@ -809,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_global_config_uses_asf_defaults() {
+    fn empty_global_config_uses_xrf_defaults() {
         let cfg = GlobalConfig::from_json("{}").unwrap();
         assert_eq!(cfg, GlobalConfig::default());
     }
@@ -817,7 +817,7 @@ mod tests {
     #[test]
     fn config_load_save_to_disk() {
         let dir = std::env::temp_dir().join(format!(
-            "asf-config-test-{}",
+            "xrf-config-test-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
