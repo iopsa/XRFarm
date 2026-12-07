@@ -1264,6 +1264,9 @@ async fn github_release_version_get(
     if version == state.version {
         return github_release_get(State(state)).await;
     }
+    if version.eq_ignore_ascii_case("latest") {
+        return github_release_get(State(state)).await;
+    }
     // ASF tags carry no "v" prefix (e.g. "7.0.0.11"); accept both.
     let url = format!(
         "https://api.github.com/repos/JustArchiNET/ArchiSteamFarm/releases/tags/{version}"
@@ -1656,6 +1659,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/bot/{botNames}/resume", post(bot_resume))
         .route("/api/www/github/release", get(github_release_get))
         .route("/Api/WWW/GitHub/Release", get(github_release_get))
+        .route("/api/www/github/release/", get(github_release_get))
+        .route("/Api/WWW/GitHub/Release/", get(github_release_get))
         .route("/Api/WWW/GitHub/Release/{version}", get(github_release_version_get))
         .route("/api/www/github/release/{version}", get(github_release_version_get))
         .route("/api/www/github/wiki/page/{page}", get(github_wiki_page_get))
