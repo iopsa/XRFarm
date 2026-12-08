@@ -2875,7 +2875,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..cc46390 100644
+index d25fe57..6b35c77 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -2,12 +2,12 @@
@@ -2974,7 +2974,7 @@ index d25fe57..cc46390 100644
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
 -  "logout-title": "Log out of ASF-ui",
-+  "logout-title": "Log out of XRF",
++  "logout-title": "Logout",
    "mass-editor": "Mass Editor",
    "mass-editor-bots": "Select bots you want to edit config properties for",
    "mass-editor-bots-deselect": "Deselect all bots",
