@@ -682,6 +682,57 @@ index a5425fc..7f6004e 100644
        }),
        isPauseButtonSelected() {
          return this.selectedButtons.filter(e => e.name === 'pause').length > 0;
+diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
+index 23e3071..f10b38f 100644
+--- a/src/components/Config/Fields/InputGames.vue
++++ b/src/components/Config/Fields/InputGames.vue
+@@ -23,7 +23,7 @@
+         @select="addElement"
+       >
+         <template #noResult>{{ $t('input-games-no-result') }}</template>
+-        <template #noOptions>{{ $t('input-games-no-result') }}</template>
++        <template #noOptions>{{ search.trim() ? $t('input-games-no-result') : $t('input-games-type-to-search') }}</template>
+       </Multiselect>
+ 
+       <span v-if="unavailable" class="form-item__hint">{{ $t('input-games-unavailable') }}</span>
+@@ -42,7 +42,6 @@
+ <script>
+   import Multiselect from 'vue-multiselect';
+   import Input from './Input.vue';
+-  import validator from '../../../utils/validator';
+   import parseOwnedGames from '../../../utils/parseOwnedGames';
+ 
+   export default {
+@@ -74,20 +73,17 @@
+       },
+       options() {
+         const query = this.search.trim().toLowerCase();
+-        const games = this.games.filter(game => !this.value.includes(game.appid));
+ 
+-        if (!query) return games;
++        // Search-driven and locked to the bot's library: nothing is
++        // offered until the user types, only owned games can match
++        // (by name or appID), and at most 10 results are shown, so
++        // even a huge library never floods the dropdown.
++        if (!query) return [];
+ 
+-        const options = games.filter(game => game.name.toLowerCase().includes(query) || `${game.appid}`.includes(query));
+-
+-        // Any valid appID can be added, even if it is not part of the library
+-        if (!/^\d+$/.test(query) || validator.uint32(query).length) return options;
+-
+-        const appid = parseInt(query, 10);
+-        if (this.value.includes(appid)) return options;
+-
+-        const exactOption = options.find(game => game.appid === appid) || { appid };
+-        return [exactOption, ...options.filter(game => game !== exactOption)];
++        return this.games
++          .filter(game => !this.value.includes(game.appid))
++          .filter(game => game.name.toLowerCase().includes(query) || `${game.appid}`.includes(query))
++          .slice(0, 10);
+       },
+     },
+     created() {
 diff --git a/src/components/Config/Fields/InputLabel.vue b/src/components/Config/Fields/InputLabel.vue
 index c18e604..6feb80d 100644
 --- a/src/components/Config/Fields/InputLabel.vue
@@ -2202,7 +2253,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..713ffc7 100644
+index d25fe57..c0011d5 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -2,12 +2,12 @@
@@ -2271,7 +2322,21 @@ index d25fe57..713ffc7 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -139,10 +138,6 @@
+@@ -113,9 +112,10 @@
+   "hash-success": "Hash successfully generated, remember to save your config.",
+   "info": "Info",
+   "input-all-selected": "All values selected",
+-  "input-games-no-result": "No owned game found. Enter an appID to add any other game.",
+-  "input-games-placeholder": "Search by name or enter appID",
+-  "input-games-unavailable": "Could not load the games of this bot, which requires it to be online. You can still add games by appID.",
++  "input-games-no-result": "No owned game found.",
++  "input-games-placeholder": "Search by name or appID",
++  "input-games-type-to-search": "Type to search the library of this bot.",
++  "input-games-unavailable": "Could not load the games of this bot, which requires it to be online.",
+   "input-info-login": "You have not set a login name for this account.",
+   "input-info-password": "You have not set a password for this account.",
+   "input-info-steamguard": "This account is currently using Steam Guard.",
+@@ -139,10 +139,6 @@
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -2282,7 +2347,7 @@ index d25fe57..713ffc7 100644
    "last-visited-page": "Last visited page",
    "log": "Log",
    "log-download": "Download full log",
-@@ -164,7 +159,7 @@
+@@ -164,7 +160,7 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -2291,7 +2356,7 @@ index d25fe57..713ffc7 100644
    "mass-editor": "Mass Editor",
    "mass-editor-bots": "Select bots you want to edit config properties for",
    "mass-editor-bots-deselect": "Deselect all bots",
-@@ -184,7 +179,7 @@
+@@ -184,7 +180,7 @@
    "mass-editor-search-not-found": "No config property found, consider changing the search query",
    "mass-editor-values": "Edit the selected config {PLURAL:n|property|properties}",
    "multiple-games": "Multiple games",
@@ -2300,7 +2365,7 @@ index d25fe57..713ffc7 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -196,7 +191,7 @@
+@@ -196,7 +192,7 @@
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
    "notify-release": "New release notification",
@@ -2309,7 +2374,7 @@ index d25fe57..713ffc7 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-@@ -229,9 +224,9 @@
+@@ -229,9 +225,9 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -2322,7 +2387,7 @@ index d25fe57..713ffc7 100644
    "setup-rate-limited": "You have been rate limited due to too many failed tries. Please try again in an hour.",
    "setup-restart": "Restart in progress, please wait...",
    "setup-update": "Update in progress, please wait...",
-@@ -239,7 +234,7 @@
+@@ -239,7 +235,7 @@
    "shutdown-message": "Shutting down, good bye!",
    "sidebar-boxed-layout": "Boxed layout",
    "sidebar-dark-mode": "Dark mode",
@@ -2331,7 +2396,7 @@ index d25fe57..713ffc7 100644
    "sidebar-theme": "Theme",
    "sidebar-toggle": "Toggle sidebar",
    "sidenav-toggle": "Toggle navigation",
-@@ -249,14 +244,14 @@
+@@ -249,14 +245,14 @@
    "statistics-uptime": "Uptime",
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
@@ -2349,7 +2414,7 @@ index d25fe57..713ffc7 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +274,7 @@
+@@ -279,8 +275,7 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
