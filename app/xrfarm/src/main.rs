@@ -977,9 +977,27 @@ impl BotHandle {
             }
         }
         if !miss_ids.is_empty() {
+            // Bound the work a single details call may do: at most a
+            // handful of misses are fetched per call (the panel polls
+            // every few seconds, so artwork fills in progressively —
+            // a bot with hundreds of uncached farming games otherwise
+            // serializes minutes of store fetches into its first
+            // details calls after every restart), and the batch runs
+            // in parallel so one slow app cannot serialize the rest.
+            let batch: Vec<u32> = miss_ids.into_iter().take(8).collect();
+            let results: Vec<(u32, Option<(String, String, String)>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|&id| scope.spawn(move || (id, xrf_steam::app_id_cache::fetch_store_info(id))))
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect()
+            });
             let mut fetched_any = false;
-            for id in miss_ids {
-                match xrf_steam::app_id_cache::fetch_store_info(id) {
+            for (id, info) in results {
+                match info {
                     Some((name, app_type, image)) => {
                         if let Ok(mut c) = xrf_steam::app_id_cache::shared().lock() {
                             c.put_store_info(id, name, app_type, image.clone(), now);
