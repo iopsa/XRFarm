@@ -587,6 +587,88 @@ index 144e732..e4fd383 100644
          <NavigationLink :name="$t('ui-config')" icon="wrench" :to="{ name: 'ui-config' }"></NavigationLink>
          <NavigationLink :name="$t('mass-editor')" icon="paste" :to="{ name: 'mass-editor' }"></NavigationLink>
        </div>
+diff --git a/src/components/App/partials/FooterLink.vue b/src/components/App/partials/FooterLink.vue
+deleted file mode 100644
+index c2e28bd..0000000
+--- a/src/components/App/partials/FooterLink.vue
++++ /dev/null
+@@ -1,76 +0,0 @@
+-<template>
+-  <a class="footer__link" target="_blank" rel="noreferrer noopener" :href="to">
+-    <span class="footer__link-icon">
+-      <FontAwesomeIcon v-tooltip="name" :icon="[prefix, icon]" size="lg" fixedWidth></FontAwesomeIcon>
+-    </span>
+-    <span class="footer__link-name">{{ name }}</span>
+-  </a>
+-</template>
+-
+-<script>
+-  export default {
+-    name: 'FooterLink',
+-    props: {
+-      name: {
+-        required: true,
+-        type: String,
+-      },
+-      to: {
+-        required: true,
+-        type: String,
+-      },
+-      prefix: {
+-        type: String,
+-        default: 'fas',
+-      },
+-      icon: {
+-        required: true,
+-        type: String,
+-      },
+-    },
+-  };
+-</script>
+-
+-<style lang="scss">
+-  .footer__link {
+-    align-items: center;
+-    color: var(--color-theme);
+-    display: flex;
+-    font-weight: 700;
+-    height: 100%;
+-    margin: 0 0.5em;
+-    padding: 0 0.5em;
+-    text-decoration: none;
+-
+-    @media screen and (max-width: 530px) {
+-      margin: 0 0.2em;
+-      padding: 0 0.2em;
+-    }
+-
+-    @media screen and (max-width: 460px) {
+-      margin: 0 0.5em;
+-      padding: 0 0.5em;
+-    }
+-
+-    @media screen and (max-width: 350px) {
+-      margin: 0 0.2em;
+-      padding: 0 0.2em;
+-    }
+-  }
+-
+-  .footer__link-name {
+-    color: var(--color-text-dark);
+-
+-    @media screen and (max-width: 460px) {
+-      display: none;
+-    }
+-  }
+-
+-  .footer__link-icon {
+-    margin-right: 0.5em;
+-
+-    @media screen and (max-width: 530px) {
+-      margin-right: 0.2em;
+-    }
+-  }
+-</style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
 index a5425fc..7f6004e 100644
 --- a/src/components/Bot/Card.vue
@@ -2110,7 +2192,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..9bda3ee 100644
+index d25fe57..deb6e81 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -2,12 +2,12 @@
@@ -2167,7 +2249,7 @@ index d25fe57..9bda3ee 100644
    "bot-create-name-exist": "There's already a bot named {name}",
    "bot-delete-warning": "This action <strong>cannot</strong> be undone. The bot <strong>{name}</strong> will permanently be deleted together with all it's files.",
    "bot-fav-buttons": "Quick action button",
-@@ -94,7 +94,7 @@
+@@ -94,10 +94,9 @@
    "create": "Create",
    "customization": "Customization",
    "default-page": "Default page",
@@ -2175,8 +2257,11 @@ index d25fe57..9bda3ee 100644
 +  "default-page-description": "Decide which page XRF should open by default.",
    "delete": "Delete",
    "description-not-found": "No description found for this config property.",
-   "discussions": "Discussions",
-@@ -164,7 +164,7 @@
+-  "discussions": "Discussions",
+   "display-categories": "Display categories",
+   "display-categories-description": "Decide if you want config properties to be categorized.",
+   "download-raw-config": "Download raw config file",
+@@ -164,7 +163,7 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -2185,7 +2270,7 @@ index d25fe57..9bda3ee 100644
    "mass-editor": "Mass Editor",
    "mass-editor-bots": "Select bots you want to edit config properties for",
    "mass-editor-bots-deselect": "Deselect all bots",
-@@ -184,7 +184,7 @@
+@@ -184,7 +183,7 @@
    "mass-editor-search-not-found": "No config property found, consider changing the search query",
    "mass-editor-values": "Edit the selected config {PLURAL:n|property|properties}",
    "multiple-games": "Multiple games",
@@ -2194,7 +2279,7 @@ index d25fe57..9bda3ee 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -196,7 +196,7 @@
+@@ -196,7 +195,7 @@
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
    "notify-release": "New release notification",
@@ -2203,7 +2288,7 @@ index d25fe57..9bda3ee 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-@@ -229,9 +229,9 @@
+@@ -229,9 +228,9 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -2216,7 +2301,7 @@ index d25fe57..9bda3ee 100644
    "setup-rate-limited": "You have been rate limited due to too many failed tries. Please try again in an hour.",
    "setup-restart": "Restart in progress, please wait...",
    "setup-update": "Update in progress, please wait...",
-@@ -239,7 +239,7 @@
+@@ -239,7 +238,7 @@
    "shutdown-message": "Shutting down, good bye!",
    "sidebar-boxed-layout": "Boxed layout",
    "sidebar-dark-mode": "Dark mode",
@@ -2225,7 +2310,7 @@ index d25fe57..9bda3ee 100644
    "sidebar-theme": "Theme",
    "sidebar-toggle": "Toggle sidebar",
    "sidenav-toggle": "Toggle navigation",
-@@ -249,14 +249,14 @@
+@@ -249,14 +248,14 @@
    "statistics-uptime": "Uptime",
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
@@ -2243,15 +2328,17 @@ index d25fe57..9bda3ee 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,7 +279,7 @@
+@@ -279,8 +278,7 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
 -  "welcome-message": "Welcome to ASF-ui, the official web interface for ASF.",
 +  "welcome-message": "Welcome to XRF, the official web interface for XRF.",
    "welcome-message-bot": "Create a bot",
-   "welcome-message-todo": "The following things should be done:",
-   "wiki": "Wiki"
+-  "welcome-message-todo": "The following things should be done:",
+-  "wiki": "Wiki"
++  "welcome-message-todo": "The following things should be done:"
+ }
 diff --git a/src/i18n/locale/el-GR.json b/src/i18n/locale/el-GR.json
 deleted file mode 100644
 index 367b135..0000000
@@ -11196,6 +11283,28 @@ index 79ec151..d51fff9 100644
        commit('updateMemoryUsage', response.MemoryUsage);
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
+diff --git a/src/utils/compareVersion.js b/src/utils/compareVersion.js
+deleted file mode 100644
+index 0caf3bd..0000000
+--- a/src/utils/compareVersion.js
++++ /dev/null
+@@ -1,16 +0,0 @@
+-export default function compareVersion(a, b) {
+-  const aValues = a.split('.').map(v => parseInt(v, 10));
+-  const bValues = b.split('.').map(v => parseInt(v, 10));
+-
+-  const versionLength = Math.max(aValues.length, bValues.length);
+-
+-  for (let i = 0; i < versionLength; ++i) {
+-    const aValue = aValues[i] || 0;
+-    const bValue = bValues[i] || 0;
+-
+-    if (aValue === bValue) continue;
+-    return (aValue > bValue) ? 1 : -1;
+-  }
+-
+-  return 0;
+-}
 diff --git a/src/utils/fetchConfigSchema.js b/src/utils/fetchConfigSchema.js
 index 58a207a..cc54a79 100644
 --- a/src/utils/fetchConfigSchema.js
