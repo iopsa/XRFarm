@@ -567,10 +567,10 @@ index 67648d2..1102ab2 100644
      margin-left: auto;
      text-align: center;
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..a041e51 100644
+index 4f27b44..b9e31d5 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
-@@ -7,8 +7,6 @@
+@@ -7,15 +7,10 @@
      </div>
  
      <div class="navigation__menu">
@@ -579,7 +579,14 @@ index 4f27b44..a041e51 100644
        <div v-tooltip="$t('sidebar-toggle')" class="navigation__button" @click="toggleSideMenu">
          <FontAwesomeIcon icon="cogs" fixedWidth></FontAwesomeIcon>
        </div>
-@@ -23,11 +21,10 @@
+ 
+-      <div v-if="status === 'AUTHENTICATED' && password" v-tooltip="$t('logout-title')" class="navigation__button" @click="logout">
+-        <FontAwesomeIcon icon="sign-out-alt" fixedWidth></FontAwesomeIcon>
+-      </div>
+     </div>
+   </header>
+ </template>
+@@ -23,15 +18,12 @@
  <script>
    import { mapActions, mapGetters } from 'vuex';
    import NavigationBrand from '../Navigation/Brand.vue';
@@ -591,8 +598,23 @@ index 4f27b44..a041e51 100644
 +    components: { NavigationBrand },
      computed: {
        ...mapGetters({
-         status: 'auth/status',
-@@ -72,12 +69,6 @@
+-        status: 'auth/status',
+-        password: 'auth/password',
+         sideMenu: 'layout/sideMenu',
+       }),
+     },
+@@ -49,10 +41,6 @@
+         toggleNavigation: 'layout/toggleNavigation',
+         toggleSideMenu: 'layout/toggleSideMenu',
+       }),
+-      async logout() {
+-        await this.$store.dispatch('auth/setPassword');
+-        window.location.reload();
+-      },
+       onWindowClick($e) {
+         const path = $e.path || $e.composedPath();
+         const sideMenu = document.getElementById('side-menu');
+@@ -72,12 +60,6 @@
      top: 0;
      width: 100%;
      z-index: 1002;
@@ -606,10 +628,10 @@ index 4f27b44..a041e51 100644
  
    .navigation__button {
 diff --git a/src/components/App/Navigation.vue b/src/components/App/Navigation.vue
-index 144e732..9e8b97e 100644
+index 144e732..6b1a8ad 100644
 --- a/src/components/App/Navigation.vue
 +++ b/src/components/App/Navigation.vue
-@@ -5,15 +5,13 @@
+@@ -5,20 +5,23 @@
          <NavigationCategoryTitle :name="$t('control')"></NavigationCategoryTitle>
          <NavigationLink :name="$t('bots')" icon="users" :to="{ name: 'bots' }"></NavigationLink>
          <NavigationLink :name="$t('commands')" icon="laptop" :to="{ name: 'commands' }"></NavigationLink>
@@ -627,45 +649,145 @@ index 144e732..9e8b97e 100644
          <NavigationLink :name="$t('ui-config')" icon="wrench" :to="{ name: 'ui-config' }"></NavigationLink>
          <NavigationLink :name="$t('mass-editor')" icon="paste" :to="{ name: 'mass-editor' }"></NavigationLink>
        </div>
-@@ -88,12 +86,6 @@
+ 
+       <div class="navigation-category navigation-category--pull-bottom">
++        <SideMenuSwitch :name="$t('sidebar-dark-mode')" icon="moon" :checked="darkMode" @click="toggleDarkMode"></SideMenuSwitch>
++        <div v-if="status === 'AUTHENTICATED' && password" class="navigation-logout" @click="logout">
++          <span class="navigation-logout__icon"><FontAwesomeIcon icon="sign-out-alt" fixedWidth></FontAwesomeIcon></span>
++          <span class="navigation-logout__name">{{ $t('logout-title') }}</span>
++        </div>
+         <NavigationCategoryTitle :name="$t('statistics')"></NavigationCategoryTitle>
+         <NavigationBots ref="bots"></NavigationBots>
+         <NavigationStatistics></NavigationStatistics>
+@@ -35,20 +38,24 @@
+ </template>
+ 
+ <script>
+-  import { mapGetters } from 'vuex';
++  import { mapActions, mapGetters } from 'vuex';
+   import NavigationLink from '../Navigation/Link.vue';
+   import NavigationCategoryTitle from '../Navigation/CategoryTitle.vue';
+   import NavigationBots from '../Navigation/Bots.vue';
+   import NavigationStatistics from '../Navigation/Statistics.vue';
++  import SideMenuSwitch from './partials/SideMenuSwitch.vue';
+ 
+   export default {
+     name: 'AppNavigation',
+     components: {
+-      NavigationLink, NavigationCategoryTitle, NavigationStatistics, NavigationBots,
++      NavigationLink, NavigationCategoryTitle, NavigationStatistics, NavigationBots, SideMenuSwitch,
+     },
+     computed: mapGetters({
+       authenticated: 'auth/authenticated',
+       smallNavigation: 'layout/smallNavigation',
++      darkMode: 'storage/darkMode',
++      status: 'auth/status',
++      password: 'auth/password',
+     }),
+     watch: {
+       smallNavigation: {
+@@ -58,6 +65,13 @@
+       },
+     },
+     methods: {
++      ...mapActions({
++        toggleDarkMode: 'storage/toggleDarkMode',
++      }),
++      async logout() {
++        await this.$store.dispatch('auth/setPassword');
++        window.location.reload();
++      },
+       onTransitionStart() {
+         if (!this.$refs.bots) return;
+         this.$refs.bots.onTransitionStart();
+@@ -88,15 +102,45 @@
      .app--small-navigation & {
        overflow: initial;
      }
--
++  }
+ 
 -    .app--boxed-layout & {
 -      @media screen and (min-width: 1250px) {
 -        position: absolute;
--      }
--    }
++  .navigation-category--pull-bottom {
++    margin-top: auto;
++  }
++
++  .navigation-logout {
++    align-items: center;
++    color: var(--color-text-secondary);
++    cursor: pointer;
++    display: flex;
++    padding: 0.95em 1.25em;
++    white-space: nowrap;
++
++    &:hover {
++      background: var(--color-navigation-dark);
++      color: var(--color-text);
++    }
++
++    .app--small-navigation & {
++      padding: 0.95em 0;
++
++      .navigation-logout__icon {
++        display: inline-flex;
++        margin-right: 0;
++        width: var(--navigation-width);
++
++        > svg {
++          margin: 0 auto;
++        }
++      }
++
++      .navigation-logout__name {
++        display: none;
+       }
+     }
    }
  
-   .navigation-category--pull-bottom {
+-  .navigation-category--pull-bottom {
+-    margin-top: auto;
++  .navigation-logout__icon {
++    margin-right: 0.75em;
+   }
+ </style>
 diff --git a/src/components/App/SideMenu.vue b/src/components/App/SideMenu.vue
-index 0e1abbf..cf80290 100644
+index 0e1abbf..a43b87b 100644
 --- a/src/components/App/SideMenu.vue
 +++ b/src/components/App/SideMenu.vue
-@@ -1,6 +1,5 @@
+@@ -1,8 +1,5 @@
  <template>
    <aside id="side-menu" class="side-menu" :class="{ 'side-menu--hidden': !sideMenu }">
 -    <SideMenuSwitch class="side-menu__switch--boxed" :name="$t('sidebar-boxed-layout')" icon="square" :checked="boxedLayout" @click="toggleBoxed"></SideMenuSwitch>
-     <SideMenuSwitch :name="$t('sidebar-dark-mode')" icon="moon" :checked="darkMode" @click="toggleDarkMode"></SideMenuSwitch>
- 
+-    <SideMenuSwitch :name="$t('sidebar-dark-mode')" icon="moon" :checked="darkMode" @click="toggleDarkMode"></SideMenuSwitch>
+-
      <div class="side-menu__category">
-@@ -28,13 +27,11 @@
+       <FontAwesomeIcon icon="palette" fixedWidth></FontAwesomeIcon>
+       <span>{{ $t('sidebar-theme') }}</span>
+@@ -20,22 +17,16 @@
+ 
+ <script>
+   import { mapActions, mapGetters } from 'vuex';
+-  import SideMenuSwitch from './partials/SideMenuSwitch.vue';
+ 
+   export default {
+     name: 'AppSideMenu',
+-    components: { SideMenuSwitch },
      computed: mapGetters({
        sideMenu: 'layout/sideMenu',
        availableThemes: 'layout/availableThemes',
 -      boxedLayout: 'layout/boxed',
-       darkMode: 'storage/darkMode',
+-      darkMode: 'storage/darkMode',
      }),
      methods: {
        ...mapActions({
          changeTheme: 'storage/changeTheme',
 -        toggleBoxed: 'layout/toggleBoxed',
-         toggleDarkMode: 'storage/toggleDarkMode',
+-        toggleDarkMode: 'storage/toggleDarkMode',
        }),
      },
-@@ -53,12 +50,6 @@
+   };
+@@ -53,12 +44,6 @@
      transform: translate(-15em, 0);
      width: 15em;
      z-index: 1001;
@@ -678,7 +800,7 @@ index 0e1abbf..cf80290 100644
    }
  
    .side-menu--hidden {
-@@ -95,12 +86,6 @@
+@@ -95,12 +80,6 @@
      padding: 0 1em;
    }
  
@@ -773,6 +895,92 @@ index c2e28bd..0000000
 -    }
 -  }
 -</style>
+diff --git a/src/components/App/partials/SideMenuSwitch.vue b/src/components/App/partials/SideMenuSwitch.vue
+index 4304594..376989c 100644
+--- a/src/components/App/partials/SideMenuSwitch.vue
++++ b/src/components/App/partials/SideMenuSwitch.vue
+@@ -5,8 +5,9 @@
+       <span>{{ name }}</span>
+     </span>
+ 
+-    <FontAwesomeIcon v-if="checked" icon="check-circle"></FontAwesomeIcon>
+-    <FontAwesomeIcon v-else icon="times-circle"></FontAwesomeIcon>
++    <span class="switch-track" :class="{ 'switch-track--on': checked }">
++      <span class="switch-knob"></span>
++    </span>
+   </div>
+ </template>
+ 
+@@ -37,15 +38,65 @@
+     cursor: pointer;
+     display: flex;
+     justify-content: space-between;
+-    padding: 1em 1em 0.5em;
++    padding: 0.95em 1.25em;
++    white-space: nowrap;
+ 
+-    > svg[data-icon="times-circle"] {
+-      color: var(--color-text-disabled);
++    &:hover {
++      background: var(--color-navigation-dark);
++      color: var(--color-text);
++    }
++
++    .app--small-navigation & {
++      justify-content: center;
++      padding: 0.95em 0;
++
++      .side-menu__switch-left-side {
++        margin-right: 0;
++
++        > span {
++          display: none;
++        }
++      }
++
++      .switch-track {
++        display: none;
++      }
+     }
+   }
+ 
+   .side-menu__switch-left-side {
+-    justify-content: space-between;
++    align-items: center;
++    display: flex;
++    gap: 0.75em;
+     margin-right: 0.5em;
+   }
++
++  .switch-track {
++    background: var(--color-text-disabled);
++    border-radius: 999px;
++    flex: none;
++    height: 1.3em;
++    position: relative;
++    transition: background .3s;
++    width: 2.5em;
++  }
++
++  .switch-track--on {
++    background: var(--color-theme);
++  }
++
++  .switch-knob {
++    background: #fff;
++    border-radius: 50%;
++    height: 1em;
++    left: 0.15em;
++    position: absolute;
++    top: 0.15em;
++    transition: transform .3s;
++    width: 1em;
++  }
++
++  .switch-track--on .switch-knob {
++    transform: translateX(1.2em);
++  }
+ </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
 index a5425fc..7f6004e 100644
 --- a/src/components/Bot/Card.vue
