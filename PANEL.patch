@@ -2875,7 +2875,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..6b35c77 100644
+index d25fe57..22beb6a 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -2,12 +2,12 @@
@@ -2923,16 +2923,25 @@ index d25fe57..6b35c77 100644
    "back": "Back",
    "basic": "Basic",
    "bgr-background-queue": "There {PLURAL:n|is {n} game|are {n} games} remaining in the background queue.",
-@@ -43,7 +43,7 @@
+@@ -43,8 +43,16 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} used|{n} used}",
    "bot-copy": "Copy bot",
    "bot-create-name": "You have to enter a name",
 -  "bot-create-name-asf": "You can't name your bot ASF",
 +  "bot-create-name-asf": "You can't name your bot XRF",
    "bot-create-name-exist": "There's already a bot named {name}",
++  "bot-create-connecting": "Connecting to Steam\u2026",
++  "bot-create-waiting-approval": "Waiting for approval in the Steam app. Approve the sign-in there \u2014 or enter the code from the app below instead.",
++  "bot-create-waiting-code": "Steam Guard is waiting for a code. Enter it below.",
++  "bot-create-code-label": "Steam Guard code",
++  "bot-create-code-submit": "Submit code",
++  "bot-create-code-sent": "Code submitted \u2014 waiting for Steam\u2026",
++  "bot-create-failed": "The bot could not be created:",
++  "bot-create-close": "Close",
    "bot-delete-warning": "This action <strong>cannot</strong> be undone. The bot <strong>{name}</strong> will permanently be deleted together with all it's files.",
    "bot-fav-buttons": "Quick action button",
-@@ -94,10 +94,9 @@
+   "bot-fav-buttons-2fa": "2FA",
+@@ -94,10 +102,9 @@
    "create": "Create",
    "customization": "Customization",
    "default-page": "Default page",
@@ -2944,7 +2953,7 @@ index d25fe57..6b35c77 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -113,9 +112,10 @@
+@@ -113,9 +120,10 @@
    "hash-success": "Hash successfully generated, remember to save your config.",
    "info": "Info",
    "input-all-selected": "All values selected",
@@ -2958,7 +2967,7 @@ index d25fe57..6b35c77 100644
    "input-info-login": "You have not set a login name for this account.",
    "input-info-password": "You have not set a password for this account.",
    "input-info-steamguard": "This account is currently using Steam Guard.",
-@@ -139,10 +139,6 @@
+@@ -139,10 +147,6 @@
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -2969,7 +2978,7 @@ index d25fe57..6b35c77 100644
    "last-visited-page": "Last visited page",
    "log": "Log",
    "log-download": "Download full log",
-@@ -164,7 +160,7 @@
+@@ -164,7 +168,7 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -2978,7 +2987,7 @@ index d25fe57..6b35c77 100644
    "mass-editor": "Mass Editor",
    "mass-editor-bots": "Select bots you want to edit config properties for",
    "mass-editor-bots-deselect": "Deselect all bots",
-@@ -184,7 +180,7 @@
+@@ -184,7 +188,7 @@
    "mass-editor-search-not-found": "No config property found, consider changing the search query",
    "mass-editor-values": "Edit the selected config {PLURAL:n|property|properties}",
    "multiple-games": "Multiple games",
@@ -2987,7 +2996,7 @@ index d25fe57..6b35c77 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -196,7 +192,7 @@
+@@ -196,7 +200,7 @@
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
    "notify-release": "New release notification",
@@ -2996,7 +3005,7 @@ index d25fe57..6b35c77 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-@@ -229,19 +225,16 @@
+@@ -229,19 +233,16 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -3019,7 +3028,7 @@ index d25fe57..6b35c77 100644
    "sidenav-toggle": "Toggle navigation",
    "stable": "Stable",
    "statistics": "Statistics",
-@@ -249,14 +242,14 @@
+@@ -249,14 +250,14 @@
    "statistics-uptime": "Uptime",
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
@@ -3037,7 +3046,7 @@ index d25fe57..6b35c77 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +272,7 @@
+@@ -279,8 +280,7 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
@@ -11825,10 +11834,18 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..ab59f04 100644
+index a23a71d..87a85da 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
-@@ -31,6 +31,7 @@ export class Bot {
+@@ -22,6 +22,7 @@ export class Bot {
+     this.walletCurrency = data.WalletCurrency;
+     this.has2FA = data.HasMobileAuthenticator;
+     this.requiredInput = data.RequiredInput;
++    this.awaitingDeviceConfirmation = data.AwaitingDeviceConfirmation || false;
+ 
+     this.active = data.KeepRunning;
+     this.config = data.BotConfig;
+@@ -31,6 +32,7 @@ export class Bot {
      this.gamesToFarm = data.CardsFarmer.GamesToFarm;
      this.timeRemaining = data.CardsFarmer.TimeRemaining;
      this.currentGamesFarming = data.CardsFarmer.CurrentGamesFarming;
@@ -11836,7 +11853,7 @@ index a23a71d..ab59f04 100644
    }
  
    get status() {
-@@ -46,6 +47,8 @@ export class Bot {
+@@ -46,6 +48,8 @@ export class Bot {
  
      if (this.status === 'farming' && this.currentGamesFarming.length === 1) return `${statusText} - ${this.currentGamesFarming[0].GameName}`;
      if (this.status === 'farming' && this.currentGamesFarming.length > 1) return `${statusText} - ${Vue.i18n.translate('multiple-games')}`;
@@ -11845,7 +11862,7 @@ index a23a71d..ab59f04 100644
      if (this.status === 'disabled' && this.requiredInput !== 0) return Vue.i18n.translate('bot-status-input');
  
      return statusText;
-@@ -128,6 +131,6 @@ export class Bot {
+@@ -128,6 +132,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
@@ -12649,10 +12666,116 @@ index 35922a2..8f14fe9 100644
            return;
          }
 diff --git a/src/views/modals/BotCopy.vue b/src/views/modals/BotCopy.vue
-index 45d2298..a6c37ad 100644
+index 45d2298..14eded8 100644
 --- a/src/views/modals/BotCopy.vue
 +++ b/src/views/modals/BotCopy.vue
-@@ -101,7 +101,7 @@
+@@ -2,17 +2,51 @@
+   <main v-if="bot" class="main-container main-container--bot-copy">
+     <h2 class="title">{{ $t('bot-new') }}</h2>
+ 
+-    <div class="container">
++    <div v-if="creating" class="container bot-create-progress">
++      <div class="bot-create-progress__spinner">
++        <FontAwesomeIcon icon="spinner" size="3x" spin></FontAwesomeIcon>
++      </div>
++
++      <p class="bot-create-progress__status">{{ statusText }}</p>
++
++      <div class="form-item">
++        <label class="form-item__label" for="guard-code">{{ $t('bot-create-code-label') }}</label>
++        <input id="guard-code" v-model="guardCode" class="form-item__input" type="text" autocomplete="one-time-code" @keyup.enter="submitCode">
++      </div>
++
++      <div class="form-item">
++        <div class="form-item__buttons">
++          <button class="button button--confirm" :disabled="!guardCode || codeSubmitting" @click="submitCode">
++            <FontAwesomeIcon v-if="codeSubmitting" icon="spinner" spin></FontAwesomeIcon>
++            <span v-else>{{ $t('bot-create-code-submit') }}</span>
++          </button>
++
++          <button class="button button--cancel pull-right" @click="cancelCreate">{{ $t('cancel') }}</button>
++        </div>
++      </div>
++
++      <p v-if="codeSent" class="bot-create-progress__info">{{ $t('bot-create-code-sent') }}</p>
++    </div>
++
++    <div v-else-if="createError" class="container bot-create-progress">
++      <p class="bot-create-progress__status">{{ $t('bot-create-failed') }}</p>
++      <p class="bot-create-progress__error">{{ createError }}</p>
++
++      <div class="form-item">
++        <div class="form-item__buttons form-item__buttons--center">
++          <button class="button button--confirm" @click="$parent.close()">{{ $t('bot-create-close') }}</button>
++        </div>
++      </div>
++    </div>
++
++    <div v-if="!creating && !createError" class="container">
+       <p class="container-description">{{ $t('bot-new-copy', {name: bot.name}) }}</p>
+ 
+       <ConfigEditor :fields="fields" :model="model" :categories="displayCategories ? categories : null"></ConfigEditor>
+ 
+       <div class="form-item">
+         <div class="form-item__buttons">
+-          <button class="button button--confirm" @click="onCreate">
+-            <FontAwesomeIcon v-if="creating" icon="spinner" spin></FontAwesomeIcon>
+-            <span v-else>{{ $t('create') }}</span>
+-          </button>
++          <button class="button button--confirm" @click="onCreate">{{ $t('create') }}</button>
+ 
+           <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-config', params: { bot: bot.name } }">
+             <button class="button button--cancel pull-right" @click="navigate">{{ $t('cancel') }}</button>
+@@ -26,7 +60,6 @@
+ <script>
+   import { mapGetters } from 'vuex';
+   import ConfigEditor from '../../components/Config/Editor.vue';
+-  import delay from '../../utils/delay';
+   import botExists from '../../utils/botExists';
+   import { get } from '../../utils/storage';
+   import { newBotCategories } from '../../utils/configCategories';
+@@ -62,6 +95,13 @@
+ 
+       return {
+         creating: false,
++        createError: '',
++        pendingName: '',
++        guardCode: '',
++        codeSubmitting: false,
++        codeSent: false,
++        cancelled: false,
++        pollTimer: null,
+         categories: newBotCategories,
+         fields,
+         model: {},
+@@ -75,6 +115,16 @@
+       bot() {
+         return this.$store.getters['bots/bot'](this.$route.params.bot);
+       },
++      pendingBot() {
++        if (!this.pendingName) return null;
++        return this.$store.getters['bots/bot'](this.pendingName) || null;
++      },
++      statusText() {
++        if (this.pendingBot && this.pendingBot.awaitingDeviceConfirmation) return this.$t('bot-create-waiting-approval');
++        const required = this.pendingBot ? this.pendingBot.requiredInput : 0;
++        if (required === 3 || required === 5) return this.$t('bot-create-waiting-code');
++        return this.$t('bot-create-connecting');
++      },
+     },
+     watch: {
+       $route: {
+@@ -88,6 +138,9 @@
+     created() {
+       if (!this.bot) this.$router.replace({ name: 'bots' });
+     },
++    beforeDestroy() {
++      this.stopPolling();
++    },
+     methods: {
+       async onCreate() {
+         if (this.creating) return;
+@@ -101,7 +154,7 @@
            return;
          }
  
@@ -12661,20 +12784,223 @@ index 45d2298..a6c37ad 100644
            this.$error(this.$t('bot-create-name-asf'));
            return;
          }
+@@ -112,16 +165,78 @@
+         }
+ 
+         this.creating = true;
++        this.createError = '';
++        this.cancelled = false;
++        this.codeSent = false;
++        this.guardCode = '';
++        this.pendingName = this.model.Name;
++        this.pollTimer = setInterval(() => this.pollCreation(), 2000);
+ 
+         try {
+           await this.$http.post(`bot/${this.model.Name}`, { botConfig: config });
+-          await delay(1000);
+-          await this.$store.dispatch('bots/updateBot', { name: this.model.Name });
+-          this.$parent.close();
++          // The creation may have been approved while the bot is still
++          // waiting for a Guard code or an app approval; the poller
++          // finishes from here (or the user cancels).
++          this.pollCreation();
++        } catch (err) {
++          if (!this.cancelled) {
++            this.stopPolling();
++            this.creating = false;
++            this.createError = err.message;
++          }
++        }
++      },
++      pollCreation() {
++        if (this.cancelled) return;
++
++        if (this.pendingBot && this.pendingBot.isConnected) {
++          this.finishCreate();
++          return;
++        }
++
++        this.$store.dispatch('bots/updateBots');
++      },
++      async finishCreate() {
++        this.stopPolling();
++        await this.$store.dispatch('bots/updateBot', { name: this.pendingName });
++        this.$parent.close();
++      },
++      async submitCode() {
++        if (!this.guardCode || this.codeSubmitting || !this.pendingName) return;
++
++        this.codeSubmitting = true;
++
++        try {
++          const required = this.pendingBot ? this.pendingBot.requiredInput : 0;
++          const type = (required === 3 || required === 5) ? required : 5;
++          await this.$http.post(`bot/${this.pendingName}/input`, { type, value: this.guardCode });
++          this.codeSent = true;
++          this.guardCode = '';
+         } catch (err) {
+           this.$error(err.message);
+         } finally {
+-          this.creating = false;
++          this.codeSubmitting = false;
++        }
++      },
++      async cancelCreate() {
++        // Deleting the bot server-side aborts the creation: the handle
++        // is retired and the files the gate wrote are removed, so the
++        // bot is simply never added.
++        this.cancelled = true;
++        this.stopPolling();
++
++        try {
++          await this.$http.del(`bot/${this.pendingName}`);
++        } catch (err) {
++          // Already gone: the creation failed and rolled back on its own.
++        }
++
++        this.$parent.close();
++      },
++      stopPolling() {
++        if (this.pollTimer) {
++          clearInterval(this.pollTimer);
++          this.pollTimer = null;
+         }
+       },
+     },
+@@ -137,4 +252,22 @@
+     text-align: center;
+     margin-bottom: 2em;
+   }
++
++  .bot-create-progress {
++    text-align: center;
++  }
++
++  .bot-create-progress__spinner {
++    margin: 1em 0;
++  }
++
++  .bot-create-progress__status {
++    margin-bottom: 1.5em;
++  }
++
++  .bot-create-progress__error {
++    margin-bottom: 1.5em;
++    word-break: break-word;
++  }
++
+ </style>
 diff --git a/src/views/modals/BotCreate.vue b/src/views/modals/BotCreate.vue
-index 2e00f9c..687fc56 100644
+index 2e00f9c..e81881d 100644
 --- a/src/views/modals/BotCreate.vue
 +++ b/src/views/modals/BotCreate.vue
-@@ -48,7 +48,7 @@
+@@ -6,15 +6,49 @@
+       <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
+     </h3>
+ 
++    <div v-else-if="creating" class="container bot-create-progress">
++      <div class="bot-create-progress__spinner">
++        <FontAwesomeIcon icon="spinner" size="3x" spin></FontAwesomeIcon>
++      </div>
++
++      <p class="bot-create-progress__status">{{ statusText }}</p>
++
++      <div class="form-item">
++        <label class="form-item__label" for="guard-code">{{ $t('bot-create-code-label') }}</label>
++        <input id="guard-code" v-model="guardCode" class="form-item__input" type="text" autocomplete="one-time-code" @keyup.enter="submitCode">
++      </div>
++
++      <div class="form-item">
++        <div class="form-item__buttons">
++          <button class="button button--confirm" :disabled="!guardCode || codeSubmitting" @click="submitCode">
++            <FontAwesomeIcon v-if="codeSubmitting" icon="spinner" spin></FontAwesomeIcon>
++            <span v-else>{{ $t('bot-create-code-submit') }}</span>
++          </button>
++
++          <button class="button button--cancel pull-right" @click="cancelCreate">{{ $t('cancel') }}</button>
++        </div>
++      </div>
++
++      <p v-if="codeSent" class="bot-create-progress__info">{{ $t('bot-create-code-sent') }}</p>
++    </div>
++
++    <div v-else-if="createError" class="container bot-create-progress">
++      <p class="bot-create-progress__status">{{ $t('bot-create-failed') }}</p>
++      <p class="bot-create-progress__error">{{ createError }}</p>
++
++      <div class="form-item">
++        <div class="form-item__buttons form-item__buttons--center">
++          <button class="button button--confirm" @click="$parent.close()">{{ $t('bot-create-close') }}</button>
++        </div>
++      </div>
++    </div>
++
+     <div v-else class="container">
+       <ConfigEditor :fields="fields" :model="model" :categories="displayCategories ? categories : null"></ConfigEditor>
+ 
+       <div class="form-item">
+         <div class="form-item__buttons">
+-          <button class="button button--confirm" @click="onCreate">
+-            <FontAwesomeIcon v-if="creating" icon="spinner" spin></FontAwesomeIcon>
+-            <span v-else>{{ $t('create') }}</span>
+-          </button>
++          <button class="button button--confirm" @click="onCreate">{{ $t('create') }}</button>
+ 
+           <button class="button button--link pull-right" @click="onDownload">
+             {{ $t('download-raw-config') }}
+@@ -31,7 +65,6 @@
+   import fetchConfigSchema from '../../utils/fetchConfigSchema';
+   import loadParameterDescriptions from '../../utils/loadParameterDescriptions';
+   import { downloadConfig } from '../../utils/download';
+-  import delay from '../../utils/delay';
+   import botExists from '../../utils/botExists';
+   import { botCategories } from '../../utils/configCategories';
+ 
+@@ -42,16 +75,38 @@
+       return {
+         loading: true,
+         creating: false,
++        createError: '',
++        pendingName: '',
++        guardCode: '',
++        codeSubmitting: false,
++        codeSent: false,
++        cancelled: false,
++        pollTimer: null,
+         fields: [],
+         model: {},
+         categories: botCategories,
        };
      },
-     computed: mapGetters({
+-    computed: mapGetters({
 -      version: 'asf/version',
-+      version: 'xrf/version',
-       displayCategories: 'settings/displayCategories',
-       bots: 'bots/bots',
-     }),
-@@ -60,7 +60,7 @@
+-      displayCategories: 'settings/displayCategories',
+-      bots: 'bots/bots',
+-    }),
++    computed: {
++      ...mapGetters({
++        version: 'xrf/version',
++        displayCategories: 'settings/displayCategories',
++        bots: 'bots/bots',
++      }),
++      pendingBot() {
++        if (!this.pendingName) return null;
++        return this.$store.getters['bots/bot'](this.pendingName) || null;
++      },
++      statusText() {
++        if (this.pendingBot && this.pendingBot.awaitingDeviceConfirmation) return this.$t('bot-create-waiting-approval');
++        const required = this.pendingBot ? this.pendingBot.requiredInput : 0;
++        if (required === 3 || required === 5) return this.$t('bot-create-waiting-code');
++        return this.$t('bot-create-connecting');
++      },
++    },
++    beforeDestroy() {
++      this.stopPolling();
++    },
+     async created() {
+       await this.loadConfig();
+       const botNameField = document.getElementById('Name');
+@@ -60,7 +115,7 @@
      methods: {
        async loadConfig() {
          const [{ body: fields }, descriptions] = await Promise.all([
@@ -12683,7 +13009,7 @@ index 2e00f9c..687fc56 100644
            loadParameterDescriptions(this.version, this.$i18n.locale),
          ]);
  
-@@ -91,7 +91,7 @@
+@@ -91,7 +146,7 @@
            return;
          }
  
@@ -12692,6 +13018,112 @@ index 2e00f9c..687fc56 100644
            this.$error(this.$t('bot-create-name-asf'));
            return;
          }
+@@ -102,16 +157,78 @@
+         }
+ 
+         this.creating = true;
++        this.createError = '';
++        this.cancelled = false;
++        this.codeSent = false;
++        this.guardCode = '';
++        this.pendingName = name;
++        this.pollTimer = setInterval(() => this.pollCreation(), 2000);
+ 
+         try {
+           await this.$http.post(`bot/${name}`, { botConfig: config });
+-          await delay(1000);
+-          await this.$store.dispatch('bots/updateBot', { name });
+-          this.$parent.close();
++          // The creation may have been approved while the bot is still
++          // waiting for a Guard code or an app approval; the poller
++          // finishes from here (or the user cancels).
++          this.pollCreation();
++        } catch (err) {
++          if (!this.cancelled) {
++            this.stopPolling();
++            this.creating = false;
++            this.createError = err.message;
++          }
++        }
++      },
++      pollCreation() {
++        if (this.cancelled) return;
++
++        if (this.pendingBot && this.pendingBot.isConnected) {
++          this.finishCreate();
++          return;
++        }
++
++        this.$store.dispatch('bots/updateBots');
++      },
++      async finishCreate() {
++        this.stopPolling();
++        await this.$store.dispatch('bots/updateBot', { name: this.pendingName });
++        this.$parent.close();
++      },
++      async submitCode() {
++        if (!this.guardCode || this.codeSubmitting || !this.pendingName) return;
++
++        this.codeSubmitting = true;
++
++        try {
++          const required = this.pendingBot ? this.pendingBot.requiredInput : 0;
++          const type = (required === 3 || required === 5) ? required : 5;
++          await this.$http.post(`bot/${this.pendingName}/input`, { type, value: this.guardCode });
++          this.codeSent = true;
++          this.guardCode = '';
+         } catch (err) {
+           this.$error(err.message);
+         } finally {
+-          this.creating = false;
++          this.codeSubmitting = false;
++        }
++      },
++      async cancelCreate() {
++        // Deleting the bot server-side aborts the creation: the handle
++        // is retired and the files the gate wrote are removed, so the
++        // bot is simply never added.
++        this.cancelled = true;
++        this.stopPolling();
++
++        try {
++          await this.$http.del(`bot/${this.pendingName}`);
++        } catch (err) {
++          // Already gone: the creation failed and rolled back on its own.
++        }
++
++        this.$parent.close();
++      },
++      stopPolling() {
++        if (this.pollTimer) {
++          clearInterval(this.pollTimer);
++          this.pollTimer = null;
+         }
+       },
+       async onDownload() {
+@@ -126,4 +243,22 @@
+   .main-container--bot-create {
+     max-width: 1000px;
+   }
++
++  .bot-create-progress {
++    text-align: center;
++  }
++
++  .bot-create-progress__spinner {
++    margin: 1em 0;
++  }
++
++  .bot-create-progress__status {
++    margin-bottom: 1.5em;
++  }
++
++  .bot-create-progress__error {
++    margin-bottom: 1.5em;
++    word-break: break-word;
++  }
++
+ </style>
 diff --git a/src/views/modals/PasswordEncrypt.vue b/src/views/modals/PasswordEncrypt.vue
 index e313c2f..8ac0471 100644
 --- a/src/views/modals/PasswordEncrypt.vue
