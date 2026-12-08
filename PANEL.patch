@@ -1,15 +1,25 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..db55d64 100644
+index 0fd55f4..b2d5215 100644
 --- a/src/App.vue
 +++ b/src/App.vue
-@@ -1,5 +1,5 @@
+@@ -1,8 +1,7 @@
  <template>
 -  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--boxed-layout': boxedLayout, 'app--dark-mode': darkMode }, themeClass]">
 +  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--dark-mode': darkMode }, themeClass]">
      <AppHeader></AppHeader>
      <AppNavigation></AppNavigation>
-     <AppSideMenu></AppSideMenu>
-@@ -26,8 +26,8 @@
+-    <AppSideMenu></AppSideMenu>
+ 
+     <section class="content">
+       <router-view></router-view>
+@@ -19,29 +18,26 @@
+   import AppHeader from './components/App/Header.vue';
+   import AppNavigation from './components/App/Navigation.vue';
+   import AppFooter from './components/App/Footer.vue';
+-  import AppSideMenu from './components/App/SideMenu.vue';
+   import AppModal from './components/App/Modal.vue';
+   import { STATUS } from './utils/getStatus';
+ 
    export default {
      name: 'App',
      metaInfo: {
@@ -19,11 +29,14 @@ index 0fd55f4..db55d64 100644
 +      titleTemplate: 'XRF | %s',
      },
      components: {
-       AppHeader, AppNavigation, AppFooter, AppSideMenu, AppModal,
-@@ -37,11 +37,10 @@
+-      AppHeader, AppNavigation, AppFooter, AppSideMenu, AppModal,
++      AppHeader, AppNavigation, AppFooter, AppModal,
+     },
+     computed: {
+       ...mapGetters({
          authenticated: 'auth/authenticated',
          smallNavigation: 'layout/smallNavigation',
-         sideMenu: 'layout/sideMenu',
+-        sideMenu: 'layout/sideMenu',
 -        boxedLayout: 'layout/boxed',
          theme: 'storage/theme',
          darkMode: 'storage/darkMode',
@@ -34,7 +47,7 @@ index 0fd55f4..db55d64 100644
          status: 'auth/status',
        }),
        themeClass() {
-@@ -178,16 +177,6 @@
+@@ -178,16 +174,6 @@
      --navigation-width: #{$size-navigation-small};
    }
  
@@ -567,54 +580,73 @@ index 67648d2..1102ab2 100644
      margin-left: auto;
      text-align: center;
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..b9e31d5 100644
+index 4f27b44..7c88f1b 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
-@@ -7,15 +7,10 @@
+@@ -5,60 +5,20 @@
+     <div v-tooltip="$t('sidenav-toggle')" class="navigation__button" @click="toggleNavigation">
+       <FontAwesomeIcon icon="bars" fixedWidth></FontAwesomeIcon>
      </div>
- 
-     <div class="navigation__menu">
+-
+-    <div class="navigation__menu">
 -      <NavigationLanguageSwitch></NavigationLanguageSwitch>
 -
-       <div v-tooltip="$t('sidebar-toggle')" class="navigation__button" @click="toggleSideMenu">
-         <FontAwesomeIcon icon="cogs" fixedWidth></FontAwesomeIcon>
-       </div>
- 
+-      <div v-tooltip="$t('sidebar-toggle')" class="navigation__button" @click="toggleSideMenu">
+-        <FontAwesomeIcon icon="cogs" fixedWidth></FontAwesomeIcon>
+-      </div>
+-
 -      <div v-if="status === 'AUTHENTICATED' && password" v-tooltip="$t('logout-title')" class="navigation__button" @click="logout">
 -        <FontAwesomeIcon icon="sign-out-alt" fixedWidth></FontAwesomeIcon>
 -      </div>
-     </div>
+-    </div>
    </header>
  </template>
-@@ -23,15 +18,12 @@
+ 
  <script>
-   import { mapActions, mapGetters } from 'vuex';
+-  import { mapActions, mapGetters } from 'vuex';
++  import { mapActions } from 'vuex';
    import NavigationBrand from '../Navigation/Brand.vue';
 -  import NavigationLanguageSwitch from '../Navigation/LanguageSwitch.vue';
  
    export default {
      name: 'AppHeader',
 -    components: { NavigationBrand, NavigationLanguageSwitch },
-+    components: { NavigationBrand },
-     computed: {
-       ...mapGetters({
+-    computed: {
+-      ...mapGetters({
 -        status: 'auth/status',
 -        password: 'auth/password',
-         sideMenu: 'layout/sideMenu',
-       }),
-     },
-@@ -49,10 +41,6 @@
+-        sideMenu: 'layout/sideMenu',
+-      }),
+-    },
+-    watch: {
+-      sideMenu(value) {
+-        if (value) window.addEventListener('click', this.onWindowClick);
+-        else window.removeEventListener('click', this.onWindowClick);
+-      },
+-    },
+-    beforeDestroy() {
+-      window.removeEventListener('click', this.onWindowClick);
+-    },
++    components: { NavigationBrand },
+     methods: {
+       ...mapActions({
          toggleNavigation: 'layout/toggleNavigation',
-         toggleSideMenu: 'layout/toggleSideMenu',
+-        toggleSideMenu: 'layout/toggleSideMenu',
        }),
 -      async logout() {
 -        await this.$store.dispatch('auth/setPassword');
 -        window.location.reload();
 -      },
-       onWindowClick($e) {
-         const path = $e.path || $e.composedPath();
-         const sideMenu = document.getElementById('side-menu');
-@@ -72,12 +60,6 @@
+-      onWindowClick($e) {
+-        const path = $e.path || $e.composedPath();
+-        const sideMenu = document.getElementById('side-menu');
+-        if (path.includes(this.$el) || path.includes(sideMenu)) return;
+-        this.toggleSideMenu();
+-      },
+     },
+   };
+ </script>
+@@ -72,12 +32,6 @@
      top: 0;
      width: 100%;
      z-index: 1002;
@@ -627,6 +659,17 @@ index 4f27b44..b9e31d5 100644
    }
  
    .navigation__button {
+@@ -92,10 +46,4 @@
+       background: var(--color-theme-dark);
+     }
+   }
+-
+-  .navigation__menu {
+-    display: flex;
+-    justify-content: space-between;
+-    margin-left: auto;
+-  }
+ </style>
 diff --git a/src/components/App/Navigation.vue b/src/components/App/Navigation.vue
 index 144e732..6b1a8ad 100644
 --- a/src/components/App/Navigation.vue
@@ -752,67 +795,126 @@ index 144e732..6b1a8ad 100644
    }
  </style>
 diff --git a/src/components/App/SideMenu.vue b/src/components/App/SideMenu.vue
-index 0e1abbf..a43b87b 100644
+deleted file mode 100644
+index 0e1abbf..0000000
 --- a/src/components/App/SideMenu.vue
-+++ b/src/components/App/SideMenu.vue
-@@ -1,8 +1,5 @@
- <template>
-   <aside id="side-menu" class="side-menu" :class="{ 'side-menu--hidden': !sideMenu }">
++++ /dev/null
+@@ -1,115 +0,0 @@
+-<template>
+-  <aside id="side-menu" class="side-menu" :class="{ 'side-menu--hidden': !sideMenu }">
 -    <SideMenuSwitch class="side-menu__switch--boxed" :name="$t('sidebar-boxed-layout')" icon="square" :checked="boxedLayout" @click="toggleBoxed"></SideMenuSwitch>
 -    <SideMenuSwitch :name="$t('sidebar-dark-mode')" icon="moon" :checked="darkMode" @click="toggleDarkMode"></SideMenuSwitch>
 -
-     <div class="side-menu__category">
-       <FontAwesomeIcon icon="palette" fixedWidth></FontAwesomeIcon>
-       <span>{{ $t('sidebar-theme') }}</span>
-@@ -20,22 +17,16 @@
- 
- <script>
-   import { mapActions, mapGetters } from 'vuex';
+-    <div class="side-menu__category">
+-      <FontAwesomeIcon icon="palette" fixedWidth></FontAwesomeIcon>
+-      <span>{{ $t('sidebar-theme') }}</span>
+-    </div>
+-
+-    <div class="theme-switcher">
+-      <div v-for="(theme, i) in availableThemes" :key="i" class="theme-switcher__theme" :class="[`theme-${theme}`]" @click="changeTheme(theme)"></div>
+-    </div>
+-
+-    <div class="side-menu__info">
+-      <span v-html="$t('sidebar-info')"></span>
+-    </div>
+-  </aside>
+-</template>
+-
+-<script>
+-  import { mapActions, mapGetters } from 'vuex';
 -  import SideMenuSwitch from './partials/SideMenuSwitch.vue';
- 
-   export default {
-     name: 'AppSideMenu',
+-
+-  export default {
+-    name: 'AppSideMenu',
 -    components: { SideMenuSwitch },
-     computed: mapGetters({
-       sideMenu: 'layout/sideMenu',
-       availableThemes: 'layout/availableThemes',
+-    computed: mapGetters({
+-      sideMenu: 'layout/sideMenu',
+-      availableThemes: 'layout/availableThemes',
 -      boxedLayout: 'layout/boxed',
 -      darkMode: 'storage/darkMode',
-     }),
-     methods: {
-       ...mapActions({
-         changeTheme: 'storage/changeTheme',
+-    }),
+-    methods: {
+-      ...mapActions({
+-        changeTheme: 'storage/changeTheme',
 -        toggleBoxed: 'layout/toggleBoxed',
 -        toggleDarkMode: 'storage/toggleDarkMode',
-       }),
-     },
-   };
-@@ -53,12 +44,6 @@
-     transform: translate(-15em, 0);
-     width: 15em;
-     z-index: 1001;
+-      }),
+-    },
+-  };
+-</script>
+-
+-<style lang="scss">
+-  .side-menu {
+-    background: var(--color-navigation);
+-    bottom: 0;
+-    padding-top: var(--navigation-height);
+-    position: fixed;
+-    right: -15em;
+-    top: 0;
+-    transition: transform ease-in-out .3s;
+-    transform: translate(-15em, 0);
+-    width: 15em;
+-    z-index: 1001;
 -
 -    .app--boxed-layout & {
 -      @media screen and (min-width: 1250px) {
 -        position: absolute;
 -      }
 -    }
-   }
- 
-   .side-menu--hidden {
-@@ -95,12 +80,6 @@
-     padding: 0 1em;
-   }
- 
+-  }
+-
+-  .side-menu--hidden {
+-    transform: none;
+-  }
+-
+-  .theme-switcher {
+-    display: grid;
+-    grid-gap: 0.5em;
+-    grid-template-columns: repeat(6, 1fr);
+-    padding: 1em;
+-  }
+-
+-  .theme-switcher__theme {
+-    background: var(--color-theme);
+-    border: 3px solid var(--color-theme);
+-    border-radius: 4px;
+-    box-sizing: border-box;
+-    cursor: pointer;
+-    height: 20px;
+-    margin: auto;
+-    transition: background .3s;
+-    width: 20px;
+-
+-    &:hover {
+-      background: var(--color-theme-dark);
+-    }
+-  }
+-
+-  .side-menu__category {
+-    box-sizing: border-box;
+-    color: var(--color-text-secondary);
+-    margin: 1em 0 0.5em;
+-    padding: 0 1em;
+-  }
+-
 -  .side-menu__switch--boxed {
 -    @media screen and (max-width: 1249px) {
 -      display: none;
 -    }
 -  }
 -
-   .side-menu__info {
-     bottom: 0;
-     padding: 1em 0.5em;
+-  .side-menu__info {
+-    bottom: 0;
+-    padding: 1em 0.5em;
+-    position: absolute;
+-    text-align: center;
+-    margin-bottom: 0.5em;
+-
+-    a {
+-      color: var(--color-theme);
+-    }
+-  }
+-</style>
 diff --git a/src/components/App/partials/FooterLink.vue b/src/components/App/partials/FooterLink.vue
 deleted file mode 100644
 index c2e28bd..0000000
@@ -1056,6 +1158,27 @@ index 59fd051..d1c0ee4 100644
    };
  </script>
  
+diff --git a/src/components/Config/Editor.vue b/src/components/Config/Editor.vue
+index f0fd337..eefef8d 100644
+--- a/src/components/Config/Editor.vue
++++ b/src/components/Config/Editor.vue
+@@ -32,6 +32,7 @@
+   import ConfigCategory from './Category.vue';
+   import InputSelect from './Fields/InputSelect.vue';
+   import InputGames from './Fields/InputGames.vue';
++  import InputTheme from './Fields/InputTheme.vue';
+ 
+   export default {
+     name: 'ConfigEditor',
+@@ -95,6 +96,8 @@
+             return InputString;
+           case 'boolean':
+             return InputBoolean;
++          case 'theme':
++            return InputTheme;
+           case 'uint32':
+           case 'uint16':
+           case 'byte':
 diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
 index 23e3071..f10b38f 100644
 --- a/src/components/Config/Fields/InputGames.vue
@@ -1148,8 +1271,68 @@ index 1c0965e..c59d91d 100644
      methods: {
        onBlur() {
          if (this.value === '') this.value = this.defaultValue;
+diff --git a/src/components/Config/Fields/InputTheme.vue b/src/components/Config/Fields/InputTheme.vue
+new file mode 100644
+index 0000000..99c9de1
+--- /dev/null
++++ b/src/components/Config/Fields/InputTheme.vue
+@@ -0,0 +1,54 @@
++<template>
++  <div class="form-item">
++    <input-label :label="label" :hasDescription="hasDescription"></input-label>
++
++    <div class="form-item__value">
++      <div class="theme-picker">
++        <div v-for="theme in themes" :key="theme" class="theme-picker__theme" :class="[`theme-${theme}`, { 'theme-picker__theme--active': value === theme }]" @click.prevent="value = theme"></div>
++      </div>
++    </div>
++
++    <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
++  </div>
++</template>
++
++<script>
++  import Input from './Input.vue';
++
++  export default {
++    name: 'InputTheme',
++    mixins: [Input],
++    computed: {
++      themes() {
++        return this.schema.values || [];
++      },
++    },
++  };
++</script>
++
++<style lang="scss">
++  .theme-picker {
++    display: flex;
++    flex-wrap: wrap;
++    gap: 0.5em;
++  }
++
++  .theme-picker__theme {
++    background: var(--color-theme);
++    border: 3px solid var(--color-theme);
++    border-radius: 4px;
++    box-sizing: border-box;
++    cursor: pointer;
++    height: 24px;
++    transition: background .3s, box-shadow .3s;
++    width: 24px;
++
++    &:hover {
++      background: var(--color-theme-dark);
++    }
++  }
++
++  .theme-picker__theme--active {
++    box-shadow: 0 0 0 2px var(--color-background), 0 0 0 4px var(--color-text-dark);
++  }
++</style>
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
-index 3525596..aa29ad4 100644
+index 3525596..1a92915 100644
 --- a/src/components/Navigation/Brand.vue
 +++ b/src/components/Navigation/Brand.vue
 @@ -1,7 +1,7 @@
@@ -1162,21 +1345,42 @@ index 3525596..aa29ad4 100644
      <div v-if="authenticated" class="brand__icon">
        <FontAwesomeIcon v-if="brandMenu" icon="times"></FontAwesomeIcon>
        <FontAwesomeIcon v-else icon="angle-down"></FontAwesomeIcon>
-@@ -43,10 +43,10 @@
+@@ -29,7 +29,7 @@
+ </template>
+ 
+ <script>
+-  import { mapGetters, mapActions } from 'vuex';
++  import { mapGetters } from 'vuex';
+   import { isReleaseAvailable } from '../../utils/ui';
+ 
+   export default {
+@@ -43,10 +43,9 @@
      },
      computed: mapGetters({
        authenticated: 'auth/authenticated',
 -      version: 'asf/version',
 -      updatesEnabled: 'asf/updatesEnabled',
+-      sideMenu: 'layout/sideMenu',
+-      canUpdate: 'asf/canUpdate',
 +      version: 'xrf/version',
 +      updatesEnabled: 'xrf/updatesEnabled',
-       sideMenu: 'layout/sideMenu',
--      canUpdate: 'asf/canUpdate',
 +      canUpdate: 'xrf/canUpdate',
      }),
      watch: {
        brandMenu(value) {
-@@ -70,7 +70,7 @@
+@@ -58,11 +57,7 @@
+       window.removeEventListener('click', this.onWindowClick);
+     },
+     methods: {
+-      ...mapActions({
+-        setSideMenu: 'layout/setSideMenu',
+-      }),
+       toggleBrandMenu() {
+-        if (this.sideMenu) this.setSideMenu(false);
+         this.brandMenu = !this.brandMenu;
+       },
+       extractVersions(err) {
+@@ -70,7 +65,7 @@
            // Extract version from result, if available
            return {
              remoteVersion: err.result,
@@ -1185,7 +1389,7 @@ index 3525596..aa29ad4 100644
            };
          }
  
-@@ -97,7 +97,7 @@
+@@ -97,7 +92,7 @@
          }
  
          try {
@@ -1194,7 +1398,7 @@ index 3525596..aa29ad4 100644
            this.brandMenu = false;
            this.$router.push({ name: 'setup', params: { update: true } });
          } catch (err) {
-@@ -114,7 +114,7 @@
+@@ -114,7 +109,7 @@
          this.restarting = true;
  
          try {
@@ -1203,7 +1407,7 @@ index 3525596..aa29ad4 100644
            this.$info(this.$t('restart-initiated'));
            this.brandMenu = false;
            this.$router.push({ name: 'setup', params: { restart: true } });
-@@ -126,7 +126,7 @@
+@@ -126,7 +121,7 @@
        },
        async shutdown() {
          try {
@@ -2627,7 +2831,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..7f53657 100644
+index d25fe57..cc46390 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -2,12 +2,12 @@
@@ -2748,7 +2952,7 @@ index d25fe57..7f53657 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-@@ -229,17 +225,16 @@
+@@ -229,19 +225,16 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -2766,11 +2970,12 @@ index d25fe57..7f53657 100644
 -  "sidebar-boxed-layout": "Boxed layout",
    "sidebar-dark-mode": "Dark mode",
 -  "sidebar-info": "<a target='_blank' rel='noreferrer noopener' href='https://github.com/JustArchiNET/ASF-ui/issues/new/choose'>Found a bug or want to suggest an idea to improve ASF-ui?</a>",
-+  "sidebar-info": "<a target='_blank' rel='noreferrer noopener' href='https://github.com/JustArchiNET/ASF-ui/issues/new/choose'>Found a bug or want to suggest an idea to improve XRF?</a>",
    "sidebar-theme": "Theme",
-   "sidebar-toggle": "Toggle sidebar",
+-  "sidebar-toggle": "Toggle sidebar",
    "sidenav-toggle": "Toggle navigation",
-@@ -249,14 +244,14 @@
+   "stable": "Stable",
+   "statistics": "Statistics",
+@@ -249,14 +242,14 @@
    "statistics-uptime": "Uptime",
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
@@ -2788,7 +2993,7 @@ index d25fe57..7f53657 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +274,7 @@
+@@ -279,8 +272,7 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
@@ -11752,27 +11957,31 @@ index 8fcc50e..4f3e3e4 100644
        commit('setBots', Object.values(response).map(data => new Bot(data)).reduce((bots, bot) => ((bots[bot.name] = bot), bots), {}));
      } catch (err) {
 diff --git a/src/store/modules/layout.js b/src/store/modules/layout.js
-index ff6f1bc..b881199 100644
+index ff6f1bc..c970ac3 100644
 --- a/src/store/modules/layout.js
 +++ b/src/store/modules/layout.js
-@@ -5,7 +5,6 @@ export const state = {
-   sideMenu: false,
+@@ -2,20 +2,14 @@ import * as storage from '../../utils/storage';
+ 
+ export const state = {
+   smallNavigation: false,
+-  sideMenu: false,
    languageMenu: false,
    availableThemes: ['blue', 'red', 'teal', 'purple', 'green', 'orange'],
 -  boxed: false,
  };
  
  export const mutations = {
-@@ -13,8 +12,6 @@ export const mutations = {
+   setSmallNavigation: (state, value) => (state.smallNavigation = value),
    toggleNavigation: state => (state.smallNavigation = !state.smallNavigation),
-   toggleSideMenu: state => (state.sideMenu = !state.sideMenu),
+-  toggleSideMenu: state => (state.sideMenu = !state.sideMenu),
    toggleLanguageMenu: state => (state.languageMenu = !state.languageMenu),
 -  toggleBoxed: state => (state.boxed = !state.boxed),
 -  setBoxed: (state, value) => (state.boxed = value),
-   setSideMenu: (state, value) => (state.sideMenu = value),
+-  setSideMenu: (state, value) => (state.sideMenu = value),
    setLanguageMenu: (state, value) => (state.languageMenu = value),
  };
-@@ -24,9 +21,6 @@ export const actions = {
+ 
+@@ -24,35 +18,18 @@ export const actions = {
      const smallNavigation = storage.get('layout:small-navigation');
      if (typeof smallNavigation === 'boolean') commit('setSmallNavigation', smallNavigation);
      else if (window.innerWidth < 700) commit('setSmallNavigation', true);
@@ -11782,19 +11991,29 @@ index ff6f1bc..b881199 100644
    },
    toggleNavigation: ({ commit, getters }) => {
      commit('toggleNavigation');
-@@ -40,10 +34,6 @@ export const actions = {
-     if (getters.sideMenu) commit('setSideMenu', false);
+     storage.set('layout:small-navigation', getters.smallNavigation);
+   },
+-  toggleSideMenu: ({ commit, getters }) => {
+-    if (getters.languageMenu) commit('setLanguageMenu', false);
+-    commit('toggleSideMenu');
+-  },
+-  toggleLanguageMenu: ({ commit, getters }) => {
+-    if (getters.sideMenu) commit('setSideMenu', false);
++  toggleLanguageMenu: ({ commit }) => {
      commit('toggleLanguageMenu');
    },
 -  toggleBoxed: ({ commit, getters }) => {
 -    commit('toggleBoxed');
 -    storage.set('layout:boxed-layout', getters.boxed);
 -  },
-   setSideMenu: ({ commit, value }) => {
-     commit('setSideMenu', value);
-   },
-@@ -54,5 +44,4 @@ export const getters = {
-   sideMenu: state => state.sideMenu,
+-  setSideMenu: ({ commit, value }) => {
+-    commit('setSideMenu', value);
+-  },
+ };
+ 
+ export const getters = {
+   smallNavigation: state => state.smallNavigation,
+-  sideMenu: state => state.sideMenu,
    languageMenu: state => state.languageMenu,
    availableThemes: state => state.availableThemes,
 -  boxed: state => state.boxed,
@@ -11865,6 +12084,18 @@ index 0caf3bd..0000000
 -
 -  return 0;
 -}
+diff --git a/src/utils/configCategories.js b/src/utils/configCategories.js
+index 9ecd8e2..2b18a67 100644
+--- a/src/utils/configCategories.js
++++ b/src/utils/configCategories.js
+@@ -32,6 +32,7 @@ const uiCategories = [
+   { name: Vue.i18n.translate('general'), fields: [Vue.i18n.translate('default-page'), Vue.i18n.translate('notification-position'), Vue.i18n.translate('notify-release'), Vue.i18n.translate('display-categories'), Vue.i18n.translate('tooltip-delay')] },
+   { name: Vue.i18n.translate('bots'), fields: [Vue.i18n.translate('bot-nicknames'), Vue.i18n.translate('bot-game-name'), Vue.i18n.translate('bot-order-numeric'), Vue.i18n.translate('bot-order-disabled'), Vue.i18n.translate('bot-fav-buttons')] },
+   { name: Vue.i18n.translate('commands'), fields: [Vue.i18n.translate('timestamps')] },
++  { name: Vue.i18n.translate('sidebar-theme'), fields: [Vue.i18n.translate('sidebar-theme')] },
+   { name: Vue.i18n.translate('log'), fields: [Vue.i18n.translate('log-previous-amount'), Vue.i18n.translate('log-information'), Vue.i18n.translate('log-timestamp')] },
+ ];
+ 
 diff --git a/src/utils/fetchConfigSchema.js b/src/utils/fetchConfigSchema.js
 index 58a207a..cc54a79 100644
 --- a/src/utils/fetchConfigSchema.js
@@ -12094,7 +12325,7 @@ index 34dd9d9..0000000
 -  };
 -</script>
 diff --git a/src/views/UIConfig.vue b/src/views/UIConfig.vue
-index b28a355..422b403 100644
+index b28a355..7701ab9 100644
 --- a/src/views/UIConfig.vue
 +++ b/src/views/UIConfig.vue
 @@ -34,10 +34,8 @@
@@ -12109,6 +12340,36 @@ index b28a355..422b403 100644
              [this.$t('ui-config')]: 'ui-config',
              [this.$t('mass-editor')]: 'mass-editor',
              [this.$t('last-visited-page')]: '_last-visited-page',
+@@ -77,6 +75,13 @@
+           type: 'boolean',
+           description: this.$t('timestamps-description'),
+         },
++        {
++          param: this.$t('sidebar-theme'),
++          paramName: 'theme',
++          type: 'theme',
++          defaultValue: 'blue',
++          values: ['blue', 'red', 'teal', 'purple', 'green', 'orange'],
++        },
+         {
+           param: this.$t('bot-nicknames'),
+           paramName: 'nicknames',
+@@ -191,6 +196,7 @@
+           logInformation: this.$store.getters['settings/logInformation'],
+           logTimestamp: this.$store.getters['settings/logTimestamp'],
+           orderBotsNumeric: this.$store.getters['settings/orderBotsNumeric'],
++          theme: this.$store.getters['storage/theme'],
+         },
+       };
+     },
+@@ -215,6 +221,7 @@
+         this.$store.dispatch('settings/setLogInformation', this.model.logInformation);
+         this.$store.dispatch('settings/setLogTimestamp', this.model.logTimestamp);
+         this.$store.dispatch('settings/setOrderBotsNumeric', this.model.orderBotsNumeric);
++        this.$store.dispatch('storage/changeTheme', this.model.theme || 'blue');
+ 
+         this.$snotify.setDefaults({
+           toast: {
 diff --git a/src/views/ASFBans.vue b/src/views/XRFBans.vue
 similarity index 84%
 rename from src/views/ASFBans.vue
