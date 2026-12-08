@@ -189,11 +189,28 @@ impl IAuthenticator for GuardAuthenticator {
 
     async fn accept_device_confirmation(&self) -> Result<bool, SteamError> {
         // With a code source (a maFile-generated device code) the code path
-        // is unattended and faster. Without one, accept the device
-        // confirmation so the user can approve the logon in the Steam app;
-        // declining would force a device code we cannot provide, and the
-        // logon would fail with SteamGuardRequired.
-        Ok(self.device_code.is_none())
+        // is unattended and faster. A code the user typed into the panel
+        // while this session was being set up takes precedence the same
+        // way: declining here makes the session fall back to the code
+        // path, whose getter polls exactly that submitted-code slot.
+        let code_waiting = self
+            .manual_code
+            .lock()
+            .map(|slot| slot.as_ref().is_some_and(|c| !c.trim().is_empty()))
+            .unwrap_or(false);
+        if self.device_code.is_some() || code_waiting {
+            return Ok(false);
+        }
+        // Accept the device confirmation so the user can approve the
+        // logon in the Steam app; declining without any code would force
+        // a device code we cannot provide, and the logon would fail with
+        // SteamGuardRequired. The wait is advertised with the internal
+        // value 6 (reported to the panel as a separate
+        // AwaitingDeviceConfirmation flag — ASF's EUserInputType has no
+        // value for it) so the UI can say what the logon is waiting for
+        // instead of showing a bare spinner.
+        self.awaiting.store(6, Ordering::SeqCst);
+        Ok(true)
     }
 }
 
@@ -589,6 +606,7 @@ impl SteamClient for SteamKitClient {
         if let Ok(mut w) = self.web_access.lock() {
             *w = None;
         }
+        let awaiting_flag = Arc::clone(&self.awaiting);
         let authenticator = Arc::new(GuardAuthenticator {
             email_code: self.auth_code.clone(),
             device_code: self.two_factor_code.clone(),
@@ -697,11 +715,13 @@ impl SteamClient for SteamKitClient {
                     let poll = match session.polling_wait_for_result(tokio_util::sync::CancellationToken::new()).await {
                         Ok(p) => p,
                         Err(e) => {
+                            awaiting_flag.store(0, Ordering::SeqCst);
                             client.disconnect().await;
                             pump.abort();
                             return Err(Self::map_auth_error(e));
                         }
                     };
+                    awaiting_flag.store(0, Ordering::SeqCst);
                     if let Ok(mut t) = tokens.lock() {
                         *t = Some(SessionTokens {
                             refresh_token: poll.refresh_token.clone(),
@@ -1247,5 +1267,50 @@ impl Drop for SteamKitClient {
         if let Some(runtime) = self.runtime.take() {
             let _ = std::thread::spawn(move || drop(runtime)).join();
         }
+    }
+}
+
+#[cfg(test)]
+mod guard_authenticator_tests {
+    use super::*;
+
+    fn authenticator(device_code: Option<String>, manual: Option<String>) -> GuardAuthenticator {
+        GuardAuthenticator {
+            email_code: None,
+            device_code,
+            code_file: None,
+            manual_code: Arc::new(Mutex::new(manual)),
+            last_code: Mutex::new(None),
+            awaiting: Arc::new(AtomicU8::new(0)),
+            session_start: std::time::SystemTime::now(),
+        }
+    }
+
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn device_confirmation_declined_when_panel_code_waiting() {
+        let auth = authenticator(None, Some("AB3DE".into()));
+        assert!(!run(auth.accept_device_confirmation()).unwrap());
+        assert_eq!(auth.awaiting.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn device_confirmation_accepted_and_advertised_without_any_code() {
+        let auth = authenticator(None, None);
+        assert!(run(auth.accept_device_confirmation()).unwrap());
+        assert_eq!(auth.awaiting.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn device_confirmation_declined_with_preset_device_code() {
+        let auth = authenticator(Some("AB3DE".into()), None);
+        assert!(!run(auth.accept_device_confirmation()).unwrap());
     }
 }

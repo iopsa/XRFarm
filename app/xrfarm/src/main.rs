@@ -976,7 +976,11 @@ impl BotHandle {
             "s_SteamID": steam_id.map(|id| id.to_string()),
             "AccountFlags": 0,
             "AvatarHash": avatar_hash,
-            "RequiredInput": required_input,
+            // Internal wait value 6 means "approve in the Steam app":
+            // ASF's EUserInputType has no such value, so it is reported
+            // as its own flag and RequiredInput stays 0 for it.
+            "RequiredInput": if required_input == 6 { 0 } else { required_input },
+            "AwaitingDeviceConfirmation": required_input == 6,
             "BotConfig": config_json,
             // ASF's KeepRunning means the bot instance is active (enabled
             // and registered), not "currently connected": ASF-ui renders
@@ -2558,10 +2562,21 @@ fn rollback_new_bot(
     handle.retire();
     let _ = handle.stop_inner();
     handle.kill_loop();
-    handles
-        .lock()
-        .unwrap()
-        .retain(|h| !h.name.eq_ignore_ascii_case(name));
+    {
+        let mut hs = handles.lock().unwrap();
+        // Remove only THIS handle: after a panel Cancel the user may
+        // already have re-created a bot under the same name, and that
+        // new bot's registration and files are not ours to roll back.
+        if let Some(pos) = hs.iter().position(|h| std::ptr::eq(h.as_ref(), handle)) {
+            hs.remove(pos);
+        }
+        if hs.iter().any(|h| h.name.eq_ignore_ascii_case(name)) {
+            elog(&format!(
+                "Bot {name} creation rolled back, but a new bot already owns the name; its files were left untouched."
+            ));
+            return;
+        }
+    }
     let _db_guard = handle.db_guard();
     for suffix in ["json", "tokens.json", "db", "maFile"] {
         let _ = std::fs::remove_file(config_dir.join(format!("{name}.{suffix}")));
@@ -2781,19 +2796,38 @@ impl IpcBotApi for IpcBots {
             // entered once the bot exists (the panel input prompt, the
             // IPC input endpoint, or the headless code file) — the
             // start thread keeps running in the background meanwhile.
-            let deadline =
-                std::time::Instant::now() + std::time::Duration::from_secs(150);
+            // The 150-second budget only burns while the logon is NOT
+            // parked at a Steam Guard step: waiting for the user (an app
+            // approval above all) can legitimately take minutes, so the
+            // clock pauses during a device-confirmation wait, with a
+            // hard cap of 10 minutes for the whole gate.
+            let gate_start = std::time::Instant::now();
+            let hard_deadline = gate_start + std::time::Duration::from_secs(600);
+            let mut last_wait = gate_start;
             let mut gate_outcome: Option<Result<String, String>> = None;
             while gate_outcome.is_none() {
                 match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                     Ok(result) => gate_outcome = Some(result),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if handle.awaiting_input_probe() != 0 {
+                        let probe = handle.awaiting_input_probe();
+                        let now = std::time::Instant::now();
+                        if probe == 3 || probe == 5 {
                             elog(&format!(
                                 "Bot {name} is waiting for Steam Guard input: credentials accepted, creation approved."
                             ));
                             gate_outcome = Some(Ok(String::new()));
-                        } else if std::time::Instant::now() >= deadline {
+                        } else if probe == 6 {
+                            // Waiting for the user to approve the logon
+                            // in the Steam app: keep waiting without
+                            // burning the failure budget.
+                            last_wait = now;
+                            if now >= hard_deadline {
+                                gate_outcome = Some(Err(String::from("timeout")));
+                            }
+                        } else if now >= hard_deadline
+                            || now.duration_since(last_wait)
+                                >= std::time::Duration::from_secs(150)
+                        {
                             gate_outcome = Some(Err(String::from("timeout")));
                         }
                     }
@@ -2971,8 +3005,15 @@ impl IpcBotApi for IpcBots {
         match input_type {
             1 => h.input_property("SteamLogin", &value).map(|_| true),
             2 => h.input_property("SteamPassword", &value).map(|_| true),
-            3 => {
-                h.set_guard_code(Some(value));
+            3 | 5 => {
+                // SteamGuard and TwoFactorAuthentication submissions feed
+                // the same waiting slot of the in-flight logon, and the
+                // value is also kept as BOTH presets: whichever guard
+                // path the next attempt takes (e-mail code, device code,
+                // or the fallback away from device confirmation), the
+                // typed code is the one it will use.
+                h.set_guard_code(Some(value.clone()));
+                h.set_two_factor_code(Some(value));
                 Ok(true)
             }
             4 => {
@@ -2981,10 +3022,6 @@ impl IpcBotApi for IpcBots {
                     h.reset_parental_cache();
                 }
                 result
-            }
-            5 => {
-                h.set_two_factor_code(Some(value));
-                Ok(true)
             }
             6 => {
                 xrf_config::crypto::set_encryption_key(&value);
