@@ -222,8 +222,20 @@ pub fn init_app_id_cache(path: PathBuf) {
 /// the handful of games a bot page actually displays; results are
 /// kept in the cache via [`AppIdCache::put_store_info`].
 pub fn fetch_store_info(app_id: u32) -> Option<(String, String, String)> {
+    // A hard timeout is load-bearing: this runs on IPC request threads,
+    // and an unbounded store request once stalled the whole panel
+    // (2026-12-08). One shared agent so connections pool across calls.
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(6)))
+            .timeout_connect(Some(std::time::Duration::from_secs(3)))
+            .build()
+            .into()
+    });
     let url = format!("https://store.steampowered.com/api/appdetails?appids={app_id}&cc=us&l=en");
-    let mut response = ureq::get(&url)
+    let mut response = agent
+        .get(&url)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm")
         .call()
         .ok()?;

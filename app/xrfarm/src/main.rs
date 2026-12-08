@@ -870,8 +870,16 @@ impl BotHandle {
         let image_misses = IMAGE_MISSES
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
         let mut images: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        // Two phases, and the shared cache lock is never held across
+        // the network: phase one (locked, in-memory only) splits the
+        // ids into cached artwork and misses; phase two fetches the
+        // misses with the lock released and stores the results under
+        // a fresh lock. Holding that lock across an HTTP request once
+        // wedged every details call and every bot creation behind one
+        // stalled store request (2026-12-08).
+        let mut miss_ids: Vec<u32> = Vec::new();
         {
-            let mut cache = xrf_steam::app_id_cache::shared().lock().ok();
+            let cache = xrf_steam::app_id_cache::shared().lock().ok();
             let mut ids: Vec<u32> = played.iter().copied().filter(|id| *id != 0).collect();
             ids.extend(games.iter().map(|g| g.app_id));
             ids.sort_unstable();
@@ -890,10 +898,17 @@ impl BotHandle {
                 if image_misses.lock().map(|s| s.contains(&id)).unwrap_or(false) {
                     continue;
                 }
+                miss_ids.push(id);
+            }
+        }
+        if !miss_ids.is_empty() {
+            let mut fetched_any = false;
+            for id in miss_ids {
                 match xrf_steam::app_id_cache::fetch_store_info(id) {
                     Some((name, app_type, image)) => {
-                        if let Some(c) = cache.as_mut() {
+                        if let Ok(mut c) = xrf_steam::app_id_cache::shared().lock() {
                             c.put_store_info(id, name, app_type, image.clone(), now);
+                            fetched_any = true;
                         }
                         if image.is_empty() {
                             if let Ok(mut s) = image_misses.lock() {
@@ -910,8 +925,10 @@ impl BotHandle {
                     }
                 }
             }
-            if let Some(c) = cache.as_mut() {
-                c.save();
+            if fetched_any {
+                if let Ok(mut c) = xrf_steam::app_id_cache::shared().lock() {
+                    c.save();
+                }
             }
         }
         // The farming-game shape again, now with artwork (the plain
