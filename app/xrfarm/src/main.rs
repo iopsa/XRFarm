@@ -2662,8 +2662,17 @@ fn rollback_new_bot(
     // persist session files or arm its loop once it finishes (the
     // start path checks the flag, under the db lock taken below).
     handle.retire();
-    let _ = handle.stop_inner();
-    handle.kill_loop();
+    // The stop runs on a detached thread: unwinding a Guard-waiting
+    // logon can take minutes, and neither the rollback nor the error
+    // response it feeds may wait for that.
+    {
+        if let Some(stop_handle) = handle.self_ref.lock().unwrap().clone() {
+            std::thread::spawn(move || {
+                let _ = stop_handle.stop_inner();
+                stop_handle.kill_loop();
+            });
+        }
+    }
     {
         let mut hs = handles.lock().unwrap();
         // Remove only THIS handle: after a panel Cancel the user may
@@ -2983,17 +2992,25 @@ impl IpcBotApi for IpcBots {
         };
         let handle = removed.ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         elog(&format!("Bot {} deleted.", handle.name));
-        let sid = handle.steam_id();
         handle.retire();
-        let _ = handle.stop_inner();
-        handle.kill_loop();
-        if let Some(id) = sid {
-            ALL_BOT_IDS.lock().unwrap().remove(&id);
+        // The files go FIRST: they are what a restart would resurrect,
+        // and stopping a bot that is parked at a Steam Guard wait can
+        // take minutes to unwind (its logon holds the bot mutex), so
+        // the stop runs on a detached thread and never delays the
+        // deletion itself.
+        {
+            let _db_guard = handle.db_guard();
+            for suffix in ["json", "tokens.json", "db", "maFile"] {
+                let _ = std::fs::remove_file(self.config_dir.join(format!("{name}.{suffix}")));
+            }
         }
-        let _db_guard = handle.db_guard();
-        for suffix in ["json", "tokens.json", "db", "maFile"] {
-            let _ = std::fs::remove_file(self.config_dir.join(format!("{name}.{suffix}")));
-        }
+        std::thread::spawn(move || {
+            let _ = handle.stop_inner();
+            handle.kill_loop();
+            if let Some(id) = handle.steam_id() {
+                ALL_BOT_IDS.lock().unwrap().remove(&id);
+            }
+        });
         Ok(true)
     }
     fn two_factor_token(&self, name: &str) -> Result<String, String> {
