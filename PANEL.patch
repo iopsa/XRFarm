@@ -682,6 +682,47 @@ index a5425fc..7f6004e 100644
        }),
        isPauseButtonSelected() {
          return this.selectedButtons.filter(e => e.name === 'pause').length > 0;
+diff --git a/src/components/Bot/Games.vue b/src/components/Bot/Games.vue
+index 59fd051..1bda813 100644
+--- a/src/components/Bot/Games.vue
++++ b/src/components/Bot/Games.vue
+@@ -1,11 +1,11 @@
+ <template>
+-  <div v-if="bot.games.length && botsFarmingCount !== 0" :class="[gameName ? 'bot-games-text' : 'bot-games']">
++  <div v-if="displayGames.length" :class="[gameName ? 'bot-games-text' : 'bot-games']">
+     <template v-if="gameName">
+       <div v-html="games"></div>
+     </template>
+ 
+     <template v-else>
+-      <div v-for="(game, i) in bot.games" :key="i" v-tooltip="game.GameName" class="bot-game" :class="[game.farming ? 'status--farming' : 'status--disabled']">
++      <div v-for="(game, i) in displayGames" :key="i" v-tooltip="game.GameName" class="bot-game" :class="[game.farming ? 'status--farming' : (game.idle ? 'status--online' : 'status--disabled')]">
+         <a target="_blank" rel="noreferrer noopener" :href="`https://store.steampowered.com/app/${game.AppID}/`">
+           <div class="bot-game__info">
+             <span class="bot-game__name">{{ game.GameName }}</span>
+@@ -32,10 +32,21 @@
+         botsFarmingCount: 'bots/botsFarmingCount',
+         gameName: 'settings/gameName',
+       }),
++      displayGames() {
++        if (this.bot.games.length && this.botsFarmingCount !== 0) return this.bot.games;
++
++        // Not farming: show what the bot is playing instead (its
++        // idle/manual games), so an idling bot's page is not blank.
++        if (this.bot.status === 'online' && this.bot.currentGamesPlaying && this.bot.currentGamesPlaying.length) {
++          return this.bot.currentGamesPlaying.map(game => ({ ...game, farming: false, idle: true }));
++        }
++
++        return [];
++      },
+       games() {
+         let html = '';
+ 
+-        this.bot.games.forEach(game => {
++        this.displayGames.forEach(game => {
+           const aTag = `<a class="text-dark" target="_blank" rel="noreferrer noopener" href="https://store.steampowered.com/app/${game.AppID}/">${game.GameName}</a>`;
+           html = `${html + aTag}, `;
+         });
 diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
 index 23e3071..f10b38f 100644
 --- a/src/components/Config/Fields/InputGames.vue
@@ -11202,10 +11243,27 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..2c634ea 100644
+index a23a71d..ab59f04 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
-@@ -128,6 +128,6 @@ export class Bot {
+@@ -31,6 +31,7 @@ export class Bot {
+     this.gamesToFarm = data.CardsFarmer.GamesToFarm;
+     this.timeRemaining = data.CardsFarmer.TimeRemaining;
+     this.currentGamesFarming = data.CardsFarmer.CurrentGamesFarming;
++    this.currentGamesPlaying = data.CardsFarmer.CurrentGamesPlaying || [];
+   }
+ 
+   get status() {
+@@ -46,6 +47,8 @@ export class Bot {
+ 
+     if (this.status === 'farming' && this.currentGamesFarming.length === 1) return `${statusText} - ${this.currentGamesFarming[0].GameName}`;
+     if (this.status === 'farming' && this.currentGamesFarming.length > 1) return `${statusText} - ${Vue.i18n.translate('multiple-games')}`;
++    if (this.status === 'online' && this.currentGamesPlaying.length === 1) return `${statusText} - ${this.currentGamesPlaying[0].GameName || this.currentGamesPlaying[0].AppID}`;
++    if (this.status === 'online' && this.currentGamesPlaying.length > 1) return `${statusText} - ${Vue.i18n.translate('multiple-games')}`;
+     if (this.status === 'disabled' && this.requiredInput !== 0) return Vue.i18n.translate('bot-status-input');
+ 
+     return statusText;
+@@ -128,6 +131,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
