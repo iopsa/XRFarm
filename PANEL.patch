@@ -683,10 +683,10 @@ index a5425fc..7f6004e 100644
        isPauseButtonSelected() {
          return this.selectedButtons.filter(e => e.name === 'pause').length > 0;
 diff --git a/src/components/Bot/Games.vue b/src/components/Bot/Games.vue
-index 59fd051..1bda813 100644
+index 59fd051..d1c0ee4 100644
 --- a/src/components/Bot/Games.vue
 +++ b/src/components/Bot/Games.vue
-@@ -1,11 +1,11 @@
+@@ -1,17 +1,17 @@
  <template>
 -  <div v-if="bot.games.length && botsFarmingCount !== 0" :class="[gameName ? 'bot-games-text' : 'bot-games']">
 +  <div v-if="displayGames.length" :class="[gameName ? 'bot-games-text' : 'bot-games']">
@@ -700,6 +700,13 @@ index 59fd051..1bda813 100644
          <a target="_blank" rel="noreferrer noopener" :href="`https://store.steampowered.com/app/${game.AppID}/`">
            <div class="bot-game__info">
              <span class="bot-game__name">{{ game.GameName }}</span>
+           </div>
+           <div class="bot-game__background">
+-            <img class="bot-game__image" :src="`https://steamcdn-a.akamaihd.net/steam/apps/${game.AppID}/header.jpg`">
++            <img class="bot-game__image" :src="game.HeaderImage || `https://steamcdn-a.akamaihd.net/steam/apps/${game.AppID}/header.jpg`" @error="hideBrokenArtwork">
+           </div>
+         </a>
+       </div>
 @@ -32,10 +32,21 @@
          botsFarmingCount: 'bots/botsFarmingCount',
          gameName: 'settings/gameName',
@@ -723,6 +730,20 @@ index 59fd051..1bda813 100644
            const aTag = `<a class="text-dark" target="_blank" rel="noreferrer noopener" href="https://store.steampowered.com/app/${game.AppID}/">${game.GameName}</a>`;
            html = `${html + aTag}, `;
          });
+@@ -43,6 +54,13 @@
+         return html.slice(0, -2);
+       },
+     },
++    methods: {
++      // A game with no usable store artwork keeps its bordered tile
++      // and name, never a broken-image icon.
++      hideBrokenArtwork(event) {
++        event.target.style.display = 'none';
++      },
++    },
+   };
+ </script>
+ 
 diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
 index 23e3071..f10b38f 100644
 --- a/src/components/Config/Fields/InputGames.vue
