@@ -1909,12 +1909,6 @@ impl CmdBotApi for BotHandle {
                     .ok_or_else(|| "Couldn't read the Steam level.".to_string())?;
                 Ok(format!("Steam level: {level}"))
             }
-            xrf_commands::Command::Points { .. } => {
-                // ASF reads the points balance through the CM unified
-                // LoyaltyRewards service; steamkit-rs ships no LoyaltyRewards
-                // protos, so this data source does not exist here yet.
-                Err("Points balance is not available (no LoyaltyRewards client).".into())
-            }
             xrf_commands::Command::Inventory { .. } => {
                 let items = self.inventory_items()?;
                 let tradable = items.iter().filter(|i| i.tradable).count();
@@ -2134,11 +2128,6 @@ impl CmdBotApi for BotHandle {
             xrf_commands::Command::Redeem { keys, flags, foreground, .. } => {
                 self.redeem(keys, flags, *foreground)
             }
-            xrf_commands::Command::RedeemPoints { .. } => {
-                // Needs the points-shop item catalog per app (Steam's
-                // LoyaltyRewards definitions); not available in this build.
-                Err("RedeemPoints is not available in this build.".into())
-            }
             other => Err(format!("Command {} is not available on this bot.", other.name())),
         }
     }
@@ -2170,11 +2159,6 @@ impl CmdBotApi for BotHandle {
             })
             .collect();
         Ok(lines.join("\n"))
-    }
-    fn remove_license(&self, _app_ids: &[u32]) -> Result<String, String> {
-        // ASF removes licenses through a CM store service that
-        // steamkit-rs does not expose.
-        Err("Removing licenses is not supported by the Steam client library.".into())
     }
 }
 
@@ -2784,20 +2768,11 @@ impl IpcBotApi for IpcBots {
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         CmdBotApi::add_license(h.as_ref(), &apps).map(|_| true)
     }
-    fn remove_license(&self, name: &str, apps: Vec<u32>) -> Result<bool, String> {
-        let h = self
-            .find(name)
-            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        CmdBotApi::remove_license(h.as_ref(), &apps).map(|_| true)
-    }
     fn redeem_keys(&self, name: &str, keys: Vec<String>) -> Result<bool, String> {
         let h = self
             .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         h.redeem(&keys, &[], false).map(|_| true)
-    }
-    fn redeem_points(&self, _name: &str, _definition_id: u32) -> Result<bool, String> {
-        Err("RedeemPoints is not available: the Steam client library has no LoyaltyRewards service.".into())
     }
     fn bot_input(&self, name: &str, input_type: i32, value: String) -> Result<bool, String> {
         let h = self

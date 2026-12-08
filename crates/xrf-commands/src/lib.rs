@@ -21,6 +21,13 @@
 //! answered `Unknown command!`. (ASF would offer them to plugins first;
 //! XinuRustyFarm has no plugin system.) Note this ASF version has no
 //! `GAMES` or `BADGE` command in `Commands.cs`.
+//!
+//! `POINTS`, `REDEEMPOINTS` and `RMLICENSE` were modelled once but
+//! removed entirely (user decision, 2026-12-08): the Steam client
+//! library exposes neither the LoyaltyRewards service nor a
+//! license-removal message, so they could only ever answer with an
+//! error. They now fall through to `Unknown` like any other
+//! unmodelled command.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -35,14 +42,11 @@ pub enum Command {
     Resume { target: String },
     Restart { target: Option<String> },
     AddLicense { target: String, app_ids: Vec<u32> },
-    RemoveLicense { target: String, app_ids: Vec<u32> },
     TwoFactorAuth { target: String },
     /// `2FAOK` (`accept: true`) / `2FANO` (`accept: false`) in ASF.
     TwoFactorAuthConfirm { target: Option<String>, accept: bool },
     Balance { target: Option<String> },
     Level { target: Option<String> },
-    /// `POINTS` in ASF (Steam points balance).
-    Points { target: Option<String> },
     Inventory { target: Option<String> },
     Farm { target: Option<String> },
     Reset { target: Option<String> },
@@ -51,7 +55,6 @@ pub enum Command {
     Owns { target: String, query: Option<String> },
     Play { target: String, app_ids: Vec<u32> },
     Redeem { target: String, keys: Vec<String>, foreground: bool, flags: Vec<String> },
-    RedeemPoints { target: String, app_ids: Vec<u32> },
     Loot { target: String, args: Vec<String> },
     Transfer { target: String, destination: Option<String> },
     TransferAdvanced { target: String, args: Vec<String> },
@@ -95,7 +98,7 @@ impl Command {
         use Command::*;
         Some(match self {
             Status { target } | Restart { target } | Balance { target }
-            | Level { target } | Points { target } | Inventory { target }
+            | Level { target } | Inventory { target }
             | Farm { target } | Reset { target } | Stats { target }
             | Unpack { target } | FarmingBlacklist { target }
             | FarmingQueue { target } | MatchActivelyBlacklist { target }
@@ -104,10 +107,10 @@ impl Command {
             | BackgroundGamesRedeemerClear { target } => target.as_deref()?,
             Start { target } | Stop { target } | Pause { target }
             | PausePermanent { target } | PauseTimed { target, .. } | Resume { target }
-            | AddLicense { target, .. } | RemoveLicense { target, .. }
+            | AddLicense { target, .. }
             | TwoFactorAuth { target } | Owns { target, .. }
             | Play { target, .. } | Redeem { target, .. }
-            | RedeemPoints { target, .. } | Loot { target, .. }
+            | Loot { target, .. }
             | Transfer { target, .. } | TransferAdvanced { target, .. }
             | Nickname { target, .. } | Privacy { target, .. }
             | Input { target, .. } | ListEdit { target, .. } => target,
@@ -179,10 +182,6 @@ pub fn parse(input: &str) -> Option<Command> {
         },
         // ALA: add license on all bots (ASF target), apps follow immediately
         "ala" => Command::AddLicense { target: "XRF".into(), app_ids: csv(&args, 0) },
-        "rl" | "rmlicence" | "rmlicense" => Command::RemoveLicense {
-            target: target?,
-            app_ids: csv(&args, 1),
-        },
         "owns" => Command::Owns { target: target?, query: tail(&args, 1) },
         // OA: owns on all bots, the whole tail is the query
         "oa" => Command::Owns { target: "XRF".into(), query: tail(&args, 0) },
@@ -202,10 +201,6 @@ pub fn parse(input: &str) -> Option<Command> {
                 .unwrap_or_default(),
             keys: csv::<String>(&args, 2),
             foreground: true,
-        },
-        "rp" | "redeempoints" => Command::RedeemPoints {
-            target: target?,
-            app_ids: csv(&args, 1),
         },
         "loot" | "loot^" | "loot&" | "loot@" | "loot%" => {
             Command::Loot { target: target?, args: args.iter().skip(1).cloned().collect() }
@@ -244,7 +239,6 @@ pub fn parse(input: &str) -> Option<Command> {
         "restart" => Command::Restart { target },
         "balance" => Command::Balance { target },
         "level" => Command::Level { target },
-        "points" => Command::Points { target },
         "inventory" => Command::Inventory { target },
         "farm" => Command::Farm { target },
         "reset" => Command::Reset { target },
@@ -301,7 +295,6 @@ pub trait BotApi {
     fn two_factor_auth(&self) -> Result<String, String>;
     fn two_factor_auth_confirm(&self, accept: bool) -> Result<String, String>;
     fn add_license(&self, app_ids: &[u32]) -> Result<String, String>;
-    fn remove_license(&self, app_ids: &[u32]) -> Result<String, String>;
     /// Fallback for every other parsed bot command (balance, loot, owns,
     /// transfer, …). The default mirrors ASF having no handler: an error
     /// text the executor relays as the reply.
@@ -355,13 +348,11 @@ impl Command {
             Resume { .. } => "RESUME",
             Restart { .. } => "RESTART",
             AddLicense { .. } => "ADDLICENSE",
-            RemoveLicense { .. } => "RMLICENSE",
             TwoFactorAuth { .. } => "2FA",
             TwoFactorAuthConfirm { accept: true, .. } => "2FAOK",
             TwoFactorAuthConfirm { accept: false, .. } => "2FANO",
             Balance { .. } => "BALANCE",
             Level { .. } => "LEVEL",
-            Points { .. } => "POINTS",
             Inventory { .. } => "INVENTORY",
             Farm { .. } => "FARM",
             Reset { .. } => "RESET",
@@ -370,7 +361,6 @@ impl Command {
             Owns { .. } => "OWNS",
             Play { .. } => "PLAY",
             Redeem { .. } => "REDEEM",
-            RedeemPoints { .. } => "REDEEMPOINTS",
             Loot { .. } => "LOOT",
             Transfer { .. } => "TRANSFER",
             TransferAdvanced { .. } => "TRANSFER^",
@@ -427,7 +417,6 @@ fn dispatch_bot(cmd: &Command, bot: &dyn BotApi) -> Result<String, String> {
         TwoFactorAuth { .. } => bot.two_factor_auth(),
         TwoFactorAuthConfirm { accept, .. } => bot.two_factor_auth_confirm(*accept),
         AddLicense { app_ids, .. } => bot.add_license(app_ids),
-        RemoveLicense { app_ids, .. } => bot.remove_license(app_ids),
         _ => bot.handle(cmd),
     }
 }
@@ -481,10 +470,10 @@ pub fn min_access(cmd: &Command) -> u8 {
         | Command::Resume { .. } => FAMILY_SHARING,
         Command::PausePermanent { .. } => OPERATOR,
         Command::AddLicense { .. } | Command::Inventory { .. } | Command::Owns { .. }
-        | Command::Redeem { .. } | Command::RedeemPoints { .. } => OPERATOR,
+        | Command::Redeem { .. } => OPERATOR,
         Command::Unknown { .. } => OPERATOR,
         Command::TwoFactorAuth { .. } | Command::TwoFactorAuthConfirm { .. }
-        | Command::Balance { .. } | Command::Level { .. } | Command::Points { .. }
+        | Command::Balance { .. } | Command::Level { .. }
         | Command::Farm { .. } | Command::Reset { .. } | Command::Unpack { .. }
         | Command::Play { .. } | Command::Loot { .. } | Command::Transfer { .. }
         | Command::TransferAdvanced { .. } | Command::Nickname { .. }
@@ -493,7 +482,7 @@ pub fn min_access(cmd: &Command) -> u8 {
         | Command::MatchActivelyBlacklist { .. } | Command::TradingBlacklist { .. }
         | Command::ListEdit { .. } | Command::BackgroundGamesRedeemer { .. }
         | Command::BackgroundGamesRedeemerClear { .. } | Command::Start { .. }
-        | Command::Stop { .. } | Command::RemoveLicense { .. } => MASTER,
+        | Command::Stop { .. } => MASTER,
         Command::Stats { .. } | Command::Restart { .. } | Command::Encrypt { .. }
         | Command::Hash { .. } | Command::Exit | Command::Update { .. } => OWNER,
     }
@@ -694,13 +683,14 @@ mod tests {
             Some(Command::AddLicense { target: "bot1".into(), app_ids: vec![730] }));
         assert_eq!(parse("!ala 730,570"),
             Some(Command::AddLicense { target: "XRF".into(), app_ids: vec![730, 570] }));
-        assert_eq!(parse("!rl bot1 730"),
-            Some(Command::RemoveLicense { target: "bot1".into(), app_ids: vec![730] }));
-        assert_eq!(parse("!rmlicense bot1 730"),
-            Some(Command::RemoveLicense { target: "bot1".into(), app_ids: vec![730] }));
+        // Removed commands (POINTS/REDEEMPOINTS/RMLICENSE, 2026-12-08)
+        // parse as Unknown, like any other unmodelled command.
+        assert_eq!(parse("!rl bot1 730"), Some(Command::Unknown { name: "rl".into() }));
+        assert_eq!(parse("!rmlicense bot1 730"), Some(Command::Unknown { name: "rmlicense".into() }));
+        assert_eq!(parse("!points bot1"), Some(Command::Unknown { name: "points".into() }));
+        assert_eq!(parse("!rp bot1 730"), Some(Command::Unknown { name: "rp".into() }));
         assert_eq!(parse("!balance"), Some(Command::Balance { target: None }));
         assert_eq!(parse("!level bot1"), Some(Command::Level { target: Some("bot1".into()) }));
-        assert_eq!(parse("!points bot1"), Some(Command::Points { target: Some("bot1".into()) }));
         assert_eq!(parse("!inventory"), Some(Command::Inventory { target: None }));
         assert_eq!(parse("!farm bot1"), Some(Command::Farm { target: Some("bot1".into()) }));
         assert_eq!(parse("!owns bot1 portal"),
@@ -713,8 +703,6 @@ mod tests {
             Some(Command::Redeem { target: "bot1".into(), keys: vec!["AAAAA-BBBBB-CCCCC".into()], foreground: false, flags: vec![] }));
         assert_eq!(parse("!redeem^ bot1 FD,SI KEY1,KEY2"),
             Some(Command::Redeem { target: "bot1".into(), flags: vec!["FD".into(), "SI".into()], keys: vec!["KEY1".into(), "KEY2".into()], foreground: true }));
-        assert_eq!(parse("!rp bot1 730"),
-            Some(Command::RedeemPoints { target: "bot1".into(), app_ids: vec![730] }));
         assert_eq!(parse("!loot bot1"),
             Some(Command::Loot { target: "bot1".into(), args: vec![] }));
         assert_eq!(parse("!transfer bot1 bot2"),
@@ -776,9 +764,6 @@ mod tests {
         }
         fn add_license(&self, app_ids: &[u32]) -> Result<String, String> {
             self.record(&format!("addlicense {app_ids:?}"))
-        }
-        fn remove_license(&self, app_ids: &[u32]) -> Result<String, String> {
-            self.record(&format!("rmlicense {app_ids:?}"))
         }
         fn handle(&self, cmd: &Command) -> Result<String, String> {
             self.record(&format!("handle {}", cmd.name()))
@@ -943,7 +928,6 @@ mod tests {
             fn two_factor_auth(&self) -> Result<String, String> { Err("nope".into()) }
             fn two_factor_auth_confirm(&self, _: bool) -> Result<String, String> { Err("nope".into()) }
             fn add_license(&self, _: &[u32]) -> Result<String, String> { Err("nope".into()) }
-            fn remove_license(&self, _: &[u32]) -> Result<String, String> { Err("nope".into()) }
         }
         struct OneResolver {
             bot: FailingBot,

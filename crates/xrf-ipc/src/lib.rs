@@ -82,7 +82,6 @@ pub fn routes() -> Vec<(&'static str, &'static str)> {
         ("*", "/Api/Bot/{botNames}/TwoFactorAuthentication/Confirmations"),
         ("*", "/Api/Bot/{botNames}/Redeem"),
         ("*", "/Api/Bot/{botNames}/AddLicense"),
-        ("*", "/Api/Bot/{botNames}/RemoveLicense"),
         ("POST", "/Api/Command"),
         ("GET", "/Api/NLog"),
         ("GET", "/Api/NLog/File"),
@@ -222,17 +221,9 @@ pub trait BotApi: Send + Sync {
     fn add_license(&self, _name: &str, _apps: Vec<u32>) -> Result<bool, String> {
         Err("AddLicense is not available for this bot.".into())
     }
-    /// ASF's POST /Api/Bot/{botNames}/RemoveLicense.
-    fn remove_license(&self, _name: &str, _apps: Vec<u32>) -> Result<bool, String> {
-        Err("RemoveLicense is not available for this bot.".into())
-    }
     /// ASF's POST /Api/Bot/{botNames}/Redeem.
     fn redeem_keys(&self, _name: &str, _keys: Vec<String>) -> Result<bool, String> {
         Err("Redeem is not available for this bot.".into())
-    }
-    /// ASF's POST /Api/Bot/{botNames}/RedeemPoints/{definitionID}.
-    fn redeem_points(&self, _name: &str, _definition_id: u32) -> Result<bool, String> {
-        Err("RedeemPoints is not available for this bot.".into())
     }
     /// ASF's POST /Api/Bot/{botNames}/Input (EInputType + value).
     fn bot_input(&self, _name: &str, _input_type: i32, _value: String) -> Result<bool, String> {
@@ -1188,18 +1179,6 @@ async fn bot_add_license(
     .await
 }
 
-async fn bot_remove_license(
-    State(state): State<AppState>,
-    Path(bot_names): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> Envelope {
-    let apps = apps_from_body(&body);
-    bot_action_blocking(&state, &bot_names, move |handler, name| {
-        handler.remove_license(name, apps.clone())
-    })
-    .await
-}
-
 async fn bot_redeem(
     State(state): State<AppState>,
     Path(bot_names): Path<String>,
@@ -1216,16 +1195,6 @@ async fn bot_redeem(
         .unwrap_or_default();
     bot_action_blocking(&state, &bot_names, move |handler, name| {
         handler.redeem_keys(name, keys.clone())
-    })
-    .await
-}
-
-async fn bot_redeem_points(
-    State(state): State<AppState>,
-    Path((bot_names, definition_id)): Path<(String, u32)>,
-) -> Envelope {
-    bot_action_blocking(&state, &bot_names, move |handler, name| {
-        handler.redeem_points(name, definition_id)
     })
     .await
 }
@@ -1733,6 +1702,13 @@ async fn swagger_get(
     if let Some(paths) = document["paths"].as_object_mut() {
         paths.remove("/Api/Plugins");
         paths.remove("/Api/Plugins/Update");
+        // POINTS / REDEEMPOINTS / RMLICENSE were removed entirely
+        // (user decision, 2026-12-08): the operations are not served,
+        // so they must not appear in the document either.
+        paths.retain(|key, _| {
+            !key.starts_with("/Api/Bot/{botNames}/RemoveLicense")
+                && !key.starts_with("/Api/Bot/{botNames}/RedeemPoints")
+        });
     }
     Json(document)
 }
@@ -2013,18 +1989,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/nlog", get(nlog_ws))
         .route("/Api/Bot/{botNames}/AddLicense", post(bot_add_license))
         .route("/api/bot/{botNames}/addlicense", post(bot_add_license))
-        .route("/Api/Bot/{botNames}/RemoveLicense", post(bot_remove_license))
-        .route("/api/bot/{botNames}/removelicense", post(bot_remove_license))
         .route("/Api/Bot/{botNames}/Redeem", post(bot_redeem))
         .route("/api/bot/{botNames}/redeem", post(bot_redeem))
-        .route(
-            "/Api/Bot/{botNames}/RedeemPoints/{definition_id}",
-            post(bot_redeem_points),
-        )
-        .route(
-            "/api/bot/{botNames}/redeempoints/{definition_id}",
-            post(bot_redeem_points),
-        )
         .route("/Api/Bot/{botNames}/Input", post(bot_input))
         .route("/api/bot/{botNames}/input", post(bot_input))
         .route("/Api/Bot/{bot_name}/Rename", post(bot_rename))
