@@ -105,6 +105,11 @@ struct BotHandle {
     /// Lock-free submitted-code slot of the live client (see
     /// SteamKitClient::manual_code_slot); None for fake handles.
     manual_code: Option<Arc<Mutex<Option<String>>>>,
+    /// Last state a full details call observed (connected, SteamID,
+    /// avatar): the skeleton answer for a busy bot reports these
+    /// instead of a hard offline, which made healthy bots flicker
+    /// Offline in the panel whenever they were momentarily busy.
+    last_known: Mutex<(bool, Option<u64>, Option<String>)>,
 }
 
 /// Weak registry of every live handle, so a bot can find a peer bot
@@ -158,6 +163,7 @@ impl BotHandle {
             tokens_path: None,
             awaiting_probe: None,
             manual_code: None,
+            last_known: Mutex::new((false, None, None)),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -189,6 +195,7 @@ impl BotHandle {
             tokens_path: Some(tokens_path),
             awaiting_probe: Some(awaiting_probe),
             manual_code: Some(manual_code),
+            last_known: Mutex::new((false, None, None)),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -861,6 +868,11 @@ impl BotHandle {
     /// from the bot's own file.
     fn details_skeleton(&self) -> serde_json::Value {
         let required_input = self.awaiting_input_probe();
+        let (online, steam_id, avatar_hash) = self
+            .last_known
+            .lock()
+            .map(|lk| lk.clone())
+            .unwrap_or((false, None, None));
         let config_json = std::fs::read_to_string(self.config_dir.join(format!("{}.json", self.name)))
             .ok()
             .and_then(|text| xrf_config::BotConfig::from_json(&text).ok())
@@ -877,19 +889,19 @@ impl BotHandle {
             },
             "GamesToRedeemInBackgroundCount": self.load_db().games_to_redeem_in_background.len(),
             "HasMobileAuthenticator": self.ma.lock().unwrap().is_some(),
-            "IsConnectedAndLoggedOn": false,
+            "IsConnectedAndLoggedOn": online,
             "IsPlayingPossible": true,
             "PublicIP": null,
-            "s_SteamID": null,
+            "s_SteamID": steam_id.map(|id| id.to_string()),
             "AccountFlags": 0,
-            "AvatarHash": null,
+            "AvatarHash": avatar_hash,
             "RequiredInput": if required_input == 6 { 0 } else { required_input },
             "AwaitingDeviceConfirmation": required_input == 6,
             "BotConfig": config_json,
             "KeepRunning": config_json.get("Enabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "Nickname": null,
             "QrChallengeURL": null,
-            "SteamID": 0,
+            "SteamID": steam_id.unwrap_or(0),
             "WalletBalance": 0,
             "WalletBalanceDelayed": 0,
             "WalletCurrency": 0
@@ -1022,6 +1034,9 @@ impl BotHandle {
         };
         let farming = state == xrf_core::BotState::Farming;
         let online = matches!(state, xrf_core::BotState::Online | xrf_core::BotState::Farming);
+        if let Ok(mut lk) = self.last_known.lock() {
+            *lk = (online, steam_id, avatar_hash.clone());
+        }
         let current: Vec<&xrf_core::FarmGame> =
             games.iter().filter(|g| played.contains(&g.app_id)).collect();
         // ASF-style estimate: batch-boost deficit is shared across the
