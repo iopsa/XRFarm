@@ -102,6 +102,9 @@ struct BotHandle {
     /// Lock-free Guard wait probe (live bots only): lets the creation
     /// gate poll the logon wait state without touching the bot mutex.
     awaiting_probe: Option<Arc<std::sync::atomic::AtomicU8>>,
+    /// Lock-free submitted-code slot of the live client (see
+    /// SteamKitClient::manual_code_slot); None for fake handles.
+    manual_code: Option<Arc<Mutex<Option<String>>>>,
 }
 
 /// Weak registry of every live handle, so a bot can find a peer bot
@@ -154,6 +157,7 @@ impl BotHandle {
             ma: Mutex::new(ma),
             tokens_path: None,
             awaiting_probe: None,
+            manual_code: None,
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -172,6 +176,7 @@ impl BotHandle {
     fn live(name: String, config: xrf_config::BotConfig, ma: Option<MaData>, tokens_path: PathBuf) -> Arc<Self> {
         let client = xrf_steam::SteamKitClient::new().expect("steamkit client init");
         let awaiting_probe = client.awaiting_probe();
+        let manual_code = client.manual_code_slot();
         let config_dir = tokens_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("config"));
         xrf_steam::init_app_id_cache(config_dir.join("AppID.json"));
         let handle = Arc::new(Self {
@@ -183,6 +188,7 @@ impl BotHandle {
             ma: Mutex::new(ma),
             tokens_path: Some(tokens_path),
             awaiting_probe: Some(awaiting_probe),
+            manual_code: Some(manual_code),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -834,6 +840,63 @@ impl BotHandle {
 
     /// ASF's full `Bot` object for the IPC (ASF-ui's dashboard data).
     fn details(&self) -> serde_json::Value {
+        // A logon holds the bot mutex for its whole duration — minutes
+        // at a Guard wait. Blocking here would freeze the panel's bot
+        // list behind any connecting bot (and hide exactly the wait
+        // state the user needs to act on), so a busy bot answers with
+        // a skeleton built from lock-free state instead.
+        let busy = match &self.inner {
+            Inner::Fake(bot) => bot.try_lock().is_err(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.try_lock().is_err(),
+        };
+        if busy {
+            return self.details_skeleton();
+        }
+        self.details_full()
+    }
+
+    /// Everything the panel needs to show what a mid-logon bot is
+    /// waiting for: the Guard probe is lock-free and the config comes
+    /// from the bot's own file.
+    fn details_skeleton(&self) -> serde_json::Value {
+        let required_input = self.awaiting_input_probe();
+        let config_json = std::fs::read_to_string(self.config_dir.join(format!("{}.json", self.name)))
+            .ok()
+            .and_then(|text| xrf_config::BotConfig::from_json(&text).ok())
+            .and_then(|cfg| serde_json::to_value(&cfg).ok())
+            .unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "BotName": self.name,
+            "CardsFarmer": {
+                "CurrentGamesFarming": Vec::<serde_json::Value>::new(),
+                "CurrentGamesPlaying": Vec::<serde_json::Value>::new(),
+                "GamesToFarm": Vec::<serde_json::Value>::new(),
+                "Paused": *self.paused.lock().unwrap(),
+                "TimeRemaining": "00:00:00"
+            },
+            "GamesToRedeemInBackgroundCount": self.load_db().games_to_redeem_in_background.len(),
+            "HasMobileAuthenticator": self.ma.lock().unwrap().is_some(),
+            "IsConnectedAndLoggedOn": false,
+            "IsPlayingPossible": true,
+            "PublicIP": null,
+            "s_SteamID": null,
+            "AccountFlags": 0,
+            "AvatarHash": null,
+            "RequiredInput": if required_input == 6 { 0 } else { required_input },
+            "AwaitingDeviceConfirmation": required_input == 6,
+            "BotConfig": config_json,
+            "KeepRunning": config_json.get("Enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "Nickname": null,
+            "QrChallengeURL": null,
+            "SteamID": 0,
+            "WalletBalance": 0,
+            "WalletBalanceDelayed": 0,
+            "WalletCurrency": 0
+        })
+    }
+
+    fn details_full(&self) -> serde_json::Value {
         let _game = |g: &xrf_core::FarmGame| serde_json::json!({
             "AppID": g.app_id, "GameName": g.name, "CardsRemaining": g.cards_remaining, "HoursPlayed": g.hours_played
         });
@@ -1333,20 +1396,42 @@ impl BotHandle {
     }
 
     fn set_guard_code(&self, code: Option<String>) {
+        // The in-flight logon first: its authenticator polls this slot,
+        // and the bot mutex is held for the whole logon, so the slot is
+        // the only way a code reaches a waiting bot. The preset write
+        // (for later attempts) is best-effort for the same reason.
+        if let Some(slot) = &self.manual_code {
+            if let Ok(mut s) = slot.lock() {
+                *s = code.clone();
+            }
+        }
         match &self.inner {
             Inner::Fake(_) => {}
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().set_auth_code(code),
+            Inner::Live(bot) => {
+                if let Ok(mut b) = bot.try_lock() {
+                    b.set_auth_code(code);
+                }
+            }
         }
     }
 
     /// ASF's INPUT TwoFactorAuthentication: a one-time 2FA code to use
     /// at the next logon.
     fn set_two_factor_code(&self, code: Option<String>) {
+        if let Some(slot) = &self.manual_code {
+            if let Ok(mut s) = slot.lock() {
+                *s = code.clone();
+            }
+        }
         match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap().set_two_factor_code(code),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().set_two_factor_code(code),
+            Inner::Live(bot) => {
+                if let Ok(mut b) = bot.try_lock() {
+                    b.set_two_factor_code(code);
+                }
+            }
         }
     }
 

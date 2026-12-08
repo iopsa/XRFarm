@@ -417,6 +417,14 @@ impl SteamKitClient {
     pub fn awaiting_probe(&self) -> Arc<AtomicU8> {
         Arc::clone(&self.awaiting)
     }
+
+    /// Lock-free handle to the submitted-code slot, for the same
+    /// reason as the awaiting probe: the bot mutex is held for the
+    /// whole logon, so a Guard code typed into the panel can only
+    /// reach the waiting authenticator through this slot.
+    pub fn manual_code_slot(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.manual_code)
+    }
 }
 
 impl SteamClient for SteamKitClient {
@@ -589,9 +597,12 @@ impl SteamClient for SteamKitClient {
         // A fresh attempt must not inherit a stale wait state or a code
         // submitted for a previous session.
         self.awaiting.store(0, Ordering::SeqCst);
-        if let Ok(mut slot) = self.manual_code.lock() {
-            *slot = None;
-        }
+        // A code submitted while the previous attempt was parked at a
+        // step that could not consume it (an app-approval wait) is not
+        // stale: it becomes this attempt's preset below, so the retry
+        // takes the code path. The slot is emptied either way — a code
+        // is spent by the attempt that takes it.
+        let submitted_code = self.manual_code.lock().ok().and_then(|mut slot| slot.take());
         // Nor may it serve the previous session's data: licenses, the
         // named-games cache and the web session all belong to the
         // session that just ended. The reconnect path never calls
@@ -608,8 +619,8 @@ impl SteamClient for SteamKitClient {
         }
         let awaiting_flag = Arc::clone(&self.awaiting);
         let authenticator = Arc::new(GuardAuthenticator {
-            email_code: self.auth_code.clone(),
-            device_code: self.two_factor_code.clone(),
+            email_code: submitted_code.clone().or_else(|| self.auth_code.clone()),
+            device_code: submitted_code.or_else(|| self.two_factor_code.clone()),
             manual_code: Arc::clone(&self.manual_code),
             last_code: Mutex::new(None),
             awaiting: Arc::clone(&self.awaiting),
