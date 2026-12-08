@@ -164,6 +164,7 @@ impl BotHandle {
         let client = xrf_steam::SteamKitClient::new().expect("steamkit client init");
         let awaiting_probe = client.awaiting_probe();
         let config_dir = tokens_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("config"));
+        xrf_steam::init_app_id_cache(config_dir.join("AppID.json"));
         let handle = Arc::new(Self {
             name: name.clone(),
             inner: Inner::Live(Mutex::new(Bot::new(name, config, client))),

@@ -984,17 +984,24 @@ impl SteamClient for SteamKitClient {
                     }
                 }
                 let owned_ids: Vec<u32> = owned.into_iter().collect();
-                // Fetch app names too (ASF's `owns` lists them): PICS app
-                // info carries the display name under common/name.
-                let mut named: Vec<(u32, String)> =
-                    owned_ids.iter().map(|id| (*id, String::new())).collect();
-                if !owned_ids.is_empty() {
+                // Names/types (ASF's `owns` lists them) come from the
+                // persistent AppID.json cache first; only missing or stale
+                // (>30 days) entries are fetched from PICS (app info
+                // carries the display name under common/name) and then
+                // recorded, so this costs Steam traffic once per app, not
+                // once per query or per process start.
+                let now = crate::app_id_cache::now_secs();
+                let to_fetch: Vec<u32> = match crate::app_id_cache::shared().lock() {
+                    Ok(cache) => cache.missing_or_stale(&owned_ids, now),
+                    Err(_) => owned_ids.clone(),
+                };
+                if !to_fetch.is_empty() {
                     let app_tokens = apps
-                        .pics_get_access_tokens_for_ids(&owned_ids, &[])
+                        .pics_get_access_tokens_for_ids(&to_fetch, &[])
                         .await
                         .map(|cb| cb.app_tokens().clone())
                         .unwrap_or_default();
-                    let app_requests: Vec<PICSRequest> = owned_ids
+                    let app_requests: Vec<PICSRequest> = to_fetch
                         .iter()
                         .map(|id| PICSRequest::new(*id, app_tokens.get(id).copied().unwrap_or(0)))
                         .collect();
@@ -1023,29 +1030,57 @@ impl SteamClient for SteamKitClient {
                                 }
                             }
                         }
-                        for entry in &mut named {
-                            if let Some(name) = names.get(&entry.0) {
-                                entry.1 = name.clone();
+                        if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
+                            for (id, name) in &names {
+                                cache.put(
+                                    *id,
+                                    name.clone(),
+                                    types.get(id).cloned().unwrap_or_default(),
+                                    now,
+                                );
                             }
+                            cache.save();
                         }
-                        // Games only for the named list (ASF-ui's games
-                        // picker): PICS marks DLC/tools/soundtracks via
-                        // common/type; entries whose type could not be read
-                        // are kept so real games never vanish silently.
-                        let before = named.len();
-                        named.retain(|(id, _)| {
-                            types
-                                .get(id)
-                                .map(|ty| ty.eq_ignore_ascii_case("game"))
-                                .unwrap_or(true)
-                        });
-                        eprintln!(
-                            "owned games list: {} games kept, {} non-game entries (DLC/tool/etc.) filtered out",
-                            named.len(),
-                            before - named.len()
-                        );
                     }
                 }
+                // Assemble the named list from fresh cache entries; an ID
+                // without one keeps an empty name and an unknown type,
+                // exactly like an unread PICS entry before this cache.
+                let snapshot: std::collections::HashMap<u32, (String, String)> =
+                    match crate::app_id_cache::shared().lock() {
+                        Ok(cache) => owned_ids
+                            .iter()
+                            .filter_map(|id| {
+                                cache.fresh(*id, now).map(|e| (*id, (e.name.clone(), e.app_type.clone())))
+                            })
+                            .collect(),
+                        Err(_) => std::collections::HashMap::new(),
+                    };
+                eprintln!(
+                    "AppID names: {} from cache, {} requested from Steam",
+                    snapshot.len(),
+                    to_fetch.len()
+                );
+                let mut named: Vec<(u32, String)> = owned_ids
+                    .iter()
+                    .map(|id| (*id, snapshot.get(id).map(|(n, _)| n.clone()).unwrap_or_default()))
+                    .collect();
+                // Games only for the named list (ASF-ui's games
+                // picker): PICS marks DLC/tools/soundtracks via
+                // common/type; entries whose type could not be read
+                // are kept so real games never vanish silently.
+                let before = named.len();
+                named.retain(|(id, _)| {
+                    snapshot
+                        .get(id)
+                        .map(|(_, ty)| ty.is_empty() || ty.eq_ignore_ascii_case("game"))
+                        .unwrap_or(true)
+                });
+                eprintln!(
+                    "owned games list: {} games kept, {} non-game entries (DLC/tool/etc.) filtered out",
+                    named.len(),
+                    before - named.len()
+                );
                 if let Ok(mut cache) = games_cache.lock() {
                     *cache = named;
                 }
@@ -1063,6 +1098,19 @@ impl SteamClient for SteamKitClient {
         }
         let _ = self.owned_app_ids();
         self.games_cache.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    fn note_app_names(&mut self, apps: &[(u32, String)]) {
+        if apps.is_empty() {
+            return;
+        }
+        let now = crate::app_id_cache::now_secs();
+        if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
+            for (id, name) in apps {
+                cache.note_name(*id, name, now);
+            }
+            cache.save();
+        }
     }
 
     fn wallet(&self) -> Option<(i64, i32)> {

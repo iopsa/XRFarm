@@ -418,7 +418,11 @@ impl<C: SteamClient> Bot<C> {
             games.retain(|g| g.hours_played > 0.0);
         }
         let ordered = crate::cards::order_games(games, &self.config.farming_orders, &self.farming_priority);
+        // Badge pages carry current names: record them in the AppID.json
+        // cache so owns queries never ask PICS for these apps.
+        let noted: Vec<(u32, String)> = ordered.iter().map(|g| (g.app_id, g.name.clone())).collect();
         self.farming.set_badge_games(ordered);
+        self.client.note_app_names(&noted);
         if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
             self.apply_play_selection();
         }

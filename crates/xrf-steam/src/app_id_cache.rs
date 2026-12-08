@@ -1,0 +1,242 @@
+//! Persistent AppID -> (name, type) cache, stored as `AppID.json` in the
+//! config directory and shared by every bot in the process.
+//!
+//! PICS app info is the expensive part of an `owns` query (one product-info
+//! round trip per owned app), and app names/types are universal data that
+//! barely ever change — so they are fetched from Steam exactly once,
+//! recorded here, and served from disk afterwards. Entries go stale after
+//! [`STALE_AFTER_SECS`] and are then refreshed lazily, the next time an
+//! owns query actually needs them; names learned from badge pages (which
+//! the bot scrapes anyway) overwrite entries for free via
+//! [`AppIdCache::note_name`]. A missing or corrupt file is simply an empty
+//! cache: worst case, behavior degrades to fetching from PICS every time,
+//! exactly like before this cache existed.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+/// How long a recorded entry stays fresh: 30 days.
+pub const STALE_AFTER_SECS: u64 = 30 * 24 * 60 * 60;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppIdEntry {
+    pub name: String,
+    /// PICS `common/type` ("Game", "DLC", "Tool", ...); empty = unknown.
+    pub app_type: String,
+    /// Epoch seconds when this entry was last fetched/confirmed.
+    pub fetched: u64,
+}
+
+#[derive(Default)]
+pub struct AppIdCache {
+    path: Option<PathBuf>,
+    entries: HashMap<u32, AppIdEntry>,
+    loaded: bool,
+    dirty: bool,
+}
+
+impl AppIdCache {
+    /// Point the cache at its file and load it (once). Later calls keep the
+    /// first path: the whole process shares one config directory.
+    pub fn set_path(&mut self, path: PathBuf) {
+        if self.path.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        self.path = Some(path);
+        self.loaded = false;
+        self.load();
+    }
+
+    fn load(&mut self) {
+        self.loaded = true;
+        self.entries.clear();
+        let Some(path) = &self.path else { return };
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+        let Some(object) = value.as_object() else { return };
+        for (key, entry) in object {
+            let Ok(id) = key.parse::<u32>() else { continue };
+            let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+            let app_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+            let fetched = entry.get("fetched").and_then(|v| v.as_u64()).unwrap_or(0);
+            self.entries.insert(id, AppIdEntry { name, app_type, fetched });
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if !self.loaded {
+            self.load();
+        }
+    }
+
+    /// The entry for `id` if it exists and is not stale. An entry stamped
+    /// in the future (clock skew) counts as fresh.
+    pub fn fresh(&self, id: u32, now: u64) -> Option<&AppIdEntry> {
+        let entry = self.entries.get(&id)?;
+        if entry.fetched <= now && now - entry.fetched > STALE_AFTER_SECS {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// Which of `ids` have no fresh entry and must be fetched from Steam.
+    pub fn missing_or_stale(&self, ids: &[u32], now: u64) -> Vec<u32> {
+        ids.iter().copied().filter(|id| self.fresh(*id, now).is_none()).collect()
+    }
+
+    /// Record a freshly fetched entry.
+    pub fn put(&mut self, id: u32, name: String, app_type: String, now: u64) {
+        let entry = AppIdEntry { name, app_type, fetched: now };
+        if self.entries.get(&id) != Some(&entry) {
+            self.entries.insert(id, entry);
+            self.dirty = true;
+        }
+    }
+
+    /// Learn/refresh just a name (badge pages carry current names but no
+    /// type): updates the name and the freshness stamp, keeps the type.
+    pub fn note_name(&mut self, id: u32, name: &str, now: u64) {
+        if name.is_empty() {
+            return;
+        }
+        let entry = self.entries.entry(id).or_insert_with(|| AppIdEntry {
+            name: String::new(),
+            app_type: String::new(),
+            fetched: 0,
+        });
+        if entry.name != name || entry.fetched != now {
+            entry.name = name.to_owned();
+            entry.fetched = now;
+            self.dirty = true;
+        }
+    }
+
+    /// Persist pending changes atomically (temp file + rename), so a crash
+    /// mid-write can never leave a torn AppID.json behind.
+    pub fn save(&mut self) {
+        self.ensure_loaded();
+        if !self.dirty {
+            return;
+        }
+        let Some(path) = &self.path else { return };
+        let mut object = serde_json::Map::new();
+        for (id, entry) in &self.entries {
+            object.insert(
+                id.to_string(),
+                serde_json::json!({
+                    "name": entry.name,
+                    "type": entry.app_type,
+                    "fetched": entry.fetched,
+                }),
+            );
+        }
+        let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(object)) else {
+            return;
+        };
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            self.dirty = false;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// The process-wide shared cache (one AppID.json serves all bots).
+pub fn shared() -> &'static Mutex<AppIdCache> {
+    static SHARED: OnceLock<Mutex<AppIdCache>> = OnceLock::new();
+    SHARED.get_or_init(|| Mutex::new(AppIdCache::default()))
+}
+
+/// Point the shared cache at `<config dir>/AppID.json`. Called when the
+/// first live bot is created; harmless to call again.
+pub fn init_app_id_cache(path: PathBuf) {
+    if let Ok(mut cache) = shared().lock() {
+        cache.set_path(path);
+    }
+}
+
+/// Epoch seconds now (0 if the system clock is before the epoch).
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("xrf-appid-cache-{tag}-{}.json", std::process::id()))
+    }
+
+    #[test]
+    fn roundtrip_through_disk() {
+        let path = temp_path("roundtrip");
+        let _ = std::fs::remove_file(&path);
+        let mut cache = AppIdCache::default();
+        cache.set_path(path.clone());
+        cache.put(730, "Counter-Strike 2".to_owned(), "Game".to_owned(), 1_000);
+        cache.put(570, "Dota 2".to_owned(), "Game".to_owned(), 1_000);
+        cache.save();
+
+        let mut reloaded = AppIdCache::default();
+        reloaded.set_path(path.clone());
+        assert_eq!(reloaded.len(), 2);
+        let entry = reloaded.fresh(730, 2_000).expect("fresh entry");
+        assert_eq!(entry.name, "Counter-Strike 2");
+        assert_eq!(entry.app_type, "Game");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn staleness_window() {
+        let mut cache = AppIdCache::default();
+        cache.put(730, "CS 2".to_owned(), "Game".to_owned(), 1_000);
+        assert!(cache.fresh(730, 1_000 + STALE_AFTER_SECS).is_some());
+        assert!(cache.fresh(730, 1_001 + STALE_AFTER_SECS).is_none());
+        assert_eq!(
+            cache.missing_or_stale(&[730, 570], 1_001 + STALE_AFTER_SECS),
+            vec![730, 570]
+        );
+        // Clock skew: a future stamp counts as fresh, never as stale.
+        assert!(cache.fresh(730, 500).is_some());
+    }
+
+    #[test]
+    fn corrupt_file_is_an_empty_cache() {
+        let path = temp_path("corrupt");
+        std::fs::write(&path, "{ this is not json").unwrap();
+        let mut cache = AppIdCache::default();
+        cache.set_path(path.clone());
+        assert!(cache.is_empty());
+        assert_eq!(cache.missing_or_stale(&[730], 1_000), vec![730]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn note_name_keeps_type_and_refreshes_stamp() {
+        let mut cache = AppIdCache::default();
+        cache.put(730, "Old Name".to_owned(), "Game".to_owned(), 100);
+        cache.note_name(730, "New Name", 200);
+        let entry = cache.fresh(730, 200).expect("entry");
+        assert_eq!(entry.name, "New Name");
+        assert_eq!(entry.app_type, "Game");
+        assert_eq!(entry.fetched, 200);
+        // A badge name for an unknown app creates a type-less entry.
+        cache.note_name(570, "Dota 2", 200);
+        assert_eq!(cache.fresh(570, 200).map(|e| e.app_type.as_str()), Some(""));
+        // Empty names never overwrite.
+        cache.note_name(730, "", 300);
+        assert_eq!(cache.fresh(730, 300).map(|e| e.name.as_str()), Some("New Name"));
+    }
+}

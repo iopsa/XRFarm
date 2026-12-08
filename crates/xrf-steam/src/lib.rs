@@ -34,6 +34,7 @@ pub struct SessionTokens {
 }
 
 /// The subset of SteamKit2's surface that ASF's bot core actually uses.
+pub mod app_id_cache;
 pub mod web;
 
 /// The parental-control facts Steam reports in the logon response
@@ -88,6 +89,11 @@ pub trait SteamClient {
     fn owned_games(&self) -> Vec<(u32, String)> {
         self.owned_app_ids().into_iter().map(|id| (id, String::new())).collect()
     }
+    /// Names learned from another channel (badge-page discovery carries
+    /// current names): live clients record them in the persistent
+    /// AppID.json cache so PICS never has to be asked for them. Default:
+    /// ignored (fake client).
+    fn note_app_names(&mut self, _apps: &[(u32, String)]) {}
     /// Own avatar hash (hex), once Steam has told us our persona state.
     fn avatar_hash(&self) -> Option<String> {
         None
@@ -230,6 +236,7 @@ pub fn build_play_entries(
 mod steamkit_client;
 #[cfg(feature = "steamkit")]
 pub use steamkit_client::SteamKitClient;
+pub use app_id_cache::init_app_id_cache;
 
 /// In-memory fake for tests and `--dry-run`. Never touches the network.
 #[derive(Default)]
