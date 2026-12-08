@@ -72,6 +72,13 @@ struct BotHandle {
     name: String,
     inner: Inner,
     paused: Mutex<bool>,
+    /// Set when this handle was rolled back or deleted while a start
+    /// may still be in flight: a retired handle persists nothing and
+    /// arms no farming loop.
+    retired: std::sync::atomic::AtomicBool,
+    /// Bumped on every explicit pause/resume, so a timed-pause timer
+    /// can tell its own pause apart from a later, unrelated one.
+    pause_gen: std::sync::atomic::AtomicU64,
     ma: Mutex<Option<MaData>>,
     tokens_path: Option<PathBuf>,
     config_dir: PathBuf,
@@ -142,6 +149,8 @@ impl BotHandle {
             name: name.clone(),
             inner: Inner::Fake(Mutex::new(Bot::new(name, config, FakeSteamClient::default()))),
             paused: Mutex::new(false),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            pause_gen: std::sync::atomic::AtomicU64::new(0),
             ma: Mutex::new(ma),
             tokens_path: None,
             awaiting_probe: None,
@@ -169,6 +178,8 @@ impl BotHandle {
             name: name.clone(),
             inner: Inner::Live(Mutex::new(Bot::new(name, config, client))),
             paused: Mutex::new(false),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            pause_gen: std::sync::atomic::AtomicU64::new(0),
             ma: Mutex::new(ma),
             tokens_path: Some(tokens_path),
             awaiting_probe: Some(awaiting_probe),
@@ -436,6 +447,7 @@ impl BotHandle {
         let assets: Vec<Asset> = items.iter().map(Asset::from_trade_item).collect();
         // Card counts per game, cached in the global database (ASF.db)
         // exactly like ASF's GlobalDatabase.CardCountsPerGame.
+        let _gdb_guard = GLOBAL_DB_LOCK.lock().unwrap();
         let gdb_path = self.config_dir.join("XRF.db");
         let mut gdb = xrf_config::database::GlobalDatabase::load(&gdb_path).unwrap_or_default();
         let mut counts = gdb.card_counts_per_game.clone();
@@ -709,6 +721,9 @@ impl BotHandle {
     /// loop cadence). Started once per handle, on first successful start.
     fn ensure_farming_loop(&self) {
         use std::sync::atomic::Ordering;
+        if self.is_retired() {
+            return;
+        }
         if self.farming_loop_started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1238,7 +1253,7 @@ impl BotHandle {
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock().unwrap().start().map_err(|e| format!("{e:?}")),
         };
-        if result.is_ok() {
+        if result.is_ok() && !self.is_retired() {
             #[cfg(feature = "steamkit")]
             if let (Inner::Live(bot), Some(path)) = (&self.inner, &self.tokens_path) {
                 if let Some(tokens) = bot.lock().unwrap().session_tokens() {
@@ -1247,9 +1262,17 @@ impl BotHandle {
                         "access_token": tokens.access_token,
                         "new_guard_data": tokens.new_guard_data,
                     });
+                    // Hold the db lock across both session writes
+                    // and re-check retirement inside it: rollback and
+                    // deletion take the same lock while removing the
+                    // files, so a start that finishes after its bot
+                    // was rolled back persists nothing.
+                    let _db_guard = self.db_guard();
+                    if self.is_retired() {
+                        return result.map(|()| format!("Bot {} started, state: {}", self.name, self.state_text()));
+                    }
                     let _ = std::fs::write(path, json.to_string());
                     // ASF's canonical store is the bot database.
-                    let _db_guard = self.db_guard();
                     let mut db = self.load_db();
                     db.refresh_token = Some(tokens.refresh_token.clone());
                     db.access_token = Some(tokens.access_token.clone());
@@ -1257,9 +1280,9 @@ impl BotHandle {
                 }
             }
         }
-        if result.is_ok() {
+        if result.is_ok() && !self.is_retired() {
             self.ensure_farming_loop();
-        } else if self.config_snapshot().enabled && !self.is_stopped_by_user() {
+        } else if !self.is_retired() && self.config_snapshot().enabled && !self.is_stopped_by_user() {
             // A failed start (Steam unreachable at boot, a transient
             // logon error) still arms the loop: its reconnect branch
             // retries with backoff instead of leaving the bot dead
@@ -1305,6 +1328,17 @@ impl BotHandle {
 
     fn is_stopped_by_user(&self) -> bool {
         self.load_db().stopped_by_user
+    }
+
+    /// Mark this handle retired (creation rollback or deletion while
+    /// a start may still be in flight). Checked by the start path
+    /// before it persists session files or arms the farming loop.
+    fn retire(&self) {
+        self.retired.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn set_stopped_by_user(&self, stopped: bool) {
@@ -1377,6 +1411,12 @@ static MAX_TRADE_HOLD_DURATION: Mutex<u8> = Mutex::new(15);
 
 /// SteamIDs of all bots in this process (self-registered by each bot's
 /// loop), for the trading engine's "is this partner one of our bots".
+/// Serializes load-modify-save sequences against the global XRF.db:
+/// per-bot db files have their own per-handle lock, but the global
+/// database is written by every bot's completed-sets round as well as
+/// by process startup.
+static GLOBAL_DB_LOCK: Mutex<()> = Mutex::new(());
+
 static ALL_BOT_IDS: Mutex<std::collections::BTreeSet<u64>> =
     Mutex::new(std::collections::BTreeSet::new());
 
@@ -1746,20 +1786,28 @@ impl CmdBotApi for BotHandle {
     fn pause(&self, permanent: bool) -> Result<String, String> {
         *self.paused.lock().unwrap() = true;
         self.set_paused_bot(true);
+        self.pause_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(format!("Bot {} paused{}.", self.name, if permanent { " permanently" } else { "" }))
     }
     fn resume(&self) -> Result<String, String> {
         *self.paused.lock().unwrap() = false;
         self.set_paused_bot(false);
+        self.pause_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(format!("Bot {} resumed.", self.name))
     }
     fn pause_timed(&self, resume_secs: Option<u64>) -> Result<String, String> {
         CmdBotApi::pause(self, false)?;
+        // The timer may only ever resume THIS pause: any later pause
+        // or resume is a newer user intent and bumps the generation,
+        // turning the pending timer into a no-op.
+        let gen = self.pause_gen.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(secs) = resume_secs.filter(|s| *s > 0) {
             if let Some(handle) = self.self_ref.lock().unwrap().clone() {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(secs));
-                    if *handle.paused.lock().unwrap() {
+                    if *handle.paused.lock().unwrap()
+                        && handle.pause_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
+                    {
                         let _ = CmdBotApi::resume(handle.as_ref());
                         elog(&format!(
                             "Bot {} automatically resumed after {secs}s (PAUSE&).",
@@ -2399,12 +2447,17 @@ fn rollback_new_bot(
     name: &str,
     handle: &BotHandle,
 ) {
+    // Retire first: a start still in flight for this bot must not
+    // persist session files or arm its loop once it finishes (the
+    // start path checks the flag, under the db lock taken below).
+    handle.retire();
     let _ = handle.stop_inner();
     handle.kill_loop();
     handles
         .lock()
         .unwrap()
         .retain(|h| !h.name.eq_ignore_ascii_case(name));
+    let _db_guard = handle.db_guard();
     for suffix in ["json", "tokens.json", "db", "maFile"] {
         let _ = std::fs::remove_file(config_dir.join(format!("{name}.{suffix}")));
     }
@@ -2621,11 +2674,13 @@ impl IpcBotApi for IpcBots {
         let handle = removed.ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         elog(&format!("Bot {} deleted.", handle.name));
         let sid = handle.steam_id();
+        handle.retire();
         let _ = handle.stop_inner();
         handle.kill_loop();
         if let Some(id) = sid {
             ALL_BOT_IDS.lock().unwrap().remove(&id);
         }
+        let _db_guard = handle.db_guard();
         for suffix in ["json", "tokens.json", "db", "maFile"] {
             let _ = std::fs::remove_file(self.config_dir.join(format!("{name}.{suffix}")));
         }
@@ -2816,6 +2871,7 @@ impl IpcBotApi for IpcBots {
             .ok_or_else(|| "Couldn't load the renamed bot config.".to_string())?;
         let enabled = cfg.enabled;
         let handle = self.make_handle(new_name, cfg);
+        let was_paused = *old.paused.lock().unwrap();
         {
             let mut handles = self.handles.lock().unwrap();
             if let Some(pos) = handles
@@ -2826,6 +2882,12 @@ impl IpcBotApi for IpcBots {
             } else {
                 handles.push(handle.clone());
             }
+        }
+        if was_paused {
+            // Same carry as a config save: the rename replaces the
+            // handle, and the pause must survive the replacement
+            // instead of silently resuming the bot.
+            let _ = CmdBotApi::pause(handle.as_ref(), false);
         }
         elog(&format!("Bot {canonical} renamed to {new_name}."));
         if enabled && !handle.is_stopped_by_user() {
@@ -2954,7 +3016,15 @@ fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
                 continue;
             }
             let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
-            if name.is_empty() || name == "XRF" || name.ends_with(".tokens") || name.ends_with(".db") {
+            if name.is_empty()
+                || name == "XRF"
+                || name.eq_ignore_ascii_case("AppID")
+                || name.ends_with(".tokens")
+                || name.ends_with(".db")
+            {
+                // "AppID" is the shared app-name cache (AppID.json),
+                // not a bot: BotConfig is all-defaults serde, so the
+                // cache would otherwise load as a phantom disabled bot.
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(&p) {
@@ -2995,6 +3065,7 @@ async fn main() {
     // ASF's global database (ASF.db): create-or-load, minting the
     // Identifier ASF assigns on first run, and persist it back.
     {
+        let _gdb_guard = GLOBAL_DB_LOCK.lock().unwrap();
         let db_path = config_dir.join("XRF.db");
         let mut gdb = xrf_config::database::GlobalDatabase::load(&db_path)
             .unwrap_or_default();

@@ -13,10 +13,9 @@
 //!   returns those with HTTP 200, and reserves 404 for unknown routes
 //!   (no route matched at all).
 //! - ASF's POST `/Api/Bot/{botNames}` updates bot config and its DELETE
-//!   deletes bot files. This crate's [`BotApi`] surface is deliberately
-//!   narrower — status / start / stop / command — so here POST starts the
-//!   named bots and DELETE stops them. Config update and file deletion are
-//!   intentionally not exposed.
+//!   deletes bot files; this crate exposes the same surface through
+//!   [`BotApi`] — config upsert with gated creation on POST, bot
+//!   deletion on DELETE — alongside the wider route set in [`routes`].
 //! - IPC password: ASF compares the `Authentication` header against the
 //!   configured IPC password and answers 401 on mismatch. When no password
 //!   is configured ASF additionally restricts callers to loopback/known
@@ -54,16 +53,48 @@ impl<T: Serialize> ApiResponse<T> {
     }
 }
 
-/// (method, route) pairs, mirroring ASF's Api controllers.
+/// (method, route) pairs for the surface `router()` registers
+/// (each in both casings; "*" = the path serves several methods).
+/// Mirrors ASF's Api controllers, minus the features XinuRustyFarm
+/// removed (Plugins, Releases).
 pub fn routes() -> Vec<(&'static str, &'static str)> {
     vec![
         ("GET", "/Api/XRF"),
         ("POST", "/Api/XRF"),
+        ("POST", "/Api/XRF/Encrypt"),
+        ("POST", "/Api/XRF/Hash"),
+        ("POST", "/Api/XRF/Exit"),
+        ("POST", "/Api/XRF/Restart"),
+        ("POST", "/Api/XRF/Update"),
         ("GET", "/Api/Bot/{botNames}"),
         ("POST", "/Api/Bot/{botNames}"),
         ("DELETE", "/Api/Bot/{botNames}"),
+        ("POST", "/Api/Bot/{botNames}/Start"),
+        ("POST", "/Api/Bot/{botNames}/Stop"),
+        ("POST", "/Api/Bot/{botNames}/Pause"),
+        ("POST", "/Api/Bot/{botNames}/Resume"),
+        ("POST", "/Api/Bot/{botNames}/Input"),
+        ("POST", "/Api/Bot/{bot_name}/Rename"),
+        ("GET", "/Api/Bot/{botNames}/Inventory"),
+        ("*", "/Api/Bot/{botNames}/GamesToRedeemInBackground"),
+        ("*", "/Api/Bot/{botNames}/TwoFactorAuthentication"),
+        ("*", "/Api/Bot/{botNames}/TwoFactorAuthentication/Token"),
+        ("*", "/Api/Bot/{botNames}/TwoFactorAuthentication/Confirmations"),
+        ("*", "/Api/Bot/{botNames}/Redeem"),
+        ("*", "/Api/Bot/{botNames}/AddLicense"),
+        ("*", "/Api/Bot/{botNames}/RemoveLicense"),
         ("POST", "/Api/Command"),
-        ("GET", "/Api/Type/{type}"),
+        ("GET", "/Api/NLog"),
+        ("GET", "/Api/NLog/File"),
+        ("*", "/Api/Storage/{key}"),
+        ("*", "/Api/IPC/Bans"),
+        ("*", "/Api/IPC/Bans/{ip}"),
+        ("GET", "/Api/Type/{type_name}"),
+        ("GET", "/Api/Structure/{structure_name}"),
+        ("GET", "/Api/WWW/GitHub/Release/{version}"),
+        ("GET", "/Api/WWW/GitHub/Wiki/Page/{page}"),
+        ("GET", "/Api/WWW/GitHub/Wiki/History/{page}"),
+        ("GET", "/HealthCheck"),
         ("GET", "/swagger/XRF/swagger.json"),
     ]
 }
@@ -1646,7 +1677,19 @@ async fn nlog_ws(
                 }
                 last_seq = entry.0;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            // Wait for the next tick, but notice a disconnect even
+            // while the log is quiet: without the recv arm, a tab
+            // closed during a quiet period leaves this handler
+            // polling once a second for the life of the process.
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                incoming = socket.recv() => {
+                    match incoming {
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                        _ => {}
+                    }
+                }
+            }
         }
     })
 }
@@ -1845,7 +1888,7 @@ async fn require_authentication(
                 if let Some(query) = request.uri().query() {
                     for pair in query.split('&') {
                         if let Some(value) = pair.strip_prefix("password=") {
-                            if check(&value.replace("%20", " ").replace('+', " ")) {
+                            if check(&percent_decode(value)) {
                                 valid = true;
                             }
                         }
@@ -2068,6 +2111,49 @@ fn not_found() -> Envelope {
     )
 }
 
+/// Percent-decode a query-string value: `%XX` hex escapes decode to
+/// bytes and `+` means space (the panel builds the NLog websocket URL
+/// with `encodeURIComponent`, so an IPC password containing `@`, `#`,
+/// `%`, `&`, `=` or a space arrives fully escaped and must be decoded
+/// before comparison — replacing only `%20` made such passwords
+/// permanently unable to open the live log). Invalid escapes pass
+/// through literally.
+fn percent_decode(value: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push(hi * 16 + lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Serve ASF-ui (SPA): real files when they exist, `index.html` for
 /// client-side routes, ASF's JSON 404 envelope when no UI is installed.
 async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
@@ -2080,6 +2166,13 @@ async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
     // Never serve anything outside the www directory.
     if raw.split('/').any(|part| part == "..") {
         return fail("Bad path").into_response();
+    }
+    // Unknown API routes are a JSON 404, never the SPA: the fallback
+    // below exists for client-side panel routes only. (A mistyped or
+    // unimplemented /Api/* path answering 200 text/html breaks JSON
+    // clients and contradicts the 404 contract in the crate docs.)
+    if raw.split('/').next().is_some_and(|part| part.eq_ignore_ascii_case("api")) {
+        return not_found().into_response();
     }
     let mut file = dir.join(raw);
     if !file.is_file() {
@@ -2477,5 +2570,29 @@ mod tests {
         // Swagger stays reachable without a password, as in ASF.
         let (status, _) = call(app, get("/swagger/XRF/swagger.json")).await;
         assert_eq!(status, StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod percent_decode_tests {
+    use super::percent_decode;
+
+    #[test]
+    fn decodes_panel_escaped_passwords() {
+        // encodeURIComponent output for passwords with special chars.
+        assert_eq!(percent_decode("p%40ss%23word"), "p@ss#word");
+        assert_eq!(percent_decode("a%26b%3Dc"), "a&b=c");
+        assert_eq!(percent_decode("with%20space"), "with space");
+        assert_eq!(percent_decode("plus+sign"), "plus sign");
+        assert_eq!(percent_decode("100%25"), "100%");
+        assert_eq!(percent_decode("%2B"), "+");
+    }
+
+    #[test]
+    fn invalid_escapes_pass_through() {
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("trail%"), "trail%");
+        assert_eq!(percent_decode("short%4"), "short%4");
+        assert_eq!(percent_decode("plain"), "plain");
     }
 }

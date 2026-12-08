@@ -40,7 +40,7 @@ impl AppIdCache {
     /// Point the cache at its file and load it (once). Later calls keep the
     /// first path: the whole process shares one config directory.
     pub fn set_path(&mut self, path: PathBuf) {
-        if self.path.as_deref() == Some(path.as_path()) {
+        if self.path.is_some() {
             return;
         }
         self.path = Some(path);
@@ -80,9 +80,19 @@ impl AppIdCache {
         Some(entry)
     }
 
-    /// Which of `ids` have no fresh entry and must be fetched from Steam.
+    /// Which of `ids` have no fresh entry and must be fetched from
+    /// Steam. An entry whose type was never learned (it was only
+    /// badge-noted) counts as missing even while fresh: without a type
+    /// the games filter cannot tell a game from a DLC, so one PICS
+    /// fetch must happen before the entry can serve on its own.
     pub fn missing_or_stale(&self, ids: &[u32], now: u64) -> Vec<u32> {
-        ids.iter().copied().filter(|id| self.fresh(*id, now).is_none()).collect()
+        ids.iter()
+            .copied()
+            .filter(|id| match self.fresh(*id, now) {
+                Some(entry) => entry.app_type.is_empty(),
+                None => true,
+            })
+            .collect()
     }
 
     /// Record a freshly fetched entry.
@@ -105,8 +115,14 @@ impl AppIdCache {
             app_type: String::new(),
             fetched: 0,
         });
-        if entry.name != name || entry.fetched != now {
+        if entry.name != name {
             entry.name = name.to_owned();
+            entry.fetched = now;
+            self.dirty = true;
+        } else if now.saturating_sub(entry.fetched) > 24 * 60 * 60 {
+            // Same name: refresh the stamp at most once a day, so a
+            // badge refresh cycle does not rewrite the whole file
+            // every few minutes for zero information change.
             entry.fetched = now;
             self.dirty = true;
         }
@@ -221,6 +237,19 @@ mod tests {
         assert!(cache.is_empty());
         assert_eq!(cache.missing_or_stale(&[730], 1_000), vec![730]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn typeless_entries_still_need_a_pics_fetch() {
+        let mut cache = AppIdCache::default();
+        cache.note_name(730, "Counter-Strike 2", 1_000);
+        // Fresh and named, but the type is unknown: still missing.
+        assert_eq!(cache.missing_or_stale(&[730], 1_000), vec![730]);
+        cache.put(730, "Counter-Strike 2".to_owned(), "Game".to_owned(), 1_000);
+        assert!(cache.missing_or_stale(&[730], 1_000).is_empty());
+        // A same-name badge note within a day must not move the stamp.
+        cache.note_name(730, "Counter-Strike 2", 1_100);
+        assert_eq!(cache.fresh(730, 1_100).map(|e| e.fetched), Some(1_000));
     }
 
     #[test]

@@ -496,6 +496,14 @@ impl<C: SteamClient> Bot<C> {
         self.state = BotState::Online;
         self.farming.farmed_total = std::time::Duration::ZERO;
         self.max_farming_exhausted = false;
+        self.farming.reset_fallback();
+        // Resolve parental state once, here on the start path: the
+        // resolution can brute-force a missing PIN (ASF's algorithm),
+        // and paying that inside a panel poll (details -> awaiting
+        // input) would stall the bot behind its mutex.
+        if self.client.parental_settings().is_some() {
+            let _ = self.parental_resolution();
+        }
         // Badge discovery first (real card data); falls back silently to
         // the owned-apps queue when the web session is unavailable.
         let _ = self.refresh_farming();
@@ -542,8 +550,16 @@ impl<C: SteamClient> Bot<C> {
                     return;
                 }
             } else {
-                let owned = self.client.owned_app_ids();
-                if self.farming.begin_fallback(&owned) {
+                // Resolve the owned set once per session (ASF
+                // parity): re-running the full licenses-to-PICS
+                // query on every evaluation would repeat it every
+                // farming tick for bots whose badge discovery is
+                // unavailable.
+                if !self.farming.fallback_resolved() {
+                    let owned = self.client.owned_app_ids();
+                    self.farming.begin_fallback(&owned);
+                }
+                if self.farming.has_fallback() {
                     let apps = self.farming.current_apps();
                     let name = self.config.custom_game_played_while_farming.as_deref()
                         .filter(|s| !s.is_empty())
@@ -686,6 +702,7 @@ pub struct CardsFarmer {
     games: Vec<FarmGame>,
     badge_data: bool,
     fallback: Vec<u32>,
+    fallback_resolved: bool,
     farmed_total: std::time::Duration,
 }
 
@@ -698,7 +715,22 @@ impl CardsFarmer {
     /// Returns true when there is anything to farm.
     fn begin_fallback(&mut self, owned_app_ids: &[u32]) -> bool {
         self.fallback = owned_app_ids.to_vec();
+        self.fallback_resolved = true;
         !self.fallback.is_empty()
+    }
+
+    fn fallback_resolved(&self) -> bool {
+        self.fallback_resolved
+    }
+
+    fn has_fallback(&self) -> bool {
+        !self.fallback.is_empty()
+    }
+
+    /// New session: the owned set is resolved again on first use.
+    fn reset_fallback(&mut self) {
+        self.fallback.clear();
+        self.fallback_resolved = false;
     }
 
     fn current_apps(&self) -> Vec<u32> {

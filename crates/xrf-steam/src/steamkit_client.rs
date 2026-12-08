@@ -11,7 +11,7 @@
 //!
 //! Guard codes come from, in order: a code set through the `SteamClient`
 //! trait (CLI `--guard-code`, or a code generated from the bot's `.maFile`),
-//! or a code file (env `ASF_GUARD_CODE_FILE`) that an external helper fills
+//! or a code file (env `XRF_GUARD_CODE_FILE`) that an external helper fills
 //! in while the authenticator waits — used to fetch e-mail codes from the
 //! mailbox API without restarting the logon session (a fresh session would
 //! invalidate the code that was just sent).
@@ -54,6 +54,10 @@ struct GuardAuthenticator {
     last_code: Mutex<Option<String>>,
     /// EUserInputType currently being waited for (0 = none).
     awaiting: Arc<AtomicU8>,
+    /// When this auth session began: a code file written at or after
+    /// this moment belongs to the session; anything older is a
+    /// leftover from a previous one.
+    session_start: std::time::SystemTime,
 }
 
 
@@ -78,15 +82,24 @@ impl GuardAuthenticator {
     /// to ~10 minutes (the code belongs to the session that just began;
     /// abandoning it early would invalidate the code). A `banned` code
     /// (the one Steam just rejected) is never returned again, and the
-    /// code file only counts when its content CHANGES after the wait
-    /// begins — whatever a previous session left in it is stale and
-    /// must not be submitted.
+    /// code file only counts when it was written for THIS session:
+    /// Steam sends the code when the auth session is created, which
+    /// can be moments before this wait starts polling, so freshness
+    /// is judged by the file's mtime against the session start —
+    /// content comparison alone cannot tell a fast-delivered current
+    /// code from a previous session's leftover.
+    /// The code file belongs to this session when it was written at
+    /// or after the session began (10 s of slack for write/clock
+    /// granularity); a previous session's leftover is older than that
+    /// by minutes to hours.
+    fn code_file_is_fresh(&self, path: &std::path::Path) -> bool {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map(|mtime| mtime + std::time::Duration::from_secs(10) >= self.session_start)
+            .unwrap_or(false)
+    }
+
     async fn wait_for_submitted_code(&self, banned: Option<&str>) -> Option<String> {
-        let initial_file = self.code_file.as_ref().and_then(|path| {
-            std::fs::read_to_string(path)
-                .ok()
-                .map(|text| text.trim().to_owned())
-        });
         for _ in 0..200 {
             if let Ok(slot) = self.manual_code.lock() {
                 if let Some(code) = &*slot {
@@ -101,7 +114,7 @@ impl GuardAuthenticator {
                     let code = text.trim().to_owned();
                     if !code.is_empty()
                         && Some(code.as_str()) != banned
-                        && initial_file.as_deref() != Some(code.as_str())
+                        && self.code_file_is_fresh(path)
                     {
                         return Some(code);
                     }
@@ -562,12 +575,27 @@ impl SteamClient for SteamKitClient {
         if let Ok(mut slot) = self.manual_code.lock() {
             *slot = None;
         }
+        // Nor may it serve the previous session's data: licenses, the
+        // named-games cache and the web session all belong to the
+        // session that just ended. The reconnect path never calls
+        // log_off, so the reset lives here, at every logon.
+        if let Ok(mut l) = self.licenses.lock() {
+            l.clear();
+        }
+        self.licenses_received.store(false, Ordering::SeqCst);
+        if let Ok(mut c) = self.games_cache.lock() {
+            c.clear();
+        }
+        if let Ok(mut w) = self.web_access.lock() {
+            *w = None;
+        }
         let authenticator = Arc::new(GuardAuthenticator {
             email_code: self.auth_code.clone(),
             device_code: self.two_factor_code.clone(),
             manual_code: Arc::clone(&self.manual_code),
             last_code: Mutex::new(None),
             awaiting: Arc::clone(&self.awaiting),
+            session_start: std::time::SystemTime::now(),
             code_file: Some(
                 std::env::var_os("XRF_GUARD_CODE_FILE")
                     .map(PathBuf::from)
@@ -750,7 +778,14 @@ impl SteamClient for SteamKitClient {
                                 }
                             }
                             if let Ok(mut slot) = pump_slot.lock() {
-                                *slot = Some(pump);
+                                // A reconnect replaces the previous
+                                // session's pump: abort the old one, or
+                                // it keeps draining the same callback
+                                // queue forever (one leaked task per
+                                // reconnect-after-loss).
+                                if let Some(old) = slot.replace(pump) {
+                                    old.abort();
+                                }
                             }
                         } else {
                             client.disconnect().await;

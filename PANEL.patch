@@ -952,6 +952,16 @@ diff --git a/src/components/ASF/Log.vue b/src/components/XRF/Log.vue
 similarity index 100%
 rename from src/components/ASF/Log.vue
 rename to src/components/XRF/Log.vue
+diff --git a/src/i18n/locale/README.md b/src/i18n/locale/README.md
+index 3ae9c5b..4f1d0e4 100644
+--- a/src/i18n/locale/README.md
++++ b/src/i18n/locale/README.md
+@@ -1,3 +1,3 @@
+-This directory contains ASF-ui strings for display and localization purposes.
++This directory contains XRF-ui strings for display purposes.
+ 
+-All strings used by ASF-ui can be found in main `default.json` file, and that's also the only `json` file that should be modified - all other `json` files are managed automatically and should not be touched. Please visit **[localization](https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Localization)** section on the wiki if you want to improve translation of other files.
++The panel is English-only: `default.json` (en-US) is the only locale file, and there is no language switcher. All strings used by the UI live in that file.
 diff --git a/src/i18n/locale/be-BY.json b/src/i18n/locale/be-BY.json
 deleted file mode 100644
 index 0edb59f..0000000
@@ -2192,7 +2202,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..deb6e81 100644
+index d25fe57..713ffc7 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -2,12 +2,12 @@
@@ -2261,7 +2271,18 @@ index d25fe57..deb6e81 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -164,7 +163,7 @@
+@@ -139,10 +138,6 @@
+   "keep-unchanged": "<keep unchanged>",
+   "keys-copied": "Copied keys to clipboard!",
+   "keys-copy": "Copy keys to clipboard",
+-  "language-title": "Change language",
+-  "language-translation-bad": "Only {percent}% of selected language is translated!",
+-  "language-translation-good": "Selected locale, {locale}, is almost fully translated at {percent}%!",
+-  "language-translation-medium": "{percent}% of selected language is translated!",
+   "last-visited-page": "Last visited page",
+   "log": "Log",
+   "log-download": "Download full log",
+@@ -164,7 +159,7 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -2270,7 +2291,7 @@ index d25fe57..deb6e81 100644
    "mass-editor": "Mass Editor",
    "mass-editor-bots": "Select bots you want to edit config properties for",
    "mass-editor-bots-deselect": "Deselect all bots",
-@@ -184,7 +183,7 @@
+@@ -184,7 +179,7 @@
    "mass-editor-search-not-found": "No config property found, consider changing the search query",
    "mass-editor-values": "Edit the selected config {PLURAL:n|property|properties}",
    "multiple-games": "Multiple games",
@@ -2279,7 +2300,7 @@ index d25fe57..deb6e81 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -196,7 +195,7 @@
+@@ -196,7 +191,7 @@
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
    "notify-release": "New release notification",
@@ -2288,7 +2309,7 @@ index d25fe57..deb6e81 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-@@ -229,9 +228,9 @@
+@@ -229,9 +224,9 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -2301,7 +2322,7 @@ index d25fe57..deb6e81 100644
    "setup-rate-limited": "You have been rate limited due to too many failed tries. Please try again in an hour.",
    "setup-restart": "Restart in progress, please wait...",
    "setup-update": "Update in progress, please wait...",
-@@ -239,7 +238,7 @@
+@@ -239,7 +234,7 @@
    "shutdown-message": "Shutting down, good bye!",
    "sidebar-boxed-layout": "Boxed layout",
    "sidebar-dark-mode": "Dark mode",
@@ -2310,7 +2331,7 @@ index d25fe57..deb6e81 100644
    "sidebar-theme": "Theme",
    "sidebar-toggle": "Toggle sidebar",
    "sidenav-toggle": "Toggle navigation",
-@@ -249,14 +248,14 @@
+@@ -249,14 +244,14 @@
    "statistics-uptime": "Uptime",
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
@@ -2328,7 +2349,7 @@ index d25fe57..deb6e81 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +278,7 @@
+@@ -279,8 +274,7 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
@@ -11128,10 +11149,23 @@ index a23a71d..2c634ea 100644
    return Object.keys(codes).find(value => codes[value] === currency);
  }
 diff --git a/src/plugins/http.js b/src/plugins/http.js
-index 7f1840e..975561e 100644
+index 7f1840e..097b7e1 100644
 --- a/src/plugins/http.js
 +++ b/src/plugins/http.js
-@@ -27,7 +27,7 @@ http.interceptors.request.use(config => {
+@@ -1,6 +1,5 @@
+ import axios from 'axios';
+ 
+-import * as storage from '../utils/storage';
+ 
+ export class NotificationError extends Error {
+   constructor(message, result) {
+@@ -21,13 +20,10 @@ http.interceptors.request.use(config => {
+   // Check what language the user is using and prepare "Accept-Language" header accordingly
+   const acceptedLanguages = [];
+ 
+-  const locale = storage.get('locale');
+-  if (locale) acceptedLanguages.push(locale);
+-
    // eslint-disable-next-line no-restricted-syntax
    for (const language of window.navigator.languages || []) {
      // Attempt to reconstruct default Accept-Language header using navigator.languages
@@ -11140,6 +11174,28 @@ index 7f1840e..975561e 100644
      if (acceptedLanguages.includes(language)) continue;
      acceptedLanguages.push(language);
    }
+diff --git a/src/plugins/i18n.js b/src/plugins/i18n.js
+index 1d1802f..ecad321 100644
+--- a/src/plugins/i18n.js
++++ b/src/plugins/i18n.js
+@@ -1,6 +1,5 @@
+ import * as storage from '../utils/storage';
+ import i18n from '../i18n/lib';
+-import isAprilFoolsDay from '../utils/isAprilFoolsDay';
+ 
+ // https://webpack.js.org/guides/dependency-management/#require-context
+ const requireLocale = require.context('../i18n/locale', false, /.json$/, 'lazy');
+@@ -11,10 +10,6 @@ const availableLocales = requireLocale.keys().map(fileName => {
+ }).filter(Boolean);
+ 
+ function getUserLocale(availableLocales, fallbackLocale) {
+-  const year = new Date().getFullYear();
+-  const fooled = storage.get(`fooled-${year}`, false);
+-  if (isAprilFoolsDay() && !fooled && availableLocales.includes('lol-US')) return 'lol-US';
+-
+   const selectedLocale = storage.get('locale');
+   if (selectedLocale && availableLocales.includes(selectedLocale)) return selectedLocale;
+ 
 diff --git a/src/router/routes.js b/src/router/routes.js
 index 4336414..b5a77e1 100644
 --- a/src/router/routes.js
@@ -11333,6 +11389,16 @@ index 50e6fe8..2fb8dfa 100644
      .then(response => {
        storage.remove('cache:authentication-required');
        return STATUS.AUTHENTICATED;
+diff --git a/src/utils/isAprilFoolsDay.js b/src/utils/isAprilFoolsDay.js
+deleted file mode 100644
+index 97189df..0000000
+--- a/src/utils/isAprilFoolsDay.js
++++ /dev/null
+@@ -1,4 +0,0 @@
+-export default function isAprilFoolsDay() {
+-  const now = new Date();
+-  return (now.getMonth() === 3 && now.getDate() === 1);
+-}
 diff --git a/src/utils/storage.js b/src/utils/storage.js
 index 433792c..cc6a082 100644
 --- a/src/utils/storage.js
