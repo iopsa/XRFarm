@@ -12666,7 +12666,7 @@ index 35922a2..8f14fe9 100644
            return;
          }
 diff --git a/src/views/modals/BotCopy.vue b/src/views/modals/BotCopy.vue
-index 45d2298..14eded8 100644
+index 45d2298..c32577e 100644
 --- a/src/views/modals/BotCopy.vue
 +++ b/src/views/modals/BotCopy.vue
 @@ -2,17 +2,51 @@
@@ -12784,7 +12784,7 @@ index 45d2298..14eded8 100644
            this.$error(this.$t('bot-create-name-asf'));
            return;
          }
-@@ -112,16 +165,78 @@
+@@ -112,16 +165,74 @@
          }
  
          this.creating = true;
@@ -12845,19 +12845,15 @@ index 45d2298..14eded8 100644
 +          this.codeSubmitting = false;
 +        }
 +      },
-+      async cancelCreate() {
-+        // Deleting the bot server-side aborts the creation: the handle
-+        // is retired and the files the gate wrote are removed, so the
-+        // bot is simply never added.
++      cancelCreate() {
++        // Deleting the bot server-side aborts the creation, so the bot
++        // is simply never added. Fire and forget: the server removes
++        // the bot from its registry first thing, but the call itself
++        // can take a while to return while a Guard-waiting logon
++        // unwinds — the popup must not sit open waiting for that.
 +        this.cancelled = true;
 +        this.stopPolling();
-+
-+        try {
-+          await this.$http.del(`bot/${this.pendingName}`);
-+        } catch (err) {
-+          // Already gone: the creation failed and rolled back on its own.
-+        }
-+
++        this.$http.del(`bot/${this.pendingName}`).catch(() => {});
 +        this.$parent.close();
 +      },
 +      stopPolling() {
@@ -12867,7 +12863,7 @@ index 45d2298..14eded8 100644
          }
        },
      },
-@@ -137,4 +252,22 @@
+@@ -137,4 +248,22 @@
      text-align: center;
      margin-bottom: 2em;
    }
@@ -12891,7 +12887,7 @@ index 45d2298..14eded8 100644
 +
  </style>
 diff --git a/src/views/modals/BotCreate.vue b/src/views/modals/BotCreate.vue
-index 2e00f9c..e81881d 100644
+index 2e00f9c..f5fa9a1 100644
 --- a/src/views/modals/BotCreate.vue
 +++ b/src/views/modals/BotCreate.vue
 @@ -6,15 +6,49 @@
@@ -13018,7 +13014,7 @@ index 2e00f9c..e81881d 100644
            this.$error(this.$t('bot-create-name-asf'));
            return;
          }
-@@ -102,16 +157,78 @@
+@@ -102,16 +157,74 @@
          }
  
          this.creating = true;
@@ -13079,19 +13075,15 @@ index 2e00f9c..e81881d 100644
 +          this.codeSubmitting = false;
 +        }
 +      },
-+      async cancelCreate() {
-+        // Deleting the bot server-side aborts the creation: the handle
-+        // is retired and the files the gate wrote are removed, so the
-+        // bot is simply never added.
++      cancelCreate() {
++        // Deleting the bot server-side aborts the creation, so the bot
++        // is simply never added. Fire and forget: the server removes
++        // the bot from its registry first thing, but the call itself
++        // can take a while to return while a Guard-waiting logon
++        // unwinds — the popup must not sit open waiting for that.
 +        this.cancelled = true;
 +        this.stopPolling();
-+
-+        try {
-+          await this.$http.del(`bot/${this.pendingName}`);
-+        } catch (err) {
-+          // Already gone: the creation failed and rolled back on its own.
-+        }
-+
++        this.$http.del(`bot/${this.pendingName}`).catch(() => {});
 +        this.$parent.close();
 +      },
 +      stopPolling() {
@@ -13101,7 +13093,7 @@ index 2e00f9c..e81881d 100644
          }
        },
        async onDownload() {
-@@ -126,4 +243,22 @@
+@@ -126,4 +239,22 @@
    .main-container--bot-create {
      max-width: 1000px;
    }
