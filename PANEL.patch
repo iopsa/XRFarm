@@ -486,7 +486,7 @@ index f9a2f92..0000000
 -  }
 -</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..1102ab2 100644
+index 67648d2..adee67a 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
 @@ -1,14 +1,7 @@
@@ -498,9 +498,10 @@ index 67648d2..1102ab2 100644
 -      <FooterLink :name="$t('wiki')" icon="book-open" :to="wikiLink"></FooterLink>
 -    </div>
 -
-     <div v-if="authenticated" class="footer__statistic">
+-    <div v-if="authenticated" class="footer__statistic">
 -      <FontAwesomeIcon v-if="newReleaseAvailable" v-tooltip="$t('update-available')" class="footer__statistic-notify" icon="exclamation" size="sm" @click="redirectToReleases"></FontAwesomeIcon>
 -      <span class="footer__statistic-name">ASF</span>
++    <div v-if="authenticated && version && buildVariant" class="footer__statistic">
 +      <span class="footer__statistic-name">XRF</span>
        <span class="footer__statistic-value">{{ versionString }}</span>
      </div>
