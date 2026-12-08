@@ -1,7 +1,14 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..b23874b 100644
+index 0fd55f4..db55d64 100644
 --- a/src/App.vue
 +++ b/src/App.vue
+@@ -1,5 +1,5 @@
+ <template>
+-  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--boxed-layout': boxedLayout, 'app--dark-mode': darkMode }, themeClass]">
++  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--dark-mode': darkMode }, themeClass]">
+     <AppHeader></AppHeader>
+     <AppNavigation></AppNavigation>
+     <AppSideMenu></AppSideMenu>
 @@ -26,8 +26,8 @@
    export default {
      name: 'App',
@@ -13,8 +20,11 @@ index 0fd55f4..b23874b 100644
      },
      components: {
        AppHeader, AppNavigation, AppFooter, AppSideMenu, AppModal,
-@@ -40,8 +40,8 @@
-         boxedLayout: 'layout/boxed',
+@@ -37,11 +37,10 @@
+         authenticated: 'auth/authenticated',
+         smallNavigation: 'layout/smallNavigation',
+         sideMenu: 'layout/sideMenu',
+-        boxedLayout: 'layout/boxed',
          theme: 'storage/theme',
          darkMode: 'storage/darkMode',
 -        version: 'asf/version',
@@ -24,6 +34,23 @@ index 0fd55f4..b23874b 100644
          status: 'auth/status',
        }),
        themeClass() {
+@@ -178,16 +177,6 @@
+     --navigation-width: #{$size-navigation-small};
+   }
+ 
+-  .app--boxed-layout {
+-    @media screen and (min-width: 1250px) {
+-      box-shadow: 0 0 25px 0 var(--color-navigation-dark);
+-      max-width: 1250px;
+-      margin: 0 auto;
+-      overflow-x: hidden;
+-      position: relative;
+-    }
+-  }
+-
+   .app--dark-mode {
+     --color-background: #111;
+     --color-background-light: #222;
 diff --git a/src/components/ASF/Plugins.vue b/src/components/ASF/Plugins.vue
 deleted file mode 100644
 index 69201a8..0000000
@@ -540,7 +567,7 @@ index 67648d2..1102ab2 100644
      margin-left: auto;
      text-align: center;
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..7ad2295 100644
+index 4f27b44..a041e51 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
 @@ -7,8 +7,6 @@
@@ -565,8 +592,21 @@ index 4f27b44..7ad2295 100644
      computed: {
        ...mapGetters({
          status: 'auth/status',
+@@ -72,12 +69,6 @@
+     top: 0;
+     width: 100%;
+     z-index: 1002;
+-
+-    .app--boxed-layout & {
+-      @media screen and (min-width: 1250px) {
+-        position: absolute;
+-      }
+-    }
+   }
+ 
+   .navigation__button {
 diff --git a/src/components/App/Navigation.vue b/src/components/App/Navigation.vue
-index 144e732..e4fd383 100644
+index 144e732..9e8b97e 100644
 --- a/src/components/App/Navigation.vue
 +++ b/src/components/App/Navigation.vue
 @@ -5,15 +5,13 @@
@@ -587,6 +627,70 @@ index 144e732..e4fd383 100644
          <NavigationLink :name="$t('ui-config')" icon="wrench" :to="{ name: 'ui-config' }"></NavigationLink>
          <NavigationLink :name="$t('mass-editor')" icon="paste" :to="{ name: 'mass-editor' }"></NavigationLink>
        </div>
+@@ -88,12 +86,6 @@
+     .app--small-navigation & {
+       overflow: initial;
+     }
+-
+-    .app--boxed-layout & {
+-      @media screen and (min-width: 1250px) {
+-        position: absolute;
+-      }
+-    }
+   }
+ 
+   .navigation-category--pull-bottom {
+diff --git a/src/components/App/SideMenu.vue b/src/components/App/SideMenu.vue
+index 0e1abbf..cf80290 100644
+--- a/src/components/App/SideMenu.vue
++++ b/src/components/App/SideMenu.vue
+@@ -1,6 +1,5 @@
+ <template>
+   <aside id="side-menu" class="side-menu" :class="{ 'side-menu--hidden': !sideMenu }">
+-    <SideMenuSwitch class="side-menu__switch--boxed" :name="$t('sidebar-boxed-layout')" icon="square" :checked="boxedLayout" @click="toggleBoxed"></SideMenuSwitch>
+     <SideMenuSwitch :name="$t('sidebar-dark-mode')" icon="moon" :checked="darkMode" @click="toggleDarkMode"></SideMenuSwitch>
+ 
+     <div class="side-menu__category">
+@@ -28,13 +27,11 @@
+     computed: mapGetters({
+       sideMenu: 'layout/sideMenu',
+       availableThemes: 'layout/availableThemes',
+-      boxedLayout: 'layout/boxed',
+       darkMode: 'storage/darkMode',
+     }),
+     methods: {
+       ...mapActions({
+         changeTheme: 'storage/changeTheme',
+-        toggleBoxed: 'layout/toggleBoxed',
+         toggleDarkMode: 'storage/toggleDarkMode',
+       }),
+     },
+@@ -53,12 +50,6 @@
+     transform: translate(-15em, 0);
+     width: 15em;
+     z-index: 1001;
+-
+-    .app--boxed-layout & {
+-      @media screen and (min-width: 1250px) {
+-        position: absolute;
+-      }
+-    }
+   }
+ 
+   .side-menu--hidden {
+@@ -95,12 +86,6 @@
+     padding: 0 1em;
+   }
+ 
+-  .side-menu__switch--boxed {
+-    @media screen and (max-width: 1249px) {
+-      display: none;
+-    }
+-  }
+-
+   .side-menu__info {
+     bottom: 0;
+     padding: 1em 0.5em;
 diff --git a/src/components/App/partials/FooterLink.vue b/src/components/App/partials/FooterLink.vue
 deleted file mode 100644
 index c2e28bd..0000000
@@ -2315,7 +2419,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..c0011d5 100644
+index d25fe57..7f53657 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -2,12 +2,12 @@
@@ -2436,7 +2540,7 @@ index d25fe57..c0011d5 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-@@ -229,9 +225,9 @@
+@@ -229,17 +225,16 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -2449,16 +2553,16 @@ index d25fe57..c0011d5 100644
    "setup-rate-limited": "You have been rate limited due to too many failed tries. Please try again in an hour.",
    "setup-restart": "Restart in progress, please wait...",
    "setup-update": "Update in progress, please wait...",
-@@ -239,7 +235,7 @@
+   "shutdown": "Shutdown",
    "shutdown-message": "Shutting down, good bye!",
-   "sidebar-boxed-layout": "Boxed layout",
+-  "sidebar-boxed-layout": "Boxed layout",
    "sidebar-dark-mode": "Dark mode",
 -  "sidebar-info": "<a target='_blank' rel='noreferrer noopener' href='https://github.com/JustArchiNET/ASF-ui/issues/new/choose'>Found a bug or want to suggest an idea to improve ASF-ui?</a>",
 +  "sidebar-info": "<a target='_blank' rel='noreferrer noopener' href='https://github.com/JustArchiNET/ASF-ui/issues/new/choose'>Found a bug or want to suggest an idea to improve XRF?</a>",
    "sidebar-theme": "Theme",
    "sidebar-toggle": "Toggle sidebar",
    "sidenav-toggle": "Toggle navigation",
-@@ -249,14 +245,14 @@
+@@ -249,14 +244,14 @@
    "statistics-uptime": "Uptime",
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
@@ -2476,7 +2580,7 @@ index d25fe57..c0011d5 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +275,7 @@
+@@ -279,8 +274,7 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
@@ -11439,6 +11543,54 @@ index 8fcc50e..4f3e3e4 100644
        // eslint-disable-next-line no-sequences
        commit('setBots', Object.values(response).map(data => new Bot(data)).reduce((bots, bot) => ((bots[bot.name] = bot), bots), {}));
      } catch (err) {
+diff --git a/src/store/modules/layout.js b/src/store/modules/layout.js
+index ff6f1bc..b881199 100644
+--- a/src/store/modules/layout.js
++++ b/src/store/modules/layout.js
+@@ -5,7 +5,6 @@ export const state = {
+   sideMenu: false,
+   languageMenu: false,
+   availableThemes: ['blue', 'red', 'teal', 'purple', 'green', 'orange'],
+-  boxed: false,
+ };
+ 
+ export const mutations = {
+@@ -13,8 +12,6 @@ export const mutations = {
+   toggleNavigation: state => (state.smallNavigation = !state.smallNavigation),
+   toggleSideMenu: state => (state.sideMenu = !state.sideMenu),
+   toggleLanguageMenu: state => (state.languageMenu = !state.languageMenu),
+-  toggleBoxed: state => (state.boxed = !state.boxed),
+-  setBoxed: (state, value) => (state.boxed = value),
+   setSideMenu: (state, value) => (state.sideMenu = value),
+   setLanguageMenu: (state, value) => (state.languageMenu = value),
+ };
+@@ -24,9 +21,6 @@ export const actions = {
+     const smallNavigation = storage.get('layout:small-navigation');
+     if (typeof smallNavigation === 'boolean') commit('setSmallNavigation', smallNavigation);
+     else if (window.innerWidth < 700) commit('setSmallNavigation', true);
+-
+-    const boxed = storage.get('layout:boxed-layout');
+-    if (typeof boxed === 'boolean') commit('setBoxed', boxed);
+   },
+   toggleNavigation: ({ commit, getters }) => {
+     commit('toggleNavigation');
+@@ -40,10 +34,6 @@ export const actions = {
+     if (getters.sideMenu) commit('setSideMenu', false);
+     commit('toggleLanguageMenu');
+   },
+-  toggleBoxed: ({ commit, getters }) => {
+-    commit('toggleBoxed');
+-    storage.set('layout:boxed-layout', getters.boxed);
+-  },
+   setSideMenu: ({ commit, value }) => {
+     commit('setSideMenu', value);
+   },
+@@ -54,5 +44,4 @@ export const getters = {
+   sideMenu: state => state.sideMenu,
+   languageMenu: state => state.languageMenu,
+   availableThemes: state => state.availableThemes,
+-  boxed: state => state.boxed,
+ };
 diff --git a/src/store/modules/storage.js b/src/store/modules/storage.js
 index 11ce0ec..0821ef5 100644
 --- a/src/store/modules/storage.js
