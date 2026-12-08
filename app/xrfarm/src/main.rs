@@ -2143,11 +2143,30 @@ impl CmdBotApi for BotHandle {
         if app_ids.is_empty() {
             return Err("No games given.".into());
         }
-        let granted = match &self.inner {
+        let mut granted = match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap().request_free_license(app_ids),
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock().unwrap().request_free_license(app_ids),
         };
+        // The CM RequestFreeLicense only grants apps whose own
+        // package is free (F2P, true free packages). Discounted-to-
+        // free offers — 100%-off games and promotional DLC packs —
+        // exist only as store packages: fall back to ASF's web route
+        // (resolve the app's free package, claim it by subID) for
+        // whatever the CM request did not grant.
+        let missing: Vec<u32> =
+            app_ids.iter().copied().filter(|id| !granted.contains(id)).collect();
+        if !missing.is_empty() {
+            if let Some(session) = self.web_session() {
+                for app in missing {
+                    if let Some(package_id) = session.free_package_for_app(app) {
+                        if session.add_free_license_package(package_id) {
+                            granted.push(app);
+                        }
+                    }
+                }
+            }
+        }
         let lines: Vec<String> = app_ids
             .iter()
             .map(|id| {

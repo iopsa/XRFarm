@@ -287,6 +287,59 @@ impl WebSession {
             .unwrap_or(false))
     }
 
+    /// The app's currently-free purchase package, if any. The
+    /// store's public appdetails data lists purchase options
+    /// ("subs"); a promotional free-to-keep offer appears as its own
+    /// package with a zero price (e.g. "Limited Free Promotional
+    /// Package"), next to the regular paid package.
+    pub fn free_package_for_app(&self, app_id: u32) -> Option<u32> {
+        let url =
+            format!("https://store.steampowered.com/api/appdetails?appids={app_id}&cc=us&l=en");
+        let (status, body) = self.get(&url).ok()?;
+        if status != 200 {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+        pick_free_package(&value, app_id)
+    }
+
+    /// ASF's `ArchiWebHandler.AddFreeLicense`: claim a free package
+    /// (sub) through the store endpoint, POST
+    /// `/freelicense/addfreelicense/{subID}` with `ajax=true`. The CM
+    /// RequestFreeLicense only grants apps whose own package is free;
+    /// discounted-to-free offers (100%-off games, promo DLC packs)
+    /// exist only as store packages and must go through this route.
+    /// The endpoint's replies vary wildly (in ASF's words, it returns
+    /// sometimes `[ ]`, sometimes a purchaseresultdetail object,
+    /// sometimes an error object): success here means HTTP 200 with
+    /// no `error` member and, when a purchaseresultdetail is
+    /// present, Steam's Success value (1).
+    pub fn add_free_license_package(&self, package_id: u32) -> bool {
+        let params = vec![
+            ("ajax".to_owned(), "true".to_owned()),
+            ("sessionid".to_owned(), self.session_id.clone()),
+        ];
+        let Ok((status, body)) = self.post_form(
+            &format!("https://store.steampowered.com/freelicense/addfreelicense/{package_id}"),
+            &params,
+        ) else {
+            return false;
+        };
+        if status != 200 {
+            return false;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+            return false;
+        };
+        if value.get("error").is_some() {
+            return false;
+        }
+        match value.get("purchaseresultdetail").and_then(|d| d.as_u64()) {
+            Some(detail) => detail == 1,
+            None => true,
+        }
+    }
+
     /// ASF's `ArchiWebHandler.DeclineTradeOffer` (received offers).
     pub fn decline_trade_offer(&self, trade_offer_id: u64) -> bool {
         self.post_session_only(&format!(
@@ -881,5 +934,71 @@ mod tests {
         );
         // Silence the unused-import warning path for Read in some cfgs.
         let _ = std::io::empty().read(&mut [0u8; 1]);
+    }
+}
+
+/// Pick the free package for an app out of its store appdetails
+/// document: among the zero-price purchase options, prefer the one
+/// whose text says "Promotional" (a limited free offer next to a
+/// permanently-free option would otherwise be ambiguous); fall back
+/// to any zero-price option. `None` when nothing is free.
+fn pick_free_package(appdetails: &serde_json::Value, app_id: u32) -> Option<u32> {
+    let groups = appdetails
+        .get(app_id.to_string())?
+        .get("data")?
+        .get("package_groups")?
+        .as_array()?;
+    let mut free: Vec<&serde_json::Value> = Vec::new();
+    for group in groups {
+        if let Some(subs) = group.get("subs").and_then(|s| s.as_array()) {
+            for sub in subs {
+                if sub.get("price_in_cents_with_discount").and_then(|p| p.as_u64()) == Some(0) {
+                    free.push(sub);
+                }
+            }
+        }
+    }
+    let chosen = free
+        .iter()
+        .find(|sub| {
+            sub.get("option_text")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| t.contains("Promotional"))
+        })
+        .or_else(|| free.first())?;
+    chosen.get("packageid")?.as_u64().map(|id| id as u32)
+}
+
+#[cfg(test)]
+mod free_package_tests {
+    use super::pick_free_package;
+
+    fn doc(subs: &str) -> serde_json::Value {
+        serde_json::from_str(&format!(
+            r#"{{"844890": {{"data": {{"package_groups": [{{"subs": [{subs}]}}]}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn prefers_the_promotional_free_package() {
+        let value = doc(
+            r#"{"packageid": 1919031, "price_in_cents_with_discount": 0, "option_text": "Pack Limited Free Promotional Package - Dec 2026"},
+               {"packageid": 264135, "price_in_cents_with_discount": 2420, "option_text": "Pack - $24.20"}"#,
+        );
+        assert_eq!(pick_free_package(&value, 844890), Some(1919031));
+    }
+
+    #[test]
+    fn plain_free_package_and_paid_only() {
+        let value = doc(
+            r#"{"packageid": 123, "price_in_cents_with_discount": 0, "option_text": "Free"}"#,
+        );
+        assert_eq!(pick_free_package(&value, 844890), Some(123));
+        let value = doc(
+            r#"{"packageid": 123, "price_in_cents_with_discount": 500, "option_text": "Paid"}"#,
+        );
+        assert_eq!(pick_free_package(&value, 844890), None);
+        assert_eq!(pick_free_package(&serde_json::json!({}), 844890), None);
     }
 }
