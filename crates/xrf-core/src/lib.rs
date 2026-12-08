@@ -623,6 +623,20 @@ impl<C: SteamClient> Bot<C> {
         self.paused
     }
 
+    /// Replace this bot's config without touching its session
+    /// (XinuRustyFarm deviation from ASF, at the user's request): the
+    /// persona and the current play selection are re-applied from the
+    /// new config, and farming/trading/redeeming read the config fresh
+    /// every cycle, so light edits — GamesPlayedWhileIdle above all —
+    /// take effect immediately instead of forcing a relogon.
+    pub fn apply_config(&mut self, config: BotConfig) {
+        self.config = config;
+        if matches!(self.state, BotState::Online | BotState::Farming) {
+            self.client.set_persona(self.config.online_status, self.config.online_flags);
+            self.apply_play_selection();
+        }
+    }
+
     /// SteamID from the successful logon, once known.
     pub fn steam_id(&self) -> Option<u64> {
         self.steam_id
@@ -1034,6 +1048,30 @@ mod tests {
         let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
         bot.start().unwrap();
         assert_eq!(bot.client.persona(), Some((3, 256)));
+        bot.stop();
+    }
+
+    #[test]
+    fn apply_config_keeps_session_and_reapplies_idle_and_persona() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("secret".into());
+        cfg.games_played_while_idle = vec![730];
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.start().unwrap();
+        bot.set_paused(true);
+        assert_eq!(bot.played_games(), &vec![730]);
+        let mut new_cfg = bot.config.clone();
+        new_cfg.games_played_while_idle = vec![440];
+        new_cfg.online_status = xrf_config::e_persona_state::AWAY;
+        new_cfg.online_flags = 256;
+        bot.apply_config(new_cfg);
+        // Same session (no relogon happened — the fake client would have
+        // recorded one), persona forwarded, idle games switched at once.
+        assert_eq!(bot.client.persona(), Some((3, 256)));
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.is_paused());
         bot.stop();
     }
 

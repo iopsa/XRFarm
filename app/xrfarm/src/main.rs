@@ -1049,6 +1049,17 @@ impl BotHandle {
         }
     }
 
+    /// Apply a new config to this bot WITHOUT ending its session (see
+    /// Bot::apply_config): used by config saves that changed nothing
+    /// the logon depends on.
+    fn apply_config(&self, cfg: xrf_config::BotConfig) {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().apply_config(cfg),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().apply_config(cfg),
+        }
+    }
+
     /// Serialize load-modify-save sequences against the bot database:
     /// token persistence, the stopped-by-user marker, list edits and
     /// the background-redeemer queue used to race each other and
@@ -2560,6 +2571,37 @@ fn rollback_new_bot(
     ));
 }
 
+/// The BotConfig fields a Steam logon itself is built from: the
+/// credentials, the parental code, the logon presentation and the
+/// connection route. Changing any of these can only take effect
+/// through a fresh logon, so a config save that touches one keeps
+/// ASF's full bot restart; every other field applies live instead
+/// (Bot::apply_config).
+fn session_config_changed(old: &xrf_config::BotConfig, new: &xrf_config::BotConfig) -> bool {
+    old.steam_login != new.steam_login
+        || old.steam_password != new.steam_password
+        || old.password_format != new.password_format
+        || old.steam_parental_code != new.steam_parental_code
+        || old.gaming_device_type != new.gaming_device_type
+        || old.machine_name != new.machine_name
+        || old.use_login_keys != new.use_login_keys
+        || old.web_proxy_text != new.web_proxy_text
+        || old.web_proxy_username != new.web_proxy_username
+        || old.web_proxy_password != new.web_proxy_password
+}
+
+/// The config as a live bot must hold it: ASF stores SteamPassword per
+/// PasswordFormat, so a posted value in a non-plain format is decrypted
+/// before use (the same step make_handle performs for a fresh handle).
+fn decrypt_posted_config(mut cfg: xrf_config::BotConfig) -> xrf_config::BotConfig {
+    if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
+        if let Some(stored) = cfg.steam_password.take() {
+            cfg.steam_password = xrf_config::crypto::decrypt(cfg.password_format, &stored);
+        }
+    }
+    cfg
+}
+
 impl IpcBotApi for IpcBots {
     fn bot_names(&self) -> Vec<String> {
         self.snapshot().iter().map(|h| h.name.clone()).collect()
@@ -2664,6 +2706,44 @@ impl IpcBotApi for IpcBots {
             .unwrap()
             .iter()
             .any(|h| h.name.eq_ignore_ascii_case(name));
+        if !is_new {
+            // XinuRustyFarm deviation from ASF (user request, 2026-12-08):
+            // ASF restarts a bot on EVERY config save, so a light edit
+            // (GamesPlayedWhileIdle above all) tore the session down and
+            // the bot vanished from the panel for minutes while it logged
+            // on again and rescanned its library. When nothing the logon
+            // itself depends on changed, apply the new config to the live
+            // bot in place instead: session, farming loop and pause state
+            // all carry on untouched.
+            if let Some(existing) = self.find(name) {
+                let old_cfg = existing.config_snapshot();
+                if !session_config_changed(&old_cfg, &cfg) {
+                    let was_enabled = old_cfg.enabled;
+                    existing.apply_config(decrypt_posted_config(cfg));
+                    if was_enabled && !enabled {
+                        // Enabled switched off: an internal stop (not the
+                        // persistent user stop); the bot stays registered.
+                        let _ = existing.stop_inner();
+                        elog(&format!(
+                            "Bot {name} config saved; disabled in place and stopped (no session restart)."
+                        ));
+                    } else if !was_enabled && enabled && !existing.is_stopped_by_user() {
+                        let starter = existing.clone();
+                        std::thread::spawn(move || {
+                            let _ = starter.start_inner();
+                        });
+                        elog(&format!(
+                            "Bot {name} config saved; enabled in place and started."
+                        ));
+                    } else {
+                        elog(&format!(
+                            "Bot {name} config saved; applied in place, session kept (no restart)."
+                        ));
+                    }
+                    return Ok(true);
+                }
+            }
+        }
         let handle = self.make_handle(name, cfg);
         let mut carry_pause = false;
         {
@@ -3349,6 +3429,29 @@ mod tests {
 
     fn flags(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn session_config_changed_only_for_logon_fields() {
+        use crate::session_config_changed;
+        let base = xrf_config::BotConfig::default();
+        assert!(!session_config_changed(&base, &base.clone()));
+        // Light edits apply in place: idle games, persona, trading.
+        let mut light = base.clone();
+        light.games_played_while_idle = vec![730, 440];
+        light.online_status = xrf_config::e_persona_state::AWAY;
+        light.trading_preferences = xrf_config::e_trading_preferences::ACCEPT_DONATIONS;
+        assert!(!session_config_changed(&base, &light));
+        // Credential and logon-presentation edits keep the full restart.
+        let mut cred = base.clone();
+        cred.steam_password = Some("new-secret".into());
+        assert!(session_config_changed(&base, &cred));
+        let mut login = base.clone();
+        login.steam_login = Some("someone_else".into());
+        assert!(session_config_changed(&base, &login));
+        let mut proxy = base.clone();
+        proxy.web_proxy_text = Some("http://127.0.0.1:8080".into());
+        assert!(session_config_changed(&base, &proxy));
     }
 
     #[test]
