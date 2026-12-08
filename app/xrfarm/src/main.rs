@@ -850,6 +850,30 @@ impl BotHandle {
                  serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input())
             }
         };
+        // Games the bot is playing right now (its idle/manual
+        // selection when not farming): ASF-ui displays farming games
+        // from CurrentGamesFarming, but an idling bot otherwise
+        // leaves its page blank even though Steam shows it in-game.
+        // Names come from the persistent AppID cache; an app the
+        // cache has never seen keeps an empty name and the panel
+        // falls back to the AppID.
+        let now = xrf_steam::app_id_cache::now_secs();
+        let playing: Vec<serde_json::Value> = {
+            let cache = xrf_steam::app_id_cache::shared().lock().ok();
+            played
+                .iter()
+                .filter(|id| **id != 0)
+                .map(|id| {
+                    let name = cache
+                        .as_ref()
+                        .and_then(|c| c.fresh(*id, now).map(|e| e.name.clone()))
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "AppID": id, "GameName": name, "CardsRemaining": 0, "HoursPlayed": 0.0
+                    })
+                })
+                .collect()
+        };
         let farming = state == xrf_core::BotState::Farming;
         let online = matches!(state, xrf_core::BotState::Online | xrf_core::BotState::Farming);
         let current: Vec<&xrf_core::FarmGame> =
@@ -873,6 +897,7 @@ impl BotHandle {
             "BotName": self.name,
             "CardsFarmer": {
                 "CurrentGamesFarming": if farming { current.iter().map(|g| game(g)).collect::<Vec<_>>() } else { Vec::new() },
+                "CurrentGamesPlaying": playing,
                 "GamesToFarm": games.iter().map(game).collect::<Vec<_>>(),
                 "Paused": paused,
                 "TimeRemaining": time_remaining
