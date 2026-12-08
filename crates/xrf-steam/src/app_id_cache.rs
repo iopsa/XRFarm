@@ -24,6 +24,10 @@ pub struct AppIdEntry {
     pub name: String,
     /// PICS `common/type` ("Game", "DLC", "Tool", ...); empty = unknown.
     pub app_type: String,
+    /// Store `header_image` URL; empty = not resolved yet. Newer store
+    /// assets live under a hashed CDN path that cannot be derived from
+    /// the AppID, so the URL itself has to be fetched and kept.
+    pub image: String,
     /// Epoch seconds when this entry was last fetched/confirmed.
     pub fetched: u64,
 }
@@ -59,8 +63,9 @@ impl AppIdCache {
             let Ok(id) = key.parse::<u32>() else { continue };
             let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
             let app_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+            let image = entry.get("image").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
             let fetched = entry.get("fetched").and_then(|v| v.as_u64()).unwrap_or(0);
-            self.entries.insert(id, AppIdEntry { name, app_type, fetched });
+            self.entries.insert(id, AppIdEntry { name, app_type, image, fetched });
         }
     }
 
@@ -97,7 +102,9 @@ impl AppIdCache {
 
     /// Record a freshly fetched entry.
     pub fn put(&mut self, id: u32, name: String, app_type: String, now: u64) {
-        let entry = AppIdEntry { name, app_type, fetched: now };
+        // PICS data carries no artwork: keep any resolved image.
+        let image = self.entries.get(&id).map(|e| e.image.clone()).unwrap_or_default();
+        let entry = AppIdEntry { name, app_type, image, fetched: now };
         if self.entries.get(&id) != Some(&entry) {
             self.entries.insert(id, entry);
             self.dirty = true;
@@ -113,6 +120,7 @@ impl AppIdCache {
         let entry = self.entries.entry(id).or_insert_with(|| AppIdEntry {
             name: String::new(),
             app_type: String::new(),
+            image: String::new(),
             fetched: 0,
         });
         if entry.name != name {
@@ -128,6 +136,35 @@ impl AppIdCache {
         }
     }
 
+    /// Record store metadata (from the public appdetails document):
+    /// refreshes name/type when provided and stores the header
+    /// artwork URL, which the PICS path cannot supply.
+    pub fn put_store_info(&mut self, id: u32, name: String, app_type: String, image: String, now: u64) {
+        let entry = self.entries.entry(id).or_insert_with(|| AppIdEntry {
+            name: String::new(),
+            app_type: String::new(),
+            image: String::new(),
+            fetched: 0,
+        });
+        let mut changed = false;
+        if !name.is_empty() && entry.name != name {
+            entry.name = name;
+            changed = true;
+        }
+        if !app_type.is_empty() && entry.app_type != app_type {
+            entry.app_type = app_type;
+            changed = true;
+        }
+        if !image.is_empty() && entry.image != image {
+            entry.image = image;
+            changed = true;
+        }
+        if changed {
+            entry.fetched = now;
+            self.dirty = true;
+        }
+    }
+
     /// Persist pending changes atomically (temp file + rename), so a crash
     /// mid-write can never leave a torn AppID.json behind.
     pub fn save(&mut self) {
@@ -138,14 +175,15 @@ impl AppIdCache {
         let Some(path) = &self.path else { return };
         let mut object = serde_json::Map::new();
         for (id, entry) in &self.entries {
-            object.insert(
-                id.to_string(),
-                serde_json::json!({
-                    "name": entry.name,
-                    "type": entry.app_type,
-                    "fetched": entry.fetched,
-                }),
-            );
+            let mut item = serde_json::json!({
+                "name": entry.name,
+                "type": entry.app_type,
+                "fetched": entry.fetched,
+            });
+            if !entry.image.is_empty() {
+                item["image"] = serde_json::Value::String(entry.image.clone());
+            }
+            object.insert(id.to_string(), item);
         }
         let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(object)) else {
             return;
@@ -177,6 +215,25 @@ pub fn init_app_id_cache(path: PathBuf) {
     if let Ok(mut cache) = shared().lock() {
         cache.set_path(path);
     }
+}
+
+/// Fetch an app's public store metadata — (name, type, header
+/// artwork URL) — from the store's appdetails endpoint. Used for
+/// the handful of games a bot page actually displays; results are
+/// kept in the cache via [`AppIdCache::put_store_info`].
+pub fn fetch_store_info(app_id: u32) -> Option<(String, String, String)> {
+    let url = format!("https://store.steampowered.com/api/appdetails?appids={app_id}&cc=us&l=en");
+    let mut response = ureq::get(&url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm")
+        .call()
+        .ok()?;
+    let body = response.body_mut().read_to_string().ok()?;
+    let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let data = value.get(app_id.to_string())?.get("data")?;
+    let name = data.get("name")?.as_str()?.to_owned();
+    let app_type = data.get("type").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    let image = data.get("header_image").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    Some((name, app_type, image))
 }
 
 /// Epoch seconds now (0 if the system clock is before the epoch).

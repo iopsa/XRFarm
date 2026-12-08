@@ -834,7 +834,7 @@ impl BotHandle {
 
     /// ASF's full `Bot` object for the IPC (ASF-ui's dashboard data).
     fn details(&self) -> serde_json::Value {
-        let game = |g: &xrf_core::FarmGame| serde_json::json!({
+        let _game = |g: &xrf_core::FarmGame| serde_json::json!({
             "AppID": g.app_id, "GameName": g.name, "CardsRemaining": g.cards_remaining, "HoursPlayed": g.hours_played
         });
         let (state, steam_id, played, games, paused, config_json, avatar_hash, required_input) = match &self.inner {
@@ -858,6 +858,71 @@ impl BotHandle {
         // cache has never seen keeps an empty name and the panel
         // falls back to the AppID.
         let now = xrf_steam::app_id_cache::now_secs();
+        // Artwork for every game this page displays (playing +
+        // farming): newer store assets live under a hashed CDN path
+        // that cannot be templated from the AppID, so the real
+        // header_image URL is resolved once per app from the public
+        // appdetails endpoint and kept in the AppID cache. Apps the
+        // store cannot describe are remembered for this process, so
+        // a details poll never turns into a fetch loop.
+        static IMAGE_MISSES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+            std::sync::OnceLock::new();
+        let image_misses = IMAGE_MISSES
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut images: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        {
+            let mut cache = xrf_steam::app_id_cache::shared().lock().ok();
+            let mut ids: Vec<u32> = played.iter().copied().filter(|id| *id != 0).collect();
+            ids.extend(games.iter().map(|g| g.app_id));
+            ids.sort_unstable();
+            ids.dedup();
+            for id in ids {
+                let cached = cache
+                    .as_ref()
+                    .and_then(|c| c.fresh(id, now))
+                    .map(|e| e.image.clone());
+                if let Some(url) = cached {
+                    if !url.is_empty() {
+                        images.insert(id, url);
+                        continue;
+                    }
+                }
+                if image_misses.lock().map(|s| s.contains(&id)).unwrap_or(false) {
+                    continue;
+                }
+                match xrf_steam::app_id_cache::fetch_store_info(id) {
+                    Some((name, app_type, image)) => {
+                        if let Some(c) = cache.as_mut() {
+                            c.put_store_info(id, name, app_type, image.clone(), now);
+                        }
+                        if image.is_empty() {
+                            if let Ok(mut s) = image_misses.lock() {
+                                s.insert(id);
+                            }
+                        } else {
+                            images.insert(id, image);
+                        }
+                    }
+                    None => {
+                        if let Ok(mut s) = image_misses.lock() {
+                            s.insert(id);
+                        }
+                    }
+                }
+            }
+            if let Some(c) = cache.as_mut() {
+                c.save();
+            }
+        }
+        // The farming-game shape again, now with artwork (the plain
+        // closure above predates the `images` map).
+        let game = |g: &xrf_core::FarmGame| {
+            serde_json::json!({
+                "AppID": g.app_id, "GameName": g.name, "CardsRemaining": g.cards_remaining,
+                "HoursPlayed": g.hours_played,
+                "HeaderImage": images.get(&g.app_id).cloned().unwrap_or_default()
+            })
+        };
         let playing: Vec<serde_json::Value> = {
             let cache = xrf_steam::app_id_cache::shared().lock().ok();
             played
@@ -869,7 +934,8 @@ impl BotHandle {
                         .and_then(|c| c.fresh(*id, now).map(|e| e.name.clone()))
                         .unwrap_or_default();
                     serde_json::json!({
-                        "AppID": id, "GameName": name, "CardsRemaining": 0, "HoursPlayed": 0.0
+                        "AppID": id, "GameName": name, "CardsRemaining": 0, "HoursPlayed": 0.0,
+                        "HeaderImage": images.get(id).cloned().unwrap_or_default()
                     })
                 })
                 .collect()
