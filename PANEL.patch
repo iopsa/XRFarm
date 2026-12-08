@@ -671,7 +671,7 @@ index 4f27b44..7c88f1b 100644
 -  }
  </style>
 diff --git a/src/components/App/Navigation.vue b/src/components/App/Navigation.vue
-index 144e732..6b1a8ad 100644
+index 144e732..14a4f49 100644
 --- a/src/components/App/Navigation.vue
 +++ b/src/components/App/Navigation.vue
 @@ -5,20 +5,23 @@
@@ -694,7 +694,7 @@ index 144e732..6b1a8ad 100644
        </div>
  
        <div class="navigation-category navigation-category--pull-bottom">
-+        <SideMenuSwitch :name="$t('sidebar-dark-mode')" icon="moon" :checked="darkMode" @click="toggleDarkMode"></SideMenuSwitch>
++        <SideMenuSwitch :checked="darkMode" @click="toggleDarkMode"></SideMenuSwitch>
 +        <div v-if="status === 'AUTHENTICATED' && password" class="navigation-logout" @click="logout">
 +          <span class="navigation-logout__icon"><FontAwesomeIcon icon="sign-out-alt" fixedWidth></FontAwesomeIcon></span>
 +          <span class="navigation-logout__name">{{ $t('logout-title') }}</span>
@@ -998,90 +998,134 @@ index c2e28bd..0000000
 -  }
 -</style>
 diff --git a/src/components/App/partials/SideMenuSwitch.vue b/src/components/App/partials/SideMenuSwitch.vue
-index 4304594..376989c 100644
+index 4304594..ad07ac2 100644
 --- a/src/components/App/partials/SideMenuSwitch.vue
 +++ b/src/components/App/partials/SideMenuSwitch.vue
-@@ -5,8 +5,9 @@
-       <span>{{ name }}</span>
+@@ -1,12 +1,11 @@
+ <template>
+-  <div class="side-menu__switch" @click="$emit('click')">
+-    <span class="side-menu__switch-left-side">
+-      <FontAwesomeIcon :icon="icon" fixedWidth></FontAwesomeIcon>
+-      <span>{{ name }}</span>
++  <div v-tooltip="$t('sidebar-dark-mode')" class="side-menu__switch" @click="$emit('click')">
++    <span class="switch-track" :class="{ 'switch-track--on': checked }">
++      <FontAwesomeIcon icon="sun" class="switch-track__icon switch-track__icon--left"></FontAwesomeIcon>
++      <FontAwesomeIcon icon="moon" class="switch-track__icon switch-track__icon--right"></FontAwesomeIcon>
++      <span class="switch-knob"></span>
      </span>
- 
+-
 -    <FontAwesomeIcon v-if="checked" icon="check-circle"></FontAwesomeIcon>
 -    <FontAwesomeIcon v-else icon="times-circle"></FontAwesomeIcon>
-+    <span class="switch-track" :class="{ 'switch-track--on': checked }">
-+      <span class="switch-knob"></span>
-+    </span>
++    <FontAwesomeIcon :icon="checked ? 'moon' : 'sun'" class="switch-collapsed-icon"></FontAwesomeIcon>
    </div>
  </template>
  
-@@ -37,15 +38,65 @@
+@@ -14,14 +13,6 @@
+   export default {
+     name: 'SideMenuSwitch',
+     props: {
+-      name: {
+-        type: String,
+-        required: true,
+-      },
+-      icon: {
+-        type: String,
+-        required: true,
+-      },
+       checked: {
+         type: Boolean,
+         required: true,
+@@ -36,16 +27,84 @@
+     color: var(--color-text-secondary);
      cursor: pointer;
      display: flex;
-     justify-content: space-between;
+-    justify-content: space-between;
 -    padding: 1em 1em 0.5em;
 +    padding: 0.95em 1.25em;
-+    white-space: nowrap;
- 
--    > svg[data-icon="times-circle"] {
--      color: var(--color-text-disabled);
++
 +    &:hover {
 +      background: var(--color-navigation-dark);
 +      color: var(--color-text);
 +    }
-+
+ 
+-    > svg[data-icon="times-circle"] {
+-      color: var(--color-text-disabled);
 +    .app--small-navigation & {
 +      justify-content: center;
 +      padding: 0.95em 0;
 +
-+      .side-menu__switch-left-side {
-+        margin-right: 0;
-+
-+        > span {
-+          display: none;
-+        }
-+      }
-+
 +      .switch-track {
 +        display: none;
++      }
++
++      .switch-collapsed-icon {
++        display: block;
 +      }
      }
    }
  
-   .side-menu__switch-left-side {
+-  .side-menu__switch-left-side {
 -    justify-content: space-between;
-+    align-items: center;
-+    display: flex;
-+    gap: 0.75em;
-     margin-right: 0.5em;
-   }
-+
+-    margin-right: 0.5em;
 +  .switch-track {
 +    background: var(--color-text-disabled);
 +    border-radius: 999px;
 +    flex: none;
-+    height: 1.3em;
++    height: 1.6em;
 +    position: relative;
 +    transition: background .3s;
-+    width: 2.5em;
++    width: 3.8em;
 +  }
 +
 +  .switch-track--on {
 +    background: var(--color-theme);
 +  }
 +
++  .switch-track__icon {
++    font-size: 0.75em;
++    position: absolute;
++    top: 50%;
++    transform: translateY(-50%);
++    z-index: 2;
++  }
++
++  .switch-track__icon--left {
++    color: var(--color-text-dark);
++    left: 0.5em;
++  }
++
++  .switch-track__icon--right {
++    color: #fff;
++    right: 0.5em;
++  }
++
++  .switch-track--on .switch-track__icon--left {
++    color: #fff;
++  }
++
++  .switch-track--on .switch-track__icon--right {
++    color: var(--color-text-dark);
++  }
++
 +  .switch-knob {
 +    background: #fff;
 +    border-radius: 50%;
-+    height: 1em;
++    height: 1.3em;
 +    left: 0.15em;
 +    position: absolute;
 +    top: 0.15em;
 +    transition: transform .3s;
-+    width: 1em;
++    width: 1.3em;
++    z-index: 1;
 +  }
 +
 +  .switch-track--on .switch-knob {
-+    transform: translateX(1.2em);
++    transform: translateX(2.2em);
 +  }
++
++  .switch-collapsed-icon {
++    display: none;
+   }
  </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
 index a5425fc..7f6004e 100644
@@ -11857,6 +11901,27 @@ index 1d1802f..ecad321 100644
    const selectedLocale = storage.get('locale');
    if (selectedLocale && availableLocales.includes(selectedLocale)) return selectedLocale;
  
+diff --git a/src/plugins/icons.js b/src/plugins/icons.js
+index 9e34627..5649dcd 100644
+--- a/src/plugins/icons.js
++++ b/src/plugins/icons.js
+@@ -3,7 +3,7 @@ import { faGithub } from '@fortawesome/free-brands-svg-icons';
+ 
+ import {
+   faWrench, faBars, faLaptop, faUsers, faFileAlt, faTachometerAlt, faPowerOff, faPause, faCogs,
+-  faClock, faTimesCircle, faCheckCircle, faEdit, faTimes, faSquare, faMoon, faPalette, faPlay,
++  faClock, faTimesCircle, faCheckCircle, faEdit, faTimes, faSquare, faMoon, faSun, faPalette, faPlay,
+   faQuestion, faPlus, faSpinner, faKey, faTrash, faCloudDownloadAlt, faSignOutAlt, faAngleDown,
+   faLanguage, faGamepad, faClone, faLock, faBookOpen, faCodeBranch, faHourglassEnd, faPaste,
+   faHourglassHalf, faHourglassStart, faRedoAlt, faClipboard, faPuzzlePiece, faUndoAlt, faEye,
+@@ -29,6 +29,7 @@ library.add(
+   faTimes,
+   faSquare,
+   faMoon,
++  faSun,
+   faPalette,
+   faPlay,
+   faQuestion,
 diff --git a/src/router/routes.js b/src/router/routes.js
 index 4336414..b5a77e1 100644
 --- a/src/router/routes.js
