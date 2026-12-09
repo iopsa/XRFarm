@@ -32,6 +32,37 @@ pub enum BotError {
     Disabled,
 }
 
+/// Delay between consecutive badge-page fetches inside one discovery
+/// scrape. The scrape walks the badges pages back-to-back; unspaced,
+/// a large account (hundreds of badges, a dozen-plus pages at 50
+/// badges per page) trips Steam's rate limiter mid-walk — Tuesday's
+/// 709-app library made its scrape the longest of all bots and the
+/// one that kept dying on HTTP 429. 400 ms adds only ~0.4 s per extra
+/// page (a 20-page scrape gains ~8 s) while meaningfully spacing the
+/// requests out.
+const BADGE_PAGE_PACING: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// How many times one badge page is retried after an HTTP 429 before
+/// the discovery gives up and fails (through the usual failure path).
+const BADGE_429_MAX_RETRIES: u32 = 3;
+
+/// Upper bound on a server-provided Retry-After we are willing to
+/// honor: beyond this the scrape would park for many minutes, and
+/// the periodic discovery can simply try again later.
+const BADGE_429_RETRY_AFTER_CAP_SECS: u64 = 120;
+
+/// Seconds to wait before retry `attempt` (1-based) of a badge page
+/// that answered HTTP 429: Steam's Retry-After when it sent one
+/// (capped), otherwise an exponential 5 s / 15 s / 45 s schedule.
+fn badge_429_wait_secs(retry_after_secs: Option<u64>, attempt: u32) -> u64 {
+    if let Some(secs) = retry_after_secs {
+        return secs.min(BADGE_429_RETRY_AFTER_CAP_SECS);
+    }
+    const SCHEDULE: [u64; 3] = [5, 15, 45];
+    let idx = (attempt.saturating_sub(1) as usize).min(SCHEDULE.len() - 1);
+    SCHEDULE[idx]
+}
+
 /// One ASF bot. ASF keeps one `Bot` per config file in `config/`; so do we.
 pub struct Bot<C: SteamClient> {
     pub name: String,
@@ -388,6 +419,43 @@ impl<C: SteamClient> Bot<C> {
         self.farming.note_discovery_failure();
     }
 
+    /// Fetch one badge page for `refresh_farming`, absorbing Steam
+    /// rate limiting: an HTTP 429 retries the same page with backoff
+    /// (see `badge_429_wait_secs`) up to BADGE_429_MAX_RETRIES times
+    /// instead of failing the whole discovery on the spot. Every
+    /// other outcome — success, another HTTP status, a transport
+    /// error — comes back to the caller unchanged; `Err` carries the
+    /// failure reason for `note_badge_failure` (transport errors, and
+    /// a 429 that outlasted the retries).
+    fn fetch_badge_page(
+        &self,
+        session: &xrf_steam::web::WebSession,
+        url: &str,
+        page: u32,
+    ) -> Result<(u16, String), String> {
+        let mut retries = 0u32;
+        loop {
+            match session.get_with_retry_after(url) {
+                Ok((429, _, retry_after)) => {
+                    if retries >= BADGE_429_MAX_RETRIES {
+                        return Err(format!(
+                            "badge page answered HTTP 429 (still rate-limited after {BADGE_429_MAX_RETRIES} retries)"
+                        ));
+                    }
+                    retries += 1;
+                    let wait = badge_429_wait_secs(retry_after, retries);
+                    eprintln!(
+                        "badge discovery for {}: page {page} rate-limited (HTTP 429), retry {retries}/{BADGE_429_MAX_RETRIES} in {wait}s",
+                        self.name
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(wait));
+                }
+                Ok((status, body, _)) => return Ok((status, body)),
+                Err(e) => return Err(format!("badge page request failed: {e}")),
+            }
+        }
+    }
+
     /// Scrape the badges pages through the web session and rebuild the
     /// farming queue from real card data (ASF's CardsFarmer discovery).
     /// Returns false when no web session is available or the scrape
@@ -409,14 +477,20 @@ impl<C: SteamClient> Bot<C> {
         let mut games = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for page in 1..=100u32 {
+            if page > 1 {
+                // Pacing between consecutive page fetches (see
+                // BADGE_PAGE_PACING): an unspaced burst is what gets
+                // large scrapes rate-limited in the first place.
+                std::thread::sleep(BADGE_PAGE_PACING);
+            }
             let url = format!(
                 "https://steamcommunity.com/profiles/{}/badges/?l=english&p={page}",
                 session.steam_id()
             );
-            let (status, body) = match session.get(&url) {
+            let (status, body) = match self.fetch_badge_page(&session, &url, page) {
                 Ok(pair) => pair,
-                Err(e) => {
-                    self.note_badge_failure(&format!("badge page request failed: {e}"));
+                Err(reason) => {
+                    self.note_badge_failure(&reason);
                     return false;
                 }
             };
@@ -872,6 +946,25 @@ pub fn should_accept_trade(items_to_give: u32, items_to_receive: u32, is_donatio
 mod tests {
     use super::*;
     use xrf_steam::FakeSteamClient;
+
+    #[test]
+    fn badge_429_wait_uses_exponential_schedule_without_retry_after() {
+        assert_eq!(badge_429_wait_secs(None, 1), 5);
+        assert_eq!(badge_429_wait_secs(None, 2), 15);
+        assert_eq!(badge_429_wait_secs(None, 3), 45);
+        // Attempts past the schedule clamp to the last step.
+        assert_eq!(badge_429_wait_secs(None, 4), 45);
+    }
+
+    #[test]
+    fn badge_429_wait_honors_retry_after_with_cap() {
+        assert_eq!(badge_429_wait_secs(Some(30), 1), 30);
+        assert_eq!(badge_429_wait_secs(Some(30), 3), 30);
+        assert_eq!(
+            badge_429_wait_secs(Some(3600), 1),
+            BADGE_429_RETRY_AFTER_CAP_SECS
+        );
+    }
 
     #[test]
     fn disabled_bot_refuses_to_start() {

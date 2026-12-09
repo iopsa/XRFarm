@@ -432,6 +432,15 @@ impl WebSession {
 
     /// GET `url` with the session cookies; returns (status, body).
     pub fn get(&self, url: &str) -> Result<(u16, String), String> {
+        let (status, body, _) = self.get_with_retry_after(url)?;
+        Ok((status, body))
+    }
+
+    /// GET like `get`, additionally returning the Retry-After delay
+    /// (whole seconds, integer form) when the server sent one — the
+    /// badge scrape uses it to back off politely on HTTP 429. The
+    /// HTTP-date form is not parsed and yields None.
+    pub fn get_with_retry_after(&self, url: &str) -> Result<(u16, String, Option<u64>), String> {
         let mut response = self
             .agent
             .get(url)
@@ -440,12 +449,17 @@ impl WebSession {
             .call()
             .map_err(|e| format!("web GET failed: {e}"))?;
         let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|text| text.trim().parse::<u64>().ok());
         self.absorb_cookies(&response);
         let body = response
             .body_mut()
             .read_to_string()
             .map_err(|e| format!("web GET body failed: {e}"))?;
-        Ok((status, body))
+        Ok((status, body, retry_after))
     }
 
     /// POST a form (application/x-www-form-urlencoded) with the session
