@@ -12249,9 +12249,18 @@ index 0caf3bd..0000000
 -  return 0;
 -}
 diff --git a/src/utils/configCategories.js b/src/utils/configCategories.js
-index 9ecd8e2..2b18a67 100644
+index 9ecd8e2..6eaff5a 100644
 --- a/src/utils/configCategories.js
 +++ b/src/utils/configCategories.js
+@@ -20,7 +20,7 @@ const botCategories = [
+   { name: Vue.i18n.translate('connection'), fields: ['WebProxy', 'WebProxyUsername', 'WebProxyPassword'] },
+   { name: Vue.i18n.translate('trade'), fields: ['SteamTradeToken', 'AcceptGifts', 'TradeCheckPeriod', 'SendTradePeriod', 'CompleteTypesToSend', 'TradingPreferences', 'LootableTypes', 'TransferableTypes', 'MatchableTypes'] },
+   { name: Vue.i18n.translate('farming'), fields: ['FarmingPreferences', 'FarmingOrders'] },
+-  { name: Vue.i18n.translate('customization'), fields: ['RemoteCommunication', 'SteamMasterClanID', 'UserInterfaceMode', 'GamingDeviceType', 'MachineName', 'OnlinePreferences', 'OnlineFlags', 'RedeemingPreferences', 'GamesPlayedWhileIdle', 'CustomGamePlayedWhileFarming', 'CustomGamePlayedWhileIdle'] },
++  { name: Vue.i18n.translate('customization'), fields: ['RemoteCommunication', 'SteamMasterClanID', 'UserInterfaceMode', 'GamingDeviceType', 'MachineName', 'OnlinePreferences', 'OnlineFlags', 'RedeemingPreferences', 'GamesPlayedWhileIdle'] },
+   { name: Vue.i18n.translate('performance'), fields: ['HoursUntilCardDrops'] },
+ ];
+ 
 @@ -32,6 +32,7 @@ const uiCategories = [
    { name: Vue.i18n.translate('general'), fields: [Vue.i18n.translate('default-page'), Vue.i18n.translate('notification-position'), Vue.i18n.translate('notify-release'), Vue.i18n.translate('display-categories'), Vue.i18n.translate('tooltip-delay')] },
    { name: Vue.i18n.translate('bots'), fields: [Vue.i18n.translate('bot-nicknames'), Vue.i18n.translate('bot-game-name'), Vue.i18n.translate('bot-order-numeric'), Vue.i18n.translate('bot-order-disabled'), Vue.i18n.translate('bot-fav-buttons')] },

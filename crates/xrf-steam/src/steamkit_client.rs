@@ -380,11 +380,8 @@ impl SteamKitClient {
     }
 
     /// ASF's `ArchiHandler.PlayGames`: a `ClientGamesPlayedWithDataBlob`
-    /// message carrying the OS type. With a custom game name, Steam's
-    /// broken display behaviour forces a workaround — an empty request
-    /// on the clean session first, a `CallbackSleep` pause, then the
-    /// real request with the shortcut entry ahead of the games.
-    fn send_games_played(&self, app_ids: &[u32], custom_name: Option<&str>) {
+    /// message carrying the OS type and the played-games entries.
+    fn send_games_played(&self, app_ids: &[u32]) {
         if !self.connected {
             return;
         }
@@ -393,16 +390,11 @@ impl SteamKitClient {
         use steamkit_protos::steam::c_msg_client_games_played::GamePlayed;
         use steamkit_protos::steam::CMsgClientGamesPlayed;
 
-        let name = custom_name.filter(|s| !s.is_empty());
         let mut msg =
             ClientMsgProtobuf::<CMsgClientGamesPlayed>::new(EMsg::ClientGamesPlayedWithDataBlob);
         msg.body_mut().client_os_type = Some(client_os_type());
-        if name.is_some() {
-            let _ = self.client.send(&msg);
-            std::thread::sleep(Duration::from_millis(500)); // ASF CallbackSleep
-        }
         msg.body_mut().games_played =
-            crate::build_play_entries(app_ids, name)
+            crate::build_play_entries(app_ids)
                 .into_iter()
                 .map(|(game_id, extra)| {
                     let mut game = GamePlayed::default();
@@ -1350,11 +1342,7 @@ impl SteamClient for SteamKitClient {
     }
 
     fn set_games_played(&mut self, app_ids: &[u32]) {
-        self.send_games_played(app_ids, None);
-    }
-
-    fn set_games_played_named(&mut self, app_ids: &[u32], custom_name: Option<&str>) {
-        self.send_games_played(app_ids, custom_name);
+        self.send_games_played(app_ids);
     }
 }
 

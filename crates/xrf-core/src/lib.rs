@@ -526,26 +526,7 @@ impl<C: SteamClient> Bot<C> {
             if self.farming.badge_data {
                 if !self.farming.games.is_empty() {
                     let apps = self.farming.select_apps(self.config.hours_until_card_drops);
-                    // ASF's IdleGame(s): the farming custom name is a
-                    // format string over the played games ({0} = app IDs,
-                    // {1} = game names, both comma-joined).
-                    let name = self.config.custom_game_played_while_farming.as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(|template| {
-                            let names: Vec<String> = apps
-                                .iter()
-                                .map(|app| {
-                                    self.farming
-                                        .games
-                                        .iter()
-                                        .find(|g| g.app_id == *app)
-                                        .map(|g| g.name.clone())
-                                        .unwrap_or_default()
-                                })
-                                .collect();
-                            format_custom_game_name(template, &apps, &names)
-                        });
-                    self.play_games_named(apps, name);
+                    self.play_games(apps);
                     self.state = BotState::Farming;
                     return;
                 }
@@ -561,18 +542,7 @@ impl<C: SteamClient> Bot<C> {
                 }
                 if self.farming.has_fallback() {
                     let apps = self.farming.current_apps();
-                    let name = self.config.custom_game_played_while_farming.as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(|template| {
-                            let owned_names: std::collections::HashMap<u32, String> =
-                                self.client.owned_games().into_iter().collect();
-                            let names: Vec<String> = apps
-                                .iter()
-                                .map(|app| owned_names.get(app).cloned().unwrap_or_default())
-                                .collect();
-                            format_custom_game_name(template, &apps, &names)
-                        });
-                    self.play_games_named(apps, name);
+                    self.play_games(apps);
                     self.state = BotState::Farming;
                     return;
                 }
@@ -582,25 +552,14 @@ impl<C: SteamClient> Bot<C> {
         self.state = BotState::Online;
     }
 
-    /// ASF's idle play: `GamesPlayedWhileIdle` with the verbatim
-    /// `CustomGamePlayedWhileIdle` as the custom game name.
+    /// ASF's idle play: the bot plays its `GamesPlayedWhileIdle`.
     fn play_idle(&mut self) {
         let idle = self.config.games_played_while_idle.clone();
-        let name = self
-            .config
-            .custom_game_played_while_idle
-            .clone()
-            .filter(|s| !s.is_empty());
-        self.play_games_named(idle, name);
+        self.play_games(idle);
     }
 
     fn play_games(&mut self, apps: Vec<u32>) {
         self.client.set_games_played(&apps);
-        self.played_games = apps;
-    }
-
-    fn play_games_named(&mut self, apps: Vec<u32>, custom_name: Option<String>) {
-        self.client.set_games_played_named(&apps, custom_name.as_deref());
         self.played_games = apps;
     }
 
@@ -816,16 +775,6 @@ fn host_name() -> String {
         .unwrap_or_else(|_| "unknown".to_owned())
 }
 
-/// ASF's `CustomGamePlayedWhileFarming` formatting: the config value is
-/// a format string whose `{0}` is the comma-joined app IDs being played
-/// and `{1}` the comma-joined game names (`string.Format` in ASF's
-/// `IdleGame`/`IdleGames`).
-pub fn format_custom_game_name(template: &str, app_ids: &[u32], game_names: &[String]) -> String {
-    let ids = app_ids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
-    let names = game_names.join(", ");
-    template.replace("{0}", &ids).replace("{1}", &names)
-}
-
 /// Count-only convenience kept from the skeleton. This is **not** ASF's
 /// trade decision: ASF's pure logic is [`trading::is_fair_exchange`] /
 /// [`trading::is_trade_neutral_or_better`] (ported with ASF's tests in
@@ -1003,38 +952,6 @@ mod tests {
         assert!(name.starts_with("Mesin "), "machine name formatted: {name}");
         assert!(!name.contains("{0}"), "placeholder substituted: {name}");
         bot.stop();
-    }
-
-    #[test]
-    fn custom_game_names_reach_the_client() {
-        let mut cfg = BotConfig::default();
-        cfg.enabled = true;
-        cfg.steam_login = Some("example_bot".into());
-        cfg.steam_password = Some("placeholder".into());
-        cfg.custom_game_played_while_farming = Some("Farming {1} [{0}]".into());
-        cfg.custom_game_played_while_idle = Some("Sedang santai".into());
-        cfg.games_played_while_idle = vec![730];
-        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
-        bot.start().unwrap();
-        // Farming (fallback queue): template formatted with IDs + names.
-        let (apps, name) = bot.client.games_played_named().unwrap();
-        assert_eq!(apps, &vec![730, 570]);
-        assert_eq!(name.as_deref(), Some("Farming Counter-Strike 2, Dota 2 [730, 570]"));
-        // Paused: idle games carry the verbatim idle text.
-        bot.set_paused(true);
-        let (apps, name) = bot.client.games_played_named().unwrap();
-        assert_eq!(apps, &vec![730]);
-        assert_eq!(name.as_deref(), Some("Sedang santai"));
-        bot.stop();
-    }
-
-    #[test]
-    fn custom_game_name_format() {
-        assert_eq!(
-            format_custom_game_name("{1} ({0})", &[730, 570], &["CS2".into(), "Dota".into()]),
-            "CS2, Dota (730, 570)"
-        );
-        assert_eq!(format_custom_game_name("plain", &[730], &["CS2".into()]), "plain");
     }
 
     #[test]

@@ -173,14 +173,6 @@ pub trait SteamClient {
     /// already connected. Default: ignored (fake client).
     fn set_persona(&mut self, _status: i32, _flags: i32) {}
 
-    /// ASF's `ArchiHandler.PlayGames` with a custom game name
-    /// (`BotConfig.CustomGamePlayedWhileFarming` /
-    /// `CustomGamePlayedWhileIdle`): the name rides as a shortcut entry
-    /// ahead of the real games. Default: the name is ignored.
-    fn set_games_played_named(&mut self, app_ids: &[u32], _custom_name: Option<&str>) {
-        self.set_games_played(app_ids);
-    }
-
     /// Logon presentation from the config (ASF's `LogOnDetails`):
     /// `BotConfig.GamingDeviceType`, and the already-formatted machine
     /// name derived from `BotConfig.MachineName`. Consumed by the next
@@ -189,43 +181,23 @@ pub trait SteamClient {
     fn set_logon_presentation(&mut self, _gaming_device_type: i32, _machine_name: Option<String>) {}
 }
 
-/// The `GameID` ASF's `PlayGames` uses for a custom game name: a
-/// shortcut (`GameType.Shortcut` = 2 in the type byte) with
-/// `ModID = u32::MAX` and AppID 0 — verified against the SteamKit2
-/// assembly ASF ships (`new GameID { AppType = Shortcut, ModID =
-/// uint.MaxValue }` = 0xFFFFFFFF02000000).
-pub const CUSTOM_GAME_ID: u64 = 0xFFFF_FFFF_0200_0000;
-
 /// Steam's concurrent-games cap (ASF's `MaxGamesPlayedConcurrently`).
 pub const MAX_GAMES_PLAYED: usize = 32;
 
 /// Build the `(game_id, game_extra_info)` entries of a
-/// `CMsgClientGamesPlayed` body, ASF `PlayGames` style: a non-empty
-/// custom name becomes the first (shortcut) entry, followed by the
-/// unique positive app IDs. When the cap is hit, ASF sacrifices the
-/// custom entry to make room for one more real game; further games
-/// beyond the cap are dropped (ASF throws for the no-name case — a
-/// library must not panic its host, so we truncate instead).
-pub fn build_play_entries(
-    app_ids: &[u32],
-    custom_name: Option<&str>,
-) -> Vec<(u64, Option<String>)> {
-    let name = custom_name.filter(|s| !s.is_empty());
+/// `CMsgClientGamesPlayed` body: the unique positive app IDs, capped
+/// at Steam's concurrent-games limit — games beyond the cap are
+/// dropped (ASF throws there; a library must not panic its host, so
+/// we truncate instead).
+pub fn build_play_entries(app_ids: &[u32]) -> Vec<(u64, Option<String>)> {
     let mut entries: Vec<(u64, Option<String>)> = Vec::new();
-    if let Some(name) = name {
-        entries.push((CUSTOM_GAME_ID, Some(name.to_owned())));
-    }
     let mut seen = std::collections::BTreeSet::new();
     for &app in app_ids {
         if app == 0 || !seen.insert(app) {
             continue;
         }
         if entries.len() >= MAX_GAMES_PLAYED {
-            if entries.first().map(|(id, _)| *id) == Some(CUSTOM_GAME_ID) {
-                entries.remove(0);
-            } else {
-                break;
-            }
+            break;
         }
         entries.push((u64::from(app), None));
     }
@@ -244,7 +216,6 @@ pub struct FakeSteamClient {
     connected: bool,
     games_played: Vec<u32>,
     persona: Option<(i32, i32)>,
-    games_played_named: Option<(Vec<u32>, Option<String>)>,
     logon_presentation: Option<(i32, Option<String>)>,
     parental: Option<ParentalSettings>,
     friend_invites: Vec<u64>,
@@ -297,11 +268,6 @@ impl FakeSteamClient {
         self.persona
     }
 
-    /// Last `(app_ids, custom_name)` passed to `set_games_played_named`.
-    pub fn games_played_named(&self) -> Option<&(Vec<u32>, Option<String>)> {
-        self.games_played_named.as_ref()
-    }
-
     /// Last `(gaming_device_type, machine_name)` logon presentation.
     pub fn logon_presentation(&self) -> Option<&(i32, Option<String>)> {
         self.logon_presentation.as_ref()
@@ -323,10 +289,6 @@ impl SteamClient for FakeSteamClient {
         vec![(730, "Counter-Strike 2".to_owned()), (570, "Dota 2".to_owned())]
     }
     fn set_games_played(&mut self, app_ids: &[u32]) { self.games_played = app_ids.to_vec(); }
-    fn set_games_played_named(&mut self, app_ids: &[u32], custom_name: Option<&str>) {
-        self.games_played = app_ids.to_vec();
-        self.games_played_named = Some((app_ids.to_vec(), custom_name.map(str::to_owned)));
-    }
     fn set_persona(&mut self, status: i32, flags: i32) { self.persona = Some((status, flags)); }
     fn set_logon_presentation(&mut self, gaming_device_type: i32, machine_name: Option<String>) {
         self.logon_presentation = Some((gaming_device_type, machine_name));
@@ -389,30 +351,14 @@ mod tests {
 
     #[test]
     fn play_entries_plain_games() {
-        let entries = build_play_entries(&[730, 570, 730, 0], None);
+        let entries = build_play_entries(&[730, 570, 730, 0]);
         assert_eq!(entries, vec![(730, None), (570, None)]);
     }
 
     #[test]
-    fn play_entries_custom_name_first() {
-        let entries = build_play_entries(&[730], Some("Turun Berat Badan"));
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0], (CUSTOM_GAME_ID, Some("Turun Berat Badan".to_owned())));
-        assert_eq!(entries[1], (730, None));
-        // Empty names are treated as absent (ASF checks IsNullOrEmpty).
-        assert_eq!(build_play_entries(&[730], Some("")), vec![(730, None)]);
-    }
-
-    #[test]
-    fn play_entries_cap_sacrifices_custom_entry() {
+    fn play_entries_cap_truncates() {
         let apps: Vec<u32> = (1..=33).collect();
-        let entries = build_play_entries(&apps, Some("custom"));
-        assert_eq!(entries.len(), MAX_GAMES_PLAYED);
-        // The shortcut entry was dropped to fit the 32nd real game.
-        assert!(entries.iter().all(|(id, _)| *id != CUSTOM_GAME_ID));
-        assert_eq!(entries.last().unwrap().0, 32);
-        // Without a name, games past the cap are truncated.
-        let entries = build_play_entries(&apps, None);
+        let entries = build_play_entries(&apps);
         assert_eq!(entries.len(), MAX_GAMES_PLAYED);
         assert_eq!(entries.last().unwrap().0, 32);
     }

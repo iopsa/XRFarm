@@ -454,10 +454,6 @@ pub struct BotConfig {
     pub bot_behaviour: EBotBehaviour,
     #[serde(rename = "CompleteTypesToSend")]
     pub complete_types_to_send: BTreeSet<EAssetType>,
-    #[serde(rename = "CustomGamePlayedWhileFarming")]
-    pub custom_game_played_while_farming: Option<String>,
-    #[serde(rename = "CustomGamePlayedWhileIdle")]
-    pub custom_game_played_while_idle: Option<String>,
     #[serde(rename = "Enabled")]
     pub enabled: bool,
     #[serde(rename = "FarmingOrders")]
@@ -533,8 +529,6 @@ impl Default for BotConfig {
             accept_gifts: false,
             bot_behaviour: e_bot_behaviour::NONE,
             complete_types_to_send: BTreeSet::new(),
-            custom_game_played_while_farming: None,
-            custom_game_played_while_idle: None,
             enabled: false,
             farming_orders: Vec::new(),
             farming_preferences: e_farming_preferences::NONE,
@@ -693,7 +687,6 @@ mod tests {
         "AcceptGifts": true,
         "BotBehaviour": 7,
         "CompleteTypesToSend": [3, 5],
-        "CustomGamePlayedWhileIdle": "Custom game",
         "Enabled": true,
         "FarmingOrders": [1, 5],
         "FarmingPreferences": 68,

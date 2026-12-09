@@ -5306,20 +5306,6 @@
                 },
                 "default": [ ]
               },
-              "CustomGamePlayedWhileFarming": {
-                "type": [
-                  "null",
-                  "string"
-                ],
-                "default": null
-              },
-              "CustomGamePlayedWhileIdle": {
-                "type": [
-                  "null",
-                  "string"
-                ],
-                "default": null
-              },
               "Enabled": {
                 "type": "boolean",
                 "default": false
@@ -6626,20 +6612,6 @@
                 },
                 "default": [ ]
               },
-              "CustomGamePlayedWhileFarming": {
-                "type": [
-                  "null",
-                  "string"
-                ],
-                "default": null
-              },
-              "CustomGamePlayedWhileIdle": {
-                "type": [
-                  "null",
-                  "string"
-                ],
-                "default": null
-              },
               "Enabled": {
                 "type": "boolean",
                 "default": false
@@ -6929,8 +6901,6 @@
               "AcceptGifts": false,
               "BotBehaviour": 0,
               "CompleteTypesToSend": [ ],
-              "CustomGamePlayedWhileFarming": null,
-              "CustomGamePlayedWhileIdle": null,
               "Enabled": false,
               "FarmingOrders": [ ],
               "FarmingPreferences": 0,
