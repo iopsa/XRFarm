@@ -412,11 +412,18 @@ impl<C: SteamClient> Bot<C> {
     /// Record a failed badge discovery: log it (a failed reading
     /// must be distinguishable from a successful-but-empty one —
     /// the success line alone made the two look identical, which
-    /// hid a whole class of farming faults) and arm the fallback
-    /// gate for this session.
-    fn note_badge_failure(&mut self, reason: &str) {
+    /// hid a whole class of farming faults), record the failure
+    /// kind for this session, and re-evaluate what the bot plays
+    /// under the new posture — the same guard as the success path
+    /// in `refresh_farming`, so a failure that changes the kind
+    /// (say, a rate limit after an ordinary failure) moves the bot
+    /// immediately instead of at some later tick.
+    fn note_badge_failure(&mut self, kind: BadgeFailureKind, reason: &str) {
         eprintln!("badge discovery for {} failed: {reason}", self.name);
-        self.farming.note_discovery_failure();
+        self.farming.note_discovery_failure(kind);
+        if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
+            self.apply_play_selection();
+        }
     }
 
     /// Fetch one badge page for `refresh_farming`, absorbing Steam
@@ -425,21 +432,25 @@ impl<C: SteamClient> Bot<C> {
     /// instead of failing the whole discovery on the spot. Every
     /// other outcome — success, another HTTP status, a transport
     /// error — comes back to the caller unchanged; `Err` carries the
-    /// failure reason for `note_badge_failure` (transport errors, and
-    /// a 429 that outlasted the retries).
+    /// failure kind and reason for `note_badge_failure` (transport
+    /// errors, and a 429 that outlasted the retries — the play
+    /// selection treats the rate-limited kind differently).
     fn fetch_badge_page(
         &self,
         session: &xrf_steam::web::WebSession,
         url: &str,
         page: u32,
-    ) -> Result<(u16, String), String> {
+    ) -> Result<(u16, String), (BadgeFailureKind, String)> {
         let mut retries = 0u32;
         loop {
             match session.get_with_retry_after(url) {
                 Ok((429, _, retry_after)) => {
                     if retries >= BADGE_429_MAX_RETRIES {
-                        return Err(format!(
-                            "badge page answered HTTP 429 (still rate-limited after {BADGE_429_MAX_RETRIES} retries)"
+                        return Err((
+                            BadgeFailureKind::RateLimited,
+                            format!(
+                                "badge page answered HTTP 429 (still rate-limited after {BADGE_429_MAX_RETRIES} retries)"
+                            ),
                         ));
                     }
                     retries += 1;
@@ -451,7 +462,12 @@ impl<C: SteamClient> Bot<C> {
                     std::thread::sleep(std::time::Duration::from_secs(wait));
                 }
                 Ok((status, body, _)) => return Ok((status, body)),
-                Err(e) => return Err(format!("badge page request failed: {e}")),
+                Err(e) => {
+                    return Err((
+                        BadgeFailureKind::Other,
+                        format!("badge page request failed: {e}"),
+                    ))
+                }
             }
         }
     }
@@ -460,8 +476,11 @@ impl<C: SteamClient> Bot<C> {
     /// farming queue from real card data (ASF's CardsFarmer discovery).
     /// Returns false when no web session is available or the scrape
     /// failed — the caller then keeps the previous queue. Every
-    /// failure is logged with its reason and recorded on the farmer:
-    /// it is what allows the owned-games fallback to engage.
+    /// failure is logged with its reason and recorded on the farmer
+    /// with its kind: an ordinary failure is what allows the
+    /// owned-games fallback to engage, while a rate-limited one
+    /// (HTTP 429, retries exhausted) puts the bot in the idle
+    /// posture instead.
     pub fn refresh_farming(&mut self) -> bool {
         let Some(session) = self.web_session() else {
             let reason = if self.steam_id.is_none() {
@@ -471,7 +490,7 @@ impl<C: SteamClient> Bot<C> {
             } else {
                 "web session unavailable (parental unlock failed)"
             };
-            self.note_badge_failure(reason);
+            self.note_badge_failure(BadgeFailureKind::Other, reason);
             return false;
         };
         let mut games = Vec::new();
@@ -489,17 +508,21 @@ impl<C: SteamClient> Bot<C> {
             );
             let (status, body) = match self.fetch_badge_page(&session, &url, page) {
                 Ok(pair) => pair,
-                Err(reason) => {
-                    self.note_badge_failure(&reason);
+                Err((kind, reason)) => {
+                    self.note_badge_failure(kind, &reason);
                     return false;
                 }
             };
             if status != 200 {
-                self.note_badge_failure(&format!("badge page answered HTTP {status}"));
+                self.note_badge_failure(
+                    BadgeFailureKind::Other,
+                    &format!("badge page answered HTTP {status}"),
+                );
                 return false;
             }
             if !xrf_steam::web::WebSession::looks_logged_in(&body) {
                 self.note_badge_failure(
+                    BadgeFailureKind::Other,
                     "badge page did not recognize the web session (logged-out page)",
                 );
                 return false;
@@ -647,29 +670,45 @@ impl<C: SteamClient> Bot<C> {
                     return;
                 }
             } else if self.farming.discovery_failed() {
-                // The fallback exists for one situation only: badge
-                // discovery genuinely failed this session, so card
-                // data is unobtainable and the owned games are farmed
-                // blind (ASF parity). The initial no-data state —
-                // no discovery has completed yet — never reaches
-                // this branch and idles below instead: a first
-                // reading that is merely slow or unlucky must not
-                // throw the bot into the fallback for the session.
-                //
-                // Resolve the owned set once per session (ASF
-                // parity): re-running the full licenses-to-PICS
-                // query on every evaluation would repeat it every
-                // farming tick for bots whose badge discovery is
-                // unavailable. The queue is games only: the raw
-                // license expansion also carries tools, SDKs,
-                // depots and Steam-internal apps, which must never
-                // be idled as if they were games.
-                if !self.farming.fallback_resolved() {
+                if self.farming.rate_limited() {
+                    // Rate-limited discovery (HTTP 429 with the page
+                    // retries exhausted): Steam is throttling the
+                    // badge scrape itself, not withholding card data
+                    // for good. Farming blind would pile more load
+                    // onto the limiter and misrepresent the account,
+                    // so the bot takes the no-data posture — idle
+                    // below, playing GamesPlayedWhileIdle — until a
+                    // later discovery succeeds. The posture change
+                    // is announced once per transition into it.
+                    if self.farming.enter_rate_limit_idle() {
+                        eprintln!(
+                            "badge discovery rate-limited for {}; idling until a later discovery succeeds",
+                            self.name
+                        );
+                    }
+                } else if !self.farming.fallback_resolved() {
+                    // The fallback exists for one situation only: badge
+                    // discovery genuinely failed this session, so card
+                    // data is unobtainable and the owned games are farmed
+                    // blind (ASF parity). The initial no-data state —
+                    // no discovery has completed yet — never reaches
+                    // this branch and idles below instead: a first
+                    // reading that is merely slow or unlucky must not
+                    // throw the bot into the fallback for the session.
+                    //
+                    // Resolve the owned set once per session (ASF
+                    // parity): re-running the full licenses-to-PICS
+                    // query on every evaluation would repeat it every
+                    // farming tick for bots whose badge discovery is
+                    // unavailable. The queue is games only: the raw
+                    // license expansion also carries tools, SDKs,
+                    // depots and Steam-internal apps, which must never
+                    // be idled as if they were games.
                     let owned = self.client.owned_app_ids();
                     let games_only = self.client.game_app_ids(&owned);
                     self.farming.begin_fallback(&games_only);
                 }
-                if self.farming.has_fallback() {
+                if !self.farming.rate_limited() && self.farming.has_fallback() {
                     let apps = self.farming.current_apps();
                     self.play_games(apps);
                     self.state = BotState::Farming;
@@ -794,26 +833,48 @@ impl<C: SteamClient> Bot<C> {
     }
 }
 
+/// Why the latest completed badge discovery failed. The play
+/// selection treats the kinds differently: an ordinary failure arms
+/// the owned-games fallback, while a rate-limited one (Steam
+/// throttling the badge scrape itself) puts the bot in the idle
+/// posture instead — farming blind would only pile more requests
+/// onto the limiter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BadgeFailureKind {
+    /// Steam answered HTTP 429 and the page retries ran out.
+    RateLimited,
+    /// Any other genuine failure: no web session, a transport
+    /// error, a non-429 HTTP status, a logged-out page.
+    Other,
+}
+
 /// Counterpart of ASF's `CardsFarmer`: holds the queue of games that
 /// still have cards to drop (from badge-page discovery) and decides what
 /// is played — solo for games past `HoursUntilCardDrops`, batch-boosting
 /// (up to 32 at once, ASF's MaxGamesPlayedConcurrently) for the rest.
 /// Without badge data it falls back to the owned-games queue — but only
-/// once a badge discovery has genuinely failed this session: the
-/// initial no-data state (no discovery completed yet) idles instead,
-/// so a slow or unlucky first reading can never throw the bot into
-/// the fallback by accident.
+/// once a badge discovery has genuinely failed this session, and only
+/// with an ordinary failure: the initial no-data state (no discovery
+/// completed yet) idles instead, so a slow or unlucky first reading can
+/// never throw the bot into the fallback by accident, and a
+/// rate-limited discovery idles the bot until a later discovery
+/// succeeds.
 #[derive(Default)]
 pub struct CardsFarmer {
     games: Vec<FarmGame>,
     badge_data: bool,
-    /// A badge discovery completed this session and failed (no web
-    /// session, a transport error, a non-200 or logged-out page).
-    /// This — not the mere absence of badge data — is what arms the
-    /// owned-games fallback. Cleared when a session's farming state
+    /// The latest completed badge discovery of this session failed,
+    /// and why. This — not the mere absence of badge data — is what
+    /// governs the bot while there is no badge data: an ordinary
+    /// failure arms the owned-games fallback, a rate-limited one
+    /// idles the bot. Cleared when a session's farming state
     /// resets; once a discovery succeeds, `badge_data` takes over
-    /// and this flag no longer matters.
-    discovery_failed: bool,
+    /// and this no longer matters.
+    last_failure: Option<BadgeFailureKind>,
+    /// The bot has taken the rate-limited idle posture (and logged
+    /// it). Tracked so the posture is announced once per transition
+    /// into it, not on every play evaluation.
+    rate_limit_idle: bool,
     fallback: Vec<u32>,
     fallback_resolved: bool,
     farmed_total: std::time::Duration,
@@ -823,16 +884,37 @@ impl CardsFarmer {
     fn set_badge_games(&mut self, games: Vec<FarmGame>) {
         self.games = games;
         self.badge_data = true;
+        self.rate_limit_idle = false;
     }
 
     /// Record a completed-but-failed badge discovery for this
-    /// session: the only event that may arm the fallback.
-    fn note_discovery_failure(&mut self) {
-        self.discovery_failed = true;
+    /// session, with its kind: the latest completed outcome always
+    /// governs, so a new failure replaces the previous failure's
+    /// posture.
+    fn note_discovery_failure(&mut self, kind: BadgeFailureKind) {
+        self.last_failure = Some(kind);
+        if kind != BadgeFailureKind::RateLimited {
+            self.rate_limit_idle = false;
+        }
     }
 
     fn discovery_failed(&self) -> bool {
-        self.discovery_failed
+        self.last_failure.is_some()
+    }
+
+    /// The governing discovery failure is the rate-limited kind.
+    fn rate_limited(&self) -> bool {
+        self.last_failure == Some(BadgeFailureKind::RateLimited)
+    }
+
+    /// Take the rate-limited idle posture; returns true only on
+    /// the transition into it, so the caller announces it once.
+    fn enter_rate_limit_idle(&mut self) -> bool {
+        if self.rate_limit_idle {
+            return false;
+        }
+        self.rate_limit_idle = true;
+        true
     }
 
     /// Returns true when there is anything to farm.
@@ -856,7 +938,8 @@ impl CardsFarmer {
     fn reset_fallback(&mut self) {
         self.fallback.clear();
         self.fallback_resolved = false;
-        self.discovery_failed = false;
+        self.last_failure = None;
+        self.rate_limit_idle = false;
     }
 
     fn current_apps(&self) -> Vec<u32> {
@@ -1054,7 +1137,7 @@ mod tests {
         let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
         bot.state = BotState::Online;
         bot.farming.set_badge_games(Vec::new());
-        bot.farming.note_discovery_failure();
+        bot.farming.note_discovery_failure(BadgeFailureKind::Other);
         bot.apply_play_selection();
         assert_eq!(bot.state, BotState::Online);
         assert_eq!(bot.played_games(), &vec![440]);
@@ -1078,6 +1161,98 @@ mod tests {
         assert_eq!(bot.farming_queue(), vec![730]);
         assert_eq!(bot.played_games(), &vec![730]);
         bot.stop();
+    }
+
+    #[test]
+    fn rate_limited_discovery_idles_instead_of_farming_the_fallback() {
+        // A discovery that failed only because Steam rate-limited
+        // the scrape (HTTP 429, retries exhausted) must not arm the
+        // fallback: the bot idles on its GamesPlayedWhileIdle even
+        // though it owns a farmable game (730 via MixedLibraryClient),
+        // and the fallback queue is not even built.
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.games_played_while_idle = vec![440];
+        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let mut bot = Bot::new("b", cfg, client);
+        bot.state = BotState::Online;
+        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+        assert!(!bot.farming.fallback_resolved());
+    }
+
+    #[test]
+    fn ordinary_discovery_failure_still_farms_the_fallback() {
+        // The counterpart posture, unchanged: a genuine non-429
+        // failure arms the games-only fallback exactly as before.
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.games_played_while_idle = vec![440];
+        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let mut bot = Bot::new("b", cfg, client);
+        bot.state = BotState::Online;
+        bot.farming.note_discovery_failure(BadgeFailureKind::Other);
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Farming);
+        assert_eq!(bot.played_games(), &vec![730]);
+        assert_eq!(bot.farming_queue(), vec![730]);
+    }
+
+    #[test]
+    fn success_after_rate_limiting_restores_the_badge_path() {
+        // While rate-limited the bot idles; once a discovery
+        // succeeds, badge data takes over: with drops remaining it
+        // farms the badge queue — not the idle games, not the
+        // fallback.
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.games_played_while_idle = vec![440];
+        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let mut bot = Bot::new("b", cfg, client);
+        bot.state = BotState::Online;
+        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        bot.farming.set_badge_games(vec![FarmGame {
+            app_id: 570,
+            name: "Dota 2".into(),
+            hours_played: 0.0,
+            cards_remaining: 3,
+            badge_level: 1,
+        }]);
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Farming);
+        assert_eq!(bot.played_games(), &vec![570]);
+    }
+
+    #[test]
+    fn failure_kind_switch_moves_the_bot_between_idle_and_fallback() {
+        // The governing posture is always the latest completed
+        // discovery outcome: an ordinary failure after a rate limit
+        // engages the fallback, and a rate limit after an ordinary
+        // failure leaves the fallback and idles again.
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.games_played_while_idle = vec![440];
+        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let mut bot = Bot::new("b", cfg, client);
+        bot.state = BotState::Online;
+        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        bot.farming.note_discovery_failure(BadgeFailureKind::Other);
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Farming);
+        assert_eq!(bot.played_games(), &vec![730]);
+        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
     }
 
     #[test]
