@@ -323,6 +323,13 @@ impl<C: SteamClient> Bot<C> {
         self.client.app_info(app_id)
     }
 
+    /// Lock-free network context for the games picker (audit #6,
+    /// m3), when the client offers one: see
+    /// [`xrf_steam::SteamClient::picker_net`].
+    pub fn picker_net(&self) -> Option<xrf_steam::PickerNet> {
+        self.client.picker_net()
+    }
+
     /// AppIDs this account owns (licenses -> PICS), live from Steam.
     pub fn owned_app_ids(&self) -> Vec<u32> {
         self.client.owned_app_ids()

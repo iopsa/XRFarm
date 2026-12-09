@@ -1304,7 +1304,18 @@ async fn bot_games_search_get(
     tokio::task::spawn_blocking(move || match state2.resolve_bots(&bot_names) {
         Ok(names) => {
             let mut result = BTreeMap::new();
+            // The picker search is a single-bot tool (audit #6, m2):
+            // the XRF aggregate and multi-bot targets would fan the
+            // full per-bot search (PICS/store round trips) out over
+            // every bot, so they get an empty result per bot without
+            // the search machinery running at all. (Name resolution
+            // above still applies, so unknown names fail as usual.)
+            let single = names.len() == 1;
             for name in names {
+                if !single {
+                    result.insert(name, Vec::new());
+                    continue;
+                }
                 match state2.handler.picker_game_search(&name, &query, &exclude) {
                     Ok(games) => {
                         let items: Vec<serde_json::Value> = games
@@ -2362,12 +2373,14 @@ mod tests {
     #[derive(Default)]
     struct FakeApi {
         running: Mutex<BTreeMap<String, bool>>,
+        searches: Mutex<Vec<String>>,
     }
 
     impl FakeApi {
         fn with_bots(names: &[&str]) -> Self {
             Self {
                 running: Mutex::new(names.iter().map(|n| (n.to_string(), false)).collect()),
+                searches: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2411,6 +2424,15 @@ mod tests {
                 Some(_) => Ok(true),
                 None => Err(format!("Couldn't find any bot named {name}!")),
             }
+        }
+        fn picker_game_search(
+            &self,
+            name: &str,
+            _query: &str,
+            _exclude: &[u32],
+        ) -> Result<Vec<(u32, String)>, String> {
+            self.searches.lock().unwrap().push(name.to_owned());
+            Ok(vec![(2676230, "FiveM".to_owned())])
         }
     }
 
@@ -2532,11 +2554,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn games_search_aggregate_and_multi_answer_empty_without_searching() {
+        let api = Arc::new(FakeApi::with_bots(&["bot1", "bot2"]));
+        let app = router(AppState::new(api.clone()).with_version("9.9.9-test"));
+
+        // The XRF aggregate: an empty result per bot, and the
+        // per-bot search never runs (audit #6, m2).
+        let (status, json) = call(app.clone(), get("/Api/Bot/XRF/GamesSearch?q=FiveM")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+        assert_eq!(json["Result"]["bot1"], serde_json::json!([]));
+        assert_eq!(json["Result"]["bot2"], serde_json::json!([]));
+
+        // A multi-bot list behaves the same.
+        let (_, json) = call(app.clone(), get("/Api/Bot/bot1,bot2/GamesSearch?q=FiveM")).await;
+        assert_eq!(json["Result"]["bot1"], serde_json::json!([]));
+        assert_eq!(json["Result"]["bot2"], serde_json::json!([]));
+        assert!(api.searches.lock().unwrap().is_empty());
+
+        // A single bot searches normally.
+        let (_, json) = call(app, get("/Api/Bot/bot1/GamesSearch?q=FiveM")).await;
+        assert_eq!(json["Result"]["bot1"][0]["AppID"], 2676230);
+        assert_eq!(json["Result"]["bot1"][0]["Name"], "FiveM");
+        assert_eq!(api.searches.lock().unwrap().as_slice(), ["bot1"]);
+    }
+
+    #[tokio::test]
     async fn swagger_document_is_valid_openapi() {
         let (status, json) = call(router(test_state()), get("/swagger/XRF/swagger.json")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(json["openapi"].as_str().unwrap().starts_with("3."));
-        for path in ["/Api/XRF", "/Api/Bot/{botNames}", "/Api/Command"] {
+        for path in ["/Api/XRF", "/Api/Bot/{botNames}", "/Api/Bot/{botNames}/GamesSearch", "/Api/Command"] {
             assert!(json["paths"].get(path).is_some(), "missing path {path}");
         }
     }

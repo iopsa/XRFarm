@@ -50,6 +50,45 @@ pub struct ParentalSettings {
     pub hash_type: u32,
 }
 
+/// Lock-free network operations for the GamesPlayedWhileIdle
+/// picker (audit #6, m3): the two picker operations whose live
+/// implementation waits on the network (the owned-games PICS
+/// expansion and the per-app PICS lookup), packaged as clonable
+/// closures over the client shared state, so the caller can run
+/// them WITHOUT holding the per-bot mutex. Clients that cannot
+/// offer this (the fake) return `None` from
+/// [`SteamClient::picker_net`] and the caller falls back to the
+/// regular locked calls; the fake never touches the network, so
+/// its results are the same either way.
+pub struct PickerNet {
+    owned_games: std::sync::Arc<dyn Fn() -> Vec<(u32, String)> + Send + Sync>,
+    app_info: std::sync::Arc<dyn Fn(u32) -> Option<(String, String)> + Send + Sync>,
+}
+
+impl PickerNet {
+    pub fn new(
+        owned_games: impl Fn() -> Vec<(u32, String)> + Send + Sync + 'static,
+        app_info: impl Fn(u32) -> Option<(String, String)> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            owned_games: std::sync::Arc::new(owned_games),
+            app_info: std::sync::Arc::new(app_info),
+        }
+    }
+
+    /// Owned games with display names; the same results
+    /// [`SteamClient::owned_games`] gives on the offering client.
+    pub fn owned_games(&self) -> Vec<(u32, String)> {
+        (self.owned_games)()
+    }
+
+    /// (Name, PICS type) of one app; the same results
+    /// [`SteamClient::app_info`] gives on the offering client.
+    pub fn app_info(&self, app_id: u32) -> Option<(String, String)> {
+        (self.app_info)(app_id)
+    }
+}
+
 pub trait SteamClient {
     fn log_on(&mut self, login: &str, password: &str) -> Result<LoggedOn, LogOnError>;
 
@@ -108,6 +147,13 @@ pub trait SteamClient {
     /// record the result in the cache.
     fn app_info(&self, app_id: u32) -> Option<(String, String)> {
         crate::app_id_cache::cached_info(app_id)
+    }
+    /// A lock-free network context for the games picker (audit #6,
+    /// m3): when a client offers one, the picker network waits run
+    /// through it instead of under the per-bot mutex. Default: not
+    /// offered (the fake client).
+    fn picker_net(&self) -> Option<PickerNet> {
+        None
     }
     /// Names learned from another channel (badge-page discovery carries
     /// current names): live clients record them in the persistent

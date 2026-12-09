@@ -1664,6 +1664,18 @@ impl BotHandle {
     }
 }
 
+/// The sequential startup driver wait cap (audit #6, M1): real
+/// logons conclude or park within seconds, so ten minutes only
+/// ever fires on a start thread that is truly stuck; the driver
+/// then leaves it running in the background instead of freezing
+/// the remaining queue for the rest of the process lifetime.
+const START_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether a sequential-start wait has hit the cap.
+fn start_wait_expired(started: std::time::Instant, cap: std::time::Duration) -> bool {
+    started.elapsed() >= cap
+}
+
 /// Process-start bulk start, strictly sequential (user decision,
 /// 2026-12-09): the bots used to all start in the same second, so
 /// five logons, badge scrapes and PICS expansions piled onto Steam
@@ -1678,10 +1690,21 @@ impl BotHandle {
 /// start thread keeps waiting in the background, and it must not
 /// hold the remaining bots hostage until the user acts on the
 /// prompt. The wait sequences on the actual start outcome — thread
-/// completion or the Guard probe — never on a fixed delay. Manual
+/// completion or the Guard probe — never on a fixed delay. One
+/// safety valve (audit #6, M1): a start that neither concludes nor
+/// parks within the wait cap is left to continue in the background,
+/// so a truly stuck start thread cannot silently freeze every
+/// later bot for the rest of the process lifetime. Manual
 /// Start/Stop, config-save starts and creation flows are single-bot
 /// already and do not pass through here.
 fn start_bots_sequentially(starters: Vec<(String, Arc<BotHandle>)>) {
+    start_bots_sequentially_with_cap(starters, START_WAIT_CAP);
+}
+
+fn start_bots_sequentially_with_cap(
+    starters: Vec<(String, Arc<BotHandle>)>,
+    wait_cap: std::time::Duration,
+) {
     for (name, handle) in starters {
         let start_handle = handle.clone();
         let start_name = name.clone();
@@ -1692,6 +1715,7 @@ fn start_bots_sequentially(starters: Vec<(String, Arc<BotHandle>)>) {
                 "Bot {start_name}: stopped by the user, not starting (it stays stopped until Start)."
             )),
         });
+        let wait_started = std::time::Instant::now();
         loop {
             if thread.is_finished() {
                 let _ = thread.join();
@@ -1702,6 +1726,15 @@ fn start_bots_sequentially(starters: Vec<(String, Arc<BotHandle>)>) {
                     "Bot {name}: start is waiting for Steam Guard input; it counts as started and keeps waiting in the background while the next bot starts."
                 ));
                 // Dropping the JoinHandle detaches the start thread.
+                break;
+            }
+            if start_wait_expired(wait_started, wait_cap) {
+                elog(&format!(
+                    "Bot {name}: start has not concluded after {} seconds; leaving it to continue in the background while the next bot starts.",
+                    wait_cap.as_secs()
+                ));
+                // Dropping the JoinHandle detaches the start thread;
+                // it is deliberately NOT killed.
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -2101,6 +2134,17 @@ impl BotHandle {
 }
 
 impl BotHandle {
+    /// The client lock-free picker network context (audit #6,
+    /// m3), when it offers one: a brief lock to snapshot the shared
+    /// state, after which every network wait runs outside the mutex.
+    fn picker_net(&self) -> Option<xrf_steam::PickerNet> {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().picker_net(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().picker_net(),
+        }
+    }
+
     /// One app (name, PICS type) through the bot client (AppID
     /// cache / PICS), for the picker playability check.
     fn picker_app_info(&self, app_id: u32) -> Option<(String, String)> {
@@ -2127,10 +2171,20 @@ impl BotHandle {
         if query.is_empty() {
             return Vec::new();
         }
-        let owned = match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().owned_games(),
-            #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().owned_games(),
+        // Audit #6, m3: when the client offers a lock-free picker
+        // net (the live client does), the owned-games snapshot and
+        // the per-app resolutions below run through it, so their
+        // PICS network waits never hold this bot mutex. The fake
+        // client offers none and keeps the locked calls; it never
+        // touches the network, so the results are identical.
+        let net = self.picker_net();
+        let owned = match &net {
+            Some(net) => net.owned_games(),
+            None => match &self.inner {
+                Inner::Fake(bot) => bot.lock().unwrap().owned_games(),
+                #[cfg(feature = "steamkit")]
+                Inner::Live(bot) => bot.lock().unwrap().owned_games(),
+            },
         };
         let owned_hits = cache::owned_matches(&owned, query);
         let candidates: Vec<(u32, String)> = match query.parse::<u32>() {
@@ -2160,7 +2214,11 @@ impl BotHandle {
             if !seen.insert(id) || exclude.contains(&id) {
                 continue;
             }
-            let resolved = self.picker_app_info(id).or_else(|| {
+            let resolved = (match &net {
+                Some(net) => net.app_info(id),
+                None => self.picker_app_info(id),
+            })
+            .or_else(|| {
                 let (name, app_type, image) = cache::fetch_store_info(id)?;
                 if let Ok(mut c) = cache::shared().lock() {
                     c.put_store_info(id, name.clone(), app_type.clone(), image, cache::now_secs());
@@ -3989,5 +4047,36 @@ mod tests {
         assert!(good2.is_running());
         let _ = std::fs::remove_dir_all(&dir3);
         let _ = std::fs::remove_dir_all(&dir4);
+    }
+
+    #[test]
+    fn sequential_start_cap_releases_the_queue() {
+        use crate::{start_bots_sequentially_with_cap, start_wait_expired};
+        // The pure cap decision: not expired before the cap, expired
+        // at/after it (a zero cap is already met).
+        let now = std::time::Instant::now();
+        assert!(!start_wait_expired(now, std::time::Duration::from_secs(600)));
+        assert!(start_wait_expired(now, std::time::Duration::ZERO));
+        // With a zero cap the driver cannot be held by any start: it
+        // detaches both start threads at once, and both bots still
+        // come up in the background (the threads are not killed).
+        let (one, dir1) = temp_handle("SeqCapOne");
+        let (two, dir2) = temp_handle("SeqCapTwo");
+        start_bots_sequentially_with_cap(
+            vec![
+                ("SeqCapOne".to_owned(), one.clone()),
+                ("SeqCapTwo".to_owned(), two.clone()),
+            ],
+            std::time::Duration::ZERO,
+        );
+        for handle in [&one, &two] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !handle.is_running() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(handle.is_running());
+        }
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

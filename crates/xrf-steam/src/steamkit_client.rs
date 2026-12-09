@@ -236,7 +236,7 @@ struct LogOnState {
 }
 
 pub struct SteamKitClient {
-    runtime: Option<tokio::runtime::Runtime>,
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
     client: Arc<SkClient>,
     user: Arc<SteamUser>,
     friends: Arc<SteamFriends>,
@@ -308,7 +308,7 @@ impl SteamKitClient {
             .get_required_handler::<SteamFriends>()
             .map_err(|e| LogOnError::Other(e.to_string()))?;
         Ok(Self {
-            runtime: Some(runtime),
+            runtime: Some(Arc::new(runtime)),
             client,
             user,
             friends,
@@ -348,9 +348,7 @@ impl SteamKitClient {
         // thread down with it: swallow the join error and let the
         // caller observe the missing result through its Option.
         let Some(runtime) = self.runtime.as_ref() else { return };
-        std::thread::scope(|scope| {
-            let _ = scope.spawn(move || f(runtime)).join();
-        });
+        block_on_fresh_thread(runtime, f);
     }
 
     /// ASF's `Bot.ResetPersonaState` + `ArchiHandler.SetPersonaState`:
@@ -446,6 +444,263 @@ impl SteamKitClient {
     pub fn manual_code_slot(&self) -> Arc<Mutex<Option<String>>> {
         Arc::clone(&self.manual_code)
     }
+}
+
+/// Runs `f` against `runtime` on a fresh OS thread and returns
+/// what it returns; a panic inside the worker is swallowed and
+/// reported as `None`, so a malformed CM message choking the
+/// vendored library cannot take the calling thread down. Shared
+/// by `SteamKitClient::block_on_fresh_thread` and the lock-free
+/// picker operations (audit #6, m3).
+fn block_on_fresh_thread<T: Send>(
+    runtime: &tokio::runtime::Runtime,
+    f: impl FnOnce(&tokio::runtime::Runtime) -> T + Send,
+) -> Option<T> {
+    let mut out: Option<T> = None;
+    let out_ref = &mut out;
+    std::thread::scope(|scope| {
+        let _ = scope
+            .spawn(move || {
+                *out_ref = Some(f(runtime));
+            })
+            .join();
+    });
+    out
+}
+
+/// The network body of `SteamKitClient::owned_app_ids`, factored
+/// over the client shared (Arc) state so the games picker can run
+/// the same expansion through `PickerNet` without holding the
+/// per-bot mutex (audit #6, m3). Fills `games_cache` with the
+/// named games list, exactly like the method does.
+fn pics_owned_app_ids(
+    runtime: &tokio::runtime::Runtime,
+    client: Arc<SkClient>,
+    licenses: Arc<Mutex<Vec<u32>>>,
+    licenses_received: Arc<AtomicBool>,
+    games_cache: Arc<Mutex<Vec<(u32, String)>>>,
+) -> Vec<u32> {
+    block_on_fresh_thread(runtime, move |runtime| {
+        runtime.block_on(async move {
+            use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
+            // Steam sends the license list right after logon; wait for it.
+            let mut packages: Vec<u32> = Vec::new();
+            for _ in 0..60 {
+                if let Ok(l) = licenses.lock() {
+                    if !l.is_empty() {
+                        packages = l.clone();
+                        break;
+                    }
+                }
+                // An arrived-but-empty list means the account
+                // owns nothing: stop waiting instead of burning
+                // the full 15 s on every owns query.
+                if licenses_received.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            if packages.is_empty() {
+                return Vec::new();
+            }
+            let apps = match SteamApps::new(&client) {
+                a => a,
+            };
+            let tokens = apps
+                .pics_get_access_tokens_for_ids(&[], &packages)
+                .await
+                .map(|cb| cb.package_tokens().clone())
+                .unwrap_or_default();
+            let requests: Vec<PICSRequest> = packages
+                .iter()
+                .map(|id| PICSRequest::new(*id, tokens.get(id).copied().unwrap_or(0)))
+                .collect();
+            let mut owned = std::collections::BTreeSet::new();
+            if let Ok(set) = apps.pics_get_product_info_for_ids(&[], &requests, false).await {
+                for cb in set.results.unwrap_or_default() {
+                    for info in cb.packages().values() {
+                        for child in info.key_values().children() {
+                            if child.name().map(|n| n.eq_ignore_ascii_case("appids")) == Some(true) {
+                                for entry in child.children() {
+                                    if let Some(v) = entry.value().and_then(|s| s.parse::<u32>().ok()) {
+                                        owned.insert(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let owned_ids: Vec<u32> = owned.into_iter().collect();
+            // Names/types (ASF's `owns` lists them) come from the
+            // persistent AppID.json cache first; only missing or stale
+            // (>30 days) entries are fetched from PICS (app info
+            // carries the display name under common/name) and then
+            // recorded, so this costs Steam traffic once per app, not
+            // once per query or per process start.
+            let now = crate::app_id_cache::now_secs();
+            let to_fetch: Vec<u32> = match crate::app_id_cache::shared().lock() {
+                Ok(cache) => cache.missing_or_stale(&owned_ids, now),
+                Err(_) => owned_ids.clone(),
+            };
+            if !to_fetch.is_empty() {
+                let app_tokens = apps
+                    .pics_get_access_tokens_for_ids(&to_fetch, &[])
+                    .await
+                    .map(|cb| cb.app_tokens().clone())
+                    .unwrap_or_default();
+                let app_requests: Vec<PICSRequest> = to_fetch
+                    .iter()
+                    .map(|id| PICSRequest::new(*id, app_tokens.get(id).copied().unwrap_or(0)))
+                    .collect();
+                if let Ok(set) = apps.pics_get_product_info_for_ids(&app_requests, &[], false).await {
+                    let mut names: std::collections::HashMap<u32, String> =
+                        std::collections::HashMap::new();
+                    let mut types: std::collections::HashMap<u32, String> =
+                        std::collections::HashMap::new();
+                    for cb in set.results.unwrap_or_default() {
+                        for (app_id, info) in cb.apps() {
+                            for section in info.key_values().children() {
+                                if section.name().map(|n| n.eq_ignore_ascii_case("common")) == Some(true) {
+                                    for field in section.children() {
+                                        if field.name().map(|n| n.eq_ignore_ascii_case("name")) == Some(true) {
+                                            if let Some(value) = field.value() {
+                                                names.insert(*app_id, value.to_owned());
+                                            }
+                                        }
+                                        if field.name().map(|n| n.eq_ignore_ascii_case("type")) == Some(true) {
+                                            if let Some(value) = field.value() {
+                                                types.insert(*app_id, value.to_owned());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
+                        for (id, name) in &names {
+                            cache.put(
+                                *id,
+                                name.clone(),
+                                types.get(id).cloned().unwrap_or_default(),
+                                now,
+                            );
+                        }
+                        cache.save();
+                    }
+                }
+            }
+            // Assemble the named list from fresh cache entries; an ID
+            // without one keeps an empty name and an unknown type,
+            // exactly like an unread PICS entry before this cache.
+            let snapshot: std::collections::HashMap<u32, (String, String)> =
+                match crate::app_id_cache::shared().lock() {
+                    Ok(cache) => owned_ids
+                        .iter()
+                        .filter_map(|id| {
+                            cache.fresh(*id, now).map(|e| (*id, (e.name.clone(), e.app_type.clone())))
+                        })
+                        .collect(),
+                    Err(_) => std::collections::HashMap::new(),
+                };
+            eprintln!(
+                "AppID names: {} from cache, {} requested from Steam",
+                snapshot.len(),
+                to_fetch.len()
+            );
+            let mut named: Vec<(u32, String)> = owned_ids
+                .iter()
+                .map(|id| (*id, snapshot.get(id).map(|(n, _)| n.clone()).unwrap_or_default()))
+                .collect();
+            // Games only for the named list (ASF-ui's games
+            // picker): PICS marks DLC/tools/soundtracks via
+            // common/type; entries whose type could not be read
+            // are kept so real games never vanish silently.
+            let before = named.len();
+            named.retain(|(id, _)| {
+                snapshot
+                    .get(id)
+                    .map(|(_, ty)| ty.is_empty() || ty.eq_ignore_ascii_case("game"))
+                    .unwrap_or(true)
+            });
+            eprintln!(
+                "owned games list: {} games kept, {} non-game entries (DLC/tool/etc.) filtered out",
+                named.len(),
+                before - named.len()
+            );
+            if let Ok(mut cache) = games_cache.lock() {
+                *cache = named;
+            }
+            owned_ids
+        })
+    })
+    .unwrap_or_default()
+}
+
+/// The PICS body of `SteamKitClient::app_info` (the cache half
+/// stays with the callers), factored over the client shared state
+/// for `PickerNet` (audit #6, m3). Records the PICS answer in the
+/// persistent AppID cache, exactly like the method does.
+fn pics_app_info(
+    runtime: &tokio::runtime::Runtime,
+    client: Arc<SkClient>,
+    app_id: u32,
+) -> Option<(String, String)> {
+    let info = block_on_fresh_thread(runtime, move |runtime| {
+        runtime.block_on(async move {
+            use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
+            let apps = SteamApps::new(&client);
+            let tokens = apps
+                .pics_get_access_tokens_for_ids(&[app_id], &[])
+                .await
+                .map(|cb| cb.app_tokens().clone())
+                .unwrap_or_default();
+            let request = PICSRequest::new(app_id, tokens.get(&app_id).copied().unwrap_or(0));
+            let mut found: Option<(String, String)> = None;
+            if let Ok(set) = apps.pics_get_product_info_for_ids(&[request], &[], false).await {
+                for cb in set.results.unwrap_or_default() {
+                    for (id, info) in cb.apps() {
+                        if *id != app_id {
+                            continue;
+                        }
+                        let mut name = String::new();
+                        let mut app_type = String::new();
+                        for section in info.key_values().children() {
+                            if section.name().map(|n| n.eq_ignore_ascii_case("common")) == Some(true) {
+                                for field in section.children() {
+                                    if field.name().map(|n| n.eq_ignore_ascii_case("name")) == Some(true) {
+                                        if let Some(value) = field.value() {
+                                            name = value.to_owned();
+                                        }
+                                    }
+                                    if field.name().map(|n| n.eq_ignore_ascii_case("type")) == Some(true) {
+                                        if let Some(value) = field.value() {
+                                            app_type = value.to_owned();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !name.is_empty() || !app_type.is_empty() {
+                            found = Some((name, app_type));
+                        }
+                    }
+                }
+            }
+            found
+        })
+    })
+    .flatten()?;
+    // Record the PICS answer so the lookup happens once per app,
+    // not once per picker keystroke (this also repairs entries
+    // whose type a store fetch overwrote with store vocabulary).
+    let now = crate::app_id_cache::now_secs();
+    if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
+        cache.put(app_id, info.0.clone(), info.1.clone(), now);
+        cache.save();
+    }
+    Some(info)
 }
 
 impl SteamClient for SteamKitClient {
@@ -1122,168 +1377,16 @@ impl SteamClient for SteamKitClient {
         if !self.connected {
             return Vec::new();
         }
-        let client = Arc::clone(&self.client);
-        let licenses = Arc::clone(&self.licenses);
-        let licenses_received = Arc::clone(&self.licenses_received);
-        let games_cache = Arc::clone(&self.games_cache);
-        let mut out: Option<Vec<u32>> = None;
-        let out_ref = &mut out;
-        self.block_on_fresh_thread(move |runtime| {
-            *out_ref = Some(runtime.block_on(async move {
-                use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
-                // Steam sends the license list right after logon; wait for it.
-                let mut packages: Vec<u32> = Vec::new();
-                for _ in 0..60 {
-                    if let Ok(l) = licenses.lock() {
-                        if !l.is_empty() {
-                            packages = l.clone();
-                            break;
-                        }
-                    }
-                    // An arrived-but-empty list means the account
-                    // owns nothing: stop waiting instead of burning
-                    // the full 15 s on every owns query.
-                    if licenses_received.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                if packages.is_empty() {
-                    return Vec::new();
-                }
-                let apps = match SteamApps::new(&client) {
-                    a => a,
-                };
-                let tokens = apps
-                    .pics_get_access_tokens_for_ids(&[], &packages)
-                    .await
-                    .map(|cb| cb.package_tokens().clone())
-                    .unwrap_or_default();
-                let requests: Vec<PICSRequest> = packages
-                    .iter()
-                    .map(|id| PICSRequest::new(*id, tokens.get(id).copied().unwrap_or(0)))
-                    .collect();
-                let mut owned = std::collections::BTreeSet::new();
-                if let Ok(set) = apps.pics_get_product_info_for_ids(&[], &requests, false).await {
-                    for cb in set.results.unwrap_or_default() {
-                        for info in cb.packages().values() {
-                            for child in info.key_values().children() {
-                                if child.name().map(|n| n.eq_ignore_ascii_case("appids")) == Some(true) {
-                                    for entry in child.children() {
-                                        if let Some(v) = entry.value().and_then(|s| s.parse::<u32>().ok()) {
-                                            owned.insert(v);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let owned_ids: Vec<u32> = owned.into_iter().collect();
-                // Names/types (ASF's `owns` lists them) come from the
-                // persistent AppID.json cache first; only missing or stale
-                // (>30 days) entries are fetched from PICS (app info
-                // carries the display name under common/name) and then
-                // recorded, so this costs Steam traffic once per app, not
-                // once per query or per process start.
-                let now = crate::app_id_cache::now_secs();
-                let to_fetch: Vec<u32> = match crate::app_id_cache::shared().lock() {
-                    Ok(cache) => cache.missing_or_stale(&owned_ids, now),
-                    Err(_) => owned_ids.clone(),
-                };
-                if !to_fetch.is_empty() {
-                    let app_tokens = apps
-                        .pics_get_access_tokens_for_ids(&to_fetch, &[])
-                        .await
-                        .map(|cb| cb.app_tokens().clone())
-                        .unwrap_or_default();
-                    let app_requests: Vec<PICSRequest> = to_fetch
-                        .iter()
-                        .map(|id| PICSRequest::new(*id, app_tokens.get(id).copied().unwrap_or(0)))
-                        .collect();
-                    if let Ok(set) = apps.pics_get_product_info_for_ids(&app_requests, &[], false).await {
-                        let mut names: std::collections::HashMap<u32, String> =
-                            std::collections::HashMap::new();
-                        let mut types: std::collections::HashMap<u32, String> =
-                            std::collections::HashMap::new();
-                        for cb in set.results.unwrap_or_default() {
-                            for (app_id, info) in cb.apps() {
-                                for section in info.key_values().children() {
-                                    if section.name().map(|n| n.eq_ignore_ascii_case("common")) == Some(true) {
-                                        for field in section.children() {
-                                            if field.name().map(|n| n.eq_ignore_ascii_case("name")) == Some(true) {
-                                                if let Some(value) = field.value() {
-                                                    names.insert(*app_id, value.to_owned());
-                                                }
-                                            }
-                                            if field.name().map(|n| n.eq_ignore_ascii_case("type")) == Some(true) {
-                                                if let Some(value) = field.value() {
-                                                    types.insert(*app_id, value.to_owned());
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
-                            for (id, name) in &names {
-                                cache.put(
-                                    *id,
-                                    name.clone(),
-                                    types.get(id).cloned().unwrap_or_default(),
-                                    now,
-                                );
-                            }
-                            cache.save();
-                        }
-                    }
-                }
-                // Assemble the named list from fresh cache entries; an ID
-                // without one keeps an empty name and an unknown type,
-                // exactly like an unread PICS entry before this cache.
-                let snapshot: std::collections::HashMap<u32, (String, String)> =
-                    match crate::app_id_cache::shared().lock() {
-                        Ok(cache) => owned_ids
-                            .iter()
-                            .filter_map(|id| {
-                                cache.fresh(*id, now).map(|e| (*id, (e.name.clone(), e.app_type.clone())))
-                            })
-                            .collect(),
-                        Err(_) => std::collections::HashMap::new(),
-                    };
-                eprintln!(
-                    "AppID names: {} from cache, {} requested from Steam",
-                    snapshot.len(),
-                    to_fetch.len()
-                );
-                let mut named: Vec<(u32, String)> = owned_ids
-                    .iter()
-                    .map(|id| (*id, snapshot.get(id).map(|(n, _)| n.clone()).unwrap_or_default()))
-                    .collect();
-                // Games only for the named list (ASF-ui's games
-                // picker): PICS marks DLC/tools/soundtracks via
-                // common/type; entries whose type could not be read
-                // are kept so real games never vanish silently.
-                let before = named.len();
-                named.retain(|(id, _)| {
-                    snapshot
-                        .get(id)
-                        .map(|(_, ty)| ty.is_empty() || ty.eq_ignore_ascii_case("game"))
-                        .unwrap_or(true)
-                });
-                eprintln!(
-                    "owned games list: {} games kept, {} non-game entries (DLC/tool/etc.) filtered out",
-                    named.len(),
-                    before - named.len()
-                );
-                if let Ok(mut cache) = games_cache.lock() {
-                    *cache = named;
-                }
-                owned_ids
-            }));
-        });
-        out.unwrap_or_default()
+        let Some(runtime) = self.runtime.as_ref() else {
+            return Vec::new();
+        };
+        pics_owned_app_ids(
+            runtime,
+            Arc::clone(&self.client),
+            Arc::clone(&self.licenses),
+            Arc::clone(&self.licenses_received),
+            Arc::clone(&self.games_cache),
+        )
     }
 
     fn owned_games(&self) -> Vec<(u32, String)> {
@@ -1311,63 +1414,61 @@ impl SteamClient for SteamKitClient {
         if !self.connected {
             return None;
         }
+        let runtime = self.runtime.as_ref()?;
+        pics_app_info(runtime, Arc::clone(&self.client), app_id)
+    }
+
+    fn picker_net(&self) -> Option<crate::PickerNet> {
+        // Snapshot the shared state the two picker operations need;
+        // the returned context runs them (the owned-games PICS
+        // expansion, the per-app PICS lookup) with no per-bot mutex
+        // held (audit #6, m3). The connected flag is read once,
+        // here: a disconnect during a search makes the PICS calls
+        // fail into the same cache-only answers the locked path
+        // would have given.
+        let runtime = self.runtime.clone();
         let client = Arc::clone(&self.client);
-        let mut out: Option<Option<(String, String)>> = None;
-        let out_ref = &mut out;
-        self.block_on_fresh_thread(move |runtime| {
-            *out_ref = Some(runtime.block_on(async move {
-                use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
-                let apps = SteamApps::new(&client);
-                let tokens = apps
-                    .pics_get_access_tokens_for_ids(&[app_id], &[])
-                    .await
-                    .map(|cb| cb.app_tokens().clone())
-                    .unwrap_or_default();
-                let request = PICSRequest::new(app_id, tokens.get(&app_id).copied().unwrap_or(0));
-                let mut found: Option<(String, String)> = None;
-                if let Ok(set) = apps.pics_get_product_info_for_ids(&[request], &[], false).await {
-                    for cb in set.results.unwrap_or_default() {
-                        for (id, info) in cb.apps() {
-                            if *id != app_id {
-                                continue;
-                            }
-                            let mut name = String::new();
-                            let mut app_type = String::new();
-                            for section in info.key_values().children() {
-                                if section.name().map(|n| n.eq_ignore_ascii_case("common")) == Some(true) {
-                                    for field in section.children() {
-                                        if field.name().map(|n| n.eq_ignore_ascii_case("name")) == Some(true) {
-                                            if let Some(value) = field.value() {
-                                                name = value.to_owned();
-                                            }
-                                        }
-                                        if field.name().map(|n| n.eq_ignore_ascii_case("type")) == Some(true) {
-                                            if let Some(value) = field.value() {
-                                                app_type = value.to_owned();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !name.is_empty() || !app_type.is_empty() {
-                                found = Some((name, app_type));
-                            }
-                        }
+        let licenses = Arc::clone(&self.licenses);
+        let licenses_received = Arc::clone(&self.licenses_received);
+        let games_cache = Arc::clone(&self.games_cache);
+        let connected = self.connected;
+        let owned_games = {
+            let runtime = runtime.clone();
+            let client = client.clone();
+            let licenses = licenses.clone();
+            let licenses_received = licenses_received.clone();
+            let games_cache = games_cache.clone();
+            move || -> Vec<(u32, String)> {
+                if let Ok(cache) = games_cache.lock() {
+                    if !cache.is_empty() {
+                        return cache.clone();
                     }
                 }
-                found
-            }));
-        });
-        let info = out.flatten()?;
-        // Record the PICS answer so the lookup happens once per app,
-        // not once per picker keystroke (this also repairs entries
-        // whose type a store fetch overwrote with store vocabulary).
-        let now = crate::app_id_cache::now_secs();
-        if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
-            cache.put(app_id, info.0.clone(), info.1.clone(), now);
-            cache.save();
-        }
-        Some(info)
+                if connected {
+                    if let Some(runtime) = runtime.as_ref() {
+                        pics_owned_app_ids(
+                            runtime,
+                            client.clone(),
+                            licenses.clone(),
+                            licenses_received.clone(),
+                            games_cache.clone(),
+                        );
+                    }
+                }
+                games_cache.lock().map(|c| c.clone()).unwrap_or_default()
+            }
+        };
+        let app_info = move |app_id: u32| -> Option<(String, String)> {
+            if let Some(info) = crate::app_id_cache::cached_info(app_id) {
+                return Some(info);
+            }
+            if !connected {
+                return None;
+            }
+            let runtime = runtime.as_ref()?;
+            pics_app_info(runtime, client.clone(), app_id)
+        };
+        Some(crate::PickerNet::new(owned_games, app_info))
     }
 
     fn note_app_names(&mut self, apps: &[(u32, String)]) {

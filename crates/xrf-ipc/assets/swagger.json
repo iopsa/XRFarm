@@ -913,6 +913,144 @@
         ]
       }
     },
+    "/Api/Bot/{botNames}/GamesSearch": {
+      "get": {
+        "tags": [
+          "Bot"
+        ],
+        "summary": "Searches games the GamesPlayedWhileIdle picker may offer for a single bot (owned matches plus any other playable Steam app; aggregate and multi-bot targets return empty results)",
+        "parameters": [
+          {
+            "name": "botNames",
+            "in": "path",
+            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Search text: a game name substring, or an exact AppID",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exclude",
+            "in": "query",
+            "description": "Comma-separated AppIDs to leave out of the results (games already selected in the picker)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "required": [
+                    "Success"
+                  ],
+                  "type": "object",
+                  "properties": {
+                    "Result": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "AppID": {
+                              "type": "integer",
+                              "format": "int64"
+                            },
+                            "Name": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      },
+                      "description": "The actual result of the request, if available. The type of the result depends on the API endpoint that you've called",
+                      "default": null,
+                      "x-key-type": "System.String"
+                    },
+                    "Message": {
+                      "type": [
+                        "null",
+                        "string"
+                      ],
+                      "description": "A message that describes what happened with the request, if available. This property will provide exact reason for majority of expected failures",
+                      "default": null
+                    },
+                    "Success": {
+                      "type": "boolean",
+                      "description": "Boolean type that specifies if the request has succeeded",
+                      "default": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": { }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": { }
+            }
+          }
+        },
+        "security": [
+          {
+            "IPCPassword": [ ]
+          }
+        ]
+      }
+    },
     "/Api/Bot/{botNames}/GamesToRedeemInBackground": {
       "delete": {
         "tags": [
