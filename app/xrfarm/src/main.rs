@@ -1438,6 +1438,12 @@ impl BotHandle {
     }
 
     fn set_guard_code(&self, code: Option<String>) {
+        // An empty or whitespace-only submission is ignored: it must
+        // never overwrite or clear a code that is already waiting
+        // (audit #4 finding 1). The caller still reports success.
+        if code.as_deref().is_some_and(|c| c.trim().is_empty()) {
+            return;
+        }
         // The in-flight logon first: its authenticator polls this slot,
         // and the bot mutex is held for the whole logon, so the slot is
         // the only way a code reaches a waiting bot. The preset write
@@ -1461,6 +1467,11 @@ impl BotHandle {
     /// ASF's INPUT TwoFactorAuthentication: a one-time 2FA code to use
     /// at the next logon.
     fn set_two_factor_code(&self, code: Option<String>) {
+        // Same empty-submission guard as set_guard_code (audit #4
+        // finding 1): an empty value never clears a waiting code.
+        if code.as_deref().is_some_and(|c| c.trim().is_empty()) {
+            return;
+        }
         if let Some(slot) = &self.manual_code {
             if let Ok(mut s) = slot.lock() {
                 *s = code.clone();
@@ -2982,26 +2993,48 @@ impl IpcBotApi for IpcBots {
             let mut last_wait = gate_start;
             let mut gate_outcome: Option<Result<String, String>> = None;
             let mut gate_removed = false;
+            let mut gate_replaced = false;
             while gate_outcome.is_none() {
                 match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                     Ok(result) => gate_outcome = Some(result),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         // Audit #3 finding 3: if the bot was deleted
-                        // (or this handle replaced) while the gate was
-                        // waiting, end the gate now with an accurate
-                        // log line instead of idling to a deadline and
-                        // then reporting a rollback that never
-                        // happened. No rollback action is taken: the
-                        // removal already handled the files.
-                        let removed = handle.is_retired()
-                            || !self
-                                .handles
-                                .lock()
-                                .unwrap()
+                        // while the gate was waiting, end the gate now
+                        // with an accurate log line instead of idling
+                        // to a deadline and then reporting a rollback
+                        // that never happened. No rollback action is
+                        // taken: the removal already handled the
+                        // files. Audit #4 finding 2: a handle that
+                        // was REPLACED by a newer config save (same
+                        // name, new handle, not retired) is a
+                        // different case with its own log line; it
+                        // also ends the gate without a rollback,
+                        // because the replacement save runs its own
+                        // start.
+                        let (removed, replaced) = {
+                            let handles = self.handles.lock().unwrap();
+                            let ours_present = handles
                                 .iter()
                                 .any(|h| std::ptr::eq(h.as_ref(), handle.as_ref()));
+                            if ours_present {
+                                (false, false)
+                            } else if handle.is_retired()
+                                || !handles
+                                    .iter()
+                                    .any(|h| h.name.eq_ignore_ascii_case(name))
+                            {
+                                (true, false)
+                            } else {
+                                (false, true)
+                            }
+                        };
                         if removed {
                             gate_removed = true;
+                            gate_outcome = Some(Ok(String::new()));
+                            continue;
+                        }
+                        if replaced {
+                            gate_replaced = true;
                             gate_outcome = Some(Ok(String::new()));
                             continue;
                         }
@@ -3040,6 +3073,11 @@ impl IpcBotApi for IpcBots {
             if gate_removed {
                 elog(&format!(
                     "Bot {name} creation gate ended: the bot was removed while its first logon was still being awaited."
+                ));
+            }
+            if gate_replaced {
+                elog(&format!(
+                    "Bot {name} creation gate ended: the bot was replaced by a newer config save, so the gate no longer applies."
                 ));
             }
             match gate_outcome.unwrap() {

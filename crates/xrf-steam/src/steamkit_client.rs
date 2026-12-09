@@ -835,18 +835,19 @@ impl SteamClient for SteamKitClient {
                             }
                             Err(e) => {
                                 // Only the watcher cancels the token,
-                                // and only when a code is waiting: begin
-                                // a fresh session so the code is used.
-                                let code_waiting = manual_slot
-                                    .lock()
-                                    .map(|s| {
-                                        s.as_ref().is_some_and(|c| !c.trim().is_empty())
-                                    })
-                                    .unwrap_or(false);
-                                if cancel.is_cancelled()
-                                    && code_waiting
-                                    && session_restarts < 3
-                                {
+                                // and it fires only when a code was
+                                // waiting at cancel time: begin a fresh
+                                // session so the code is used. The
+                                // restart decision rests on the
+                                // cancellation alone, never on a slot
+                                // recheck: the slot can read empty in a
+                                // race (audit #4 finding 1), and that
+                                // must not turn the watcher cancel into
+                                // a spurious logon failure. If the
+                                // fresh session finds no code after
+                                // all, it simply proceeds as a normal
+                                // session.
+                                if cancel.is_cancelled() && session_restarts < 3 {
                                     session_restarts += 1;
                                     eprintln!(
                                         "auth session for {}: a Guard code was submitted during the device-confirmation wait; restarting the auth session so the code is used",
