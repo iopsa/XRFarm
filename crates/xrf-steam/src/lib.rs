@@ -84,6 +84,18 @@ pub trait SteamClient {
     }
     /// AppIDs the account owns (SteamApps / PICS in SteamKit2).
     fn owned_app_ids(&self) -> Vec<u32>;
+    /// The subset of `ids` that are real games (PICS `common/type`
+    /// "game") — the farming fallback's hygiene filter, so the
+    /// owned-apps queue never idles tools, SDKs, depots, videos or
+    /// Steam-internal apps as if they were games. Default: no
+    /// filtering (the fake client's owned set is games by
+    /// construction). The live client answers from the AppID cache
+    /// that `owned_app_ids` just populated, and drops every app
+    /// whose type cannot be determined: the fallback is a heuristic
+    /// and must stay clean.
+    fn game_app_ids(&self, ids: &[u32]) -> Vec<u32> {
+        ids.to_vec()
+    }
     /// Owned games with display names (ASF's `owns` data). The default
     /// knows IDs only; live clients fill names from PICS app info.
     fn owned_games(&self) -> Vec<(u32, String)> {
@@ -355,6 +367,14 @@ mod tests {
         assert_eq!(c.persona(), None);
         c.set_persona(3, 256);
         assert_eq!(c.persona(), Some((3, 256)));
+    }
+
+    #[test]
+    fn fake_game_filter_is_unfiltered_by_default() {
+        // The trait default keeps the fake client's owned set as-is;
+        // only the live client filters by cached PICS type.
+        let c = FakeSteamClient::default();
+        assert_eq!(c.game_app_ids(&[730, 570]), vec![730, 570]);
     }
 
     #[test]

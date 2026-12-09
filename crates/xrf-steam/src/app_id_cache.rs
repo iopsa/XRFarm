@@ -100,6 +100,23 @@ impl AppIdCache {
             .collect()
     }
 
+    /// The subset of `ids` this cache knows to be real games: a
+    /// fresh entry whose type is "game". Everything else — DLC,
+    /// tools, SDKs, videos, Steam-internal apps, and ids with no
+    /// fresh typed entry at all — is excluded. This is the farming
+    /// fallback's hygiene filter: the fallback is a heuristic for
+    /// "badge data unavailable", and idling a dedicated server or a
+    /// depot as if it were a game is never part of that heuristic.
+    pub fn game_ids(&self, ids: &[u32], now: u64) -> Vec<u32> {
+        ids.iter()
+            .copied()
+            .filter(|id| {
+                self.fresh(*id, now)
+                    .is_some_and(|entry| entry.app_type.eq_ignore_ascii_case("game"))
+            })
+            .collect()
+    }
+
     /// (AppID, name) pairs whose recorded name matches `query`
     /// (case-insensitive substring), in name order, at most `limit`.
     pub fn name_matches(&self, query: &str, limit: usize) -> Vec<(u32, String)> {
@@ -351,6 +368,16 @@ pub fn cached_info(id: u32) -> Option<(String, String)> {
     Some((entry.name.clone(), entry.app_type.clone()))
 }
 
+/// The subset of `ids` the shared cache knows to be real games
+/// (see [`AppIdCache::game_ids`]). One lock for the whole list:
+/// the farming fallback filters an account's entire owned set.
+pub fn game_ids(ids: &[u32]) -> Vec<u32> {
+    match shared().lock() {
+        Ok(cache) => cache.game_ids(ids, now_secs()),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Name matches from the shared cache (see
 /// [`AppIdCache::name_matches`]). The store search index omits
 /// non-purchasable entries — FiveM is store type "advertising" and
@@ -496,6 +523,23 @@ mod tests {
         // Empty names never overwrite.
         cache.note_name(730, "", 300);
         assert_eq!(cache.fresh(730, 300).map(|e| e.name.as_str()), Some("New Name"));
+    }
+
+    #[test]
+    fn game_ids_keeps_only_fresh_games() {
+        let mut cache = AppIdCache::default();
+        cache.put(730, "Counter-Strike 2".to_owned(), "Game".to_owned(), 1_000);
+        cache.put(570, "Dota 2".to_owned(), "game".to_owned(), 1_000);
+        cache.put(844890, "Ishizuchi Starter Pack".to_owned(), "DLC".to_owned(), 1_000);
+        cache.put(211, "Source SDK".to_owned(), "Tool".to_owned(), 1_000);
+        cache.put(760, "Steam Screenshots".to_owned(), "Application".to_owned(), 1_000);
+        // A name without a type (badge-noted only) settles nothing.
+        cache.note_name(440, "Team Fortress 2", 1_000);
+        assert_eq!(cache.game_ids(&[730, 570, 844890, 211, 760, 440, 999999], 2_000), vec![730, 570]);
+        // Past the staleness window the same entries no longer count
+        // as determined: the fallback must stay clean rather than
+        // farm on month-old type data.
+        assert!(cache.game_ids(&[730, 570], 1_001 + STALE_AFTER_SECS).is_empty());
     }
 
     #[test]

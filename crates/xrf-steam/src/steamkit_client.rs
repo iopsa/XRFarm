@@ -1296,6 +1296,14 @@ impl SteamClient for SteamKitClient {
         self.games_cache.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
+    fn game_app_ids(&self, ids: &[u32]) -> Vec<u32> {
+        // Answered entirely from the persistent AppID cache, which
+        // owned_app_ids() has just refreshed for this exact set:
+        // a fresh "game" type keeps the app, anything else (another
+        // type, no entry, a stale entry) drops it.
+        crate::app_id_cache::game_ids(ids)
+    }
+
     fn app_info(&self, app_id: u32) -> Option<(String, String)> {
         if let Some(info) = crate::app_id_cache::cached_info(app_id) {
             return Some(info);

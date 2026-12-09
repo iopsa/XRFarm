@@ -1664,6 +1664,51 @@ impl BotHandle {
     }
 }
 
+/// Process-start bulk start, strictly sequential (user decision,
+/// 2026-12-09): the bots used to all start in the same second, so
+/// five logons, badge scrapes and PICS expansions piled onto Steam
+/// at once — and an unlucky bot's first badge reading failed into
+/// the farming fallback for its whole session. Now the next bot
+/// starts only after the previous bot's start has concluded.
+///
+/// A start concludes when the logon succeeds, when it fails, or
+/// when the bot parks at a Steam Guard wait (the awaiting probe is
+/// non-zero: an e-mail/device code is being waited for, or a device
+/// confirmation is pending). A parked bot counts as started: its
+/// start thread keeps waiting in the background, and it must not
+/// hold the remaining bots hostage until the user acts on the
+/// prompt. The wait sequences on the actual start outcome — thread
+/// completion or the Guard probe — never on a fixed delay. Manual
+/// Start/Stop, config-save starts and creation flows are single-bot
+/// already and do not pass through here.
+fn start_bots_sequentially(starters: Vec<(String, Arc<BotHandle>)>) {
+    for (name, handle) in starters {
+        let start_handle = handle.clone();
+        let start_name = name.clone();
+        let thread = std::thread::spawn(move || match start_handle.start_background() {
+            Some(Ok(msg)) => elog(&msg),
+            Some(Err(e)) => elog(&format!("Bot {start_name}: start failed: {e}")),
+            None => elog(&format!(
+                "Bot {start_name}: stopped by the user, not starting (it stays stopped until Start)."
+            )),
+        });
+        loop {
+            if thread.is_finished() {
+                let _ = thread.join();
+                break;
+            }
+            if handle.awaiting_input_probe() != 0 {
+                elog(&format!(
+                    "Bot {name}: start is waiting for Steam Guard input; it counts as started and keeps waiting in the background while the next bot starts."
+                ));
+                // Dropping the JoinHandle detaches the start thread.
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
 fn format_list<T: std::fmt::Display>(
     label: &str,
     values: &std::collections::BTreeSet<T>,
@@ -3662,6 +3707,7 @@ async fn main() {
     } else {
         None
     };
+    let mut starters: Vec<(String, Arc<BotHandle>)> = Vec::new();
     for (name, mut cfg) in load_bots(&config_dir) {
         if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             if let Some(stored) = cfg.steam_password.take() {
@@ -3689,23 +3735,15 @@ async fn main() {
         handle.arm_mafile_code();
         handles.lock().unwrap().push(handle.clone());
         if cfg.enabled {
-            // Process startup is a background start: a bot carrying
-            // the persistent stopped-by-user marker stays stopped
-            // (deviation from ASF, user decision 2026-12-06). Each bot
-            // starts on its own thread, so one bot waiting on Steam
-            // Guard cannot delay the others.
-            let start_handle = handle.clone();
-            let start_name = name.clone();
-            std::thread::spawn(move || match start_handle.start_background() {
-                Some(Ok(msg)) => elog(&msg),
-                Some(Err(e)) => elog(&format!("Bot {start_name}: start failed: {e}")),
-                None => elog(&format!(
-                    "Bot {start_name}: stopped by the user, not starting (it stays stopped until Start)."
-                )),
-            });
+            // Collected, not started: the bulk start below runs the
+            // bots strictly one at a time (user decision, 2026-12-09).
+            starters.push((name.clone(), handle.clone()));
         } else {
             println!("Bot {name}: disabled in config.");
         }
+    }
+    if !starters.is_empty() {
+        std::thread::spawn(move || start_bots_sequentially(starters));
     }
     if handles.lock().unwrap().is_empty() {
         println!("No bot configs found in {}.", config_dir.display());
@@ -3911,5 +3949,45 @@ mod tests {
         assert!(started.is_ok());
         assert!(handle.is_running());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequential_start_moves_past_stopped_and_failed_bots() {
+        use crate::start_bots_sequentially;
+        // A stopped-by-user bot at the head of the queue: skipped,
+        // and the bot behind it still starts.
+        let (stopped, dir1) = temp_handle("SeqStopped");
+        stopped.stop_by_user().unwrap();
+        let (good, dir2) = temp_handle("SeqGood");
+        start_bots_sequentially(vec![
+            ("SeqStopped".to_owned(), stopped.clone()),
+            ("SeqGood".to_owned(), good.clone()),
+        ]);
+        assert!(!stopped.is_running());
+        assert!(good.is_running());
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // A bot whose logon fails (the fake client rejects an empty
+        // login, like Steam rejecting a bad password): the failure
+        // concludes its start, and the queue moves on.
+        let dir3 = std::env::temp_dir().join(format!(
+            "xrfarm-persistent-stop-test-{}-SeqFail",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir3);
+        std::fs::create_dir_all(&dir3).unwrap();
+        let mut bad_cfg = xrf_config::BotConfig::default();
+        bad_cfg.enabled = true;
+        let failing = BotHandle::fake_in("SeqFail".to_owned(), bad_cfg, None, dir3.clone());
+        let (good2, dir4) = temp_handle("SeqGood2");
+        start_bots_sequentially(vec![
+            ("SeqFail".to_owned(), failing.clone()),
+            ("SeqGood2".to_owned(), good2.clone()),
+        ]);
+        assert!(!failing.is_running());
+        assert!(good2.is_running());
+        let _ = std::fs::remove_dir_all(&dir3);
+        let _ = std::fs::remove_dir_all(&dir4);
     }
 }

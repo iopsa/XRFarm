@@ -357,7 +357,7 @@ impl<C: SteamClient> Bot<C> {
     }
 
     /// The current farming queue with real per-game data when badge
-    /// discovery ran; otherwise the owned-apps fallback (names from PICS,
+    /// discovery ran; otherwise the owned-games fallback (names from PICS,
     /// zeroed card data — badge data is the only source of card counts).
     pub fn farming_games(&self) -> Vec<FarmGame> {
         if self.farming.badge_data {
@@ -378,12 +378,34 @@ impl<C: SteamClient> Bot<C> {
             .collect()
     }
 
+    /// Record a failed badge discovery: log it (a failed reading
+    /// must be distinguishable from a successful-but-empty one —
+    /// the success line alone made the two look identical, which
+    /// hid a whole class of farming faults) and arm the fallback
+    /// gate for this session.
+    fn note_badge_failure(&mut self, reason: &str) {
+        eprintln!("badge discovery for {} failed: {reason}", self.name);
+        self.farming.note_discovery_failure();
+    }
+
     /// Scrape the badges pages through the web session and rebuild the
     /// farming queue from real card data (ASF's CardsFarmer discovery).
     /// Returns false when no web session is available or the scrape
-    /// failed — the caller then keeps the previous queue.
+    /// failed — the caller then keeps the previous queue. Every
+    /// failure is logged with its reason and recorded on the farmer:
+    /// it is what allows the owned-games fallback to engage.
     pub fn refresh_farming(&mut self) -> bool {
-        let Some(session) = self.web_session() else { return false };
+        let Some(session) = self.web_session() else {
+            let reason = if self.steam_id.is_none() {
+                "not logged on"
+            } else if self.client.access_token().is_none() {
+                "no web access token this session (the logon-time token mint did not produce one)"
+            } else {
+                "web session unavailable (parental unlock failed)"
+            };
+            self.note_badge_failure(reason);
+            return false;
+        };
         let mut games = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for page in 1..=100u32 {
@@ -391,8 +413,21 @@ impl<C: SteamClient> Bot<C> {
                 "https://steamcommunity.com/profiles/{}/badges/?l=english&p={page}",
                 session.steam_id()
             );
-            let Ok((status, body)) = session.get(&url) else { return false };
-            if status != 200 || !xrf_steam::web::WebSession::looks_logged_in(&body) {
+            let (status, body) = match session.get(&url) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.note_badge_failure(&format!("badge page request failed: {e}"));
+                    return false;
+                }
+            };
+            if status != 200 {
+                self.note_badge_failure(&format!("badge page answered HTTP {status}"));
+                return false;
+            }
+            if !xrf_steam::web::WebSession::looks_logged_in(&body) {
+                self.note_badge_failure(
+                    "badge page did not recognize the web session (logged-out page)",
+                );
                 return false;
             }
             let rows_on_page = body.matches("badge_row_inner").count();
@@ -510,8 +545,9 @@ impl<C: SteamClient> Bot<C> {
         if self.client.parental_settings().is_some() {
             let _ = self.parental_resolution();
         }
-        // Badge discovery first (real card data); falls back silently to
-        // the owned-apps queue when the web session is unavailable.
+        // Badge discovery first (real card data). When it fails, the
+        // failure is logged with its reason and the play selection
+        // below falls back to the owned-games queue.
         let _ = self.refresh_farming();
         self.apply_play_selection();
         Ok(())
@@ -536,15 +572,28 @@ impl<C: SteamClient> Bot<C> {
                     self.state = BotState::Farming;
                     return;
                 }
-            } else {
+            } else if self.farming.discovery_failed() {
+                // The fallback exists for one situation only: badge
+                // discovery genuinely failed this session, so card
+                // data is unobtainable and the owned games are farmed
+                // blind (ASF parity). The initial no-data state —
+                // no discovery has completed yet — never reaches
+                // this branch and idles below instead: a first
+                // reading that is merely slow or unlucky must not
+                // throw the bot into the fallback for the session.
+                //
                 // Resolve the owned set once per session (ASF
                 // parity): re-running the full licenses-to-PICS
                 // query on every evaluation would repeat it every
                 // farming tick for bots whose badge discovery is
-                // unavailable.
+                // unavailable. The queue is games only: the raw
+                // license expansion also carries tools, SDKs,
+                // depots and Steam-internal apps, which must never
+                // be idled as if they were games.
                 if !self.farming.fallback_resolved() {
                     let owned = self.client.owned_app_ids();
-                    self.farming.begin_fallback(&owned);
+                    let games_only = self.client.game_app_ids(&owned);
+                    self.farming.begin_fallback(&games_only);
                 }
                 if self.farming.has_fallback() {
                     let apps = self.farming.current_apps();
@@ -675,11 +724,22 @@ impl<C: SteamClient> Bot<C> {
 /// still have cards to drop (from badge-page discovery) and decides what
 /// is played — solo for games past `HoursUntilCardDrops`, batch-boosting
 /// (up to 32 at once, ASF's MaxGamesPlayedConcurrently) for the rest.
-/// Without badge data it falls back to the owned-apps queue.
+/// Without badge data it falls back to the owned-games queue — but only
+/// once a badge discovery has genuinely failed this session: the
+/// initial no-data state (no discovery completed yet) idles instead,
+/// so a slow or unlucky first reading can never throw the bot into
+/// the fallback by accident.
 #[derive(Default)]
 pub struct CardsFarmer {
     games: Vec<FarmGame>,
     badge_data: bool,
+    /// A badge discovery completed this session and failed (no web
+    /// session, a transport error, a non-200 or logged-out page).
+    /// This — not the mere absence of badge data — is what arms the
+    /// owned-games fallback. Cleared when a session's farming state
+    /// resets; once a discovery succeeds, `badge_data` takes over
+    /// and this flag no longer matters.
+    discovery_failed: bool,
     fallback: Vec<u32>,
     fallback_resolved: bool,
     farmed_total: std::time::Duration,
@@ -689,6 +749,16 @@ impl CardsFarmer {
     fn set_badge_games(&mut self, games: Vec<FarmGame>) {
         self.games = games;
         self.badge_data = true;
+    }
+
+    /// Record a completed-but-failed badge discovery for this
+    /// session: the only event that may arm the fallback.
+    fn note_discovery_failure(&mut self) {
+        self.discovery_failed = true;
+    }
+
+    fn discovery_failed(&self) -> bool {
+        self.discovery_failed
     }
 
     /// Returns true when there is anything to farm.
@@ -706,10 +776,13 @@ impl CardsFarmer {
         !self.fallback.is_empty()
     }
 
-    /// New session: the owned set is resolved again on first use.
+    /// New session: the owned set is resolved again on first use,
+    /// and no discovery has completed yet — the fallback starts
+    /// disarmed until this session's first discovery fails.
     fn reset_fallback(&mut self) {
         self.fallback.clear();
         self.fallback_resolved = false;
+        self.discovery_failed = false;
     }
 
     fn current_apps(&self) -> Vec<u32> {
@@ -817,6 +890,101 @@ mod tests {
         assert_eq!(bot.state, BotState::Farming);
         bot.stop();
         assert_eq!(bot.state, BotState::Stopped);
+    }
+
+    /// A client whose owned set mixes a game with non-games and
+    /// whose game filter drops the non-games, for the fallback tests.
+    struct MixedLibraryClient {
+        inner: FakeSteamClient,
+    }
+
+    impl SteamClient for MixedLibraryClient {
+        fn log_on(
+            &mut self,
+            login: &str,
+            password: &str,
+        ) -> Result<xrf_steam::LoggedOn, LogOnError> {
+            self.inner.log_on(login, password)
+        }
+        fn log_off(&mut self) {
+            self.inner.log_off()
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+        fn owned_app_ids(&self) -> Vec<u32> {
+            vec![730, 211, 760]
+        }
+        fn game_app_ids(&self, ids: &[u32]) -> Vec<u32> {
+            ids.iter().copied().filter(|id| *id == 730).collect()
+        }
+        fn set_games_played(&mut self, app_ids: &[u32]) {
+            self.inner.set_games_played(app_ids)
+        }
+        fn set_persona(&mut self, status: i32, flags: i32) {
+            self.inner.set_persona(status, flags)
+        }
+        fn set_logon_presentation(
+            &mut self,
+            gaming_device_type: i32,
+            machine_name: Option<String>,
+        ) {
+            self.inner.set_logon_presentation(gaming_device_type, machine_name)
+        }
+    }
+
+    #[test]
+    fn no_fallback_before_the_first_discovery_completes() {
+        // The initial no-data state: no badge discovery has completed
+        // for this session, so the play selection must idle — the
+        // fallback arms only on a genuine discovery failure, never
+        // on a reading that has merely not happened yet.
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.games_played_while_idle = vec![440];
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.state = BotState::Online;
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+    }
+
+    #[test]
+    fn successful_discovery_keeps_the_fallback_disarmed() {
+        // A successful discovery (here: zero drops) puts the badge
+        // path in charge for the session; a later failure keeps the
+        // previous badge data and must not resurrect the fallback.
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.games_played_while_idle = vec![440];
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.state = BotState::Online;
+        bot.farming.set_badge_games(Vec::new());
+        bot.farming.note_discovery_failure();
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+    }
+
+    #[test]
+    fn fallback_queue_contains_games_only() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("placeholder".into());
+        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let mut bot = Bot::new("b", cfg, client);
+        bot.start().unwrap();
+        // The fake web session never materializes, so the start-time
+        // discovery failed genuinely and the fallback engaged — but
+        // 211 (an SDK) and 760 (a Steam-internal app) are owned
+        // without being games: only 730 may be fallback-farmed.
+        assert_eq!(bot.state, BotState::Farming);
+        assert_eq!(bot.farming_queue(), vec![730]);
+        assert_eq!(bot.played_games(), &vec![730]);
+        bot.stop();
     }
 
     #[test]
