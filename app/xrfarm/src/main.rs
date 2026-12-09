@@ -1478,6 +1478,13 @@ impl BotHandle {
     }
 
     fn start_inner(&self) -> Result<String, String> {
+        // Re-arm the maFile code for THIS start: log_on clears the
+        // stored presets when it ends (audit #3 finding 4), so a bot
+        // with a mobile authenticator regenerates its own code here
+        // instead of relying on a preset armed at handle creation
+        // (whose 30-second TOTP window has long passed by the time of
+        // a later reconnect anyway). No-op without a .maFile.
+        self.arm_mafile_code();
         // Reuse a stored refresh token when one exists (ASF behaviour: no
         // password prompt, no new Steam Guard e-mail on later runs).
         #[cfg(feature = "steamkit")]
@@ -2962,16 +2969,42 @@ impl IpcBotApi for IpcBots {
             // The 150-second budget only burns while the logon is NOT
             // parked at a Steam Guard step: waiting for the user (an app
             // approval above all) can legitimately take minutes, so the
-            // clock pauses during a device-confirmation wait, with a
-            // hard cap of 10 minutes for the whole gate.
+            // clock pauses during a device-confirmation wait; a
+            // 2-hour absolute ceiling (not the 10-minute hard
+            // deadline) bounds the whole gate, so an abandoned Guard
+            // wait still ends eventually (audit #3 finding 2).
             let gate_start = std::time::Instant::now();
             let hard_deadline = gate_start + std::time::Duration::from_secs(600);
+            // The hard deadline above bounds the non-Guard phases; a
+            // logon parked at a Steam Guard step is bounded only by
+            // this ceiling (finding 2).
+            let absolute_ceiling = gate_start + std::time::Duration::from_secs(7200);
             let mut last_wait = gate_start;
             let mut gate_outcome: Option<Result<String, String>> = None;
+            let mut gate_removed = false;
             while gate_outcome.is_none() {
                 match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                     Ok(result) => gate_outcome = Some(result),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Audit #3 finding 3: if the bot was deleted
+                        // (or this handle replaced) while the gate was
+                        // waiting, end the gate now with an accurate
+                        // log line instead of idling to a deadline and
+                        // then reporting a rollback that never
+                        // happened. No rollback action is taken: the
+                        // removal already handled the files.
+                        let removed = handle.is_retired()
+                            || !self
+                                .handles
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|h| std::ptr::eq(h.as_ref(), handle.as_ref()));
+                        if removed {
+                            gate_removed = true;
+                            gate_outcome = Some(Ok(String::new()));
+                            continue;
+                        }
                         let probe = handle.awaiting_input_probe();
                         let now = std::time::Instant::now();
                         if probe == 3 || probe == 5 {
@@ -2982,9 +3015,12 @@ impl IpcBotApi for IpcBots {
                         } else if probe == 6 {
                             // Waiting for the user to approve the logon
                             // in the Steam app: keep waiting without
-                            // burning the failure budget.
+                            // burning the failure budget, and without
+                            // the 10-minute hard deadline firing either
+                            // (finding 2) — only the 2-hour absolute
+                            // ceiling bounds a Guard wait.
                             last_wait = now;
-                            if now >= hard_deadline {
+                            if now >= absolute_ceiling {
                                 gate_outcome = Some(Err(String::from("timeout")));
                             }
                         } else if now >= hard_deadline
@@ -3000,6 +3036,11 @@ impl IpcBotApi for IpcBots {
                         )));
                     }
                 }
+            }
+            if gate_removed {
+                elog(&format!(
+                    "Bot {name} creation gate ended: the bot was removed while its first logon was still being awaited."
+                ));
             }
             match gate_outcome.unwrap() {
                 Ok(_) => Ok(true),

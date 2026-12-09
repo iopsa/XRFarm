@@ -273,31 +273,6 @@ impl AuthSession {
         }
 
         loop {
-            // While waiting for the app approval, a Guard code the user
-            // typed instead (reported via `pending_guard_code`) can
-            // complete the logon too: whichever the user does first
-            // wins. A rejected code is handed back to the authenticator
-            // and polling continues; any other send error is ignored
-            // the same way, because the approval may still arrive.
-            if let Some(authenticator) = self.authenticator.as_ref() {
-                if let Some(code) = authenticator.pending_guard_code().await {
-                    match self
-                        .send_steam_guard_code(
-                            &code,
-                            EAuthSessionGuardType::KEAuthSessionGuardTypeDeviceCode,
-                        )
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(error) => {
-                            if error.result() == Some(EResult::TwoFactorCodeMismatch) {
-                                authenticator.guard_code_rejected(&code).await;
-                            }
-                        }
-                    }
-                }
-            }
-
             tokio::select! {
                 _ = cancellation.cancelled() => return Err(SteamError::Cancelled),
                 _ = tokio::time::sleep(self.polling_interval) => {}

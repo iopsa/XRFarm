@@ -198,41 +198,6 @@ impl IAuthenticator for GuardAuthenticator {
         }
     }
 
-    async fn pending_guard_code(&self) -> Option<String> {
-        // Non-blocking: the device-confirmation poll loop calls this
-        // once per poll, so it must never wait. A code counts only
-        // when it differs from the last one offered (a rejected code
-        // sits in last_code and must not be offered twice).
-        let banned = self.last_code.lock().ok().and_then(|slot| slot.clone());
-        let code = self.manual_code.lock().ok().and_then(|slot| {
-            slot.as_ref().and_then(|submitted| {
-                let trimmed = submitted.trim();
-                if !trimmed.is_empty() && Some(trimmed) != banned.as_deref() {
-                    Some(trimmed.to_owned())
-                } else {
-                    None
-                }
-            })
-        });
-        if let Some(code) = &code {
-            self.remember_code(code);
-        }
-        code
-    }
-
-    async fn guard_code_rejected(&self, code: &str) {
-        self.guard_rejections.fetch_add(1, Ordering::SeqCst);
-        // The rejected code is spent: drop it from the slot if it is
-        // still sitting there, and ban it via last_code so neither
-        // the poll loop nor the code getters offer it again.
-        if let Ok(mut slot) = self.manual_code.lock() {
-            if slot.as_ref().is_some_and(|held| held.trim() == code) {
-                *slot = None;
-            }
-        }
-        self.remember_code(code);
-    }
-
     async fn accept_device_confirmation(&self) -> Result<bool, SteamError> {
         // With a code source (a maFile-generated device code) the code path
         // is unattended and faster. A code the user typed into the panel
@@ -295,6 +260,15 @@ pub struct SteamKitClient {
     games_cache: Arc<Mutex<Vec<(u32, String)>>>,
     manual_code: Arc<Mutex<Option<String>>>,
     awaiting: Arc<AtomicU8>,
+    /// Guard codes Steam has rejected, counted across every logon run
+    /// on this client (audit #3 finding 5, closed by analysis): the
+    /// counter is per SteamKitClient — one client per bot handle — so
+    /// it resets when the process restarts or the handle (and with it
+    /// the client) is replaced, and accumulates across that client's
+    /// logons in between. The panel only compares it against a value
+    /// captured at code-submit time within the same bot creation, whose
+    /// handle is the polled one throughout, so those reset edges can
+    /// neither forge nor hide a rejection notice mid-creation.
     guard_rejections: Arc<AtomicU64>,
     web_access: Arc<Mutex<Option<String>>>,
     wallet: Arc<Mutex<Option<(i64, i32)>>>,
@@ -673,6 +647,7 @@ impl SteamClient for SteamKitClient {
             *w = None;
         }
         let awaiting_flag = Arc::clone(&self.awaiting);
+        let manual_slot = Arc::clone(&self.manual_code);
         let authenticator = Arc::new(GuardAuthenticator {
             email_code: submitted_code.clone().or_else(|| self.auth_code.clone()),
             device_code: submitted_code.or_else(|| self.two_factor_code.clone()),
@@ -757,46 +732,135 @@ impl SteamClient for SteamKitClient {
                 let (account_name, token) = if let Some(token) = refresh_token {
                     (login_owned.clone(), token)
                 } else {
-                    let mut details = AuthSessionDetails::new();
-                    details.username = Some(login_owned.clone());
-                    details.password = Some(password_owned);
-                    details.is_persistent_session = true;
-                    // ASF sets the auth session's device name from the
-                    // same computed MachineName as the CM logon.
-                    if let Some(name) = &machine_name {
-                        details.device_friendly_name = Some(name.clone());
-                    }
-                    details.authenticator = Some(authenticator);
-                    let session = match client
-                        .authentication()
-                        .begin_auth_session_via_credentials(&details)
-                        .await
-                    {
-                        Ok(s) => s,
-                        Err(e) => {
-                            client.disconnect().await;
-                            pump.abort();
-                            return Err(Self::map_auth_error(e));
+                    // Bounded auth-session restart loop (audit #3
+                    // finding 1): a session that has committed to
+                    // device confirmation cannot consume a Guard code
+                    // typed afterwards: Steam does not honor codes
+                    // submitted to a confirmation-committed session,
+                    // and the refusal surfaces nowhere. So when a code
+                    // arrives while the session is parked at the
+                    // approval wait, the watcher below cancels the
+                    // session and a fresh one begins inside this same
+                    // log_on: its authenticator sees the waiting code,
+                    // declines the confirmation, and the session takes
+                    // the code branch and consumes the code (the
+                    // mechanism proven live on 2026-12-09). At most 3
+                    // restarts per log_on, so repeated submissions
+                    // cannot spin sessions forever.
+                    let mut session_restarts = 0u32;
+                    loop {
+                        let mut details = AuthSessionDetails::new();
+                        details.username = Some(login_owned.clone());
+                        details.password = Some(password_owned.clone());
+                        details.is_persistent_session = true;
+                        // ASF sets the auth session's device name from
+                        // the same computed MachineName as the CM logon.
+                        if let Some(name) = &machine_name {
+                            details.device_friendly_name = Some(name.clone());
                         }
-                    };
-                    let poll = match session.polling_wait_for_result(tokio_util::sync::CancellationToken::new()).await {
-                        Ok(p) => p,
-                        Err(e) => {
-                            awaiting_flag.store(0, Ordering::SeqCst);
-                            client.disconnect().await;
-                            pump.abort();
-                            return Err(Self::map_auth_error(e));
+                        details.authenticator = Some(Arc::clone(&authenticator) as Arc<dyn IAuthenticator>);
+                        let session = match client
+                            .authentication()
+                            .begin_auth_session_via_credentials(&details)
+                            .await
+                        {
+                            Ok(s) => s,
+                            Err(e) => {
+                                awaiting_flag.store(0, Ordering::SeqCst);
+                                client.disconnect().await;
+                                pump.abort();
+                                return Err(Self::map_auth_error(e));
+                            }
+                        };
+                        let cancel = tokio_util::sync::CancellationToken::new();
+                        // The watcher: only it holds this session's
+                        // token, and it cancels only when a Guard code
+                        // is waiting while the session is parked at the
+                        // device-confirmation wait (awaiting == 6).
+                        let watcher = {
+                            let awaiting = Arc::clone(&awaiting_flag);
+                            let slot = Arc::clone(&manual_slot);
+                            let token = cancel.clone();
+                            tokio::spawn(async move {
+                                loop {
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    if token.is_cancelled() {
+                                        return;
+                                    }
+                                    if awaiting.load(Ordering::SeqCst) != 6 {
+                                        continue;
+                                    }
+                                    let has_code = slot
+                                        .lock()
+                                        .map(|s| {
+                                            s.as_ref()
+                                                .is_some_and(|c| !c.trim().is_empty())
+                                        })
+                                        .unwrap_or(false);
+                                    if has_code {
+                                        token.cancel();
+                                        return;
+                                    }
+                                }
+                            })
+                        };
+                        let poll_result = session
+                            .polling_wait_for_result(cancel.clone())
+                            .await;
+                        watcher.abort();
+                        match poll_result {
+                            Ok(poll) => {
+                                awaiting_flag.store(0, Ordering::SeqCst);
+                                if let Ok(mut t) = tokens.lock() {
+                                    *t = Some(SessionTokens {
+                                        refresh_token: poll.refresh_token.clone(),
+                                        access_token: poll.access_token.clone(),
+                                        new_guard_data: poll.new_guard_data.clone(),
+                                    });
+                                }
+                                if session_restarts > 0
+                                    && authenticator
+                                        .last_code
+                                        .lock()
+                                        .ok()
+                                        .and_then(|held| held.clone())
+                                        .is_some()
+                                {
+                                    eprintln!(
+                                        "auth session for {}: logon completed with the Guard code submitted during the approval wait (session restarted to use it)",
+                                        login_owned
+                                    );
+                                }
+                                break (poll.account_name, poll.refresh_token);
+                            }
+                            Err(e) => {
+                                // Only the watcher cancels the token,
+                                // and only when a code is waiting: begin
+                                // a fresh session so the code is used.
+                                let code_waiting = manual_slot
+                                    .lock()
+                                    .map(|s| {
+                                        s.as_ref().is_some_and(|c| !c.trim().is_empty())
+                                    })
+                                    .unwrap_or(false);
+                                if cancel.is_cancelled()
+                                    && code_waiting
+                                    && session_restarts < 3
+                                {
+                                    session_restarts += 1;
+                                    eprintln!(
+                                        "auth session for {}: a Guard code was submitted during the device-confirmation wait; restarting the auth session so the code is used",
+                                        login_owned
+                                    );
+                                    continue;
+                                }
+                                awaiting_flag.store(0, Ordering::SeqCst);
+                                client.disconnect().await;
+                                pump.abort();
+                                return Err(Self::map_auth_error(e));
+                            }
                         }
-                    };
-                    awaiting_flag.store(0, Ordering::SeqCst);
-                    if let Ok(mut t) = tokens.lock() {
-                        *t = Some(SessionTokens {
-                            refresh_token: poll.refresh_token.clone(),
-                            access_token: poll.access_token.clone(),
-                            new_guard_data: poll.new_guard_data.clone(),
-                        });
                     }
-                    (poll.account_name, poll.refresh_token)
                 };
 
                 // CM logon with the refresh token.
@@ -905,12 +969,29 @@ impl SteamClient for SteamKitClient {
                 }
             }));
         });
-        let logged = match out {
-            Some(result) => result?,
-            None => {
-                return Err(LogOnError::Other("logon worker thread failed".into()));
-            }
+        let result = match out {
+            Some(result) => result,
+            None => Err(LogOnError::Other("logon worker thread failed".into())),
         };
+        // Audit #3 finding 4: nothing typed for this logon may leak
+        // into the next one. A session that ended via app approval
+        // never consumed a code submitted during its confirmation
+        // wait, and the Input setters also keep the value as a preset
+        // on this client — left in place, that stale code would make
+        // the next Guard-needing logon decline the confirmation and
+        // submit an expired code. Clear the shared slot and both
+        // presets now that this logon is over, whatever its outcome.
+        // (Once per log_on, after the worker thread: never between
+        // the auth-session restarts inside it, which exist precisely
+        // to consume the submitted code. A bot with a .maFile is not
+        // stranded by this: its code is regenerated and re-armed by
+        // BotHandle::start_inner before every start.)
+        if let Ok(mut slot) = self.manual_code.lock() {
+            *slot = None;
+        }
+        self.auth_code = None;
+        self.two_factor_code = None;
+        let logged = result?;
         self.connected = true;
         // ASF sets the persona state right after logon (BotConfig
         // OnlineStatus/OnlineFlags via ResetPersonaState; default

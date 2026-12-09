@@ -1633,9 +1633,21 @@ index c5babf6..b656f8e 100644
        botsFarmingCount: 'bots/botsFarmingCount',
      }),
 diff --git a/src/components/ASF/Bots.vue b/src/components/XRF/Bots.vue
-similarity index 100%
+similarity index 96%
 rename from src/components/ASF/Bots.vue
 rename to src/components/XRF/Bots.vue
+index 3369232..69993fa 100644
+--- a/src/components/ASF/Bots.vue
++++ b/src/components/XRF/Bots.vue
+@@ -30,7 +30,7 @@
+         orderBotsNumeric: 'settings/orderBotsNumeric',
+       }),
+       selectedButtonsCount() {
+-        return Array.from(this.favButtons.toString(2)).length;
++        return this.favButtons.toString(2).split('').reduce((count, bit) => count + (bit === '1' ? 1 : 0), 0);
+       },
+       visibleBots() {
+         const visibleBots = this.bots.filter(bot => bot.isVisible(this.selectedBots)).sort(this.sortDefault());
 diff --git a/src/components/ASF/BotsFilter.vue b/src/components/XRF/BotsFilter.vue
 similarity index 100%
 rename from src/components/ASF/BotsFilter.vue
@@ -2902,7 +2914,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..f3c9b21 100644
+index d25fe57..d16d268 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -2962,7 +2974,7 @@ index d25fe57..f3c9b21 100644
 +  "bot-create-code-label": "Steam Guard code",
 +  "bot-create-code-submit": "Submit code",
 +  "bot-create-code-sent": "Code submitted \u2014 waiting for Steam\u2026",
-+  "bot-create-approval-or-code": "You can approve the sign-in in the Steam app, or enter the Steam Guard code from the app here instead \u2014 whichever you do first signs the bot in.",
++  "bot-create-approval-or-code": "Approve the sign-in in the Steam app, or enter the Steam Guard code from the app here instead \u2014 entering a code restarts the sign-in so the code is used.",
 +  "bot-create-code-incorrect": "That code was incorrect \u2014 Steam rejected it. Enter the current code and try again.",
 +  "bot-create-failed": "The bot could not be created:",
 +  "bot-create-close": "Close",
@@ -13322,10 +13334,10 @@ index 45d2298..c32577e 100644
 +
  </style>
 diff --git a/src/views/modals/BotCreate.vue b/src/views/modals/BotCreate.vue
-index 2e00f9c..db1abdc 100644
+index 2e00f9c..56c2302 100644
 --- a/src/views/modals/BotCreate.vue
 +++ b/src/views/modals/BotCreate.vue
-@@ -6,15 +6,52 @@
+@@ -6,15 +6,51 @@
        <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
      </h3>
  
@@ -13352,10 +13364,9 @@ index 2e00f9c..db1abdc 100644
 +        </div>
 +      </div>
 +
-+      <p v-if="awaitingApproval" class="bot-create-progress__info">{{ $t('bot-create-approval-or-code') }}</p>
-+
 +      <p v-if="codeRejected" class="bot-create-progress__error">{{ $t('bot-create-code-incorrect') }}</p>
 +      <p v-else-if="codeSent" class="bot-create-progress__info">{{ $t('bot-create-code-sent') }}</p>
++      <p v-else-if="awaitingApproval" class="bot-create-progress__info">{{ $t('bot-create-approval-or-code') }}</p>
 +    </div>
 +
 +    <div v-else-if="createError" class="container bot-create-progress">
@@ -13382,7 +13393,7 @@ index 2e00f9c..db1abdc 100644
  
            <button class="button button--link pull-right" @click="onDownload">
              {{ $t('download-raw-config') }}
-@@ -31,7 +68,6 @@
+@@ -31,7 +67,6 @@
    import fetchConfigSchema from '../../utils/fetchConfigSchema';
    import loadParameterDescriptions from '../../utils/loadParameterDescriptions';
    import { downloadConfig } from '../../utils/download';
@@ -13390,7 +13401,7 @@ index 2e00f9c..db1abdc 100644
    import botExists from '../../utils/botExists';
    import { botCategories } from '../../utils/configCategories';
  
-@@ -42,16 +78,43 @@
+@@ -42,16 +77,43 @@
        return {
          loading: true,
          creating: false,
@@ -13439,7 +13450,7 @@ index 2e00f9c..db1abdc 100644
      async created() {
        await this.loadConfig();
        const botNameField = document.getElementById('Name');
-@@ -60,7 +123,7 @@
+@@ -60,7 +122,7 @@
      methods: {
        async loadConfig() {
          const [{ body: fields }, descriptions] = await Promise.all([
@@ -13448,7 +13459,7 @@ index 2e00f9c..db1abdc 100644
            loadParameterDescriptions(this.version, this.$i18n.locale),
          ]);
  
-@@ -91,7 +154,7 @@
+@@ -91,7 +153,7 @@
            return;
          }
  
@@ -13457,7 +13468,7 @@ index 2e00f9c..db1abdc 100644
            this.$error(this.$t('bot-create-name-asf'));
            return;
          }
-@@ -102,16 +165,100 @@
+@@ -102,16 +164,100 @@
          }
  
          this.creating = true;
@@ -13562,7 +13573,7 @@ index 2e00f9c..db1abdc 100644
          }
        },
        async onDownload() {
-@@ -126,4 +273,22 @@
+@@ -126,4 +272,22 @@
    .main-container--bot-create {
      max-width: 1000px;
    }
