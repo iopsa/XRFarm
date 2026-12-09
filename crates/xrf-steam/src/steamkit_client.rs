@@ -21,7 +21,7 @@
 //! itself runs under tokio and `block_on` panics inside a runtime context.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +54,11 @@ struct GuardAuthenticator {
     last_code: Mutex<Option<String>>,
     /// EUserInputType currently being waited for (0 = none).
     awaiting: Arc<AtomicU8>,
+    /// How many codes Steam has rejected across this client's
+    /// logons: shared with the client so the panel can be told a
+    /// submitted code was wrong (a rejection otherwise changes
+    /// nothing observable — the session just waits for another code).
+    guard_rejections: Arc<AtomicU64>,
     /// When this auth session began: a code file written at or after
     /// this moment belongs to the session; anything older is a
     /// leftover from a previous one.
@@ -133,6 +138,9 @@ impl IAuthenticator for GuardAuthenticator {
         &self,
         previous_code_was_incorrect: bool,
     ) -> Result<String, SteamError> {
+        if previous_code_was_incorrect {
+            self.guard_rejections.fetch_add(1, Ordering::SeqCst);
+        }
         let banned = self.banned_code(previous_code_was_incorrect);
         if let Some(code) = &self.device_code {
             if Some(code.as_str()) != banned.as_deref() {
@@ -164,6 +172,9 @@ impl IAuthenticator for GuardAuthenticator {
         _email: &str,
         previous_code_was_incorrect: bool,
     ) -> Result<String, SteamError> {
+        if previous_code_was_incorrect {
+            self.guard_rejections.fetch_add(1, Ordering::SeqCst);
+        }
         let banned = self.banned_code(previous_code_was_incorrect);
         if let Some(code) = &self.email_code {
             if Some(code.as_str()) != banned.as_deref() {
@@ -185,6 +196,41 @@ impl IAuthenticator for GuardAuthenticator {
             }
             None => Err(SteamError::Connection("no e-mail code available".to_string())),
         }
+    }
+
+    async fn pending_guard_code(&self) -> Option<String> {
+        // Non-blocking: the device-confirmation poll loop calls this
+        // once per poll, so it must never wait. A code counts only
+        // when it differs from the last one offered (a rejected code
+        // sits in last_code and must not be offered twice).
+        let banned = self.last_code.lock().ok().and_then(|slot| slot.clone());
+        let code = self.manual_code.lock().ok().and_then(|slot| {
+            slot.as_ref().and_then(|submitted| {
+                let trimmed = submitted.trim();
+                if !trimmed.is_empty() && Some(trimmed) != banned.as_deref() {
+                    Some(trimmed.to_owned())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(code) = &code {
+            self.remember_code(code);
+        }
+        code
+    }
+
+    async fn guard_code_rejected(&self, code: &str) {
+        self.guard_rejections.fetch_add(1, Ordering::SeqCst);
+        // The rejected code is spent: drop it from the slot if it is
+        // still sitting there, and ban it via last_code so neither
+        // the poll loop nor the code getters offer it again.
+        if let Ok(mut slot) = self.manual_code.lock() {
+            if slot.as_ref().is_some_and(|held| held.trim() == code) {
+                *slot = None;
+            }
+        }
+        self.remember_code(code);
     }
 
     async fn accept_device_confirmation(&self) -> Result<bool, SteamError> {
@@ -249,6 +295,7 @@ pub struct SteamKitClient {
     games_cache: Arc<Mutex<Vec<(u32, String)>>>,
     manual_code: Arc<Mutex<Option<String>>>,
     awaiting: Arc<AtomicU8>,
+    guard_rejections: Arc<AtomicU64>,
     web_access: Arc<Mutex<Option<String>>>,
     wallet: Arc<Mutex<Option<(i64, i32)>>>,
     /// Parental settings from the latest logon response (ASF's
@@ -306,6 +353,7 @@ impl SteamKitClient {
             games_cache: Arc::new(Mutex::new(Vec::new())),
             manual_code: Arc::new(Mutex::new(None)),
             awaiting: Arc::new(AtomicU8::new(0)),
+            guard_rejections: Arc::new(AtomicU64::new(0)),
             web_access: Arc::new(Mutex::new(None)),
             wallet: Arc::new(Mutex::new(None)),
             parental: Arc::new(Mutex::new(None)),
@@ -416,6 +464,13 @@ impl SteamKitClient {
     /// IPC creation gate polls this).
     pub fn awaiting_probe(&self) -> Arc<AtomicU8> {
         Arc::clone(&self.awaiting)
+    }
+
+    /// Lock-free handle to the Guard rejection counter, for the
+    /// same callers as the awaiting probe: the panel polls this to
+    /// learn that a submitted code was wrong.
+    pub fn guard_rejections_probe(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.guard_rejections)
     }
 
     /// Lock-free handle to the submitted-code slot, for the same
@@ -624,6 +679,7 @@ impl SteamClient for SteamKitClient {
             manual_code: Arc::clone(&self.manual_code),
             last_code: Mutex::new(None),
             awaiting: Arc::clone(&self.awaiting),
+            guard_rejections: Arc::clone(&self.guard_rejections),
             session_start: std::time::SystemTime::now(),
             code_file: Some(
                 std::env::var_os("XRF_GUARD_CODE_FILE")
@@ -1293,6 +1349,7 @@ mod guard_authenticator_tests {
             manual_code: Arc::new(Mutex::new(manual)),
             last_code: Mutex::new(None),
             awaiting: Arc::new(AtomicU8::new(0)),
+            guard_rejections: Arc::new(AtomicU64::new(0)),
             session_start: std::time::SystemTime::now(),
         }
     }

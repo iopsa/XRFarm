@@ -102,6 +102,10 @@ struct BotHandle {
     /// Lock-free Guard wait probe (live bots only): lets the creation
     /// gate poll the logon wait state without touching the bot mutex.
     awaiting_probe: Option<Arc<std::sync::atomic::AtomicU8>>,
+    /// Lock-free counter of Guard codes Steam rejected for this
+    /// bot (live bots only): the panel watches it to report a wrong
+    /// code instead of leaving the user staring at a spinner.
+    guard_rejections_probe: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Lock-free submitted-code slot of the live client (see
     /// SteamKitClient::manual_code_slot); None for fake handles.
     manual_code: Option<Arc<Mutex<Option<String>>>>,
@@ -162,6 +166,7 @@ impl BotHandle {
             ma: Mutex::new(ma),
             tokens_path: None,
             awaiting_probe: None,
+            guard_rejections_probe: None,
             manual_code: None,
             last_known: Mutex::new((false, None, None)),
             config_dir,
@@ -183,6 +188,7 @@ impl BotHandle {
         let client = xrf_steam::SteamKitClient::new().expect("steamkit client init");
         let awaiting_probe = client.awaiting_probe();
         let manual_code = client.manual_code_slot();
+        let guard_rejections_probe = client.guard_rejections_probe();
         let config_dir = tokens_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("config"));
         xrf_steam::init_app_id_cache(config_dir.join("AppID.json"));
         let handle = Arc::new(Self {
@@ -194,6 +200,7 @@ impl BotHandle {
             ma: Mutex::new(ma),
             tokens_path: Some(tokens_path),
             awaiting_probe: Some(awaiting_probe),
+            guard_rejections_probe: Some(guard_rejections_probe),
             manual_code: Some(manual_code),
             last_known: Mutex::new((false, None, None)),
             config_dir,
@@ -897,6 +904,7 @@ impl BotHandle {
             "AvatarHash": avatar_hash,
             "RequiredInput": if required_input == 6 { 0 } else { required_input },
             "AwaitingDeviceConfirmation": required_input == 6,
+            "GuardCodeRejected": self.guard_rejections_count(),
             "BotConfig": config_json,
             "KeepRunning": config_json.get("Enabled").and_then(|v| v.as_bool()).unwrap_or(false),
             "Nickname": null,
@@ -1094,6 +1102,7 @@ impl BotHandle {
             // as its own flag and RequiredInput stays 0 for it.
             "RequiredInput": if required_input == 6 { 0 } else { required_input },
             "AwaitingDeviceConfirmation": required_input == 6,
+            "GuardCodeRejected": self.guard_rejections_count(),
             "BotConfig": config_json,
             // ASF's KeepRunning means the bot instance is active (enabled
             // and registered), not "currently connected": ASF-ui renders
@@ -1556,6 +1565,16 @@ impl BotHandle {
         self.awaiting_probe
             .as_ref()
             .map(|a| a.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    /// How many Guard codes Steam has rejected for this bot so
+    /// far, read without locking the bot (same constraint as the
+    /// awaiting probe).
+    fn guard_rejections_count(&self) -> u64 {
+        self.guard_rejections_probe
+            .as_ref()
+            .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
             .unwrap_or(0)
     }
 

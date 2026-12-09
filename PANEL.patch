@@ -2876,7 +2876,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..22beb6a 100644
+index d25fe57..98ae91e 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -2,12 +2,12 @@
@@ -2924,7 +2924,7 @@ index d25fe57..22beb6a 100644
    "back": "Back",
    "basic": "Basic",
    "bgr-background-queue": "There {PLURAL:n|is {n} game|are {n} games} remaining in the background queue.",
-@@ -43,8 +43,16 @@
+@@ -43,8 +43,18 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} used|{n} used}",
    "bot-copy": "Copy bot",
    "bot-create-name": "You have to enter a name",
@@ -2937,12 +2937,14 @@ index d25fe57..22beb6a 100644
 +  "bot-create-code-label": "Steam Guard code",
 +  "bot-create-code-submit": "Submit code",
 +  "bot-create-code-sent": "Code submitted \u2014 waiting for Steam\u2026",
++  "bot-create-approval-or-code": "You can approve the sign-in in the Steam app, or enter the Steam Guard code from the app here instead \u2014 whichever you do first signs the bot in.",
++  "bot-create-code-incorrect": "That code was incorrect \u2014 Steam rejected it. Enter the current code and try again.",
 +  "bot-create-failed": "The bot could not be created:",
 +  "bot-create-close": "Close",
    "bot-delete-warning": "This action <strong>cannot</strong> be undone. The bot <strong>{name}</strong> will permanently be deleted together with all it's files.",
    "bot-fav-buttons": "Quick action button",
    "bot-fav-buttons-2fa": "2FA",
-@@ -94,10 +102,9 @@
+@@ -94,10 +104,9 @@
    "create": "Create",
    "customization": "Customization",
    "default-page": "Default page",
@@ -2954,7 +2956,7 @@ index d25fe57..22beb6a 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -113,9 +120,10 @@
+@@ -113,9 +122,10 @@
    "hash-success": "Hash successfully generated, remember to save your config.",
    "info": "Info",
    "input-all-selected": "All values selected",
@@ -2968,7 +2970,7 @@ index d25fe57..22beb6a 100644
    "input-info-login": "You have not set a login name for this account.",
    "input-info-password": "You have not set a password for this account.",
    "input-info-steamguard": "This account is currently using Steam Guard.",
-@@ -139,10 +147,6 @@
+@@ -139,10 +149,6 @@
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -2979,7 +2981,7 @@ index d25fe57..22beb6a 100644
    "last-visited-page": "Last visited page",
    "log": "Log",
    "log-download": "Download full log",
-@@ -164,7 +168,7 @@
+@@ -164,7 +170,7 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -2988,7 +2990,7 @@ index d25fe57..22beb6a 100644
    "mass-editor": "Mass Editor",
    "mass-editor-bots": "Select bots you want to edit config properties for",
    "mass-editor-bots-deselect": "Deselect all bots",
-@@ -184,7 +188,7 @@
+@@ -184,7 +190,7 @@
    "mass-editor-search-not-found": "No config property found, consider changing the search query",
    "mass-editor-values": "Edit the selected config {PLURAL:n|property|properties}",
    "multiple-games": "Multiple games",
@@ -2997,7 +2999,7 @@ index d25fe57..22beb6a 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -196,7 +200,7 @@
+@@ -196,7 +202,7 @@
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
    "notify-release": "New release notification",
@@ -3006,7 +3008,7 @@ index d25fe57..22beb6a 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-@@ -229,19 +233,16 @@
+@@ -229,19 +235,16 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -3029,7 +3031,7 @@ index d25fe57..22beb6a 100644
    "sidenav-toggle": "Toggle navigation",
    "stable": "Stable",
    "statistics": "Statistics",
-@@ -249,14 +250,14 @@
+@@ -249,14 +252,14 @@
    "statistics-uptime": "Uptime",
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
@@ -3047,7 +3049,7 @@ index d25fe57..22beb6a 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +280,7 @@
+@@ -279,8 +282,7 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
@@ -11835,18 +11837,19 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..87a85da 100644
+index a23a71d..cd92c8f 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
-@@ -22,6 +22,7 @@ export class Bot {
+@@ -22,6 +22,8 @@ export class Bot {
      this.walletCurrency = data.WalletCurrency;
      this.has2FA = data.HasMobileAuthenticator;
      this.requiredInput = data.RequiredInput;
 +    this.awaitingDeviceConfirmation = data.AwaitingDeviceConfirmation || false;
++    this.guardCodeRejected = data.GuardCodeRejected || 0;
  
      this.active = data.KeepRunning;
      this.config = data.BotConfig;
-@@ -31,6 +32,7 @@ export class Bot {
+@@ -31,6 +33,7 @@ export class Bot {
      this.gamesToFarm = data.CardsFarmer.GamesToFarm;
      this.timeRemaining = data.CardsFarmer.TimeRemaining;
      this.currentGamesFarming = data.CardsFarmer.CurrentGamesFarming;
@@ -11854,7 +11857,7 @@ index a23a71d..87a85da 100644
    }
  
    get status() {
-@@ -46,6 +48,8 @@ export class Bot {
+@@ -46,6 +49,8 @@ export class Bot {
  
      if (this.status === 'farming' && this.currentGamesFarming.length === 1) return `${statusText} - ${this.currentGamesFarming[0].GameName}`;
      if (this.status === 'farming' && this.currentGamesFarming.length > 1) return `${statusText} - ${Vue.i18n.translate('multiple-games')}`;
@@ -11863,7 +11866,7 @@ index a23a71d..87a85da 100644
      if (this.status === 'disabled' && this.requiredInput !== 0) return Vue.i18n.translate('bot-status-input');
  
      return statusText;
-@@ -128,6 +132,6 @@ export class Bot {
+@@ -128,6 +133,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
@@ -12888,10 +12891,10 @@ index 45d2298..c32577e 100644
 +
  </style>
 diff --git a/src/views/modals/BotCreate.vue b/src/views/modals/BotCreate.vue
-index 2e00f9c..f5fa9a1 100644
+index 2e00f9c..db1abdc 100644
 --- a/src/views/modals/BotCreate.vue
 +++ b/src/views/modals/BotCreate.vue
-@@ -6,15 +6,49 @@
+@@ -6,15 +6,52 @@
        <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
      </h3>
  
@@ -12918,7 +12921,10 @@ index 2e00f9c..f5fa9a1 100644
 +        </div>
 +      </div>
 +
-+      <p v-if="codeSent" class="bot-create-progress__info">{{ $t('bot-create-code-sent') }}</p>
++      <p v-if="awaitingApproval" class="bot-create-progress__info">{{ $t('bot-create-approval-or-code') }}</p>
++
++      <p v-if="codeRejected" class="bot-create-progress__error">{{ $t('bot-create-code-incorrect') }}</p>
++      <p v-else-if="codeSent" class="bot-create-progress__info">{{ $t('bot-create-code-sent') }}</p>
 +    </div>
 +
 +    <div v-else-if="createError" class="container bot-create-progress">
@@ -12945,7 +12951,7 @@ index 2e00f9c..f5fa9a1 100644
  
            <button class="button button--link pull-right" @click="onDownload">
              {{ $t('download-raw-config') }}
-@@ -31,7 +65,6 @@
+@@ -31,7 +68,6 @@
    import fetchConfigSchema from '../../utils/fetchConfigSchema';
    import loadParameterDescriptions from '../../utils/loadParameterDescriptions';
    import { downloadConfig } from '../../utils/download';
@@ -12953,7 +12959,7 @@ index 2e00f9c..f5fa9a1 100644
    import botExists from '../../utils/botExists';
    import { botCategories } from '../../utils/configCategories';
  
-@@ -42,16 +75,38 @@
+@@ -42,16 +78,43 @@
        return {
          loading: true,
          creating: false,
@@ -12962,6 +12968,8 @@ index 2e00f9c..f5fa9a1 100644
 +        guardCode: '',
 +        codeSubmitting: false,
 +        codeSent: false,
++        codeRejected: false,
++        rejectionsAtSubmit: null,
 +        cancelled: false,
 +        pollTimer: null,
          fields: [],
@@ -12990,6 +12998,9 @@ index 2e00f9c..f5fa9a1 100644
 +        if (required === 3 || required === 5) return this.$t('bot-create-waiting-code');
 +        return this.$t('bot-create-connecting');
 +      },
++      awaitingApproval() {
++        return !!(this.pendingBot && this.pendingBot.awaitingDeviceConfirmation);
++      },
 +    },
 +    beforeDestroy() {
 +      this.stopPolling();
@@ -12997,7 +13008,7 @@ index 2e00f9c..f5fa9a1 100644
      async created() {
        await this.loadConfig();
        const botNameField = document.getElementById('Name');
-@@ -60,7 +115,7 @@
+@@ -60,7 +123,7 @@
      methods: {
        async loadConfig() {
          const [{ body: fields }, descriptions] = await Promise.all([
@@ -13006,7 +13017,7 @@ index 2e00f9c..f5fa9a1 100644
            loadParameterDescriptions(this.version, this.$i18n.locale),
          ]);
  
-@@ -91,7 +146,7 @@
+@@ -91,7 +154,7 @@
            return;
          }
  
@@ -13015,13 +13026,15 @@ index 2e00f9c..f5fa9a1 100644
            this.$error(this.$t('bot-create-name-asf'));
            return;
          }
-@@ -102,16 +157,74 @@
+@@ -102,16 +165,100 @@
          }
  
          this.creating = true;
 +        this.createError = '';
 +        this.cancelled = false;
 +        this.codeSent = false;
++        this.codeRejected = false;
++        this.rejectionsAtSubmit = null;
 +        this.guardCode = '';
 +        this.pendingName = name;
 +        this.pollTimer = setInterval(() => this.pollCreation(), 2000);
@@ -13051,6 +13064,28 @@ index 2e00f9c..f5fa9a1 100644
 +          return;
 +        }
 +
++        // The bot exists but will never log on: it was created
++        // disabled, so there is no logon to wait for. The creation
++        // itself succeeded — close like a finished creation instead
++        // of polling forever.
++        if (this.pendingBot && !this.pendingBot.active && !this.pendingBot.isConnected
++          && this.pendingBot.requiredInput === 0 && !this.pendingBot.awaitingDeviceConfirmation) {
++          this.finishCreate();
++          return;
++        }
++
++        // A code submitted since the last poll was rejected by
++        // Steam: the rejection counter in the bot details advanced
++        // past the value captured when the code was sent. Say so
++        // and let the user type a fresh code instead of waiting
++        // silently.
++        if (this.codeSent && this.rejectionsAtSubmit !== null && this.pendingBot
++          && this.pendingBot.guardCodeRejected > this.rejectionsAtSubmit) {
++          this.codeSent = false;
++          this.codeRejected = true;
++          this.rejectionsAtSubmit = null;
++        }
++
 +        this.$store.dispatch('bots/updateBots');
 +      },
 +      async finishCreate() {
@@ -13067,7 +13102,9 @@ index 2e00f9c..f5fa9a1 100644
 +          const required = this.pendingBot ? this.pendingBot.requiredInput : 0;
 +          const type = (required === 3 || required === 5) ? required : 5;
 +          await this.$http.post(`bot/${this.pendingName}/input`, { type, value: this.guardCode });
++          this.rejectionsAtSubmit = this.pendingBot ? this.pendingBot.guardCodeRejected : 0;
 +          this.codeSent = true;
++          this.codeRejected = false;
 +          this.guardCode = '';
          } catch (err) {
            this.$error(err.message);
@@ -13094,7 +13131,7 @@ index 2e00f9c..f5fa9a1 100644
          }
        },
        async onDownload() {
-@@ -126,4 +239,22 @@
+@@ -126,4 +273,22 @@
    .main-container--bot-create {
      max-width: 1000px;
    }
