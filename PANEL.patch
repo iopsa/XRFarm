@@ -1251,10 +1251,15 @@ index f0fd337..eefef8d 100644
            case 'uint16':
            case 'byte':
 diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
-index 23e3071..f10b38f 100644
+index 23e3071..785725a 100644
 --- a/src/components/Config/Fields/InputGames.vue
 +++ b/src/components/Config/Fields/InputGames.vue
-@@ -23,7 +23,7 @@
+@@ -18,12 +18,11 @@
+           selectLabel: '',
+           selectedLabel: ''
+         }"
+-        @open="loadGames"
+         @search-change="onSearchChange"
          @select="addElement"
        >
          <template #noResult>{{ $t('input-games-no-result') }}</template>
@@ -1263,27 +1268,47 @@ index 23e3071..f10b38f 100644
        </Multiselect>
  
        <span v-if="unavailable" class="form-item__hint">{{ $t('input-games-unavailable') }}</span>
-@@ -42,7 +42,6 @@
+@@ -42,8 +41,6 @@
  <script>
    import Multiselect from 'vue-multiselect';
    import Input from './Input.vue';
 -  import validator from '../../../utils/validator';
-   import parseOwnedGames from '../../../utils/parseOwnedGames';
+-  import parseOwnedGames from '../../../utils/parseOwnedGames';
  
    export default {
-@@ -74,20 +73,17 @@
+     name: 'InputGames',
+@@ -54,73 +51,94 @@
+     data() {
+       return {
+         games: [],
++        names: {},
+         search: '',
+         loading: false,
+         unavailable: false,
++        searchTimer: null,
++        searchSeq: 0,
+       };
+     },
+     computed: {
+-      botIdentifier() {
+-        const { botName } = this.schema;
+-        if (!/[\s,]/.test(botName)) return botName;
+-
+-        // Whitespaces and commas would split the command, such bots can only be targeted with a regex
+-        return `r!^${botName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[\s,]/g, '.')}$`;
+-      },
+       gameNames() {
+-        const gameNames = {};
+-        this.games.forEach(game => { gameNames[game.appid] = game.name; });
+-        return gameNames;
++        return this.names;
        },
        options() {
-         const query = this.search.trim().toLowerCase();
+-        const query = this.search.trim().toLowerCase();
 -        const games = this.games.filter(game => !this.value.includes(game.appid));
- 
+-
 -        if (!query) return games;
-+        // Search-driven and locked to the bot's library: nothing is
-+        // offered until the user types, only owned games can match
-+        // (by name or appID), and at most 10 results are shown, so
-+        // even a huge library never floods the dropdown.
-+        if (!query) return [];
- 
+-
 -        const options = games.filter(game => game.name.toLowerCase().includes(query) || `${game.appid}`.includes(query));
 -
 -        // Any valid appID can be added, even if it is not part of the library
@@ -1294,13 +1319,96 @@ index 23e3071..f10b38f 100644
 -
 -        const exactOption = options.find(game => game.appid === appid) || { appid };
 -        return [exactOption, ...options.filter(game => game !== exactOption)];
++        // Search-driven: nothing is offered until the user types.
++        // The server returns owned matches plus any other playable
++        // Steam app (addable iff playable, ownership not required),
++        // already capped at 10; the filter here only guards against
++        // races with the current selection.
++        if (!this.search.trim()) return [];
++
 +        return this.games
 +          .filter(game => !this.value.includes(game.appid))
-+          .filter(game => game.name.toLowerCase().includes(query) || `${game.appid}`.includes(query))
 +          .slice(0, 10);
        },
      },
      created() {
+-      // Already selected games should show their names right away, otherwise the library is loaded once the search is opened
+-      if (this.value.length) this.loadGames();
++      // Already selected games should show their names right away
++      if (this.value.length) this.resolveSelectedNames();
++    },
++    beforeDestroy() {
++      if (this.searchTimer) clearTimeout(this.searchTimer);
+     },
+     methods: {
+-      async loadGames() {
+-        if (this.loading || this.games.length) return;
++      async runSearch() {
++        const query = this.search.trim();
++        if (!query) {
++          this.games = [];
++          return;
++        }
+ 
++        const seq = ++this.searchSeq;
+         this.loading = true;
+ 
+         try {
+-          const response = await this.$http.command('owns', this.botIdentifier, 'regex/.');
+-          const games = parseOwnedGames(response, this.schema.botName);
+-
+-          this.games = games.sort((a, b) => a.name.localeCompare(b.name));
+-          this.unavailable = !games.length;
++          const result = await this.$http.get(`bot/${encodeURIComponent(this.schema.botName)}/GamesSearch`, {
++            q: query,
++            exclude: this.value.join(','),
++          });
++          if (seq !== this.searchSeq) return;
++
++          const list = (result && result[this.schema.botName]) || [];
++          this.games = list.map(game => ({ appid: game.AppID, name: game.Name }));
++          this.games.forEach(game => { this.$set(this.names, game.appid, game.name); });
++          this.unavailable = false;
+         } catch (err) {
+-          // Bot is most likely offline, adding games by appID still works
++          if (seq !== this.searchSeq) return;
++
++          // Bot is most likely offline or unknown to the server
++          this.games = [];
+           this.unavailable = true;
+         } finally {
+-          this.loading = false;
++          if (seq === this.searchSeq) this.loading = false;
+         }
+       },
++      async resolveSelectedNames() {
++        const missing = this.value.filter(appid => !this.names[appid]);
++        await Promise.all(missing.map(async appid => {
++          try {
++            const result = await this.$http.get(`bot/${encodeURIComponent(this.schema.botName)}/GamesSearch`, { q: `${appid}` });
++            const list = (result && result[this.schema.botName]) || [];
++            const hit = list.find(game => game.AppID === appid);
++            if (hit) this.$set(this.names, appid, hit.Name);
++          } catch (err) {
++            // Best effort only: an unresolvable chip shows its appID
++          }
++        }));
++      },
+       resolveOption({ appid, name }) {
+         if (!name) return `${appid}`;
+         return `${name} (${appid})`;
+       },
+       onSearchChange(search) {
+         this.search = search;
++        if (this.searchTimer) clearTimeout(this.searchTimer);
++        this.searchTimer = setTimeout(() => this.runSearch(), 350);
+       },
+-      addElement({ appid }) {
++      addElement({ appid, name }) {
++        if (name) this.$set(this.names, appid, name);
+         if (this.value.includes(appid)) return;
+         this.value.push(appid);
+       },
 diff --git a/src/components/Config/Fields/InputLabel.vue b/src/components/Config/Fields/InputLabel.vue
 index c18e604..6feb80d 100644
 --- a/src/components/Config/Fields/InputLabel.vue
@@ -2914,7 +3022,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..d16d268 100644
+index d25fe57..9c1bed5 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -3003,7 +3111,7 @@ index d25fe57..d16d268 100644
 -  "input-games-no-result": "No owned game found. Enter an appID to add any other game.",
 -  "input-games-placeholder": "Search by name or enter appID",
 -  "input-games-unavailable": "Could not load the games of this bot, which requires it to be online. You can still add games by appID.",
-+  "input-games-no-result": "No owned game found.",
++  "input-games-no-result": "No playable game found.",
 +  "input-games-placeholder": "Search by name or appID",
 +  "input-games-type-to-search": "Type to search the library of this bot.",
 +  "input-games-unavailable": "Could not load the games of this bot, which requires it to be online.",

@@ -100,6 +100,26 @@ impl AppIdCache {
             .collect()
     }
 
+    /// (AppID, name) pairs whose recorded name matches `query`
+    /// (case-insensitive substring), in name order, at most `limit`.
+    pub fn name_matches(&self, query: &str, limit: usize) -> Vec<(u32, String)> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<(u32, String)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.name.is_empty() && entry.name.to_lowercase().contains(&needle)
+            })
+            .map(|(id, entry)| (*id, entry.name.clone()))
+            .collect();
+        hits.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        hits.truncate(limit);
+        hits
+    }
+
     /// Record a freshly fetched entry.
     pub fn put(&mut self, id: u32, name: String, app_type: String, now: u64) {
         // PICS data carries no artwork: keep any resolved image.
@@ -221,18 +241,23 @@ pub fn init_app_id_cache(path: PathBuf) {
 /// artwork URL) — from the store's appdetails endpoint. Used for
 /// the handful of games a bot page actually displays; results are
 /// kept in the cache via [`AppIdCache::put_store_info`].
-pub fn fetch_store_info(app_id: u32) -> Option<(String, String, String)> {
-    // A hard timeout is load-bearing: this runs on IPC request threads,
-    // and an unbounded store request once stalled the whole panel
-    // (2026-12-08). One shared agent so connections pool across calls.
+/// One shared store agent, so connections pool across calls. A hard
+/// timeout is load-bearing: these calls run on IPC request threads,
+/// and an unbounded store request once stalled the whole panel
+/// (2026-12-08).
+fn store_agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    let agent = AGENT.get_or_init(|| {
+    AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
             .timeout_global(Some(std::time::Duration::from_secs(6)))
             .timeout_connect(Some(std::time::Duration::from_secs(3)))
             .build()
             .into()
-    });
+    })
+}
+
+pub fn fetch_store_info(app_id: u32) -> Option<(String, String, String)> {
+    let agent = store_agent();
     let url = format!("https://store.steampowered.com/api/appdetails?appids={app_id}&cc=us&l=en");
     let mut response = agent
         .get(&url)
@@ -246,6 +271,141 @@ pub fn fetch_store_info(app_id: u32) -> Option<(String, String, String)> {
     let app_type = data.get("type").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
     let image = data.get("header_image").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
     Some((name, app_type, image))
+}
+
+/// Percent-encode a query-string value (RFC 3986 unreserved
+/// characters pass through, everything else becomes %XX).
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Search the public Steam store catalog by name (the storesearch
+/// endpoint behind the store search box): candidate (AppID, name)
+/// pairs in the store relevance order, at most 25. Any failure
+/// (network, timeout, malformed body) yields an empty list, so
+/// callers degrade to owned-only results instead of erroring.
+pub fn search_store(term: &str) -> Vec<(u32, String)> {
+    let url = format!(
+        "https://store.steampowered.com/api/storesearch/?term={}&l=en&cc=US",
+        percent_encode(term)
+    );
+    let mut response = match store_agent()
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm")
+        .call()
+    {
+        Ok(response) => response,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(body) = response.body_mut().read_to_string() else { return Vec::new() };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else { return Vec::new() };
+    let Some(items) = value.get("items").and_then(|v| v.as_array()) else { return Vec::new() };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = u32::try_from(item.get("id")?.as_u64()?).ok()?;
+            let name = item.get("name")?.as_str()?.to_owned();
+            Some((id, name))
+        })
+        .take(25)
+        .collect()
+}
+
+/// Whether a PICS `common/type` (or a store appdetails type) names
+/// something a bot can actually appear as playing: the user picker
+/// rule is that an AppID is addable iff it is playable, regardless of
+/// ownership. Games, applications (e.g. FiveM) and demos qualify;
+/// DLC, videos, tools, soundtracks and everything else do not.
+pub fn is_playable_type(app_type: &str) -> bool {
+    matches!(app_type.to_lowercase().as_str(), "game" | "application" | "demo")
+}
+
+/// Whether a cached type settles playability on its own. The cache
+/// mixes two vocabularies: PICS types (written by owns fetches) and
+/// store appdetails types (written by artwork fetches) — and they
+/// disagree exactly where it matters: FiveM is PICS "Application"
+/// (playable) but store "advertising". A store-only type that PICS
+/// would phrase differently ("advertising", "mod") is therefore not
+/// conclusive and must fall through to a PICS lookup.
+pub fn type_is_conclusive(app_type: &str) -> bool {
+    !matches!(app_type.to_lowercase().as_str(), "advertising" | "mod")
+}
+
+/// The cached (name, type) for `id` when a fresh entry exists and
+/// its type is conclusive (see [`type_is_conclusive`]).
+pub fn cached_info(id: u32) -> Option<(String, String)> {
+    let cache = shared().lock().ok()?;
+    let entry = cache.fresh(id, now_secs())?;
+    if entry.app_type.is_empty() || !type_is_conclusive(&entry.app_type) {
+        return None;
+    }
+    Some((entry.name.clone(), entry.app_type.clone()))
+}
+
+/// Name matches from the shared cache (see
+/// [`AppIdCache::name_matches`]). The store search index omits
+/// non-purchasable entries — FiveM is store type "advertising" and
+/// can never be found by name there — so the local index of
+/// already-resolved Steam apps is a picker candidate source in its
+/// own right. Candidates still pass the same PICS type check as
+/// any other catalog hit before they are offered.
+pub fn cached_name_matches(query: &str, limit: usize) -> Vec<(u32, String)> {
+    match shared().lock() {
+        Ok(cache) => cache.name_matches(query, limit),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The owned games matching a picker query, with exactly the
+/// matching the panel picker used to apply client-side (name or
+/// AppID substring, case-insensitive), in name order.
+pub fn owned_matches(owned: &[(u32, String)], query: &str) -> Vec<(u32, String)> {
+    let raw = query.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let needle = raw.to_lowercase();
+    let mut hits: Vec<(u32, String)> = owned
+        .iter()
+        .filter(|(id, name)| {
+            name.to_lowercase().contains(&needle) || id.to_string().contains(raw)
+        })
+        .cloned()
+        .collect();
+    hits.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    hits
+}
+
+/// Merge picker results: owned matches first, then playable catalog
+/// candidates, deduplicated by AppID (first occurrence wins), with
+/// already-selected AppIDs excluded and the total capped at `limit`.
+pub fn merge_picker_results(
+    owned: Vec<(u32, String)>,
+    catalog: Vec<(u32, String)>,
+    exclude: &[u32],
+    limit: usize,
+) -> Vec<(u32, String)> {
+    let mut out: Vec<(u32, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (id, name) in owned.into_iter().chain(catalog) {
+        if out.len() >= limit {
+            break;
+        }
+        if exclude.contains(&id) || !seen.insert(id) {
+            continue;
+        }
+        out.push((id, name));
+    }
+    out
 }
 
 /// Epoch seconds now (0 if the system clock is before the epoch).
@@ -336,5 +496,95 @@ mod tests {
         // Empty names never overwrite.
         cache.note_name(730, "", 300);
         assert_eq!(cache.fresh(730, 300).map(|e| e.name.as_str()), Some("New Name"));
+    }
+
+    #[test]
+    fn playable_types_are_games_applications_and_demos() {
+        for ty in ["Game", "game", "Application", "Demo", "demo"] {
+            assert!(is_playable_type(ty), "{ty} must be playable");
+        }
+        for ty in ["DLC", "dlc", "Video", "Tool", "Music", "advertising", "", "Hardware"] {
+            assert!(!is_playable_type(ty), "{ty} must not be playable");
+        }
+    }
+
+    #[test]
+    fn store_only_types_are_not_conclusive() {
+        // FiveM is PICS "Application" but store "advertising": a
+        // cached "advertising" must never settle playability alone.
+        assert!(!type_is_conclusive("advertising"));
+        assert!(!type_is_conclusive("Mod"));
+        for ty in ["Game", "game", "DLC", "Application", "Demo", "Video"] {
+            assert!(type_is_conclusive(ty), "{ty} must be conclusive");
+        }
+    }
+
+    #[test]
+    fn owned_matches_by_name_or_appid() {
+        let owned = vec![
+            (730, "Counter-Strike 2".to_owned()),
+            (570, "Dota 2".to_owned()),
+            (2676230, "FiveM".to_owned()),
+        ];
+        assert_eq!(
+            owned_matches(&owned, "counter"),
+            vec![(730, "Counter-Strike 2".to_owned())]
+        );
+        assert_eq!(
+            owned_matches(&owned, "COUNTER"),
+            vec![(730, "Counter-Strike 2".to_owned())]
+        );
+        assert_eq!(owned_matches(&owned, "2676"), vec![(2676230, "FiveM".to_owned())]);
+        assert!(owned_matches(&owned, "").is_empty());
+        assert!(owned_matches(&owned, "zelda").is_empty());
+    }
+
+    #[test]
+    fn name_matches_searches_the_cache_by_name() {
+        let mut cache = AppIdCache::default();
+        cache.put(2676230, "FiveM".to_owned(), "Application".to_owned(), 1_000);
+        cache.put(
+            844890,
+            "World of Warships - Starter Pack: Ishizuchi".to_owned(),
+            "DLC".to_owned(),
+            1_000,
+        );
+        cache.put(730, "Counter-Strike 2".to_owned(), "Game".to_owned(), 1_000);
+        assert_eq!(cache.name_matches("fivem", 10), vec![(2676230, "FiveM".to_owned())]);
+        assert_eq!(cache.name_matches("FIVEM", 10), vec![(2676230, "FiveM".to_owned())]);
+        assert!(cache.name_matches("", 10).is_empty());
+        assert!(cache.name_matches("zelda", 10).is_empty());
+        // Matching is by name only; playability is judged by the caller.
+        assert_eq!(cache.name_matches("ishizuchi", 10).len(), 1);
+    }
+
+    #[test]
+    fn merge_puts_owned_first_dedupes_excludes_and_caps() {
+        let owned = vec![(730, "Counter-Strike 2".to_owned()), (570, "Dota 2".to_owned())];
+        let catalog = vec![
+            (730, "Counter-Strike 2 (catalog dupe)".to_owned()),
+            (2676230, "FiveM".to_owned()),
+            (440, "Team Fortress 2".to_owned()),
+        ];
+        let merged = merge_picker_results(owned.clone(), catalog.clone(), &[], 10);
+        assert_eq!(
+            merged,
+            vec![
+                (730, "Counter-Strike 2".to_owned()),
+                (570, "Dota 2".to_owned()),
+                (2676230, "FiveM".to_owned()),
+                (440, "Team Fortress 2".to_owned()),
+            ]
+        );
+        // Exclusion applies to both sources.
+        let merged = merge_picker_results(owned.clone(), catalog.clone(), &[570, 2676230], 10);
+        assert_eq!(
+            merged,
+            vec![(730, "Counter-Strike 2".to_owned()), (440, "Team Fortress 2".to_owned())]
+        );
+        // The cap counts merged results, owned first.
+        let merged = merge_picker_results(owned, catalog, &[], 2);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].0, 570);
     }
 }

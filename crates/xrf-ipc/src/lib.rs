@@ -76,6 +76,7 @@ pub fn routes() -> Vec<(&'static str, &'static str)> {
         ("POST", "/Api/Bot/{botNames}/Input"),
         ("POST", "/Api/Bot/{bot_name}/Rename"),
         ("GET", "/Api/Bot/{botNames}/Inventory"),
+        ("GET", "/Api/Bot/{botNames}/GamesSearch"),
         ("*", "/Api/Bot/{botNames}/GamesToRedeemInBackground"),
         ("*", "/Api/Bot/{botNames}/TwoFactorAuthentication"),
         ("*", "/Api/Bot/{botNames}/TwoFactorAuthentication/Token"),
@@ -236,6 +237,19 @@ pub trait BotApi: Send + Sync {
     /// ASF's GET /Api/Bot/{botNames}/Inventory (optionally per app/context).
     fn bot_inventory(&self, _name: &str) -> Result<serde_json::Value, String> {
         Err("Inventory is not available for this bot.".into())
+    }
+    /// Search the games the ASF-ui GamesPlayedWhileIdle picker may
+    /// offer for one bot: owned matches plus any other Steam app
+    /// that is actually playable (addable iff playable, ownership
+    /// not required). Returns (AppID, name) pairs, at most 10, with
+    /// `exclude` (already selected) AppIDs left out.
+    fn picker_game_search(
+        &self,
+        _name: &str,
+        _query: &str,
+        _exclude: &[u32],
+    ) -> Result<Vec<(u32, String)>, String> {
+        Err("Game search is not available for this bot.".into())
     }
     /// ASF's GET /Api/Bot/{botNames}/GamesToRedeemInBackground:
     /// the key → name map from the bot database.
@@ -1274,6 +1288,44 @@ async fn bot_inventory_get(
     .unwrap_or_else(|_| fail("IPC action task failed".to_owned()))
 }
 
+async fn bot_games_search_get(
+    State(state): State<AppState>,
+    Path(bot_names): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Envelope {
+    let query = params.get("q").cloned().unwrap_or_default();
+    let exclude: Vec<u32> = params
+        .get("exclude")
+        .map(|raw| raw.split(',').filter_map(|part| part.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    // The search can wait on PICS/store round trips; keep it off the
+    // async workers (see bot_action_blocking).
+    let state2 = state.clone();
+    tokio::task::spawn_blocking(move || match state2.resolve_bots(&bot_names) {
+        Ok(names) => {
+            let mut result = BTreeMap::new();
+            for name in names {
+                match state2.handler.picker_game_search(&name, &query, &exclude) {
+                    Ok(games) => {
+                        let items: Vec<serde_json::Value> = games
+                            .iter()
+                            .map(|(id, game_name)| {
+                                serde_json::json!({ "AppID": id, "Name": game_name })
+                            })
+                            .collect();
+                        result.insert(name, items);
+                    }
+                    Err(message) => return fail(message),
+                }
+            }
+            ok(result)
+        }
+        Err(message) => fail(message),
+    })
+    .await
+    .unwrap_or_else(|_| fail("IPC game search task failed".to_owned()))
+}
+
 async fn bot_bgr_get(
     State(state): State<AppState>,
     Path(bot_names): Path<String>,
@@ -1997,6 +2049,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/bot/{bot_name}/rename", post(bot_rename))
         .route("/Api/Bot/{botNames}/Inventory", get(bot_inventory_get))
         .route("/api/bot/{botNames}/inventory", get(bot_inventory_get))
+        .route("/Api/Bot/{botNames}/GamesSearch", get(bot_games_search_get))
+        .route("/api/bot/{botNames}/GamesSearch", get(bot_games_search_get))
+        .route("/api/bot/{botNames}/gamessearch", get(bot_games_search_get))
         .route(
             "/Api/Bot/{botNames}/Inventory/{app_id}/{context_id}",
             get(bot_inventory_ctx_get),

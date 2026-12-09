@@ -89,6 +89,14 @@ pub trait SteamClient {
     fn owned_games(&self) -> Vec<(u32, String)> {
         self.owned_app_ids().into_iter().map(|id| (id, String::new())).collect()
     }
+    /// (Name, PICS type) of one app — owned or not — for the
+    /// GamesPlayedWhileIdle picker playability check. The default
+    /// answers from the persistent AppID cache only (when its type
+    /// is conclusive); live clients fall back to a PICS lookup and
+    /// record the result in the cache.
+    fn app_info(&self, app_id: u32) -> Option<(String, String)> {
+        crate::app_id_cache::cached_info(app_id)
+    }
     /// Names learned from another channel (badge-page discovery carries
     /// current names): live clients record them in the persistent
     /// AppID.json cache so PICS never has to be asked for them. Default:

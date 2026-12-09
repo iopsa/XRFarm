@@ -1296,6 +1296,72 @@ impl SteamClient for SteamKitClient {
         self.games_cache.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
+    fn app_info(&self, app_id: u32) -> Option<(String, String)> {
+        if let Some(info) = crate::app_id_cache::cached_info(app_id) {
+            return Some(info);
+        }
+        if !self.connected {
+            return None;
+        }
+        let client = Arc::clone(&self.client);
+        let mut out: Option<Option<(String, String)>> = None;
+        let out_ref = &mut out;
+        self.block_on_fresh_thread(move |runtime| {
+            *out_ref = Some(runtime.block_on(async move {
+                use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
+                let apps = SteamApps::new(&client);
+                let tokens = apps
+                    .pics_get_access_tokens_for_ids(&[app_id], &[])
+                    .await
+                    .map(|cb| cb.app_tokens().clone())
+                    .unwrap_or_default();
+                let request = PICSRequest::new(app_id, tokens.get(&app_id).copied().unwrap_or(0));
+                let mut found: Option<(String, String)> = None;
+                if let Ok(set) = apps.pics_get_product_info_for_ids(&[request], &[], false).await {
+                    for cb in set.results.unwrap_or_default() {
+                        for (id, info) in cb.apps() {
+                            if *id != app_id {
+                                continue;
+                            }
+                            let mut name = String::new();
+                            let mut app_type = String::new();
+                            for section in info.key_values().children() {
+                                if section.name().map(|n| n.eq_ignore_ascii_case("common")) == Some(true) {
+                                    for field in section.children() {
+                                        if field.name().map(|n| n.eq_ignore_ascii_case("name")) == Some(true) {
+                                            if let Some(value) = field.value() {
+                                                name = value.to_owned();
+                                            }
+                                        }
+                                        if field.name().map(|n| n.eq_ignore_ascii_case("type")) == Some(true) {
+                                            if let Some(value) = field.value() {
+                                                app_type = value.to_owned();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !name.is_empty() || !app_type.is_empty() {
+                                found = Some((name, app_type));
+                            }
+                        }
+                    }
+                }
+                found
+            }));
+        });
+        let info = out.flatten()?;
+        // Record the PICS answer so the lookup happens once per app,
+        // not once per picker keystroke (this also repairs entries
+        // whose type a store fetch overwrote with store vocabulary).
+        let now = crate::app_id_cache::now_secs();
+        if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
+            cache.put(app_id, info.0.clone(), info.1.clone(), now);
+            cache.save();
+        }
+        Some(info)
+    }
+
     fn note_app_names(&mut self, apps: &[(u32, String)]) {
         if apps.is_empty() {
             return;

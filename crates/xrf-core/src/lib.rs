@@ -286,6 +286,12 @@ impl<C: SteamClient> Bot<C> {
         self.client.owned_games()
     }
 
+    /// (Name, PICS type) of one app — owned or not — resolved
+    /// through the AppID cache / PICS (the picker playability check).
+    pub fn app_info(&self, app_id: u32) -> Option<(String, String)> {
+        self.client.app_info(app_id)
+    }
+
     /// AppIDs this account owns (licenses -> PICS), live from Steam.
     pub fn owned_app_ids(&self) -> Vec<u32> {
         self.client.owned_app_ids()

@@ -2055,6 +2055,84 @@ impl BotHandle {
     }
 }
 
+impl BotHandle {
+    /// One app (name, PICS type) through the bot client (AppID
+    /// cache / PICS), for the picker playability check.
+    fn picker_app_info(&self, app_id: u32) -> Option<(String, String)> {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().app_info(app_id),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().app_info(app_id),
+        }
+    }
+
+    /// The GamesPlayedWhileIdle picker search (the user rule: an
+    /// AppID is addable iff it is playable — ownership is not
+    /// required). Owned matches come first, in the picker traditional
+    /// name order; catalog candidates follow: an exact AppID query
+    /// resolves that app directly, a text query goes through the
+    /// store search endpoint. Every candidate type is resolved through
+    /// the AppID cache / PICS (the store appdetails document is the
+    /// fallback) and only playable types (game / application / demo)
+    /// are offered. Catalog failures degrade to owned-only results
+    /// rather than an error.
+    fn picker_game_search(&self, query: &str, exclude: &[u32]) -> Vec<(u32, String)> {
+        use xrf_steam::app_id_cache as cache;
+        let query = query.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let owned = match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().owned_games(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().owned_games(),
+        };
+        let owned_hits = cache::owned_matches(&owned, query);
+        let candidates: Vec<(u32, String)> = match query.parse::<u32>() {
+            Ok(id) => vec![(id, String::new())],
+            Err(_) => {
+                // Cache name matches first (the store search index
+                // omits non-purchasable apps such as FiveM), then
+                // the store search results, deduplicated.
+                let mut all = cache::cached_name_matches(query, 10);
+                let mut seen_c: std::collections::HashSet<u32> =
+                    all.iter().map(|(id, _)| *id).collect();
+                for item in cache::search_store(query) {
+                    if seen_c.insert(item.0) {
+                        all.push(item);
+                    }
+                }
+                all
+            }
+        };
+        let mut seen: std::collections::HashSet<u32> =
+            owned_hits.iter().map(|(id, _)| *id).collect();
+        let mut catalog: Vec<(u32, String)> = Vec::new();
+        for (id, search_name) in candidates.into_iter().take(15) {
+            if catalog.len() >= 10 {
+                break;
+            }
+            if !seen.insert(id) || exclude.contains(&id) {
+                continue;
+            }
+            let resolved = self.picker_app_info(id).or_else(|| {
+                let (name, app_type, image) = cache::fetch_store_info(id)?;
+                if let Ok(mut c) = cache::shared().lock() {
+                    c.put_store_info(id, name.clone(), app_type.clone(), image, cache::now_secs());
+                    c.save();
+                }
+                Some((name, app_type))
+            });
+            if let Some((name, app_type)) = resolved {
+                if cache::is_playable_type(&app_type) {
+                    catalog.push((id, if name.is_empty() { search_name } else { name }));
+                }
+            }
+        }
+        cache::merge_picker_results(owned_hits, catalog, exclude, 10)
+    }
+}
+
 impl CmdBotApi for BotHandle {
     fn status(&self) -> Result<String, String> {
         Ok(format!("Bot {} is {}.", self.name, self.state_text()))
@@ -2832,6 +2910,16 @@ impl IpcBotApi for IpcBots {
     }
     fn bot_details(&self, name: &str) -> Option<serde_json::Value> {
         self.find(name).map(|h| h.details())
+    }
+    fn picker_game_search(
+        &self,
+        name: &str,
+        query: &str,
+        exclude: &[u32],
+    ) -> Result<Vec<(u32, String)>, String> {
+        let h = self.find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        Ok(h.picker_game_search(query, exclude))
     }
     fn pause_bot(
         &self,
