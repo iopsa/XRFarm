@@ -1172,7 +1172,7 @@ index 873a459..dccfd64 100644
      display: none;
    }
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..8c11d41 100644
+index a5425fc..8393d66 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
 @@ -19,11 +19,12 @@
@@ -1187,8 +1187,8 @@ index a5425fc..8c11d41 100644
 -      <span v-if="!bot.active" v-tooltip="$t('bot-title-start', { bot: bot.name })" class="bot__action" @click="start"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
 -      <span v-if="bot.active" v-tooltip="$t('bot-title-stop', { bot: bot.name })" class="bot__action" @click="stop"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
 +      <span v-if="lifecycleTransitional" v-tooltip="bot.statusText" class="bot__action bot__action--loading" aria-disabled="true"><FontAwesomeIcon icon="spinner" spin></FontAwesomeIcon></span>
-+      <span v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" class="bot__action" @click="start"><FontAwesomeIcon icon="play"></FontAwesomeIcon></span>
-+      <span v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" class="bot__action" @click="stop"><FontAwesomeIcon icon="stop"></FontAwesomeIcon></span>
++      <span v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" class="bot__action" @click="start"><FontAwesomeIcon icon="rocket"></FontAwesomeIcon></span>
++      <span v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" class="bot__action" @click="stop"><FontAwesomeIcon icon="hand"></FontAwesomeIcon></span>
      </div>
    </div>
  </template>
@@ -12230,7 +12230,7 @@ index 1d1802f..ecad321 100644
    if (selectedLocale && availableLocales.includes(selectedLocale)) return selectedLocale;
  
 diff --git a/src/plugins/icons.js b/src/plugins/icons.js
-index 9e34627..e8f6867 100644
+index 9e34627..aedcfe5 100644
 --- a/src/plugins/icons.js
 +++ b/src/plugins/icons.js
 @@ -3,7 +3,7 @@ import { faGithub } from '@fortawesome/free-brands-svg-icons';
@@ -12238,18 +12238,19 @@ index 9e34627..e8f6867 100644
  import {
    faWrench, faBars, faLaptop, faUsers, faFileAlt, faTachometerAlt, faPowerOff, faPause, faCogs,
 -  faClock, faTimesCircle, faCheckCircle, faEdit, faTimes, faSquare, faMoon, faPalette, faPlay,
-+  faClock, faTimesCircle, faCheckCircle, faEdit, faTimes, faSquare, faMoon, faSun, faPalette, faPlay, faStop,
++  faClock, faTimesCircle, faCheckCircle, faEdit, faTimes, faSquare, faMoon, faSun, faPalette, faPlay, faRocket, faHand,
    faQuestion, faPlus, faSpinner, faKey, faTrash, faCloudDownloadAlt, faSignOutAlt, faAngleDown,
    faLanguage, faGamepad, faClone, faLock, faBookOpen, faCodeBranch, faHourglassEnd, faPaste,
    faHourglassHalf, faHourglassStart, faRedoAlt, faClipboard, faPuzzlePiece, faUndoAlt, faEye,
-@@ -29,8 +29,10 @@ library.add(
+@@ -29,8 +29,11 @@ library.add(
    faTimes,
    faSquare,
    faMoon,
 +  faSun,
    faPalette,
    faPlay,
-+  faStop,
++  faRocket,
++  faHand,
    faQuestion,
    faPlus,
    faSpinner,
@@ -13013,7 +13014,7 @@ index 621304f..9639a38 100644
      },
    };
 diff --git a/src/views/modals/Bot.vue b/src/views/modals/Bot.vue
-index 15878f1..1c5ea3f 100644
+index 15878f1..c40d903 100644
 --- a/src/views/modals/Bot.vue
 +++ b/src/views/modals/Bot.vue
 @@ -21,13 +21,13 @@
@@ -13030,8 +13031,8 @@ index 15878f1..1c5ea3f 100644
 -        <BotAction v-if="!bot.active" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="power-off" @click="start"></BotAction>
 -        <BotAction v-if="bot.active" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="power-off" @click="stop"></BotAction>
 +        <BotAction v-if="lifecycleTransitional" v-tooltip="bot.statusText" icon="spinner" spin disabled></BotAction>
-+        <BotAction v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="play" @click="start"></BotAction>
-+        <BotAction v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="stop" @click="stop"></BotAction>
++        <BotAction v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="rocket" @click="start"></BotAction>
++        <BotAction v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="hand" @click="stop"></BotAction>
  
          <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="pull-right"></BotLink>
        </div>
