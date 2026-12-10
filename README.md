@@ -1,23 +1,164 @@
-# XinuRustyFarm (skeleton)
+# Xinu Rusty Farm (XRFarm)
 
-A from-scratch Rust rebuild of ArchiSteamFarm's behaviour — see
-[BLUEPRINT.md](BLUEPRINT.md) for the module mapping, compatibility contracts
-and phased plan. ASF (Apache-2.0) is the specification and behavioural
-oracle; no ASF code is copied.
+**A lightweight Steam trading-card farming bot with a web panel — written in Rust.**
+
+XRFarm logs into your Steam accounts, plays your games for you, and collects the
+trading cards that drop. You control everything from a simple web page in your
+browser. No Steam client needs to be running, and it uses very little memory
+(about 70 MB with five bots), so it is happy on a small home server, a VPS, or
+a Raspberry Pi.
+
+It is a from-scratch Rust rewrite inspired by
+[ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm), with a web
+interface based on ASF-ui. If you have used ASF before, XRFarm will feel
+familiar — but it is a single small program with no runtime to install.
+
+![Bots overview](docs/screenshots/bots-overview.png)
+
+*All screenshots on this page use demo data.*
+
+## Screenshots
+
+| Farming | Idling |
+| --- | --- |
+| ![A bot farming cards](docs/screenshots/bot-farming.png) | ![A bot idling games](docs/screenshots/bot-idle.png) |
+
+| Bot settings (with game picker) | Commands |
+| --- | --- |
+| ![Bot configuration](docs/screenshots/bot-config.png) | ![Commands terminal](docs/screenshots/commands.png) |
+
+## Features
+
+- **Many bots at once** — run as many Steam accounts as you like in one program.
+  Bots start one by one, so Steam is never hit with a burst of logins.
+- **Automatic card farming** — finds every game with card drops left and farms
+  them in the right order, then keeps checking for new drops in the background.
+- **Idle games** — when there is nothing to farm, a bot can "play" games you
+  pick (for playtime). Just search by name in the settings — any playable game
+  can be added, even one the account does not own.
+- **Web panel** — dashboard, per-bot pages with game artwork, a full settings
+  editor, a commands terminal, and live logs. Dark mode included.
+- **Easy Steam Guard** — when you add a bot, approve the sign-in in the Steam
+  mobile app, or type the Guard code (or email code) into the panel. Whichever
+  you do first wins. After the first login, bots reconnect by themselves.
+- **Trade helper** — pure donation trades can be accepted automatically.
+  Anything that asks for your items is left waiting for you, never auto-accepted.
+- **Free-game claiming** — claim free licenses for your bots with one command
+  (`addlicense`).
+- **Lightweight** — one small binary, no .NET, no Docker required. Runs on
+  Linux (x64 and ARM64) and Windows (x64).
+
+## Quick start
+
+You need: a computer or server that stays on, and a Steam account.
+
+1. **Download** the package for your system from the
+   [latest release](https://github.com/iopsa/XRFarm/releases/latest):
+   - Linux PC/server: `XRFarm-…-linux-x64.tar.gz`
+   - Raspberry Pi / ARM server: `XRFarm-…-linux-arm64.tar.gz`
+   - Windows: `XRFarm-…-windows-x64.zip`
+
+2. **Extract** it anywhere you like, for example your home folder.
+
+3. **Create a folder named `config`** inside the extracted folder, next to the
+   `xrfarm` program. This is where your bots and settings will live.
+
+   ```
+   XRFarm/
+   ├── xrfarm        (xrfarm.exe on Windows)
+   ├── www/          (the web panel)
+   ├── config/       ← create this folder
+   ├── LICENSE
+   └── README.md
+   ```
+
+4. **Run it:**
+   - Linux: `./xrfarm` (if it refuses to start, run `chmod +x xrfarm` once)
+   - Windows: double-click `xrfarm.exe`
+
+   Leave this window/program running — closing it stops your bots.
+
+5. **Open the panel** in your browser: <http://localhost:1242>
+   (If XRFarm runs on another machine, use that machine's address instead,
+   for example `http://192.168.1.10:1242`.)
+
+6. **Set a panel password** (strongly recommended — anyone who can open the
+   panel can control your bots). Go to **XRF config**, set **IPCPassword** to a
+   password of your choice, save, then restart XRFarm. From now on the panel
+   asks for that password.
+
+7. **Add your first bot.** Go to **Bots → Create new bot** and fill in:
+   - **Name** — any name you like, e.g. `MyBot`
+   - **SteamLogin** — the account's Steam username
+   - **SteamPassword** — the account's password
+   - **Enabled** — on
+
+   Click **Create**. XRFarm signs in and shows a waiting screen:
+   **approve the sign-in in the Steam mobile app**, or type the Steam Guard
+   code (or the code from your email) into the box. The bot appears in the
+   list once it is connected — if the login fails, nothing is saved, so you
+   can simply try again.
+
+8. **Done!** Your bot starts farming cards by itself. Repeat step 7 for more
+   accounts.
+
+## Good to know
+
+- **Your data stays in `config/`.** Each bot has a `<name>.json` settings file
+  and a `<name>.db` file with its login token. Back up this folder and you can
+  move XRFarm to another machine by copying it. Never share it — it contains
+  your Steam passwords.
+- **Bots keep working in the background.** Card checks run quietly every few
+  minutes without interrupting the game being played. If Steam rate-limits a
+  check, the bot simply idles and tries again later.
+- **Stop means stop.** A bot you stop in the panel stays stopped across
+  restarts until you start it again. Pausing only pauses farming — the bot
+  stays online and idles its chosen games instead.
+- **Idle games:** in a bot's settings, search under **GamesPlayedWhileIdle**
+  and pick up to 32 games to "play" while there is nothing to farm.
+- **Commands:** the **Commands** page is a terminal for text commands such as
+  `status`, `pause`, `resume`, `owns`, and `addlicense`. Type `help` to see
+  what is available. Commands can target one bot, several bots, or all of
+  them at once.
+- **Updating:** download the new package, replace the `xrfarm` program and the
+  `www` folder, keep your `config` folder, and start it again. Your bots and
+  settings are untouched.
+- **Settings reference:** most settings match ArchiSteamFarm's, so ASF's
+  [configuration wiki](https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Configuration)
+  explains what each one does.
+
+## Build from source
+
+You need a recent [Rust toolchain](https://rustup.rs). Then:
 
 ```sh
-cargo build
-cargo test
-cargo run -p xrfarm -- --config config --dry-run
+git clone <this-repo>
+cd XRFarm
+cargo build --release -p xrfarm --features steamkit
 ```
 
-> The skeleton never connects to Steam: bots run against a fake client.
-> Live testing needs an explicit, scoped decision (accounts, Steam ToS).
+The binary lands in `target/release/xrfarm`. It needs the panel's `www` folder
+next to it (from a release package) and a `config` folder, as in the quick
+start above. The `--features steamkit` flag is required — without it you get a
+test build that never connects to Steam.
 
-## License
+Run the tests with `cargo test --workspace`.
+
+## License and credits
 
 Xinu Rusty Farm is licensed under the [MIT License](LICENSE) —
-Copyright (c) 2026 Viko. ArchiSteamFarm, used as the specification and
-behavioural oracle, is a separate project under the Apache License 2.0;
-attributions for ASF-derived material are kept in the source where they
-appear.
+Copyright (c) 2026 Viko.
+
+XRFarm is inspired by [ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm)
+(Apache-2.0), whose behaviour served as the specification for this rewrite; no
+ASF code is copied. The web panel is a fork of
+[ASF-ui](https://github.com/JustArchiNET/ASF-ui), kept in this repository as
+`PANEL.patch`. Attributions for ASF-derived material are kept in the source
+where they appear.
+
+## Disclaimer
+
+XRFarm automates Steam accounts, which is against Steam's terms of service.
+Accounts can, in principle, be restricted for using tools like this. Use it at
+your own risk, preferably on accounts you can afford to lose. This project is
+not affiliated with Valve or ArchiSteamFarm.
