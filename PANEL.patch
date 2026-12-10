@@ -1128,11 +1128,71 @@ index 4304594..ad07ac2 100644
 +    display: none;
    }
  </style>
+diff --git a/src/components/Bot/Action.vue b/src/components/Bot/Action.vue
+index 873a459..dccfd64 100644
+--- a/src/components/Bot/Action.vue
++++ b/src/components/Bot/Action.vue
+@@ -1,7 +1,7 @@
+ <template>
+-  <div v-show="visible" class="bot-action" :class="[color ? `bot-action--${color}` : null]" @click="onClick">
++  <div v-show="visible" class="bot-action" :class="[color ? `bot-action--${color}` : null, { 'bot-action--disabled': disabled }]" :aria-disabled="disabled ? 'true' : null" @click="onClick">
+     <span v-if="name" class="bot-action__label">{{ name }}</span>
+-    <FontAwesomeIcon v-if="icon" class="bot-action__icon" :icon="icon"></FontAwesomeIcon>
++    <FontAwesomeIcon v-if="icon" class="bot-action__icon" :icon="icon" :spin="spin"></FontAwesomeIcon>
+   </div>
+ </template>
+ 
+@@ -14,6 +14,8 @@
+       action: Function,
+       condition: Function,
+       color: String,
++      disabled: Boolean,
++      spin: Boolean,
+     },
+     computed: {
+       visible() {
+@@ -23,6 +25,7 @@
+     },
+     methods: {
+       onClick() {
++        if (this.disabled) return;
+         if (this.action) this.action();
+         this.$emit('click');
+       },
+@@ -47,6 +50,11 @@
+     }
+   }
+ 
++  .bot-action--disabled {
++    cursor: default;
++    pointer-events: none;
++  }
++
+   .bot-action__label {
+     display: none;
+   }
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..957fdfc 100644
+index a5425fc..2cb65be 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
-@@ -33,10 +33,9 @@
+@@ -19,11 +19,12 @@
+         <span class="bot__action"><FontAwesomeIcon :icon="button.icon"></FontAwesomeIcon></span>
+       </router-link>
+ 
+-      <span v-if="bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-resume', { bot: bot.name })" class="bot__action" @click="resume"><FontAwesomeIcon icon="play"></FontAwesomeIcon></span>
+-      <span v-if="!bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-pause', { bot: bot.name })" class="bot__action" @click="pause"><FontAwesomeIcon icon="pause"></FontAwesomeIcon></span>
++      <span v-if="bot.paused && bot.lifecycleRunning && isPauseButtonSelected" v-tooltip="$t('bot-title-resume', { bot: bot.name })" class="bot__action" @click="resume"><FontAwesomeIcon icon="play"></FontAwesomeIcon></span>
++      <span v-if="!bot.paused && bot.lifecycleRunning && isPauseButtonSelected" v-tooltip="$t('bot-title-pause', { bot: bot.name })" class="bot__action" @click="pause"><FontAwesomeIcon icon="pause"></FontAwesomeIcon></span>
+ 
+-      <span v-if="!bot.active" v-tooltip="$t('bot-title-start', { bot: bot.name })" class="bot__action" @click="start"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
+-      <span v-if="bot.active" v-tooltip="$t('bot-title-stop', { bot: bot.name })" class="bot__action" @click="stop"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
++      <span v-if="lifecycleTransitional" v-tooltip="bot.statusText" class="bot__action bot__action--loading" aria-disabled="true"><FontAwesomeIcon icon="spinner" spin></FontAwesomeIcon></span>
++      <span v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" class="bot__action" @click="start"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
++      <span v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" class="bot__action" @click="stop"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
+     </div>
+   </div>
+ </template>
+@@ -33,10 +34,9 @@
    import getUserInputType from '../../utils/getUserInputType';
  
    const quickActionButtons = [
@@ -1146,7 +1206,15 @@ index a5425fc..957fdfc 100644
    ];
  
    export default {
-@@ -47,18 +46,13 @@
+@@ -44,21 +44,24 @@
+     props: {
+       bot: Object,
+     },
++    data() {
++      return {
++        actionPending: false,
++      };
++    },
      computed: {
        ...mapGetters({
          favButtons: 'settings/favButtons',
@@ -1164,9 +1232,60 @@ index a5425fc..957fdfc 100644
 -            return activeButtons;
 -          }, []);
 +        return quickActionButtons.filter(button => (this.favButtons & button.bit) !== 0);
++      },
++      lifecycleTransitional() {
++        return this.actionPending || this.bot.lifecycleTransitional;
        },
      },
      methods: {
+@@ -79,6 +82,8 @@
+         }
+       },
+       async start() {
++        if (this.lifecycleTransitional) return;
++
+         try {
+           const inputType = getUserInputType(this.bot.requiredInput);
+ 
+@@ -87,18 +92,26 @@
+             return;
+           }
+ 
++          this.actionPending = true;
+           await this.$http.botAction(this.bot.name, 'start');
+-          await this.$store.dispatch('bots/updateBot', { name: this.bot.name, active: true });
++          await this.$store.dispatch('bots/updateBot', { name: this.bot.name });
+         } catch (err) {
+           this.$error(err.message);
++        } finally {
++          this.actionPending = false;
+         }
+       },
+       async stop() {
++        if (this.lifecycleTransitional) return;
++
+         try {
++          this.actionPending = true;
+           await this.$http.botAction(this.bot.name, 'stop');
+-          await this.$store.dispatch('bots/updateBot', { name: this.bot.name, active: false });
++          await this.$store.dispatch('bots/updateBot', { name: this.bot.name });
+         } catch (err) {
+           this.$error(err.message);
++        } finally {
++          this.actionPending = false;
+         }
+       },
+     },
+@@ -170,4 +183,9 @@
+       }
+     }
+   }
++
++  .bot__action--loading {
++    cursor: default;
++    pointer-events: none;
++  }
+ </style>
 diff --git a/src/components/Bot/Games.vue b/src/components/Bot/Games.vue
 index 59fd051..d1c0ee4 100644
 --- a/src/components/Bot/Games.vue
@@ -3022,7 +3141,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..9c1bed5 100644
+index d25fe57..f650fe6 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -3092,7 +3211,17 @@ index d25fe57..9c1bed5 100644
    "bot-fav-buttons-bgr": "BGR",
    "bot-fav-buttons-config": "Config",
    "bot-fav-buttons-description": "Choose a button you want to be displayed on bot card for easy and quick action.",
-@@ -94,10 +88,9 @@
+@@ -69,6 +63,9 @@
+   "bot-status-input": "Requires input",
+   "bot-status-offline": "Offline",
+   "bot-status-online": "Online",
++  "bot-status-queued": "Queued",
++  "bot-status-starting": "Starting",
++  "bot-status-stopping": "Stopping",
+   "bot-title-delete": "Delete {bot}",
+   "bot-title-pause": "Pause {bot}",
+   "bot-title-resume": "Resume {bot}",
+@@ -94,10 +91,9 @@
    "create": "Create",
    "customization": "Customization",
    "default-page": "Default page",
@@ -3104,7 +3233,7 @@ index d25fe57..9c1bed5 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -113,9 +106,10 @@
+@@ -113,9 +109,10 @@
    "hash-success": "Hash successfully generated, remember to save your config.",
    "info": "Info",
    "input-all-selected": "All values selected",
@@ -3118,7 +3247,7 @@ index d25fe57..9c1bed5 100644
    "input-info-login": "You have not set a login name for this account.",
    "input-info-password": "You have not set a password for this account.",
    "input-info-steamguard": "This account is currently using Steam Guard.",
-@@ -139,10 +133,6 @@
+@@ -139,10 +136,6 @@
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -3129,7 +3258,7 @@ index d25fe57..9c1bed5 100644
    "last-visited-page": "Last visited page",
    "log": "Log",
    "log-download": "Download full log",
-@@ -164,7 +154,7 @@
+@@ -164,7 +157,7 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -3138,7 +3267,7 @@ index d25fe57..9c1bed5 100644
    "mass-editor": "Mass Editor",
    "mass-editor-bots": "Select bots you want to edit config properties for",
    "mass-editor-bots-deselect": "Deselect all bots",
-@@ -184,7 +174,7 @@
+@@ -184,7 +177,7 @@
    "mass-editor-search-not-found": "No config property found, consider changing the search query",
    "mass-editor-values": "Edit the selected config {PLURAL:n|property|properties}",
    "multiple-games": "Multiple games",
@@ -3147,7 +3276,7 @@ index d25fe57..9c1bed5 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -196,7 +186,7 @@
+@@ -196,7 +189,7 @@
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
    "notify-release": "New release notification",
@@ -3156,7 +3285,7 @@ index d25fe57..9c1bed5 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-@@ -229,19 +219,16 @@
+@@ -229,19 +222,16 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -3179,7 +3308,7 @@ index d25fe57..9c1bed5 100644
    "sidenav-toggle": "Toggle navigation",
    "stable": "Stable",
    "statistics": "Statistics",
-@@ -249,14 +236,14 @@
+@@ -249,14 +239,14 @@
    "statistics-uptime": "Uptime",
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
@@ -3197,7 +3326,7 @@ index d25fe57..9c1bed5 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +266,7 @@
+@@ -279,8 +269,7 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
@@ -11985,10 +12114,10 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..d1f7fe3 100644
+index a23a71d..f00cd31 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
-@@ -20,8 +20,9 @@ export class Bot {
+@@ -20,20 +20,39 @@ export class Bot {
      this.walletBalance = data.WalletBalance;
      this.walletBalanceDelayed = data.WalletBalanceDelayed;
      this.walletCurrency = data.WalletCurrency;
@@ -11999,15 +12128,43 @@ index a23a71d..d1f7fe3 100644
  
      this.active = data.KeepRunning;
      this.config = data.BotConfig;
-@@ -31,6 +32,7 @@ export class Bot {
+     this.isConnected = data.IsConnectedAndLoggedOn;
++    // Server-driven lifecycle for the Start/Stop button. Older
++    // servers without the field fall back to connected-or-not.
++    this.lifecycleState = data.LifecycleState || (this.isConnected ? 'running' : 'stopped');
+ 
+     this.paused = data.CardsFarmer.Paused;
      this.gamesToFarm = data.CardsFarmer.GamesToFarm;
      this.timeRemaining = data.CardsFarmer.TimeRemaining;
      this.currentGamesFarming = data.CardsFarmer.CurrentGamesFarming;
 +    this.currentGamesPlaying = data.CardsFarmer.CurrentGamesPlaying || [];
++  }
++
++  get lifecycleTransitional() {
++    return ['queued', 'starting', 'stopping'].includes(this.lifecycleState);
++  }
++
++  get lifecycleRunning() {
++    return this.lifecycleState === 'running';
++  }
++
++  get lifecycleStopped() {
++    return this.lifecycleState === 'stopped';
    }
  
    get status() {
-@@ -46,6 +48,8 @@ export class Bot {
++    if (this.lifecycleStopped) return BotStatus.DISABLED;
++    if (this.lifecycleState === 'queued' || this.lifecycleState === 'starting') return BotStatus.OFFLINE;
+     if (!this.active) return BotStatus.DISABLED;
+     if (!this.isConnected) return BotStatus.OFFLINE;
+     if (this.paused || this.timeRemaining === '00:00:00') return BotStatus.ONLINE;
+@@ -42,10 +61,14 @@ export class Bot {
+   }
+ 
+   get statusText() {
++    if (this.lifecycleTransitional) return Vue.i18n.translate(`bot-status-${this.lifecycleState}`);
++
+     const statusText = Vue.i18n.translate(`bot-status-${this.status}`);
  
      if (this.status === 'farming' && this.currentGamesFarming.length === 1) return `${statusText} - ${this.currentGamesFarming[0].GameName}`;
      if (this.status === 'farming' && this.currentGamesFarming.length > 1) return `${statusText} - ${Vue.i18n.translate('multiple-games')}`;
@@ -12016,7 +12173,7 @@ index a23a71d..d1f7fe3 100644
      if (this.status === 'disabled' && this.requiredInput !== 0) return Vue.i18n.translate('bot-status-input');
  
      return statusText;
-@@ -128,6 +132,6 @@ export class Bot {
+@@ -128,6 +151,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
@@ -12216,10 +12373,29 @@ index 329976c..35e7c73 100644
      {
        "src": "images/logo.png",
 diff --git a/src/store/modules/bots.js b/src/store/modules/bots.js
-index 8fcc50e..4f3e3e4 100644
+index 8fcc50e..d1a51c6 100644
 --- a/src/store/modules/bots.js
 +++ b/src/store/modules/bots.js
-@@ -27,7 +27,7 @@ export const actions = {
+@@ -17,8 +17,16 @@ export const mutations = {
+ };
+ 
+ export const actions = {
+-  init: async ({ dispatch }) => {
+-    setInterval(() => dispatch('updateBots'), 2500);
++  init: async ({ dispatch, state }) => {
++    const poll = async () => {
++      await dispatch('updateBots');
++      // Poll faster only while a bot is queued/starting/stopping so
++      // the Start/Stop button tracks the transition closely.
++      const transitional = Object.values(state.bots).some(bot => bot.lifecycleTransitional);
++      setTimeout(poll, transitional ? 1000 : 2500);
++    };
++
++    setTimeout(poll, 2500);
+   },
+   onAuth: async ({ dispatch }) => {
+     dispatch('updateBots');
+@@ -27,7 +35,7 @@ export const actions = {
      if (!rootGetters['auth/authenticated']) return;
  
      try {
@@ -12834,19 +13010,37 @@ index 621304f..9639a38 100644
      },
    };
 diff --git a/src/views/modals/Bot.vue b/src/views/modals/Bot.vue
-index 15878f1..4b3144c 100644
+index 15878f1..42b9bcf 100644
 --- a/src/views/modals/Bot.vue
 +++ b/src/views/modals/Bot.vue
-@@ -21,7 +21,6 @@
+@@ -21,13 +21,13 @@
        <div class="bot-profile__actions">
          <BotLink v-tooltip="$t('bot-fav-buttons-config')" icon="wrench" :link="{ name: 'bot-config', params: { bot: bot.name } }"></BotLink>
          <BotLink v-tooltip="$t('bot-fav-buttons-bgr')" icon="key" :link="{ name: 'bot-bgr', params: { bot: bot.name } }"></BotLink>
 -        <BotLink v-tooltip="$t('bot-fav-buttons-2fa')" icon="lock" :link="{ name: 'bot-2fa', params: { bot: bot.name } }"></BotLink>
  
-         <BotAction v-if="bot.paused && bot.active" v-tooltip="$t('bot-title-resume', { bot: bot.name })" icon="play" @click="resume"></BotAction>
-         <BotAction v-if="!bot.paused && bot.active" v-tooltip="$t('bot-title-pause', { bot: bot.name })" icon="pause" @click="pause"></BotAction>
-@@ -60,7 +59,7 @@
+-        <BotAction v-if="bot.paused && bot.active" v-tooltip="$t('bot-title-resume', { bot: bot.name })" icon="play" @click="resume"></BotAction>
+-        <BotAction v-if="!bot.paused && bot.active" v-tooltip="$t('bot-title-pause', { bot: bot.name })" icon="pause" @click="pause"></BotAction>
++        <BotAction v-if="bot.paused && bot.lifecycleRunning" v-tooltip="$t('bot-title-resume', { bot: bot.name })" icon="play" @click="resume"></BotAction>
++        <BotAction v-if="!bot.paused && bot.lifecycleRunning" v-tooltip="$t('bot-title-pause', { bot: bot.name })" icon="pause" @click="pause"></BotAction>
+ 
+-        <BotAction v-if="!bot.active" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="power-off" @click="start"></BotAction>
+-        <BotAction v-if="bot.active" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="power-off" @click="stop"></BotAction>
++        <BotAction v-if="lifecycleTransitional" v-tooltip="bot.statusText" icon="spinner" spin disabled></BotAction>
++        <BotAction v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="power-off" @click="start"></BotAction>
++        <BotAction v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="power-off" @click="stop"></BotAction>
+ 
+         <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="pull-right"></BotLink>
+       </div>
+@@ -58,13 +58,21 @@
+     components: {
+       BotAction, BotFarmingInfo, BotGames, BotLink,
      },
++    data() {
++      return {
++        actionPending: false,
++      };
++    },
      computed: {
        ...mapGetters({
 -        isRunningHeadless: 'asf/isRunningHeadless',
@@ -12854,6 +13048,51 @@ index 15878f1..4b3144c 100644
        }),
        bot() {
          return this.$store.getters['bots/bot'](this.$route.params.bot);
+       },
++      lifecycleTransitional() {
++        return this.actionPending || this.bot.lifecycleTransitional;
++      },
+       timeRemaining() {
+         if (this.bot.status !== 'farming') return '-';
+         const language = getLocaleForHD();
+@@ -102,6 +110,8 @@
+         await this.update({ paused: false });
+       },
+       async start() {
++        if (this.lifecycleTransitional) return;
++
+         const inputType = getUserInputType(this.bot.requiredInput);
+ 
+         if (this.isRunningHeadless && inputType !== 'None') {
+@@ -109,12 +119,24 @@
+           return;
+         }
+ 
+-        await this.action('start');
+-        await this.update({ active: true });
++        this.actionPending = true;
++        try {
++          await this.action('start');
++          await this.update();
++        } finally {
++          this.actionPending = false;
++        }
+       },
+       async stop() {
+-        await this.action('stop');
+-        await this.update({ active: false });
++        if (this.lifecycleTransitional) return;
++
++        this.actionPending = true;
++        try {
++          await this.action('stop');
++          await this.update();
++        } finally {
++          this.actionPending = false;
++        }
+       },
+     },
+   };
 diff --git a/src/views/modals/Bot2FA.vue b/src/views/modals/Bot2FA.vue
 deleted file mode 100644
 index 4c6b205..0000000

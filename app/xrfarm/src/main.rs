@@ -68,6 +68,33 @@ enum Inner {
     Live(Mutex<Bot<xrf_steam::SteamKitClient>>),
 }
 
+/// Truthful per-bot lifecycle for the panel Start/Stop button: the
+/// button must reflect the bot process itself, not the last click.
+/// `Queued` is the sequential-startup wait, `Starting` covers every
+/// logon path (boot, manual Start, reconnect, config-save restart,
+/// Steam Guard waits), and `Stopping` covers an in-flight stop.
+/// Settled states are only `Stopped` and `Running`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleState {
+    Stopped,
+    Queued,
+    Starting,
+    Running,
+    Stopping,
+}
+
+impl LifecycleState {
+    fn as_str(self) -> &'static str {
+        match self {
+            LifecycleState::Stopped => "stopped",
+            LifecycleState::Queued => "queued",
+            LifecycleState::Starting => "starting",
+            LifecycleState::Running => "running",
+            LifecycleState::Stopping => "stopping",
+        }
+    }
+}
+
 struct BotHandle {
     name: String,
     inner: Inner,
@@ -114,6 +141,10 @@ struct BotHandle {
     /// instead of a hard offline, which made healthy bots flicker
     /// Offline in the panel whenever they were momentarily busy.
     last_known: Mutex<(bool, Option<u64>, Option<String>)>,
+    /// Lifecycle state plus an operation generation: a start or stop
+    /// that finishes after a newer operation began must not overwrite
+    /// the newer operation state.
+    lifecycle: Mutex<(LifecycleState, u64)>,
 }
 
 /// Weak registry of every live handle, so a bot can find a peer bot
@@ -169,6 +200,7 @@ impl BotHandle {
             guard_rejections_probe: None,
             manual_code: None,
             last_known: Mutex::new((false, None, None)),
+            lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -203,6 +235,7 @@ impl BotHandle {
             guard_rejections_probe: Some(guard_rejections_probe),
             manual_code: Some(manual_code),
             last_known: Mutex::new((false, None, None)),
+            lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -242,6 +275,65 @@ impl BotHandle {
                 b.set_idling_blacklist(blacklist);
                 b.set_farming_limits(max_farming_time_hours, farming_delay_minutes);
             }
+        }
+    }
+
+    fn set_lifecycle(&self, state: LifecycleState) -> u64 {
+        let mut lifecycle = self.lifecycle.lock().unwrap();
+        lifecycle.0 = state;
+        lifecycle.1 += 1;
+        lifecycle.1
+    }
+
+    fn begin_lifecycle(&self, state: LifecycleState) -> u64 {
+        self.set_lifecycle(state)
+    }
+
+    fn finish_lifecycle(&self, generation: u64, state: LifecycleState) {
+        let mut lifecycle = self.lifecycle.lock().unwrap();
+        if lifecycle.1 == generation {
+            lifecycle.0 = state;
+        }
+    }
+
+    fn mark_queued(&self) {
+        self.set_lifecycle(LifecycleState::Queued);
+    }
+
+    /// The lifecycle the panel should render. Stored transitional
+    /// states win; settled states are cross-checked against the bot
+    /// itself so a lost connection (reconnect pending) reads as
+    /// starting and an unexpectedly online bot reads as running.
+    fn lifecycle_state(&self) -> LifecycleState {
+        let stored = self.lifecycle.lock().unwrap().0;
+        match stored {
+            LifecycleState::Queued | LifecycleState::Stopping => return stored,
+            LifecycleState::Starting => return stored,
+            LifecycleState::Stopped | LifecycleState::Running => {}
+        }
+        if self.awaiting_input_probe() != 0 {
+            return LifecycleState::Starting;
+        }
+        let (online, enabled) = match &self.inner {
+            Inner::Fake(bot) => match bot.try_lock() {
+                Ok(b) => (matches!(b.state, BotState::Online | BotState::Farming), b.config.enabled),
+                Err(_) => return stored,
+            },
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => match bot.try_lock() {
+                Ok(b) => (matches!(b.state, BotState::Online | BotState::Farming), b.config.enabled),
+                Err(_) => return stored,
+            },
+        };
+        if online {
+            LifecycleState::Running
+        } else if stored == LifecycleState::Running && enabled && !self.is_stopped_by_user() {
+            // Was running, now down, and the farming loop will
+            // reconnect it automatically: that is a start in process,
+            // not a settled stop the user should restart manually.
+            LifecycleState::Starting
+        } else {
+            LifecycleState::Stopped
         }
     }
 
@@ -907,6 +999,7 @@ impl BotHandle {
             "GuardCodeRejected": self.guard_rejections_count(),
             "BotConfig": config_json,
             "KeepRunning": config_json.get("Enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "LifecycleState": self.lifecycle_state().as_str(),
             "Nickname": null,
             "QrChallengeURL": null,
             "SteamID": steam_id.unwrap_or(0),
@@ -1109,6 +1202,7 @@ impl BotHandle {
             // !KeepRunning as "Disabled" and KeepRunning + !connected as
             // "Offline", which is the distinction that matters there.
             "KeepRunning": config_json.get("Enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "LifecycleState": self.lifecycle_state().as_str(),
             "Nickname": null,
             "QrChallengeURL": null,
             "SteamID": steam_id.unwrap_or(0),
@@ -1489,6 +1583,7 @@ impl BotHandle {
     }
 
     fn start_inner(&self) -> Result<String, String> {
+        let lifecycle_generation = self.begin_lifecycle(LifecycleState::Starting);
         // Re-arm the maFile code for THIS start: log_on clears the
         // stored presets when it ends (audit #3 finding 4), so a bot
         // with a mobile authenticator regenerates its own code here
@@ -1537,6 +1632,7 @@ impl BotHandle {
                     // was rolled back persists nothing.
                     let _db_guard = self.db_guard();
                     if self.is_retired() {
+                        self.finish_lifecycle(lifecycle_generation, LifecycleState::Stopped);
                         return result.map(|()| format!("Bot {} started, state: {}", self.name, self.state_text()));
                     }
                     let _ = std::fs::write(path, json.to_string());
@@ -1558,15 +1654,23 @@ impl BotHandle {
             // creation kills the loop again in rollback_new_bot.)
             self.ensure_farming_loop();
         }
+        let settled = if result.is_ok() && self.is_running() {
+            LifecycleState::Running
+        } else {
+            LifecycleState::Stopped
+        };
+        self.finish_lifecycle(lifecycle_generation, settled);
         result.map(|()| format!("Bot {} started, state: {}", self.name, self.state_text()))
     }
 
     fn stop_inner(&self) -> Result<String, String> {
+        let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
         match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap().stop(),
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock().unwrap().stop(),
         }
+        self.finish_lifecycle(lifecycle_generation, LifecycleState::Stopped);
         Ok(format!("Bot {} stopped.", self.name))
     }
 
@@ -1657,6 +1761,7 @@ impl BotHandle {
     /// Stop and was left alone.
     fn start_background(&self) -> Option<Result<String, String>> {
         if self.is_stopped_by_user() {
+            self.set_lifecycle(LifecycleState::Stopped);
             None
         } else {
             Some(self.start_inner())
@@ -1705,6 +1810,16 @@ fn start_bots_sequentially_with_cap(
     starters: Vec<(String, Arc<BotHandle>)>,
     wait_cap: std::time::Duration,
 ) {
+    // Every bot waiting its turn reads as queued in the panel from
+    // the outset; a stopped-by-user bot is settled-stopped, never
+    // queued (its turn will skip it without starting).
+    for (_, handle) in &starters {
+        if handle.is_stopped_by_user() {
+            handle.set_lifecycle(LifecycleState::Stopped);
+        } else {
+            handle.mark_queued();
+        }
+    }
     for (name, handle) in starters {
         let start_handle = handle.clone();
         let start_name = name.clone();
@@ -3115,6 +3230,7 @@ impl IpcBotApi for IpcBots {
                             "Bot {name} config saved; disabled in place and stopped (no session restart)."
                         ));
                     } else if !was_enabled && enabled && !existing.is_stopped_by_user() {
+                        existing.mark_queued();
                         let starter = existing.clone();
                         std::thread::spawn(move || {
                             let _ = starter.start_inner();
@@ -3132,6 +3248,12 @@ impl IpcBotApi for IpcBots {
             }
         }
         let handle = self.make_handle(name, cfg);
+        if enabled && !handle.is_stopped_by_user() {
+            // Visible as queued/starting from the moment it registers,
+            // covering the gap before its start thread runs (creation
+            // gate, config-save restart and background start alike).
+            handle.mark_queued();
+        }
         let mut carry_pause = false;
         {
             let mut handles = self.handles.lock().unwrap();
@@ -3514,6 +3636,9 @@ impl IpcBotApi for IpcBots {
             .ok_or_else(|| "Couldn't load the renamed bot config.".to_string())?;
         let enabled = cfg.enabled;
         let handle = self.make_handle(new_name, cfg);
+        if enabled && !handle.is_stopped_by_user() {
+            handle.mark_queued();
+        }
         let was_paused = *old.paused.lock().unwrap();
         {
             let mut handles = self.handles.lock().unwrap();
@@ -3650,6 +3775,13 @@ fn load_ma_data(config_dir: &Path, bot: &str) -> Option<MaData> {
     ma_data_from_json(&value)
 }
 
+/// First run: the config directory may not exist yet (fresh release
+/// package). Create it before anything tries to write XRF.db or a
+/// first bot config into it.
+fn ensure_config_dir(config_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(config_dir)
+}
+
 fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(config_dir) {
@@ -3694,6 +3826,9 @@ async fn main() {
     let guard_code = arg_value(&args, "--guard-code");
 
     let _ = PROCESS_START.set(std::time::Instant::now());
+    if let Err(e) = ensure_config_dir(&config_dir) {
+        eprintln!("Couldn't create the config dir {}: {e}", config_dir.display());
+    }
     elog(&format!("XinuRustyFarm {VERSION} — config dir: {}", config_dir.display()));
 
     let global = xrf_config::GlobalConfig::load(&config_dir.join("XRF.json"))
@@ -3795,6 +3930,14 @@ async fn main() {
         if cfg.enabled {
             // Collected, not started: the bulk start below runs the
             // bots strictly one at a time (user decision, 2026-12-09).
+            // Mark the queue state now so the panel shows loading for
+            // waiting bots from the first poll; a stopped-by-user bot
+            // stays settled-stopped.
+            if handle.is_stopped_by_user() {
+                handle.set_lifecycle(LifecycleState::Stopped);
+            } else {
+                handle.mark_queued();
+            }
             starters.push((name.clone(), handle.clone()));
         } else {
             println!("Bot {name}: disabled in config.");
@@ -3893,7 +4036,7 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{redeem_switches, BotHandle};
+    use super::{ensure_config_dir, redeem_switches, BotHandle, LifecycleState};
     use xrf_config::e_redeeming_preferences as p;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -4078,5 +4221,70 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn lifecycle_state_tracks_start_and_stop() {
+        let (handle, dir) = temp_handle("Lifecycle");
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
+        assert_eq!(handle.details()["LifecycleState"], "stopped");
+        handle.mark_queued();
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Queued);
+        assert_eq!(handle.details()["LifecycleState"], "queued");
+        handle.start_by_user().unwrap();
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Running);
+        assert_eq!(handle.details()["LifecycleState"], "running");
+        handle.stop_by_user().unwrap();
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
+        assert_eq!(handle.details()["LifecycleState"], "stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lifecycle_finish_does_not_overwrite_newer_operation() {
+        let (handle, dir) = temp_handle("LifecycleGen");
+        let start_generation = handle.begin_lifecycle(LifecycleState::Starting);
+        let stop_generation = handle.begin_lifecycle(LifecycleState::Stopping);
+        // The older start finishing late must not resurrect Running.
+        handle.finish_lifecycle(start_generation, LifecycleState::Running);
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Stopping);
+        handle.finish_lifecycle(stop_generation, LifecycleState::Stopped);
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lifecycle_failed_start_settles_stopped() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-lifecycle-test-{}-Fail",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = xrf_config::BotConfig::default();
+        cfg.enabled = true;
+        // Empty login: the fake client rejects it like Steam would.
+        let handle = BotHandle::fake_in("LifecycleFail".to_owned(), cfg, None, dir.clone());
+        handle.mark_queued();
+        assert!(handle.start_inner().is_err());
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_config_dir_creates_missing_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-config-dir-test-{}",
+            std::process::id()
+        ));
+        let nested = dir.join("config");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!nested.exists());
+        ensure_config_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+        // Idempotent on an existing directory.
+        ensure_config_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
