@@ -18,7 +18,7 @@ use xrf_core::{Bot, BotState};
 use xrf_ipc::{AppState, BotApi as IpcBotApi, BotStatus};
 use xrf_steam::FakeSteamClient;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 
 // ---------------------------------------------------------------------------
 // Bot handle: one ASF bot, shared between the command system and IPC.
