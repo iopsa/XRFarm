@@ -37,6 +37,21 @@ use steamkit::steam::steam_client::steam_client::SteamClient as SkClient;
 
 use crate::{LogOnError, LoggedOn, SessionTokens, SteamClient};
 
+/// Records a CM disconnect for the reconnect loop. Only an unexpected
+/// disconnect (network failure, server close) marks the connection
+/// lost. A user-initiated disconnect is our own Stop/logoff: its
+/// callback is queued while the callback pump is already aborted, so
+/// it is delivered by the NEXT logon pump, after the flag was cleared
+/// for the new session. Counting it marked every manually restarted
+/// bot as connection-lost on a healthy session, and the 60-second
+/// farming loop then stop/started it forever (the ~62 s reconnect
+/// cycle: 60 s tick plus ~2 s of stop/start work).
+fn note_disconnect(flag: &AtomicBool, user_initiated: bool) {
+    if !user_initiated {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Steam Guard answering
 // ---------------------------------------------------------------------------
@@ -761,8 +776,8 @@ impl SteamClient for SteamKitClient {
         }));
         let dflag = Arc::clone(&self.disconnected_flag);
         self.client.subscribe::<steamkit::steam::steam_client::callbacks::DisconnectedCallback>(
-            Box::new(move |_cb| {
-                dflag.store(true, Ordering::SeqCst);
+            Box::new(move |cb| {
+                note_disconnect(&dflag, cb.user_initiated());
             }),
         );
         let licenses = Arc::clone(&self.licenses);
@@ -1625,5 +1640,14 @@ mod guard_authenticator_tests {
     fn device_confirmation_declined_with_preset_device_code() {
         let auth = authenticator(Some("AB3DE".into()), None);
         assert!(!run(auth.accept_device_confirmation()).unwrap());
+    }
+
+    #[test]
+    fn user_initiated_disconnect_does_not_mark_connection_lost() {
+        let flag = AtomicBool::new(false);
+        note_disconnect(&flag, true);
+        assert!(!flag.load(Ordering::SeqCst));
+        note_disconnect(&flag, false);
+        assert!(flag.load(Ordering::SeqCst));
     }
 }
