@@ -13633,7 +13633,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..6a29c1e 100644
+index 1ce4eb8..cc96f5a 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13688,7 +13688,7 @@ index 1ce4eb8..6a29c1e 100644
 +	}
 +}
 +
-+.config-category, .config-uncategorized {
++.config-editor .config-category, .config-editor .config-uncategorized {
 +	background: var(--color-background-light);
 +	border: 0;
 +	border-radius: 20px;
@@ -13701,7 +13701,7 @@ index 1ce4eb8..6a29c1e 100644
 +	}
 +}
 +
-+.modal .config-category, .modal .config-uncategorized {
++.modal .config-editor .config-category, .modal .config-editor .config-uncategorized {
 +	background: var(--color-background);
 +}
 +
