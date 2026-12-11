@@ -681,10 +681,10 @@ index f9a2f92..0000000
 -  }
 -</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..c8bb2cd 100644
+index 67648d2..71fb6f8 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
-@@ -1,109 +1,83 @@
+@@ -1,109 +1,94 @@
  <template>
 -  <footer class="footer">
 -    <div class="footer__links">
@@ -801,15 +801,15 @@ index 67648d2..c8bb2cd 100644
 +    position: fixed;
 +    width: fit-content;
 +    z-index: 95;
++  }
++
++  .footer--version {
++    right: 1.2rem;
    }
  
 -  .footer__links {
 -    display: flex;
 -    height: 100%;
-+  .footer--version {
-+    right: 1.2rem;
-+  }
-+
 +  .footer--stats {
 +    left: 1.2rem;
 +    white-space: nowrap;
@@ -825,17 +825,28 @@ index 67648d2..c8bb2cd 100644
 +    white-space: nowrap;
    }
  
-   .footer__statistic-name {
+-  .footer__statistic-name {
 -    color: var(--color-theme);
-+    color: var(--color-text-dark);
-     font-weight: 700;
+-    font-weight: 700;
++  @media screen and (max-width: 700px) {
++    .footer {
++      bottom: 0.8rem;
++      font-size: 0.72em;
++      padding: 0.5rem 0.8rem;
++    }
++
++    .footer--version { right: 0.7rem; }
++    .footer--stats { left: 0.7rem; }
    }
--
+ 
 -  .footer__statistic-notify {
 -    color: var(--color-text-info);
 -    padding-right: 0.2em;
 -    cursor: pointer;
--  }
++  .footer__statistic-name {
++    color: var(--color-text-dark);
++    font-weight: 700;
+   }
  </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
 index 4f27b44..a9b0ca3 100644
@@ -14049,7 +14060,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..d271a6f 100644
+index 1ce4eb8..2a8f47b 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -14085,7 +14096,7 @@ index 1ce4eb8..d271a6f 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,143 @@
+@@ -40,3 +42,153 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -14228,6 +14239,16 @@ index 1ce4eb8..d271a6f 100644
 +	padding: 0.95em 2.2em;
 +	position: fixed;
 +	z-index: 200;
++}
++
++/* Mobile: floating Save/Copy sit above the RAM + version pills so the
++   three never overlap on narrow screens */
++@media screen and (max-width: 700px) {
++	.container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child,
++	.container:has(.config-editor) > .form-item > .button--confirm:first-child,
++	.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:nth-child(2) {
++		bottom: 4.3rem;
++	}
 +}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
 index 0807289..fe22599 100644
@@ -15398,10 +15419,10 @@ index 45901f5..9912ad5 100644
  </script>
 diff --git a/src/views/Config.vue b/src/views/Config.vue
 new file mode 100644
-index 0000000..1777b39
+index 0000000..cffbdca
 --- /dev/null
 +++ b/src/views/Config.vue
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,128 @@
 +<template>
 +  <main class="main-container main-container--fullheight config-merged">
 +    <div class="config-section-heading">
@@ -15518,6 +15539,10 @@ index 0000000..1777b39
 +
 +  .config-merged__save {
 +    bottom: 1.2rem;
++
++    @media screen and (max-width: 700px) {
++      bottom: 4.3rem;
++    }
 +    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 +    left: 50%;
 +    padding: 0.95em 2.6em;
