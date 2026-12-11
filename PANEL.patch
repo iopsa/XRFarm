@@ -681,12 +681,12 @@ index f9a2f92..0000000
 -  }
 -</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..5e2b8ed 100644
+index 67648d2..c8bb2cd 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
-@@ -1,14 +1,7 @@
+@@ -1,109 +1,83 @@
  <template>
-   <footer class="footer">
+-  <footer class="footer">
 -    <div class="footer__links">
 -      <FooterLink name="GitHub" prefix="fab" icon="github" to="https://github.com/JustArchiNET"></FooterLink>
 -      <FooterLink :name="$t('discussions')" icon="comments" to="https://github.com/JustArchiNET/ArchiSteamFarm/discussions"></FooterLink>
@@ -696,12 +696,25 @@ index 67648d2..5e2b8ed 100644
 -    <div v-if="authenticated" class="footer__statistic">
 -      <FontAwesomeIcon v-if="newReleaseAvailable" v-tooltip="$t('update-available')" class="footer__statistic-notify" icon="exclamation" size="sm" @click="redirectToReleases"></FontAwesomeIcon>
 -      <span class="footer__statistic-name">ASF</span>
-+    <div v-if="authenticated && version && buildVariant" class="footer__statistic">
-+      <span class="footer__statistic-name">XRF</span>
-       <span class="footer__statistic-value">{{ versionString }}</span>
-     </div>
-   </footer>
-@@ -16,94 +9,52 @@
+-      <span class="footer__statistic-value">{{ versionString }}</span>
+-    </div>
+-  </footer>
++  <div>
++    <footer v-if="authenticated && version && buildVariant" class="footer footer--stats">
++      <span class="footer__statistic-name">RAM</span>
++      <span class="footer__statistic-value">{{ memory }}</span>
++      <span class="footer__separator">·</span>
++      <span class="footer__statistic-name">Uptime</span>
++      <span class="footer__statistic-value">{{ uptime }}</span>
++    </footer>
++    <footer class="footer footer--version">
++      <div v-if="authenticated && version && buildVariant" class="footer__statistic">
++        <span class="footer__statistic-name">XRF</span>
++        <span class="footer__statistic-value">{{ versionString }}</span>
++      </div>
++    </footer>
++  </div>
+ </template>
  
  <script>
    import { mapGetters } from 'vuex';
@@ -729,6 +742,8 @@ index 67648d2..5e2b8ed 100644
 -        canUpdate: 'asf/canUpdate',
 +        version: 'xrf/version',
 +        buildVariant: 'xrf/buildVariant',
++        memory: 'xrf/memory',
++        uptime: 'xrf/uptime',
        }),
        versionString() {
          return `${this.version} - ${this.buildVariant} - ${this.uiHash}`;
@@ -780,18 +795,28 @@ index 67648d2..5e2b8ed 100644
 -    height: var(--navigation-height);
 -    padding: 0 0.5em;
 -    width: 100%;
--  }
--
--  .footer__links {
--    display: flex;
--    height: 100%;
 +    color: var(--color-text-secondary);
 +    font-size: 0.82em;
 +    padding: 0.65rem 1.15rem;
 +    position: fixed;
-+    right: 1.2rem;
 +    width: fit-content;
 +    z-index: 95;
+   }
+ 
+-  .footer__links {
+-    display: flex;
+-    height: 100%;
++  .footer--version {
++    right: 1.2rem;
++  }
++
++  .footer--stats {
++    left: 1.2rem;
++    white-space: nowrap;
++  }
++
++  .footer__separator {
++    margin: 0 0.45rem;
    }
  
    .footer__statistic {
