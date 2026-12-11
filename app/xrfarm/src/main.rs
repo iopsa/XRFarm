@@ -95,6 +95,65 @@ impl LifecycleState {
     }
 }
 
+/// Deterministic per-bot offset, in seconds, inside the FarmingDelay
+/// window: an FNV-1a hash of the bot name spread over the whole
+/// window, so the same bot always lands on the same phase and
+/// different bots land minutes apart instead of scraping badges in
+/// the same minute. (A process-wide scrape lock in xrf-core
+/// additionally guarantees scrapes never overlap at all.)
+fn discovery_offset_secs(name: &str, window_minutes: u8) -> u64 {
+    let window_secs = u64::from(window_minutes.max(1)) * 60;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % window_secs
+}
+
+/// Periodic badge-discovery schedule for one bot loop. The first
+/// periodic discovery after the loop arms waits the current interval
+/// (FarmingDelay, or MinFarmingDelayAfterBlock when the logon-time
+/// discovery was rate-limited) PLUS the bot phase offset, so bots
+/// that started seconds apart do not stay phase-aligned; later
+/// cycles wait exactly the interval the last discovery outcome
+/// dictates, preserving the phase the offset established.
+struct DiscoverySchedule {
+    offset_secs: u64,
+    next_in_secs: u64,
+}
+
+impl DiscoverySchedule {
+    fn new(name: &str, window_minutes: u8, first_interval_minutes: u64) -> Self {
+        let offset_secs = discovery_offset_secs(name, window_minutes);
+        Self {
+            offset_secs,
+            next_in_secs: first_interval_minutes.max(1) * 60 + offset_secs,
+        }
+    }
+
+    /// Advance the countdown by real elapsed seconds; true when a
+    /// discovery is due now.
+    fn tick(&mut self, elapsed_secs: u64) -> bool {
+        if elapsed_secs >= self.next_in_secs {
+            self.next_in_secs = 0;
+            true
+        } else {
+            self.next_in_secs -= elapsed_secs;
+            false
+        }
+    }
+
+    /// Record a completed discovery: the next one waits
+    /// `interval_minutes` (the block delay while rate-limited, the
+    /// normal cadence otherwise). Returns the interval for logging.
+    fn note_result(&mut self, interval_minutes: u64) -> u64 {
+        let interval_minutes = interval_minutes.max(1);
+        self.next_in_secs = interval_minutes * 60;
+        interval_minutes
+    }
+}
+
 struct BotHandle {
     name: String,
     inner: Inner,
@@ -121,6 +180,15 @@ struct BotHandle {
     /// drains the client's list, so failures are kept here and merged
     /// back into the next round (otherwise they could never retry).
     guest_pass_retries: Mutex<std::collections::BTreeSet<u64>>,
+    /// Per-pass failure backoff for guest-pass redemption: a pass
+    /// Steam keeps refusing is retried after 15 minutes, then
+    /// hourly, instead of on every one-minute loop tick.
+    guest_pass_backoff: Mutex<xrf_core::ItemRetryBackoff<u64>>,
+    /// Latched when Steam rejects the password (InvalidPassword):
+    /// automatic reconnect retries stop until the config changes or
+    /// the bot is started manually — retrying bad credentials every
+    /// 30 minutes forever only risks an account lockout.
+    auth_terminal: std::sync::atomic::AtomicBool,
     /// Serializes load-modify-save sequences against `<bot>.db`.
     db_lock: Mutex<()>,
     /// Cleared when this handle is replaced or deleted: its farming
@@ -205,6 +273,8 @@ impl BotHandle {
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
             guest_pass_retries: Mutex::new(std::collections::BTreeSet::new()),
+            guest_pass_backoff: Mutex::new(xrf_core::ItemRetryBackoff::new()),
+            auth_terminal: std::sync::atomic::AtomicBool::new(false),
             db_lock: Mutex::new(()),
             loop_alive: std::sync::atomic::AtomicBool::new(true),
             self_ref: Mutex::new(None),
@@ -240,6 +310,8 @@ impl BotHandle {
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
             guest_pass_retries: Mutex::new(std::collections::BTreeSet::new()),
+            guest_pass_backoff: Mutex::new(xrf_core::ItemRetryBackoff::new()),
+            auth_terminal: std::sync::atomic::AtomicBool::new(false),
             db_lock: Mutex::new(()),
             loop_alive: std::sync::atomic::AtomicBool::new(true),
             self_ref: Mutex::new(None),
@@ -253,7 +325,7 @@ impl BotHandle {
     /// Load the bot's farming state sources (execution-plan items 2+10):
     /// priority queue + farming blacklist from `<bot>.db`, the global
     /// idling blacklist, and the global farming limits.
-    fn configure_farming(&self, global_blacklist: &std::collections::BTreeSet<u32>, max_farming_time_hours: u8, farming_delay_minutes: u8) {
+    fn configure_farming(&self, global_blacklist: &std::collections::BTreeSet<u32>, max_farming_time_hours: u8, farming_delay_minutes: u8, min_farming_delay_after_block_minutes: u8) {
         *self.global_blacklist.lock().unwrap() = global_blacklist.clone();
         let db = xrf_config::database::BotDatabase::load(
             &self.config_dir.join(format!("{}.db", self.name)),
@@ -266,14 +338,14 @@ impl BotHandle {
                 let mut b = bot.lock().unwrap();
                 b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
                 b.set_idling_blacklist(blacklist);
-                b.set_farming_limits(max_farming_time_hours, farming_delay_minutes);
+                b.set_farming_limits(max_farming_time_hours, farming_delay_minutes, min_farming_delay_after_block_minutes);
             }
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => {
                 let mut b = bot.lock().unwrap();
                 b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
                 b.set_idling_blacklist(blacklist);
-                b.set_farming_limits(max_farming_time_hours, farming_delay_minutes);
+                b.set_farming_limits(max_farming_time_hours, farming_delay_minutes, min_farming_delay_after_block_minutes);
             }
         }
     }
@@ -327,7 +399,11 @@ impl BotHandle {
         };
         if online {
             LifecycleState::Running
-        } else if stored == LifecycleState::Running && enabled && !self.is_stopped_by_user() {
+        } else if stored == LifecycleState::Running
+            && enabled
+            && !self.is_stopped_by_user()
+            && !self.auth_terminal()
+        {
             // Was running, now down, and the farming loop will
             // reconnect it automatically: that is a start in process,
             // not a settled stop the user should restart manually.
@@ -598,7 +674,9 @@ impl BotHandle {
 
     /// ASF's `OnGuestPassList` + `Actions.AcceptGuestPasses`: with
     /// `AcceptGifts` enabled, redeem every guest pass Steam lists for
-    /// redemption, once each (HandledGifts dedupe).
+    /// redemption, once each (HandledGifts dedupe). A pass whose
+    /// redemption keeps failing backs off per item (15 minutes, then
+    /// hourly) instead of being retried on every loop tick.
     fn accept_guest_passes(&self) {
         if !self.config_snapshot().accept_gifts {
             return;
@@ -615,10 +693,15 @@ impl BotHandle {
         passes.extend(self.guest_pass_retries.lock().unwrap().iter().copied());
         passes.sort_unstable();
         passes.dedup();
+        let now = std::time::Instant::now();
         for gid in passes {
-            if !self.handled_gifts.lock().unwrap().insert(gid) {
+            if self.handled_gifts.lock().unwrap().contains(&gid) {
                 continue;
             }
+            if !self.guest_pass_backoff.lock().unwrap().due(&gid, now) {
+                continue;
+            }
+            self.handled_gifts.lock().unwrap().insert(gid);
             let ok = match &self.inner {
                 Inner::Fake(bot) => bot.lock().unwrap().redeem_guest_pass(gid),
                 #[cfg(feature = "steamkit")]
@@ -628,8 +711,10 @@ impl BotHandle {
             if !ok {
                 self.handled_gifts.lock().unwrap().remove(&gid);
                 self.guest_pass_retries.lock().unwrap().insert(gid);
+                self.guest_pass_backoff.lock().unwrap().note_failure(gid, now);
             } else {
                 self.guest_pass_retries.lock().unwrap().remove(&gid);
+                self.guest_pass_backoff.lock().unwrap().note_success(&gid);
             }
         }
     }
@@ -827,6 +912,27 @@ impl BotHandle {
         }
     }
 
+    /// The latest badge discovery was rate-limited (HTTP 429) and
+    /// none has succeeded since.
+    fn badge_rate_limited(&self) -> bool {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().badge_rate_limited(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().badge_rate_limited(),
+        }
+    }
+
+    /// Minutes until the next periodic badge discovery: the
+    /// MinFarmingDelayAfterBlock wait while rate-limited, the normal
+    /// FarmingDelay cadence otherwise.
+    fn next_discovery_delay_minutes(&self) -> u64 {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().next_discovery_delay_minutes(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().next_discovery_delay_minutes(),
+        }
+    }
+
     /// The background farming engine: every minute the bot accrues played
     /// time (solo/batch re-evaluation, MaxFarmingTime), and every
     /// FarmingDelay minutes the badge data is re-scraped (ASF's farming
@@ -846,7 +952,29 @@ impl BotHandle {
             let mut next_reconnect_at: u32 = 0;
             let mut trade_acc_secs: u64 = 0;
             let mut send_acc_secs: u64 = 0;
-            let mut refresh_acc_secs: u64 = 0;
+            // Periodic badge discovery on a per-bot phase (see
+            // DiscoverySchedule): the first wait already honors the
+            // block delay when the logon-time discovery was
+            // rate-limited, plus this bot offset in the window.
+            let mut discovery = DiscoverySchedule::new(
+                &handle.name,
+                handle.farming_delay_minutes(),
+                handle.next_discovery_delay_minutes(),
+            );
+            elog(&format!(
+                "Bot {}: badge discovery offset {}s within the {}m window; next discovery in {}s.",
+                handle.name,
+                discovery.offset_secs,
+                handle.farming_delay_minutes().max(1),
+                discovery.next_in_secs
+            ));
+            if handle.badge_rate_limited() {
+                elog(&format!(
+                    "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {} minutes (MinFarmingDelayAfterBlock).",
+                    handle.name,
+                    handle.next_discovery_delay_minutes()
+                ));
+            }
             let mut last_tick = std::time::Instant::now();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
@@ -881,6 +1009,7 @@ impl BotHandle {
                     && minutes >= next_reconnect_at
                     && handle.config_snapshot().enabled
                     && !handle.is_stopped_by_user()
+                    && !handle.auth_terminal()
                 {
                     elog(&format!(
                         "Bot {}: connection lost, reconnect attempt {}...",
@@ -893,6 +1022,17 @@ impl BotHandle {
                             elog(&format!("Bot {}: reconnected.", handle.name));
                             reconnect_failures = 0;
                             next_reconnect_at = 0;
+                            // The reconnect logon already ran a
+                            // discovery: schedule the next one from
+                            // its outcome (block delay if it 429ed).
+                            let interval = discovery
+                                .note_result(handle.next_discovery_delay_minutes());
+                            if handle.badge_rate_limited() {
+                                elog(&format!(
+                                    "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {interval} minutes (MinFarmingDelayAfterBlock).",
+                                    handle.name
+                                ));
+                            }
                         }
                         Err(e) => {
                             elog(&format!("Bot {}: reconnect failed: {e}", handle.name));
@@ -934,11 +1074,16 @@ impl BotHandle {
                     handle.send_loot_scheduled();
                 }
                 handle.accept_guest_passes();
-                refresh_acc_secs += elapsed_secs;
-                let delay = u64::from(handle.farming_delay_minutes().max(1));
-                if refresh_acc_secs >= delay * 60 {
-                    refresh_acc_secs = 0;
+                if discovery.tick(elapsed_secs) {
                     handle.refresh_farming();
+                    let interval =
+                        discovery.note_result(handle.next_discovery_delay_minutes());
+                    if handle.badge_rate_limited() {
+                        elog(&format!(
+                            "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {interval} minutes (MinFarmingDelayAfterBlock).",
+                            handle.name
+                        ));
+                    }
                 }
             }
         });
@@ -1273,6 +1418,12 @@ impl BotHandle {
     /// Bot::apply_config): used by config saves that changed nothing
     /// the logon depends on.
     fn apply_config(&self, cfg: xrf_config::BotConfig) {
+        // A config save is one of the two ways out of the
+        // InvalidPassword terminal state (the other is a manual
+        // Start): the saved config may carry fixed credentials, so
+        // automatic retries may resume. If the password is still
+        // wrong, the next failure latches the terminal state again.
+        self.clear_auth_terminal();
         match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap().apply_config(cfg),
             #[cfg(feature = "steamkit")]
@@ -1616,6 +1767,25 @@ impl BotHandle {
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock().unwrap().start().map_err(|e| format!("{e:?}")),
         };
+        match &result {
+            Ok(()) => self.clear_auth_terminal(),
+            Err(e) if e.contains("InvalidPassword") => {
+                // Terminal for automatic retries: Steam rejected the
+                // credentials themselves, so the farming loop must
+                // not keep presenting them every backoff cycle.
+                // Logged once, on the transition into the state.
+                if !self
+                    .auth_terminal
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    elog(&format!(
+                        "Bot {}: Steam rejected the password (InvalidPassword); automatic reconnect retries are stopped until the config is fixed or the bot is started manually.",
+                        self.name
+                    ));
+                }
+            }
+            Err(_) => {}
+        }
         if result.is_ok() && !self.is_retired() {
             #[cfg(feature = "steamkit")]
             if let (Inner::Live(bot), Some(path)) = (&self.inner, &self.tokens_path) {
@@ -1712,6 +1882,17 @@ impl BotHandle {
         self.load_db().stopped_by_user
     }
 
+    /// Steam rejected this bot password and automatic reconnect
+    /// retries are latched off (see the `auth_terminal` field).
+    fn auth_terminal(&self) -> bool {
+        self.auth_terminal.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn clear_auth_terminal(&self) {
+        self.auth_terminal
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Mark this handle retired (creation rollback or deletion while
     /// a start may still be in flight). Checked by the start path
     /// before it persists session files or arms the farming loop.
@@ -1741,6 +1922,9 @@ impl BotHandle {
     /// clears the marker, then starts like any other start.
     fn start_by_user(&self) -> Result<String, String> {
         self.set_stopped_by_user(false);
+        // A manual Start is an explicit retry request: it also
+        // clears the InvalidPassword terminal latch.
+        self.clear_auth_terminal();
         self.start_inner()
     }
 
@@ -2956,6 +3140,7 @@ struct IpcBots {
     global_blacklist: std::collections::BTreeSet<u32>,
     max_farming_time: u8,
     farming_delay: u8,
+    min_farming_delay_after_block: u8,
 }
 
 impl IpcBots {
@@ -2989,7 +3174,7 @@ impl IpcBots {
             BotHandle::fake_in(name.to_owned(), cfg, ma, self.config_dir.clone())
         };
         register_peer(&handle);
-        handle.configure_farming(&self.global_blacklist, self.max_farming_time, self.farming_delay);
+        handle.configure_farming(&self.global_blacklist, self.max_farming_time, self.farming_delay, self.min_farming_delay_after_block);
         handle.set_guard_code(self.guard_code.clone());
         handle.arm_mafile_code();
         handle
@@ -3883,6 +4068,7 @@ async fn main() {
             global_blacklist: global.blacklist.clone(),
             max_farming_time: global.max_farming_time,
             farming_delay: global.farming_delay,
+            min_farming_delay_after_block: global.min_farming_delay_after_block,
         };
         let mut state = AppState::new(Arc::new(ipc)).with_version(VERSION);
         if let Some(pw) = global.ipc_password.clone() {
@@ -3923,7 +4109,7 @@ async fn main() {
         } else {
             BotHandle::fake(name.clone(), cfg.clone(), ma)
         };
-        handle.configure_farming(&global.blacklist, global.max_farming_time, global.farming_delay);
+        handle.configure_farming(&global.blacklist, global.max_farming_time, global.farming_delay, global.min_farming_delay_after_block);
         handle.set_guard_code(guard_code.clone());
         handle.arm_mafile_code();
         handles.lock().unwrap().push(handle.clone());
@@ -4036,7 +4222,10 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_config_dir, redeem_switches, BotHandle, LifecycleState};
+    use super::{
+        discovery_offset_secs, ensure_config_dir, redeem_switches, BotHandle, DiscoverySchedule,
+        LifecycleState,
+    };
     use xrf_config::e_redeeming_preferences as p;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -4268,6 +4457,96 @@ mod tests {
         handle.mark_queued();
         assert!(handle.start_inner().is_err());
         assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_offset_is_deterministic_and_spreads_bots() {
+        // Same bot, same phase, every process run.
+        assert_eq!(
+            discovery_offset_secs("Tuesday", 15),
+            discovery_offset_secs("Tuesday", 15)
+        );
+        // Offsets stay inside the FarmingDelay window.
+        let names = ["Friday", "Main", "Monday", "Sunday", "Tuesday"];
+        let offsets: Vec<u64> = names
+            .iter()
+            .map(|name| discovery_offset_secs(name, 15))
+            .collect();
+        assert!(offsets.iter().all(|offset| *offset < 15 * 60));
+        // The five live bots do not share one phase: at least three
+        // distinct offsets, so their scrapes start minutes apart.
+        let distinct: std::collections::BTreeSet<u64> = offsets.into_iter().collect();
+        assert!(
+            distinct.len() >= 3,
+            "bot discovery offsets must spread across the window: {distinct:?}"
+        );
+    }
+
+    #[test]
+    fn discovery_schedule_waits_interval_plus_offset_then_interval() {
+        // First periodic discovery: interval + phase offset.
+        let mut schedule = DiscoverySchedule::new("Tuesday", 15, 60);
+        assert!(schedule.next_in_secs >= 60 * 60);
+        assert!(schedule.next_in_secs < 75 * 60);
+        assert!(!schedule.tick(59 * 60));
+        assert!(schedule.tick(16 * 60));
+        // After a rate-limited outcome the block interval applies
+        // exactly; after a success the normal cadence returns.
+        assert_eq!(schedule.note_result(60), 60);
+        assert!(!schedule.tick(59 * 60));
+        assert!(schedule.tick(60));
+        assert_eq!(schedule.note_result(15), 15);
+        assert!(!schedule.tick(14 * 60));
+        assert!(schedule.tick(60));
+    }
+
+    #[test]
+    fn invalid_password_latches_auth_terminal_until_config_save_or_manual_start() {
+        // A bot whose logon Steam rejects (the fake client rejects
+        // an empty login like Steam rejects a bad password).
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-auth-terminal-test-{}-Bad",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = xrf_config::BotConfig::default();
+        cfg.enabled = true;
+        let handle = BotHandle::fake_in("AuthTerminal".to_owned(), cfg, None, dir.clone());
+        assert!(!handle.auth_terminal());
+        assert!(handle.start_inner().is_err());
+        assert!(handle.auth_terminal());
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
+        // A config save clears the latch (fixed credentials may be
+        // in the saved config); automatic retries may resume.
+        let mut fixed = xrf_config::BotConfig::default();
+        fixed.enabled = true;
+        fixed.steam_login = Some("test".to_owned());
+        handle.apply_config(fixed);
+        assert!(!handle.auth_terminal());
+        // Failing again re-latches; a manual Start then retries for
+        // real and the success leaves the latch clear.
+        let mut broken = xrf_config::BotConfig::default();
+        broken.enabled = true;
+        handle.apply_config(broken);
+        assert!(handle.start_inner().is_err());
+        assert!(handle.auth_terminal());
+        let mut fixed = xrf_config::BotConfig::default();
+        fixed.enabled = true;
+        fixed.steam_login = Some("test".to_owned());
+        // Fix the login behind the handle back so only the manual
+        // Start path can clear the latch in this step.
+        match &handle.inner {
+            super::Inner::Fake(bot) => bot.lock().unwrap().config = fixed,
+            #[cfg(feature = "steamkit")]
+            super::Inner::Live(bot) => bot.lock().unwrap().config = fixed,
+        }
+        handle.start_by_user().unwrap();
+        assert!(handle.is_running());
+        assert!(!handle.auth_terminal());
+        let _ = handle.stop_inner();
+        handle.kill_loop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

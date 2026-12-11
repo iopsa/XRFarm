@@ -44,7 +44,13 @@ const BADGE_PAGE_PACING: std::time::Duration = std::time::Duration::from_millis(
 
 /// How many times one badge page is retried after an HTTP 429 before
 /// the discovery gives up and fails (through the usual failure path).
-const BADGE_429_MAX_RETRIES: u32 = 3;
+/// One retry only: journal evidence (Dec 2026) showed the old 3-retry
+/// 5/15/45 s schedule rescued only 15 of 72 rate-limited episodes while
+/// firing four requests into an already-throttling endpoint. The real
+/// remedy is the long post-block delay before the NEXT discovery
+/// (MinFarmingDelayAfterBlock, see `discovery_delay_minutes`), not
+/// hammering the page that just said 429.
+const BADGE_429_MAX_RETRIES: u32 = 1;
 
 /// Upper bound on a server-provided Retry-After we are willing to
 /// honor: beyond this the scrape would park for many minutes, and
@@ -53,7 +59,8 @@ const BADGE_429_RETRY_AFTER_CAP_SECS: u64 = 120;
 
 /// Seconds to wait before retry `attempt` (1-based) of a badge page
 /// that answered HTTP 429: Steam's Retry-After when it sent one
-/// (capped), otherwise an exponential 5 s / 15 s / 45 s schedule.
+/// (capped), otherwise the 5 s first step of the old exponential
+/// schedule (later steps remain for safety if the retry cap grows).
 fn badge_429_wait_secs(retry_after_secs: Option<u64>, attempt: u32) -> u64 {
     if let Some(secs) = retry_after_secs {
         return secs.min(BADGE_429_RETRY_AFTER_CAP_SECS);
@@ -61,6 +68,78 @@ fn badge_429_wait_secs(retry_after_secs: Option<u64>, attempt: u32) -> u64 {
     const SCHEDULE: [u64; 3] = [5, 15, 45];
     let idx = (attempt.saturating_sub(1) as usize).min(SCHEDULE.len() - 1);
     SCHEDULE[idx]
+}
+
+/// Minutes until the next periodic badge discovery: the normal
+/// FarmingDelay cadence, except after a rate-limited (HTTP 429,
+/// retries exhausted) discovery, where ASF's
+/// `MinFarmingDelayAfterBlock` governs instead — Steam has just
+/// throttled this account's badge scrape, so the next scrape waits
+/// the long block delay rather than re-hitting the limiter one
+/// FarmingDelay later. The block delay never makes discovery MORE
+/// frequent than the normal cadence, even if configured lower.
+pub fn discovery_delay_minutes(
+    rate_limited: bool,
+    farming_delay_minutes: u8,
+    min_delay_after_block_minutes: u8,
+) -> u64 {
+    let normal = u64::from(farming_delay_minutes.max(1));
+    if rate_limited {
+        normal.max(u64::from(min_delay_after_block_minutes))
+    } else {
+        normal
+    }
+}
+
+/// Per-item retry backoff for small Steam actions that used to be
+/// retried every minute forever when they kept failing (guest-pass
+/// redemption, friend/group invite accept/decline): one stuck item
+/// meant ~1,440 CM requests a day against Steam. The first failure
+/// defers the next attempt by 15 minutes, later failures by 60
+/// minutes (the cap). Success — or the item disappearing from
+/// Steam's list (`retain_keys`) — resets the item completely.
+#[derive(Debug, Default)]
+pub struct ItemRetryBackoff<K: Ord + Clone> {
+    entries: std::collections::BTreeMap<K, (u32, std::time::Instant)>,
+}
+
+impl<K: Ord + Clone> ItemRetryBackoff<K> {
+    pub fn new() -> Self {
+        Self { entries: std::collections::BTreeMap::new() }
+    }
+
+    /// Whether `key` may be attempted at `now` (never failed, reset,
+    /// or its backoff has elapsed).
+    pub fn due(&self, key: &K, now: std::time::Instant) -> bool {
+        match self.entries.get(key) {
+            None => true,
+            Some((_, next_attempt)) => now >= *next_attempt,
+        }
+    }
+
+    /// Record a failed attempt: the next one is deferred 15 minutes
+    /// after the first failure, 60 minutes after every later one.
+    pub fn note_failure(&mut self, key: K, now: std::time::Instant) {
+        let failures = self.entries.get(&key).map(|(n, _)| *n).unwrap_or(0) + 1;
+        let delay = if failures <= 1 {
+            std::time::Duration::from_secs(15 * 60)
+        } else {
+            std::time::Duration::from_secs(60 * 60)
+        };
+        self.entries.insert(key, (failures, now + delay));
+    }
+
+    /// A successful attempt clears the item's backoff entirely.
+    pub fn note_success(&mut self, key: &K) {
+        self.entries.remove(key);
+    }
+
+    /// Drop backoff state for items Steam no longer lists, so a
+    /// later reappearance starts fresh instead of inheriting a
+    /// stale deferral.
+    pub fn retain_keys(&mut self, present: &std::collections::BTreeSet<K>) {
+        self.entries.retain(|key, _| present.contains(key));
+    }
 }
 
 /// One ASF bot. ASF keeps one `Bot` per config file in `config/`; so do we.
@@ -85,6 +164,12 @@ pub struct Bot<C: SteamClient> {
     /// `Bot::start` together with the farmed-time counter.
     max_farming_exhausted: bool,
     farming_delay_minutes: u8,
+    /// ASF's `MinFarmingDelayAfterBlock`: minutes before the next
+    /// badge discovery after Steam rate-limited one (HTTP 429).
+    min_farming_delay_after_block_minutes: u8,
+    /// Backoff for failed friend/group invite actions, keyed by
+    /// (0 = friend, 1 = group, id) so the two id spaces never mix.
+    invite_backoff: ItemRetryBackoff<(u8, u64)>,
     parental_cache: std::sync::Mutex<Option<ParentalResolution>>,
 }
 
@@ -118,6 +203,8 @@ impl<C: SteamClient> Bot<C> {
             max_farming_time_hours: 10,
             max_farming_exhausted: false,
             farming_delay_minutes: 15,
+            min_farming_delay_after_block_minutes: 60,
+            invite_backoff: ItemRetryBackoff::new(),
             parental_cache: std::sync::Mutex::new(None),
         }
     }
@@ -261,17 +348,52 @@ impl<C: SteamClient> Bot<C> {
     /// accepted: ASF accepts only its configured master clan, and
     /// XinuRustyFarm never configures one (SteamMasterClanID stays 0).
     pub fn process_friend_invites(&mut self, owner_id: u64) {
+        self.process_friend_invites_at(owner_id, std::time::Instant::now());
+    }
+
+    /// Invite handling with per-item failure backoff: an accept or
+    /// decline Steam keeps refusing is retried after 15 minutes,
+    /// then hourly — not on every one-minute loop tick forever.
+    /// Items that vanish from Steam's lists lose their backoff.
+    fn process_friend_invites_at(&mut self, owner_id: u64, now: std::time::Instant) {
         use xrf_config::{e_bot_behaviour as behaviour, e_bot_user_access};
-        for steam_id in self.client.friend_invites() {
-            if self.get_access(steam_id, owner_id) >= e_bot_user_access::FAMILY_SHARING {
-                self.client.accept_friend_invite(steam_id);
+        let friend_invites = self.client.friend_invites();
+        let group_invites = self.client.group_invites();
+        let present: std::collections::BTreeSet<(u8, u64)> = friend_invites
+            .iter()
+            .map(|id| (0u8, *id))
+            .chain(group_invites.iter().map(|id| (1u8, *id)))
+            .collect();
+        self.invite_backoff.retain_keys(&present);
+        for steam_id in friend_invites {
+            let key = (0u8, steam_id);
+            if !self.invite_backoff.due(&key, now) {
+                continue;
+            }
+            let acted = if self.get_access(steam_id, owner_id) >= e_bot_user_access::FAMILY_SHARING {
+                Some(self.client.accept_friend_invite(steam_id))
             } else if self.config.bot_behaviour & behaviour::REJECT_INVALID_FRIEND_INVITES != 0 {
-                self.client.decline_friend_invite(steam_id);
+                Some(self.client.decline_friend_invite(steam_id))
+            } else {
+                None
+            };
+            match acted {
+                Some(true) => self.invite_backoff.note_success(&key),
+                Some(false) => self.invite_backoff.note_failure(key, now),
+                None => {}
             }
         }
         if self.config.bot_behaviour & behaviour::REJECT_INVALID_GROUP_INVITES != 0 {
-            for clan_id in self.client.group_invites() {
-                self.client.decline_group_invite(clan_id);
+            for clan_id in group_invites {
+                let key = (1u8, clan_id);
+                if !self.invite_backoff.due(&key, now) {
+                    continue;
+                }
+                if self.client.decline_group_invite(clan_id) {
+                    self.invite_backoff.note_success(&key);
+                } else {
+                    self.invite_backoff.note_failure(key, now);
+                }
             }
         }
     }
@@ -384,14 +506,41 @@ impl<C: SteamClient> Bot<C> {
     }
 
     /// Global farming limits (ASF's GlobalConfig `MaxFarmingTime` in
-    /// hours and `FarmingDelay` in minutes).
-    pub fn set_farming_limits(&mut self, max_farming_time_hours: u8, farming_delay_minutes: u8) {
+    /// hours, `FarmingDelay` in minutes, and
+    /// `MinFarmingDelayAfterBlock` in minutes).
+    pub fn set_farming_limits(
+        &mut self,
+        max_farming_time_hours: u8,
+        farming_delay_minutes: u8,
+        min_farming_delay_after_block_minutes: u8,
+    ) {
         self.max_farming_time_hours = max_farming_time_hours;
         self.farming_delay_minutes = farming_delay_minutes;
+        self.min_farming_delay_after_block_minutes = min_farming_delay_after_block_minutes;
     }
 
     pub fn farming_delay_minutes(&self) -> u8 {
         self.farming_delay_minutes
+    }
+
+    /// The latest completed badge discovery was rate-limited by
+    /// Steam (HTTP 429, retries exhausted) and no discovery has
+    /// succeeded since: the bot is in the rate-limit idle posture.
+    pub fn badge_rate_limited(&self) -> bool {
+        self.farming.rate_limited()
+    }
+
+    /// Minutes the app loop should wait before the next periodic
+    /// badge discovery (see `discovery_delay_minutes`): the long
+    /// MinFarmingDelayAfterBlock wait while rate-limited, the normal
+    /// FarmingDelay cadence otherwise. A successful discovery
+    /// clears the rate-limited state, restoring normal cadence.
+    pub fn next_discovery_delay_minutes(&self) -> u64 {
+        discovery_delay_minutes(
+            self.farming.rate_limited(),
+            self.farming_delay_minutes,
+            self.min_farming_delay_after_block_minutes,
+        )
     }
 
     /// The current farming queue with real per-game data when badge
@@ -489,6 +638,18 @@ impl<C: SteamClient> Bot<C> {
     /// (HTTP 429, retries exhausted) puts the bot in the idle
     /// posture instead.
     pub fn refresh_farming(&mut self) -> bool {
+        // One badge scrape at a time, process-wide: the bots share
+        // one public IP, and phase-aligned periodic cycles used to
+        // scrape steamcommunity.com from several bots in the same
+        // minute. Serializing every discovery (logon-time, periodic,
+        // RESET) guarantees scrapes never overlap; the per-bot
+        // schedule offset in the app loop spreads their start times
+        // on top of this. A poisoned lock still serializes — the
+        // guard is only a turnstile, its payload carries no state.
+        static BADGE_SCRAPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _scrape_turn = BADGE_SCRAPE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(session) = self.web_session() else {
             let reason = if self.steam_id.is_none() {
                 "not logged on"
@@ -892,6 +1053,10 @@ impl CardsFarmer {
         self.games = games;
         self.badge_data = true;
         self.rate_limit_idle = false;
+        // A successful discovery ends any failure posture, including
+        // the rate-limited one: normal FarmingDelay cadence resumes
+        // instead of the long post-block wait.
+        self.last_failure = None;
     }
 
     /// Record a completed-but-failed badge discovery for this
@@ -1044,6 +1209,67 @@ mod tests {
         assert_eq!(badge_429_wait_secs(None, 3), 45);
         // Attempts past the schedule clamp to the last step.
         assert_eq!(badge_429_wait_secs(None, 4), 45);
+    }
+
+    #[test]
+    fn discovery_delay_uses_block_delay_only_while_rate_limited() {
+        // Normal cadence when the last discovery was not throttled.
+        assert_eq!(discovery_delay_minutes(false, 15, 60), 15);
+        // Rate-limited: MinFarmingDelayAfterBlock governs.
+        assert_eq!(discovery_delay_minutes(true, 15, 60), 60);
+        // A block delay configured below the normal cadence never
+        // makes discovery more frequent than normal.
+        assert_eq!(discovery_delay_minutes(true, 15, 5), 15);
+        assert_eq!(discovery_delay_minutes(true, 15, 0), 15);
+        // Degenerate FarmingDelay still waits at least a minute.
+        assert_eq!(discovery_delay_minutes(false, 0, 60), 1);
+    }
+
+    #[test]
+    fn successful_discovery_restores_normal_discovery_cadence() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.set_farming_limits(10, 15, 60);
+        assert_eq!(bot.next_discovery_delay_minutes(), 15);
+        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        assert!(bot.badge_rate_limited());
+        assert_eq!(bot.next_discovery_delay_minutes(), 60);
+        // The next successful discovery clears the block wait.
+        bot.farming.set_badge_games(Vec::new());
+        assert!(!bot.badge_rate_limited());
+        assert_eq!(bot.next_discovery_delay_minutes(), 15);
+    }
+
+    #[test]
+    fn item_retry_backoff_progresses_15_then_60_and_resets() {
+        let t0 = std::time::Instant::now();
+        let min = std::time::Duration::from_secs(60);
+        let mut backoff: ItemRetryBackoff<u64> = ItemRetryBackoff::new();
+        // Never failed: due immediately.
+        assert!(backoff.due(&7, t0));
+        // First failure: next attempt in 15 minutes, not before.
+        backoff.note_failure(7, t0);
+        assert!(!backoff.due(&7, t0 + min));
+        assert!(!backoff.due(&7, t0 + 14 * min));
+        assert!(backoff.due(&7, t0 + 15 * min));
+        // Second failure: hourly from there, capped.
+        backoff.note_failure(7, t0 + 15 * min);
+        assert!(!backoff.due(&7, t0 + 15 * min + 59 * min));
+        assert!(backoff.due(&7, t0 + 75 * min));
+        backoff.note_failure(7, t0 + 75 * min);
+        assert!(!backoff.due(&7, t0 + 75 * min + 59 * min));
+        assert!(backoff.due(&7, t0 + 135 * min));
+        // Other items are unaffected.
+        assert!(backoff.due(&8, t0));
+        // Success resets completely.
+        backoff.note_success(&7);
+        assert!(backoff.due(&7, t0));
+        // Disappearing from the list resets too.
+        backoff.note_failure(7, t0);
+        assert!(!backoff.due(&7, t0 + min));
+        backoff.retain_keys(&std::collections::BTreeSet::new());
+        assert!(backoff.due(&7, t0 + min));
     }
 
     #[test]
@@ -1302,6 +1528,91 @@ mod tests {
         assert!(!bot.parental_resolution().active);
         let bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
         assert!(!bot.parental_resolution().active);
+    }
+
+    /// A client whose invite actions always fail (Steam refusing),
+    /// counting attempts so the backoff can be observed.
+    struct FailingInviteClient {
+        inner: FakeSteamClient,
+        attempts: u32,
+    }
+
+    impl SteamClient for FailingInviteClient {
+        fn log_on(
+            &mut self,
+            login: &str,
+            password: &str,
+        ) -> Result<xrf_steam::LoggedOn, LogOnError> {
+            self.inner.log_on(login, password)
+        }
+        fn log_off(&mut self) {
+            self.inner.log_off()
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+        fn owned_app_ids(&self) -> Vec<u32> {
+            self.inner.owned_app_ids()
+        }
+        fn owned_games(&self) -> Vec<(u32, String)> {
+            self.inner.owned_games()
+        }
+        fn set_games_played(&mut self, app_ids: &[u32]) {
+            self.inner.set_games_played(app_ids)
+        }
+        fn set_persona(&mut self, status: i32, flags: i32) {
+            self.inner.set_persona(status, flags)
+        }
+        fn set_logon_presentation(
+            &mut self,
+            gaming_device_type: i32,
+            machine_name: Option<String>,
+        ) {
+            self.inner.set_logon_presentation(gaming_device_type, machine_name)
+        }
+        fn friend_invites(&self) -> Vec<u64> {
+            self.inner.friend_invites()
+        }
+        fn group_invites(&self) -> Vec<u64> {
+            self.inner.group_invites()
+        }
+        fn decline_friend_invite(&mut self, _steam_id: u64) -> bool {
+            self.attempts += 1;
+            false
+        }
+        fn decline_group_invite(&mut self, _clan_id: u64) -> bool {
+            self.attempts += 1;
+            false
+        }
+    }
+
+    #[test]
+    fn failed_invite_actions_back_off_instead_of_retrying_every_minute() {
+        use xrf_config::e_bot_behaviour;
+        let mut inner = FakeSteamClient::default();
+        inner.set_invites(vec![222], vec![333]);
+        let client = FailingInviteClient { inner, attempts: 0 };
+        let mut cfg = BotConfig::default();
+        cfg.bot_behaviour = e_bot_behaviour::REJECT_INVALID_FRIEND_INVITES
+            | e_bot_behaviour::REJECT_INVALID_GROUP_INVITES;
+        let mut bot = Bot::new("b", cfg, client);
+        let t0 = std::time::Instant::now();
+        let min = std::time::Duration::from_secs(60);
+        // First round: both invites attempted, both fail.
+        bot.process_friend_invites_at(999, t0);
+        assert_eq!(bot.client.attempts, 2);
+        // The next minute ticks do not retry them.
+        bot.process_friend_invites_at(999, t0 + min);
+        bot.process_friend_invites_at(999, t0 + 14 * min);
+        assert_eq!(bot.client.attempts, 2);
+        // After 15 minutes they are due again; failing again defers
+        // the following attempt by a full hour.
+        bot.process_friend_invites_at(999, t0 + 15 * min);
+        assert_eq!(bot.client.attempts, 4);
+        bot.process_friend_invites_at(999, t0 + 15 * min + 59 * min);
+        assert_eq!(bot.client.attempts, 4);
+        bot.process_friend_invites_at(999, t0 + 75 * min);
+        assert_eq!(bot.client.attempts, 6);
     }
 
     #[test]
