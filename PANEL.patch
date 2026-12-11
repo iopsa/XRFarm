@@ -1,20 +1,22 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..b2d5215 100644
+index 0fd55f4..fb64703 100644
 --- a/src/App.vue
 +++ b/src/App.vue
-@@ -1,8 +1,7 @@
+@@ -1,8 +1,6 @@
  <template>
 -  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--boxed-layout': boxedLayout, 'app--dark-mode': darkMode }, themeClass]">
 +  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--dark-mode': darkMode }, themeClass]">
      <AppHeader></AppHeader>
-     <AppNavigation></AppNavigation>
+-    <AppNavigation></AppNavigation>
 -    <AppSideMenu></AppSideMenu>
  
      <section class="content">
        <router-view></router-view>
-@@ -19,29 +18,26 @@
+@@ -17,31 +15,27 @@
+ <script>
+   import { mapGetters, mapActions } from 'vuex';
    import AppHeader from './components/App/Header.vue';
-   import AppNavigation from './components/App/Navigation.vue';
+-  import AppNavigation from './components/App/Navigation.vue';
    import AppFooter from './components/App/Footer.vue';
 -  import AppSideMenu from './components/App/SideMenu.vue';
    import AppModal from './components/App/Modal.vue';
@@ -30,7 +32,7 @@ index 0fd55f4..b2d5215 100644
      },
      components: {
 -      AppHeader, AppNavigation, AppFooter, AppSideMenu, AppModal,
-+      AppHeader, AppNavigation, AppFooter, AppModal,
++      AppHeader, AppFooter, AppModal,
      },
      computed: {
        ...mapGetters({
@@ -47,7 +49,77 @@ index 0fd55f4..b2d5215 100644
          status: 'auth/status',
        }),
        themeClass() {
-@@ -178,16 +174,6 @@
+@@ -52,7 +46,7 @@
+       darkMode: {
+         immediate: true,
+         handler(value) {
+-          document.documentElement.style.setProperty('--color-background-dark', (value) ? '#0c0c0c' : '#a7a7a7');
++          document.documentElement.style.setProperty('--color-background-dark', (value) ? '#242424' : '#f4efe6');
+         },
+       },
+       $route: {
+@@ -103,33 +97,35 @@
+   :root {
+     --navigation-width: #{$size-navigation};
+     --navigation-height: #{$size-navigation-small};
+-    --color-theme: #{$color-theme-blue};
+-    --color-theme-dark: #{darken($color-theme-blue, 5)};
+-    --color-theme-light: #{lighten($color-theme-blue, 5)};
++    --color-theme: #0a0a0a;
++    --color-theme-dark: #0a0a0a;
++    --color-theme-light: #2b2b2b;
+     --color-text: #{$color-text};
+-    --color-text-dark: #{$color-text-dark};
++    --color-text-dark: #0a0a0a;
+     --color-text-info: #{$color-text-info};
+-    --color-text-secondary: #{darken($color-text, 10)};
+-    --color-text-disabled: #{darken($color-text, 25)};
+-    --color-border: #{darken($color-text, 25)};
+-    --color-background: #ecf0f5;
+-    --color-background-modal: #ecf0f5;
+-    --color-background-light: #fff;
+-    --color-background-dark: #a7a7a7;
+-    --color-navigation: #222d32;
++    --color-text-secondary: #8a8378;
++    --color-text-disabled: #a39a8a;
++    --color-border: #e3dac8;
++    --color-background: #f4efe6;
++    --color-background-modal: #fffdf8;
++    --color-background-light: #fffdf8;
++    --color-background-dark: #f4efe6;
++    --color-navigation: #0a0a0a;
+     --color-navigation-dark: #{darken(#222d32, 3)};
+     --color-navigation-darker: #{darken(#222d32, 10)};
+ 
+     --color-button-cancel: #{$color-theme-red};
+     --color-button-cancel-active: #{lighten($color-theme-red, 5)};
+-    --color-button-default: #222d32;
++    --color-button-default: #0a0a0a;
++    --color-button-text: #fff;
++    --color-input: #efe9db;
+ 
+     --color-releases-pre: var(--color-text-secondary);
+     --color-releases-code: rgb(27 31 35 / 5%);
+   }
+ 
+   html {
+-    font-family: "Source Sans Pro", "Helvetica Neue", Helvetica, Arial, sans-serif;
++    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+     font-size: 16px;
+     height: 100%;
+   }
+@@ -168,7 +164,9 @@
+   }
+ 
+   .app {
+-    background: var(--color-background);
++    background-color: var(--color-background);
++    background-image: radial-gradient(circle, rgba(60, 48, 28, 0.09) 1px, transparent 1.4px);
++    background-size: 22px 22px;
+     color: var(--color-text-dark);
+     width: 100%;
+     -webkit-overflow-scrolling: touch;
+@@ -178,68 +176,32 @@
      --navigation-width: #{$size-navigation-small};
    }
  
@@ -62,8 +134,101 @@ index 0fd55f4..b2d5215 100644
 -  }
 -
    .app--dark-mode {
-     --color-background: #111;
-     --color-background-light: #222;
+-    --color-background: #111;
+-    --color-background-light: #222;
+-    --color-background-modal: #2d2d2d;
+-    --color-text: #e0e0e0;
+-    --color-text-dark: #94999b;
++    background-image: radial-gradient(circle, rgba(255, 255, 255, 0.07) 1px, transparent 1.4px);
++    --color-background: #242424;
++    --color-background-light: #2e2e2e;
++    --color-background-modal: #2b2b2b;
++    --color-text: #fff;
++    --color-text-dark: #fff;
+     --color-text-info: #ffa500;
+-    --color-border: rgba(0, 0, 0, .5);
+-    --color-text-secondary: #{darken(#bfbfbf, 10)};
+-    --color-text-disabled: #{darken(#bfbfbf, 20)};
+-    --color-button-default: #4f5454;
++    --color-border: rgba(255, 255, 255, .1);
++    --color-text-secondary: #a8a29a;
++    --color-text-disabled: #8a857c;
++    --color-button-default: #fff;
++    --color-button-text: #0a0a0a;
++    --color-input: #383838;
++    --color-theme: #fff;
++    --color-theme-dark: #fff;
++    --color-theme-light: #e6e6e6;
+     --color-releases-pre: var(--color-text-dark);
+     --color-releases-code: rgb(205 217 229 / 15%);
+   }
+ 
+-  .theme-blue {
+-    --color-theme: #{$color-theme-blue};
+-    --color-theme-dark: #{darken($color-theme-blue, 5)};
+-    --color-theme-light: #{lighten($color-theme-blue, 5)};
+-  }
+ 
+-  .theme-red {
+-    --color-theme: #{$color-theme-red};
+-    --color-theme-dark: #{darken($color-theme-red, 5)};
+-    --color-theme-light: #{lighten($color-theme-red, 5)};
+-    --color-button-cancel: #{darken($color-theme-orange, 5)};
+-    --color-button-cancel-active: #{$color-theme-orange};
+-  }
+ 
+-  .theme-teal {
+-    --color-theme: #{$color-theme-teal};
+-    --color-theme-dark: #{darken($color-theme-teal, 5)};
+-    --color-theme-light: #{lighten($color-theme-teal, 5)};
+-  }
+ 
+-  .theme-purple {
+-    --color-theme: #{$color-theme-purple};
+-    --color-theme-dark: #{darken($color-theme-purple, 5)};
+-    --color-theme-light: #{lighten($color-theme-purple, 5)};
+-  }
+ 
+-  .theme-green {
+-    --color-theme: #{$color-theme-green};
+-    --color-theme-dark: #{darken($color-theme-green, 5)};
+-    --color-theme-light: #{lighten($color-theme-green, 5)};
+-  }
+ 
+-  .theme-orange {
+-    --color-theme: #{$color-theme-orange};
+-    --color-theme-dark: #{darken($color-theme-orange, 5)};
+-    --color-theme-light: #{lighten($color-theme-orange, 5)};
+-  }
+ 
+   .content {
+     box-sizing: border-box;
+@@ -247,8 +209,7 @@
+     grid-template-rows: 1fr auto;
+     grid-template-areas: 'main' 'footer';
+     min-height: 100vh;
+-    padding-left: var(--navigation-width);
+-    padding-top: var(--navigation-height);
++    padding-top: 4.5rem;
+     position: relative;
+     transition: ease-in-out padding .3s;
+ 
+@@ -258,12 +219,12 @@
+       min-width: 0;
+ 
+       &.main-container--fullheight {
+-        height: calc(100vh - 2 * var(--navigation-height));
++        height: calc(100vh - 4.5rem - var(--navigation-height));
+       }
+     }
+ 
+-    @media screen and (max-width: 700px) {
+-      padding-left: $size-navigation-small;
++    @media screen and (max-width: 1100px) {
++      padding-top: 8rem;
+     }
+   }
+ </style>
 diff --git a/src/components/ASF/Plugins.vue b/src/components/ASF/Plugins.vue
 deleted file mode 100644
 index 69201a8..0000000
@@ -486,7 +651,7 @@ index f9a2f92..0000000
 -  }
 -</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..adee67a 100644
+index 67648d2..c37634f 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
 @@ -1,14 +1,7 @@
@@ -568,7 +733,22 @@ index 67648d2..adee67a 100644
      },
    };
  </script>
-@@ -86,11 +45,6 @@
+@@ -75,35 +34,22 @@
+ <style lang="scss">
+   .footer {
+     align-items: center;
+-    background: var(--color-background-light);
+-    border-top: 1px solid var(--color-border);
+     box-sizing: border-box;
++    color: var(--color-text-secondary);
+     display: flex;
+-    font-size: 0.9em;
++    font-size: 0.82em;
+     grid-area: footer;
+-    height: var(--navigation-height);
+-    padding: 0 0.5em;
++    justify-content: center;
++    padding: 1.1rem 0.5rem 1.4rem;
      width: 100%;
    }
  
@@ -578,16 +758,33 @@ index 67648d2..adee67a 100644
 -  }
 -
    .footer__statistic {
-     margin-left: auto;
+-    margin-left: auto;
      text-align: center;
+   }
+ 
+   .footer__statistic-name {
+-    color: var(--color-theme);
++    color: var(--color-text-dark);
+     font-weight: 700;
+   }
+-
+-  .footer__statistic-notify {
+-    color: var(--color-text-info);
+-    padding-right: 0.2em;
+-    cursor: pointer;
+-  }
+ </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..7c88f1b 100644
+index 4f27b44..8ffc05e 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
-@@ -5,60 +5,20 @@
-     <div v-tooltip="$t('sidenav-toggle')" class="navigation__button" @click="toggleNavigation">
-       <FontAwesomeIcon icon="bars" fixedWidth></FontAwesomeIcon>
-     </div>
+@@ -2,20 +2,22 @@
+   <header class="upper-navigation">
+     <NavigationBrand></NavigationBrand>
+ 
+-    <div v-tooltip="$t('sidenav-toggle')" class="navigation__button" @click="toggleNavigation">
+-      <FontAwesomeIcon icon="bars" fixedWidth></FontAwesomeIcon>
+-    </div>
 -
 -    <div class="navigation__menu">
 -      <NavigationLanguageSwitch></NavigationLanguageSwitch>
@@ -595,19 +792,34 @@ index 4f27b44..7c88f1b 100644
 -      <div v-tooltip="$t('sidebar-toggle')" class="navigation__button" @click="toggleSideMenu">
 -        <FontAwesomeIcon icon="cogs" fixedWidth></FontAwesomeIcon>
 -      </div>
--
++    <nav v-if="authenticated" class="header-nav" style="max-width: 51rem;">
++      <router-link class="header-nav__link" :to="{ name: 'bots' }">{{ $t('bots') }}</router-link>
++      <router-link class="header-nav__link" :to="{ name: 'commands' }">{{ $t('commands') }}</router-link>
++      <router-link class="header-nav__link" :to="{ name: 'log' }">{{ $t('log') }}</router-link>
++      <router-link class="header-nav__link" :to="{ name: 'xrf-config' }">{{ $t('xrf-config') }}</router-link>
++      <router-link class="header-nav__link" :to="{ name: 'xrf-bans' }">{{ $t('xrf-bans') }}</router-link>
++      <router-link class="header-nav__link" :to="{ name: 'ui-config' }">{{ $t('ui-config') }}</router-link>
++      <router-link class="header-nav__link" :to="{ name: 'mass-editor' }">{{ $t('mass-editor') }}</router-link>
++    </nav>
++    <nav v-else class="header-nav" style="max-width: 51rem;">
++      <router-link class="header-nav__link" :to="{ name: 'setup' }">{{ $t('setup') }}</router-link>
++    </nav>
+ 
 -      <div v-if="status === 'AUTHENTICATED' && password" v-tooltip="$t('logout-title')" class="navigation__button" @click="logout">
 -        <FontAwesomeIcon icon="sign-out-alt" fixedWidth></FontAwesomeIcon>
 -      </div>
--    </div>
++    <div class="header-actions">
++      <SideMenuSwitch :checked="darkMode" @click="toggleDarkMode"></SideMenuSwitch>
++      <button v-if="authenticated && status === 'AUTHENTICATED' && password" class="header-logout" @click="logout">{{ $t('logout-title') }}</button>
+     </div>
    </header>
  </template>
- 
+@@ -23,79 +25,124 @@
  <script>
--  import { mapActions, mapGetters } from 'vuex';
-+  import { mapActions } from 'vuex';
+   import { mapActions, mapGetters } from 'vuex';
    import NavigationBrand from '../Navigation/Brand.vue';
 -  import NavigationLanguageSwitch from '../Navigation/LanguageSwitch.vue';
++  import SideMenuSwitch from './partials/SideMenuSwitch.vue';
  
    export default {
      name: 'AppHeader',
@@ -628,16 +840,23 @@ index 4f27b44..7c88f1b 100644
 -    beforeDestroy() {
 -      window.removeEventListener('click', this.onWindowClick);
 -    },
-+    components: { NavigationBrand },
++    components: { NavigationBrand, SideMenuSwitch },
++    computed: mapGetters({
++      authenticated: 'auth/authenticated',
++      darkMode: 'storage/darkMode',
++      status: 'auth/status',
++      password: 'auth/password',
++    }),
      methods: {
        ...mapActions({
-         toggleNavigation: 'layout/toggleNavigation',
+-        toggleNavigation: 'layout/toggleNavigation',
 -        toggleSideMenu: 'layout/toggleSideMenu',
++        toggleDarkMode: 'storage/toggleDarkMode',
        }),
--      async logout() {
--        await this.$store.dispatch('auth/setPassword');
--        window.location.reload();
--      },
+       async logout() {
+         await this.$store.dispatch('auth/setPassword');
+         window.location.reload();
+       },
 -      onWindowClick($e) {
 -        const path = $e.path || $e.composedPath();
 -        const sideMenu = document.getElementById('side-menu');
@@ -647,7 +866,20 @@ index 4f27b44..7c88f1b 100644
      },
    };
  </script>
-@@ -72,12 +32,6 @@
+ 
+ <style lang="scss">
+   .upper-navigation {
+-    background: var(--color-theme);
++    align-items: center;
++    background: transparent;
++    box-sizing: border-box;
+     display: flex;
+-    height: var(--navigation-height);
++    gap: 1rem;
++    justify-content: space-between;
++    left: 0;
++    padding: 0.85rem 1.5rem;
+     position: fixed;
      top: 0;
      width: 100%;
      z-index: 1002;
@@ -659,18 +891,156 @@ index 4f27b44..7c88f1b 100644
 -    }
    }
  
-   .navigation__button {
-@@ -92,10 +46,4 @@
-       background: var(--color-theme-dark);
+-  .navigation__button {
++  /* Nixtio header nav: one floating white pill, plain semibold links */
++  .header-nav {
+     align-items: center;
+-    color: var(--color-text);
+-    cursor: pointer;
++    background: var(--color-background-light);
++    border-radius: 999px;
+     display: flex;
++    gap: 0.25rem;
+     justify-content: center;
+-    padding: 0 1em;
++    overflow-x: auto;
++    padding: 0.25rem 0.6rem;
++    scrollbar-width: none;
++    width: 100%;
++
++    &::-webkit-scrollbar {
++      display: none;
++    }
++  }
+ 
+-    &.navigation__button--active, &:hover {
+-      background: var(--color-theme-dark);
++  .header-nav__link {
++    border-radius: 999px;
++    color: var(--color-text-dark);
++    flex: none;
++    font-size: 0.92rem;
++    font-weight: 600;
++    letter-spacing: -0.015em;
++    padding: 0.55rem 1rem;
++    white-space: nowrap;
++
++    &:hover, &.router-link-active {
++      text-decoration: underline;
++      text-underline-offset: 5px;
      }
    }
--
+ 
 -  .navigation__menu {
--    display: flex;
++  .header-actions {
++    align-items: center;
+     display: flex;
 -    justify-content: space-between;
 -    margin-left: auto;
--  }
++    flex: none;
++    gap: 0.6rem;
++  }
++
++  .header-logout {
++    background: var(--color-background-light);
++    border: 0;
++    border-radius: 999px;
++    color: var(--color-text-dark);
++    cursor: pointer;
++    font: inherit;
++    font-size: 0.85rem;
++    font-weight: 600;
++    letter-spacing: -0.01em;
++    padding: 0.6rem 1.15rem;
++
++    &:hover {
++      background: var(--color-button-default);
++      color: var(--color-button-text);
++    }
++  }
++
++  @media screen and (max-width: 1100px) {
++    .upper-navigation {
++      flex-wrap: wrap;
++      padding: 0.7rem 1rem;
++      row-gap: 0.6rem;
++    }
++
++    .header-nav {
++      justify-content: flex-start;
++      order: 3;
++    }
++  }
++
++  @media screen and (max-width: 560px) {
++    .brand__name, .brand__icon {
++      display: none;
++    }
++
++    .header-logout {
++      padding: 0.55rem 0.9rem;
++    }
+   }
  </style>
+diff --git a/src/components/App/Modal.vue b/src/components/App/Modal.vue
+index 6036a5d..1d01d03 100644
+--- a/src/components/App/Modal.vue
++++ b/src/components/App/Modal.vue
+@@ -90,7 +90,7 @@
+   }
+ 
+   .modal__background {
+-    background: rgba(0, 0, 0, 0.8);
++    background: rgba(10, 10, 10, 0.45);
+     bottom: 0;
+     left: 0;
+     position: fixed;
+@@ -106,13 +106,12 @@
+ 
+   .modal__main {
+     background: var(--color-background-modal);
+-    border-radius: 4px;
+-    box-shadow: 0 0 5px 0 var(--color-border);
++    border-radius: 24px;
+     box-sizing: border-box;
+     display: flex;
+     flex-direction: column;
+     max-height: 80vh;
+-    max-width: 80vw;
++    max-width: min(92vw, 720px);
+     position: relative;
+     z-index: 21;
+ 
+@@ -124,12 +123,16 @@
+   }
+ 
+   .modal__close {
+-    color: var(--color-text-disabled);
++    background: var(--color-button-default);
++    border-radius: 50%;
++    color: var(--color-button-text);
+     cursor: pointer;
+-    font-size: 1.2em;
++    font-size: 0.85em;
++    padding: 0.55em 0.7em;
+     position: absolute;
+-    right: -1.5em;
+-    top: 0.25em;
++    right: 0.9em;
++    top: 0.9em;
++    z-index: 22;
+   }
+ 
+   .modal-enter, .modal-leave-to {
+@@ -144,7 +147,7 @@
+   }
+ 
+   .modal__arrow {
+-    color: var(--color-text-disabled);
++    color: var(--color-text-secondary);
+     cursor: pointer;
+     font-size: 1.5em;
+     position: absolute;
 diff --git a/src/components/App/Navigation.vue b/src/components/App/Navigation.vue
 index 144e732..14a4f49 100644
 --- a/src/components/App/Navigation.vue
@@ -999,7 +1369,7 @@ index c2e28bd..0000000
 -  }
 -</style>
 diff --git a/src/components/App/partials/SideMenuSwitch.vue b/src/components/App/partials/SideMenuSwitch.vue
-index 4304594..ad07ac2 100644
+index 4304594..e0dad22 100644
 --- a/src/components/App/partials/SideMenuSwitch.vue
 +++ b/src/components/App/partials/SideMenuSwitch.vue
 @@ -1,12 +1,11 @@
@@ -1036,50 +1406,25 @@ index 4304594..ad07ac2 100644
        checked: {
          type: Boolean,
          required: true,
-@@ -36,16 +27,84 @@
-     color: var(--color-text-secondary);
+@@ -33,19 +24,55 @@
+ <style lang="scss">
+   .side-menu__switch {
+     align-items: center;
+-    color: var(--color-text-secondary);
      cursor: pointer;
      display: flex;
 -    justify-content: space-between;
 -    padding: 1em 1em 0.5em;
-+    padding: 0.95em 1.25em;
-+
-+    &:hover {
-+      background: var(--color-navigation-dark);
-+      color: var(--color-text);
-+    }
- 
--    > svg[data-icon="times-circle"] {
--      color: var(--color-text-disabled);
-+    .app--small-navigation & {
-+      justify-content: center;
-+      padding: 0.95em 0;
-+
-+      .switch-track {
-+        display: none;
-+      }
-+
-+      .switch-collapsed-icon {
-+        display: block;
-+      }
-     }
-   }
- 
--  .side-menu__switch-left-side {
--    justify-content: space-between;
--    margin-right: 0.5em;
-+  .switch-track {
-+    background: var(--color-text-disabled);
-+    border-radius: 999px;
-+    flex: none;
-+    height: 1.6em;
-+    position: relative;
-+    transition: background .3s;
-+    width: 3.8em;
 +  }
 +
-+  .switch-track--on {
-+    background: var(--color-theme);
++  .switch-track {
++    background: var(--color-background-light);
++    border-radius: 999px;
++    flex: none;
++    height: 2rem;
++    position: relative;
++    transition: background .3s;
++    width: 3.75rem;
 +  }
 +
 +  .switch-track__icon {
@@ -1091,45 +1436,43 @@ index 4304594..ad07ac2 100644
 +  }
 +
 +  .switch-track__icon--left {
-+    color: var(--color-text-dark);
-+    left: 0.5em;
++    color: var(--color-text-secondary);
++    left: 0.55em;
 +  }
 +
 +  .switch-track__icon--right {
-+    color: #fff;
-+    right: 0.5em;
-+  }
-+
-+  .switch-track--on .switch-track__icon--left {
-+    color: #fff;
-+  }
-+
-+  .switch-track--on .switch-track__icon--right {
-+    color: var(--color-text-dark);
++    color: var(--color-text-secondary);
++    right: 0.55em;
 +  }
 +
 +  .switch-knob {
-+    background: #fff;
++    background: var(--color-button-default);
 +    border-radius: 50%;
-+    height: 1.3em;
-+    left: 0.15em;
++    height: 1.6rem;
++    left: 0.2rem;
 +    position: absolute;
-+    top: 0.15em;
++    top: 0.2rem;
 +    transition: transform .3s;
-+    width: 1.3em;
++    width: 1.6rem;
 +    z-index: 1;
 +  }
-+
+ 
+-    > svg[data-icon="times-circle"] {
+-      color: var(--color-text-disabled);
+-    }
 +  .switch-track--on .switch-knob {
-+    transform: translateX(2.2em);
-+  }
-+
++    transform: translateX(1.75rem);
+   }
+ 
+-  .side-menu__switch-left-side {
+-    justify-content: space-between;
+-    margin-right: 0.5em;
 +  .switch-collapsed-icon {
 +    display: none;
    }
  </style>
 diff --git a/src/components/Bot/Action.vue b/src/components/Bot/Action.vue
-index 873a459..dccfd64 100644
+index 873a459..71de499 100644
 --- a/src/components/Bot/Action.vue
 +++ b/src/components/Bot/Action.vue
 @@ -1,7 +1,7 @@
@@ -1159,138 +1502,306 @@ index 873a459..dccfd64 100644
          if (this.action) this.action();
          this.$emit('click');
        },
-@@ -47,6 +50,11 @@
+@@ -32,28 +35,29 @@
+ 
+ <style lang="scss">
+   .bot-action {
+-    color: var(--color-text-disabled);
++    align-items: center;
++    background: var(--color-input);
++    border-radius: 50%;
++    color: var(--color-text-dark);
+     cursor: pointer;
+-    margin: 0 0.1em;
+-    padding: 0.25em;
+-    transition: color .3s;
++    display: inline-flex;
++    height: 2.6em;
++    justify-content: center;
++    transition: background .3s, color .3s;
++    width: 2.6em;
+ 
+     &:hover {
+-      color: var(--color-text-dark);
+-
+-      .app--dark-mode & {
+-        color: var(--color-text);
+-      }
++      background: var(--color-button-default);
++      color: var(--color-button-text);
      }
    }
  
+-  .bot-action__label {
+-    display: none;
 +  .bot-action--disabled {
 +    cursor: default;
 +    pointer-events: none;
-+  }
-+
-   .bot-action__label {
-     display: none;
    }
+ 
+-  .bot-action__icon {
+-    .bot-action__label + & {
+-      margin-left: 0.5rem;
+-    }
++  .bot-action__label {
++    display: none;
+   }
+ </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..2a96b3d 100644
+index a5425fc..a7dda59 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
-@@ -19,11 +19,12 @@
-         <span class="bot__action"><FontAwesomeIcon :icon="button.icon"></FontAwesomeIcon></span>
-       </router-link>
+@@ -1,105 +1,29 @@
+ <template>
+-  <div class="bot" :class="[`status--${bot.status}`]">
+-    <a v-if="bot.steamid !== '0'" target="_blank" rel="noreferrer noopener" :href="bot.profileURL">
++  <router-link v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
++    <div class="bot" :class="[`status--${bot.status}`]" @click="navigate">
+       <img v-tooltip="bot.name" class="bot__avatar" :src="bot.avatarURL" :alt="bot.name">
+-    </a>
+-    <router-link v-else v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
+-      <img v-tooltip="bot.name" class="bot__avatar" :src="bot.avatarURL" @click="navigate">
+-    </router-link>
  
+-    <router-link v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
+-      <div class="bot__status" @click="navigate">
++      <div class="bot__status">
+         <span v-tooltip.bottom-start="bot.name" class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
+         <span class="bot__status-property bot__status-property--text">{{ bot.statusText }}</span>
+       </div>
+-    </router-link>
+ 
+-    <div class="bot__actions">
+-      <router-link v-for="button in selectedButtons" v-if="button.name !== 'pause'" :key="button.name" v-tooltip="$t(`bot-fav-buttons-${button.name}`)" :to="{ name: `bot-${button.name}`, params: { bot: bot.name } }">
+-        <span class="bot__action"><FontAwesomeIcon :icon="button.icon"></FontAwesomeIcon></span>
+-      </router-link>
+-
 -      <span v-if="bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-resume', { bot: bot.name })" class="bot__action" @click="resume"><FontAwesomeIcon icon="play"></FontAwesomeIcon></span>
 -      <span v-if="!bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-pause', { bot: bot.name })" class="bot__action" @click="pause"><FontAwesomeIcon icon="pause"></FontAwesomeIcon></span>
-+      <span v-if="bot.paused && bot.lifecycleRunning && !lifecycleTransitional && isPauseButtonSelected" v-tooltip="$t('bot-title-resume', { bot: bot.name })" class="bot__action" @click="resume"><FontAwesomeIcon icon="play"></FontAwesomeIcon></span>
-+      <span v-if="!bot.paused && bot.lifecycleRunning && !lifecycleTransitional && isPauseButtonSelected" v-tooltip="$t('bot-title-pause', { bot: bot.name })" class="bot__action" @click="pause"><FontAwesomeIcon icon="pause"></FontAwesomeIcon></span>
- 
+-
 -      <span v-if="!bot.active" v-tooltip="$t('bot-title-start', { bot: bot.name })" class="bot__action" @click="start"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
 -      <span v-if="bot.active" v-tooltip="$t('bot-title-stop', { bot: bot.name })" class="bot__action" @click="stop"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
-+      <span v-if="lifecycleTransitional" v-tooltip="bot.statusText" class="bot__action bot__action--loading" aria-disabled="true"><FontAwesomeIcon icon="spinner" spin></FontAwesomeIcon></span>
-+      <span v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" class="bot__action" @click="start"><FontAwesomeIcon icon="rocket"></FontAwesomeIcon></span>
-+      <span v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" class="bot__action" @click="stop"><FontAwesomeIcon icon="hand"></FontAwesomeIcon></span>
++      <span class="bot__chip"><span class="bot__chip-dot"></span>{{ chipText }}</span>
      </div>
-   </div>
+-  </div>
++  </router-link>
  </template>
-@@ -31,34 +32,30 @@
- <script>
-   import { mapGetters } from 'vuex';
-   import getUserInputType from '../../utils/getUserInputType';
-+  import lifecycleAction from './lifecycleAction';
  
-   const quickActionButtons = [
+ <script>
+-  import { mapGetters } from 'vuex';
+-  import getUserInputType from '../../utils/getUserInputType';
+-
+-  const quickActionButtons = [
 -    { name: '2fa', icon: 'lock' },
 -    { name: 'bgr', icon: 'key' },
 -    { name: 'config', icon: 'wrench' },
 -    { name: 'pause', icon: 'none' },
-+    { name: 'bgr', icon: 'key', bit: 1 << 1 },
-+    { name: 'config', icon: 'wrench', bit: 1 << 2 },
-+    { name: 'pause', icon: 'none', bit: 1 << 3 },
-   ];
- 
+-  ];
+-
    export default {
      name: 'BotCard',
-+    mixins: [lifecycleAction],
      props: {
        bot: Object,
      },
      computed: {
-       ...mapGetters({
-         favButtons: 'settings/favButtons',
+-      ...mapGetters({
+-        favButtons: 'settings/favButtons',
 -        isRunningHeadless: 'asf/isRunningHeadless',
-+        isRunningHeadless: 'xrf/isRunningHeadless',
-       }),
-       isPauseButtonSelected() {
-         return this.selectedButtons.filter(e => e.name === 'pause').length > 0;
-       },
-       selectedButtons() {
+-      }),
+-      isPauseButtonSelected() {
+-        return this.selectedButtons.filter(e => e.name === 'pause').length > 0;
+-      },
+-      selectedButtons() {
 -        return Array.from(this.favButtons.toString(2))
 -          .reverse()
 -          .reduce((activeButtons, enabled, index) => {
 -            if (enabled === '1') activeButtons.push(quickActionButtons[index]);
 -            return activeButtons;
 -          }, []);
-+        return quickActionButtons.filter(button => (this.favButtons & button.bit) !== 0);
-       },
-     },
-     methods: {
-@@ -79,26 +76,36 @@
-         }
-       },
-       async start() {
+-      },
+-    },
+-    methods: {
+-      async pause() {
+-        try {
+-          await this.$http.botAction(this.bot.name, 'pause', { permanent: true, resumeInSeconds: 0 });
+-          await this.$store.dispatch('bots/updateBot', { name: this.bot.name, paused: true });
+-        } catch (err) {
+-          this.$error(err.message);
+-        }
+-      },
+-      async resume() {
+-        try {
+-          await this.$http.botAction(this.bot.name, 'resume');
+-          await this.$store.dispatch('bots/updateBot', { name: this.bot.name, paused: false });
+-        } catch (err) {
+-          this.$error(err.message);
+-        }
+-      },
+-      async start() {
 -        try {
 -          const inputType = getUserInputType(this.bot.requiredInput);
-+        if (this.lifecycleTransitional) return;
-+
-+        const inputType = getUserInputType(this.bot.requiredInput);
- 
+-
 -          if (this.isRunningHeadless && inputType !== 'None') {
 -            this.$router.push({ name: 'bot-input', params: { bot: this.bot.name, type: inputType } });
 -            return;
 -          }
-+        if (this.isRunningHeadless && inputType !== 'None') {
-+          this.$router.push({ name: 'bot-input', params: { bot: this.bot.name, type: inputType } });
-+          return;
-+        }
- 
-+        this.beginPending('running');
-+        try {
-           await this.$http.botAction(this.bot.name, 'start');
+-
+-          await this.$http.botAction(this.bot.name, 'start');
 -          await this.$store.dispatch('bots/updateBot', { name: this.bot.name, active: true });
-+          await this.$store.dispatch('bots/updateBot', { name: this.bot.name });
-+          this.finishPending(true);
-         } catch (err) {
-           this.$error(err.message);
-+          this.finishPending(false);
-         }
-       },
-       async stop() {
-+        if (this.lifecycleTransitional) return;
-+
-+        this.beginPending('stopped');
-         try {
-           await this.$http.botAction(this.bot.name, 'stop');
+-        } catch (err) {
+-          this.$error(err.message);
+-        }
+-      },
+-      async stop() {
+-        try {
+-          await this.$http.botAction(this.bot.name, 'stop');
 -          await this.$store.dispatch('bots/updateBot', { name: this.bot.name, active: false });
-+          await this.$store.dispatch('bots/updateBot', { name: this.bot.name });
-+          this.finishPending(true);
-         } catch (err) {
-           this.$error(err.message);
-+          this.finishPending(false);
-         }
+-        } catch (err) {
+-          this.$error(err.message);
+-        }
++      chipText() {
++        if (this.bot.lifecycleTransitional) return this.$t(`bot-status-${this.bot.lifecycleState}`);
++        if (this.bot.paused && this.bot.lifecycleRunning) return this.$t('bot-status-paused');
++        return this.$t(`bot-status-${this.bot.status}`);
        },
      },
-@@ -170,4 +177,9 @@
-       }
-     }
+   };
+@@ -107,28 +31,28 @@
+ 
+ <style lang="scss" scoped>
+   .bot {
++    align-items: center;
+     background: var(--color-background-light);
+-    border-radius: 0 0 4px 4px;
+-    border-top: 3px solid var(--color-status);
++    border-radius: 16px;
++    cursor: pointer;
+     display: grid;
+-    grid-template-areas: 'avatar meta buttons';
++    gap: 0.65em;
+     grid-template-columns: min-content 1fr auto;
+-    padding: 0.5em;
+-    transition: border .3s;
++    padding: 0.8em;
    }
-+
-+  .bot__action--loading {
-+    cursor: default;
-+    pointer-events: none;
-+  }
+ 
+   .bot__avatar {
+-    cursor: pointer;
++    border-radius: 50%;
+     display: block;
+-    height: 2.25em; // (1em + 0.8em) * 1.25
+-    padding-right: 0.5em;
+-    width: 2.25em;
++    height: 2.4em;
++    object-fit: cover;
++    width: 2.4em;
+   }
+ 
+   .bot__status {
+-    cursor: pointer;
+     display: flex;
+     flex-direction: column;
++    min-width: 0;
+     overflow: hidden;
+   }
+ 
+@@ -140,34 +64,32 @@
+   }
+ 
+   .bot__status-property--name {
++    font-size: 0.92em;
+     font-weight: 600;
++    letter-spacing: -0.02em;
+   }
+ 
+   .bot__status-property--text {
+-    font-size: 0.8em;
+-    font-style: italic;
++    color: var(--color-text-secondary);
++    font-size: 0.78em;
+   }
+ 
+-  .bot__actions {
++  .bot__chip {
+     align-items: center;
+-    display: flex;
+-    grid-area: buttons;
+-    justify-content: space-around;
++    background: var(--color-input);
++    border-radius: 999px;
++    display: inline-flex;
++    font-size: 0.7em;
++    font-weight: 600;
++    gap: 0.45em;
++    padding: 0.35em 0.8em;
++    white-space: nowrap;
+   }
+ 
+-  .bot__action {
+-    color: var(--color-text-disabled);
+-    cursor: pointer;
+-    display: block;
+-    padding: 0.5em;
+-    transition: color .3s;
+-
+-    &:hover {
+-      color: var(--color-text-dark);
+-
+-      .app--dark-mode & {
+-        color: var(--color-text);
+-      }
+-    }
++  .bot__chip-dot {
++    background: var(--color-status);
++    border-radius: 50%;
++    height: 0.55em;
++    width: 0.55em;
+   }
+ </style>
+diff --git a/src/components/Bot/FarmingInfo.vue b/src/components/Bot/FarmingInfo.vue
+index 1f5316c..7b1cb16 100644
+--- a/src/components/Bot/FarmingInfo.vue
++++ b/src/components/Bot/FarmingInfo.vue
+@@ -23,27 +23,26 @@
+ 
+ <style lang="scss">
+   .farming-info {
+-    background: var(--color-background-light);
+-    display: grid;
+-    grid-template-columns: auto 1fr;
++    align-items: center;
++    background: var(--color-input);
++    border-radius: 999px;
++    display: inline-flex;
++    gap: 0.45em;
++    padding: 0.35em 0.8em;
+   }
+ 
+   .farming-info__icon {
+     align-items: center;
+-    color: var(--color-text-disabled);
++    color: var(--color-text-dark);
+     display: flex;
+-    font-size: 1.4em;
+-    justify-content: center;
+-    padding: 0 0.1em 0 0.5em;
++    font-size: 0.85em;
+   }
+ 
+   .farming-info__value {
+-    font-size: 1.2em;
++    font-size: 0.85em;
+     font-weight: 600;
++    letter-spacing: -0.02em;
+     margin: 0;
+-    overflow: hidden;
+-    padding: 5px;
+-    text-overflow: ellipsis;
+     white-space: nowrap;
+   }
  </style>
 diff --git a/src/components/Bot/Games.vue b/src/components/Bot/Games.vue
-index 59fd051..d1c0ee4 100644
+index 59fd051..2371353 100644
 --- a/src/components/Bot/Games.vue
 +++ b/src/components/Bot/Games.vue
 @@ -1,17 +1,17 @@
@@ -1337,7 +1848,7 @@ index 59fd051..d1c0ee4 100644
            const aTag = `<a class="text-dark" target="_blank" rel="noreferrer noopener" href="https://store.steampowered.com/app/${game.AppID}/">${game.GameName}</a>`;
            html = `${html + aTag}, `;
          });
-@@ -43,6 +54,13 @@
+@@ -43,44 +54,46 @@
          return html.slice(0, -2);
        },
      },
@@ -1351,6 +1862,133 @@ index 59fd051..d1c0ee4 100644
    };
  </script>
  
+ <style lang="scss">
+   .bot-games {
+     display: grid;
+-    font-size: 0.8em;
+-    grid-gap: 0.25em;
+-    grid-template-columns: repeat(3, 1fr);
++    font-size: 0.85em;
++    grid-gap: 0.5em;
++    grid-template-columns: repeat(2, 1fr);
+     margin: 1em 0 0;
+     width: 100%;
+ 
+-    @media screen and (max-width: 1200px) {
+-      font-size: 1em;
+-      grid-template-columns: repeat(2, 1fr);
+-    }
+-
+     @media screen and (max-width: 530px) {
+-      font-size: 1.2em;
+       grid-template-columns: none;
+     }
+   }
+ 
+   .bot-game {
++    border-radius: 14px;
+     min-width: 0;
++    overflow: hidden;
+     position: relative;
+     width: 100%;
+   }
+ 
+   .bot-game__info {
+-    align-items: center;
++    align-items: flex-end;
++    background: linear-gradient(transparent 40%, rgba(0, 0, 0, 0.55));
+     box-sizing: border-box;
+     display: flex;
+-    flex-direction: column;
+     height: 100%;
+-    justify-content: center;
+     left: 0;
+-    padding: 1em;
++    padding: 0.7em 0.8em;
+     position: absolute;
+     top: 0;
+     width: 100%;
+@@ -88,26 +101,25 @@
+   }
+ 
+   .bot-game__name {
+-    color: var(--color-text);
+-    font-weight: bold;
++    color: #fff;
++    font-weight: 600;
++    letter-spacing: -0.01em;
+     overflow: hidden;
+-    text-align: center;
+     text-overflow: ellipsis;
+     white-space: nowrap;
+     width: 100%;
+   }
+ 
+   .bot-game__background {
+-    border: 2px solid var(--color-status);
+-    border-radius: 4px;
++    background: var(--color-input);
+     box-sizing: border-box;
+     line-height: 0;
++    min-height: 3.2em;
+     overflow: hidden;
+     z-index: 1;
+   }
+ 
+   .bot-game__image {
+-    filter: blur(1px) brightness(0.4);
+     width: 100%;
+   }
+ 
+diff --git a/src/components/Bot/Link.vue b/src/components/Bot/Link.vue
+index 95748ca..f9781d3 100644
+--- a/src/components/Bot/Link.vue
++++ b/src/components/Bot/Link.vue
+@@ -27,28 +27,29 @@
+ 
+ <style lang="scss">
+   .bot-action {
+-    color: var(--color-text-disabled);
++    align-items: center;
++    background: var(--color-input);
++    border-radius: 50%;
++    color: var(--color-text-dark);
+     cursor: pointer;
+-    margin: 0 0.1em;
+-    padding: 0.25em;
+-    transition: color .3s;
++    display: inline-flex;
++    height: 2.6em;
++    justify-content: center;
++    transition: background .3s, color .3s;
++    width: 2.6em;
+ 
+     &:hover {
+-      color: var(--color-text-dark);
+-
+-      .app--dark-mode & {
+-        color: var(--color-text);
+-      }
++      background: var(--color-button-default);
++      color: var(--color-button-text);
+     }
+   }
+ 
+-  .bot-action__label {
+-    display: none;
++  .bot-action--disabled {
++    cursor: default;
++    pointer-events: none;
+   }
+ 
+-  .bot-action__icon {
+-    .bot-action__label + & {
+-      margin-left: 0.5em;
+-    }
++  .bot-action__label {
++    display: none;
+   }
+ </style>
 diff --git a/src/components/Bot/lifecycleAction.js b/src/components/Bot/lifecycleAction.js
 new file mode 100644
 index 0000000..37f4926
@@ -1698,7 +2336,7 @@ index 0000000..99c9de1
 +  }
 +</style>
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
-index 3525596..ec48089 100644
+index 3525596..dce468e 100644
 --- a/src/components/Navigation/Brand.vue
 +++ b/src/components/Navigation/Brand.vue
 @@ -1,7 +1,7 @@
@@ -1793,52 +2431,133 @@ index 3525596..ec48089 100644
            this.$info(this.$t('shutdown-message'));
            this.brandMenu = false;
          } catch (err) {
-@@ -154,7 +154,7 @@
+@@ -148,92 +148,75 @@
+ <style lang="scss">
+   .brand {
+     align-items: center;
+-    background: var(--color-theme-dark);
+     box-sizing: border-box;
+-    color: var(--color-text);
++    color: var(--color-text-dark);
      cursor: pointer;
      display: flex;
-     height: var(--navigation-height);
+-    height: var(--navigation-height);
 -    justify-content: space-between;
-+    justify-content: flex-start;
-     padding: 0 1em;
+-    padding: 0 1em;
++    flex: none;
      position: relative;
-     transition: ease-in-out width .3s;
-@@ -184,15 +184,36 @@
-     }
-   }
+-    transition: ease-in-out width .3s;
+-    width: var(--navigation-width);
  
+     .app--not-authorized & {
+       cursor: initial;
+-      justify-content: center;
+     }
++  }
+ 
+-    .app--small-navigation & {
+-      flex-direction: column;
+-      justify-content: center;
+-      padding: 0;
+-
+-      .brand__name--big {
+-        display: none;
+-      }
+-
+-      .brand__icon {
+-        line-height: 0.5;
+-      }
+-
+-      .brand__name--small {
+-        display: block;
+-      }
+-    }
 +  .brand__logo {
 +    border-radius: 22%;
 +    flex: none;
-+    height: 2em;
-+    margin-right: 0.6em;
-+    width: 2em;
-+  }
-+
-+  .app--small-navigation .brand__logo {
-+    margin-right: 0;
-+  }
-+
-+  .app--small-navigation .brand__icon {
-+    margin-left: 0;
-+  }
-+
++    height: 2.1rem;
++    margin-right: 0.65rem;
++    width: 2.1rem;
+   }
+ 
    .brand__name {
-     font-size: 1.25em;
+-    font-size: 1.25em;
++    font-size: 1.15rem;
++    font-weight: 600;
++    letter-spacing: -0.02em;
      overflow: hidden;
 +    white-space: nowrap;
    }
  
-   .brand__name--small {
-     display: none;
+-  .brand__name--small {
+-    display: none;
++  .brand__icon {
++    color: var(--color-text-secondary);
++    font-size: 0.8em;
++    margin-left: 0.5rem;
    }
  
-+  .brand__icon {
-+    margin-left: auto;
-+  }
-+
    .brand__menu {
++    background: var(--color-background-light);
++    border-radius: 16px;
++    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.12);
      left: 0;
++    min-width: 13rem;
++    overflow: hidden;
++    padding: 0.4rem;
      position: absolute;
+-    top: var(--navigation-height);
++    top: calc(100% + 0.7rem);
+     transform-origin: top;
+-    transition: transform .3s;
+-    width: 100%;
++    transition: transform .3s, opacity .3s;
++    z-index: 1003;
+   }
+ 
+   .brand__menu-item {
+     align-items: center;
+-    background: var(--color-theme);
+-    color: var(--color-text);
++    border-radius: 999px;
++    color: var(--color-text-dark);
+     cursor: pointer;
+     display: flex;
+-    height: var(--navigation-height);
+-    padding: 0 1.5em;
+-
+-    .app--small-navigation & {
+-      justify-content: center;
+-      padding: 0;
+-    }
++    font-weight: 600;
++    padding: 0.6rem 1rem;
+ 
+     &:hover {
+-      background: var(--color-theme-dark);
++      background: var(--color-background);
+     }
+   }
+ 
+   .brand__menu-icon {
+-    margin-right: 0.5em;
+-
+-    .app--small-navigation & {
+-      margin-right: 0;
+-
+-      + span {
+-        display: none;
+-      }
+-    }
++    margin-right: 0.6rem;
+   }
+ 
+   .brand__menu-enter, .brand__menu-leave-to {
+-    transform: scaleY(0);
++    opacity: 0;
++    transform: scaleY(0.9);
+   }
+ </style>
 diff --git a/src/components/Navigation/LanguageSwitch.vue b/src/components/Navigation/LanguageSwitch.vue
 deleted file mode 100644
 index 48f734d..0000000
@@ -1985,13 +2704,28 @@ index c5babf6..b656f8e 100644
        botsFarmingCount: 'bots/botsFarmingCount',
      }),
 diff --git a/src/components/ASF/Bots.vue b/src/components/XRF/Bots.vue
-similarity index 96%
+similarity index 57%
 rename from src/components/ASF/Bots.vue
 rename to src/components/XRF/Bots.vue
-index 3369232..69993fa 100644
+index 3369232..2ce3f3e 100644
 --- a/src/components/ASF/Bots.vue
 +++ b/src/components/XRF/Bots.vue
-@@ -30,7 +30,7 @@
+@@ -2,14 +2,6 @@
+   <div class="bots">
+     <BotCard v-for="bot in visibleBots" :key="bot.name" :bot="bot"></BotCard>
+ 
+-    <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-create' }">
+-      <div class="bot-placeholder status--disabled" :class="{ 'bot-placeholder--big': selectedButtonsCount > 2 }" @click="navigate">
+-        <div class="bot-placeholder__button bot-placeholder__button--add">
+-          <FontAwesomeIcon icon="plus" class="bot-placeholder__icon"></FontAwesomeIcon>
+-          <span class="bot-placeholder__name">{{ $t('bot-new') }}</span>
+-        </div>
+-      </div>
+-    </router-link>
+   </div>
+ </template>
+ 
+@@ -30,7 +22,7 @@
          orderBotsNumeric: 'settings/orderBotsNumeric',
        }),
        selectedButtonsCount() {
@@ -2000,18 +2734,181 @@ index 3369232..69993fa 100644
        },
        visibleBots() {
          const visibleBots = this.bots.filter(bot => bot.isVisible(this.selectedBots)).sort(this.sortDefault());
+@@ -70,48 +62,14 @@
+ <style lang="scss">
+   .bots {
+     display: grid;
+-    grid-gap: 1em;
+-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
++    align-content: start;
++    grid-gap: 0.75em;
++    grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
+     min-height: 0;
+ 
+-    @media screen and (max-width: 1366px) {
+-      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+-    }
+-
+     @media screen and (max-width: 400px) {
+       grid-template-columns: 1fr;
+     }
+   }
+ 
+-  .bot-placeholder {
+-    align-items: center;
+-    background: var(--color-background-light);
+-    border-radius: 0 0 4px 4px;
+-    border-top: 3px solid var(--color-status);
+-    cursor: pointer;
+-    display: flex;
+-    height: 2.25em;
+-    justify-content: center;
+-    padding: 0.5em;
+-    transition: border .3s;
+-
+-    &--big {
+-      font-size: 1.25rem;
+-      height: auto;
+-    }
+-  }
+-
+-  .bot-placeholder__button {
+-    align-items: center;
+-    display: flex;
+-  }
+-
+-  .bot-placeholder__name {
+-    font-size: 0.8em;
+-    font-weight: 600;
+-  }
+-
+-  .bot-placeholder__icon {
+-    margin-right: 0.5em;
+-  }
+ </style>
 diff --git a/src/components/ASF/BotsFilter.vue b/src/components/XRF/BotsFilter.vue
 similarity index 100%
 rename from src/components/ASF/BotsFilter.vue
 rename to src/components/XRF/BotsFilter.vue
 diff --git a/src/components/ASF/FarmingInfo.vue b/src/components/XRF/FarmingInfo.vue
-similarity index 100%
+similarity index 81%
 rename from src/components/ASF/FarmingInfo.vue
 rename to src/components/XRF/FarmingInfo.vue
+index 9a2996f..89fe95a 100644
+--- a/src/components/ASF/FarmingInfo.vue
++++ b/src/components/XRF/FarmingInfo.vue
+@@ -35,13 +35,23 @@
+ </script>
+ 
+ <style lang="scss">
++  /* One centered summary card with the three farming totals */
+   .info-cards {
++    background: var(--color-background-light);
++    border-radius: 20px;
+     display: grid;
+-    grid-gap: 1em;
++    gap: 1em;
+     grid-template-columns: repeat(3, 1fr);
++    margin: 0 auto;
++    max-width: 620px;
++    padding: 1.1em 1.6em;
++    text-align: center;
++    width: 100%;
++    box-sizing: border-box;
+ 
+     @media screen and (max-width: 600px) {
+-      grid-template-columns: 1fr;
++      gap: 0.5em;
++      padding: 0.9em 0.8em;
+     }
+   }
+ </style>
 diff --git a/src/components/ASF/FarmingInfoCard.vue b/src/components/XRF/FarmingInfoCard.vue
-similarity index 100%
+similarity index 52%
 rename from src/components/ASF/FarmingInfoCard.vue
 rename to src/components/XRF/FarmingInfoCard.vue
+index 2d7fd44..65c2b52 100644
+--- a/src/components/ASF/FarmingInfoCard.vue
++++ b/src/components/XRF/FarmingInfoCard.vue
+@@ -1,15 +1,12 @@
+ <template>
+   <div class="info-card">
+-    <div class="info-card__icon">
+-      <FontAwesomeIcon :icon="icon"></FontAwesomeIcon>
+-    </div>
+     <div class="info-card__body">
+-      <p class="info-card__title">
+-        {{ title }}
+-      </p>
+       <p class="info-card__value">
+         {{ value }}
+       </p>
++      <p class="info-card__title">
++        {{ title }}
++      </p>
+     </div>
+   </div>
+ </template>
+@@ -26,46 +23,31 @@
+ </script>
+ 
+ <style lang="scss">
+-  .info-card {
+-    background: var(--color-background-light);
+-    display: grid;
+-    grid-template-columns: auto 1fr;
+-  }
+-
+-  .info-card__icon {
+-    align-items: center;
+-    background: var(--color-theme);
+-    color: var(--color-text);
+-    display: flex;
+-    font-size: 2.1em;
+-    height: 4rem;
+-    justify-content: center;
+-    width: 4rem;
+-  }
+-
+   .info-card__body {
+-    display: flex;
+-    flex-direction: column;
+-    justify-content: space-between;
+     overflow: hidden;
+-    padding: 5px 10px;
+   }
+ 
+-  .info-card__title {
+-    font-size: 0.9em;
++  .info-card__value {
++    font-size: clamp(1em, 4.5vw, 1.5em);
++    font-weight: 600;
++    letter-spacing: -0.03em;
++    line-height: 1.1;
+     margin: 0;
+-    text-transform: uppercase;
+     overflow: hidden;
+     text-overflow: ellipsis;
+     white-space: nowrap;
+   }
+ 
+-  .info-card__value {
+-    font-weight: 600;
+-    font-size: 1.2em;
+-    margin: 0;
++  .info-card__title {
++    color: var(--color-text-secondary);
++    font-size: 0.8em;
++    margin: 0.3em 0 0;
+     overflow: hidden;
+     text-overflow: ellipsis;
+     white-space: nowrap;
++
++    &::first-letter {
++      text-transform: uppercase;
++    }
+   }
+ </style>
 diff --git a/src/components/ASF/Log.vue b/src/components/XRF/Log.vue
 similarity index 100%
 rename from src/components/ASF/Log.vue
@@ -3266,7 +4163,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..91d588a 100644
+index d25fe57..9ae9f55 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -3336,17 +4233,18 @@ index d25fe57..91d588a 100644
    "bot-fav-buttons-bgr": "BGR",
    "bot-fav-buttons-config": "Config",
    "bot-fav-buttons-description": "Choose a button you want to be displayed on bot card for easy and quick action.",
-@@ -69,6 +63,9 @@
+@@ -69,6 +63,10 @@
    "bot-status-input": "Requires input",
    "bot-status-offline": "Offline",
    "bot-status-online": "Online",
++  "bot-status-paused": "Paused",
 +  "bot-status-queued": "Queued",
 +  "bot-status-starting": "Starting",
 +  "bot-status-stopping": "Stopping",
    "bot-title-delete": "Delete {bot}",
    "bot-title-pause": "Pause {bot}",
    "bot-title-resume": "Resume {bot}",
-@@ -94,10 +91,9 @@
+@@ -94,10 +92,9 @@
    "create": "Create",
    "customization": "Customization",
    "default-page": "Default page",
@@ -3358,7 +4256,7 @@ index d25fe57..91d588a 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -113,9 +109,10 @@
+@@ -113,9 +110,10 @@
    "hash-success": "Hash successfully generated, remember to save your config.",
    "info": "Info",
    "input-all-selected": "All values selected",
@@ -3372,7 +4270,7 @@ index d25fe57..91d588a 100644
    "input-info-login": "You have not set a login name for this account.",
    "input-info-password": "You have not set a password for this account.",
    "input-info-steamguard": "This account is currently using Steam Guard.",
-@@ -139,10 +136,6 @@
+@@ -139,10 +137,6 @@
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -3383,7 +4281,7 @@ index d25fe57..91d588a 100644
    "last-visited-page": "Last visited page",
    "log": "Log",
    "log-download": "Download full log",
-@@ -154,7 +147,7 @@
+@@ -154,7 +148,7 @@
    "log-information-time": "Time",
    "log-previous": "Load {amount} previous lines",
    "log-previous-amount": "Amount of previous lines",
@@ -3392,7 +4290,7 @@ index d25fe57..91d588a 100644
    "log-previous-done": "Full log loaded",
    "log-timestamp": "Timestamp format",
    "log-timestamp-description": "Select how the timestamp should be formatted",
-@@ -164,7 +157,7 @@
+@@ -164,7 +158,7 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -3401,7 +4299,7 @@ index d25fe57..91d588a 100644
    "mass-editor": "Mass Editor",
    "mass-editor-bots": "Select bots you want to edit config properties for",
    "mass-editor-bots-deselect": "Deselect all bots",
-@@ -184,7 +177,7 @@
+@@ -184,7 +178,7 @@
    "mass-editor-search-not-found": "No config property found, consider changing the search query",
    "mass-editor-values": "Edit the selected config {PLURAL:n|property|properties}",
    "multiple-games": "Multiple games",
@@ -3410,7 +4308,7 @@ index d25fe57..91d588a 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -196,7 +189,7 @@
+@@ -196,7 +190,7 @@
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
    "notify-release": "New release notification",
@@ -3419,7 +4317,7 @@ index d25fe57..91d588a 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-@@ -229,19 +222,16 @@
+@@ -229,19 +223,16 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -3442,7 +4340,7 @@ index d25fe57..91d588a 100644
    "sidenav-toggle": "Toggle navigation",
    "stable": "Stable",
    "statistics": "Statistics",
-@@ -249,14 +239,14 @@
+@@ -249,14 +240,14 @@
    "statistics-uptime": "Uptime",
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
@@ -3460,7 +4358,7 @@ index d25fe57..91d588a 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +269,7 @@
+@@ -279,8 +270,7 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
@@ -12258,7 +13156,7 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..f00cd31 100644
+index a23a71d..11f03e1 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
 @@ -20,20 +20,39 @@ export class Bot {
@@ -12302,7 +13200,7 @@ index a23a71d..f00cd31 100644
      if (!this.active) return BotStatus.DISABLED;
      if (!this.isConnected) return BotStatus.OFFLINE;
      if (this.paused || this.timeRemaining === '00:00:00') return BotStatus.ONLINE;
-@@ -42,10 +61,14 @@ export class Bot {
+@@ -42,10 +61,18 @@ export class Bot {
    }
  
    get statusText() {
@@ -12310,14 +13208,20 @@ index a23a71d..f00cd31 100644
 +
      const statusText = Vue.i18n.translate(`bot-status-${this.status}`);
  
-     if (this.status === 'farming' && this.currentGamesFarming.length === 1) return `${statusText} - ${this.currentGamesFarming[0].GameName}`;
-     if (this.status === 'farming' && this.currentGamesFarming.length > 1) return `${statusText} - ${Vue.i18n.translate('multiple-games')}`;
-+    if (this.status === 'online' && this.currentGamesPlaying.length === 1) return `${statusText} - ${this.currentGamesPlaying[0].GameName || this.currentGamesPlaying[0].AppID}`;
-+    if (this.status === 'online' && this.currentGamesPlaying.length > 1) return `${statusText} - ${Vue.i18n.translate('multiple-games')}`;
+-    if (this.status === 'farming' && this.currentGamesFarming.length === 1) return `${statusText} - ${this.currentGamesFarming[0].GameName}`;
+-    if (this.status === 'farming' && this.currentGamesFarming.length > 1) return `${statusText} - ${Vue.i18n.translate('multiple-games')}`;
++    // User-chosen status wording (2026-12-11): playing one game is
++    // "On <game>", several games "On Game's", online with nothing
++    // playing "Do Nothing".
++    const games = (this.status === 'farming') ? this.currentGamesFarming : this.currentGamesPlaying;
++
++    if ((this.status === 'farming' || this.status === 'online') && games.length === 1) return `On ${games[0].GameName || games[0].AppID}`;
++    if ((this.status === 'farming' || this.status === 'online') && games.length > 1) return "On Game's";
++    if (this.status === 'online') return 'Do Nothing';
      if (this.status === 'disabled' && this.requiredInput !== 0) return Vue.i18n.translate('bot-status-input');
  
      return statusText;
-@@ -128,6 +151,6 @@ export class Bot {
+@@ -128,6 +155,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
@@ -12727,6 +13631,368 @@ index 79ec151..d51fff9 100644
        commit('updateMemoryUsage', response.MemoryUsage);
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
+diff --git a/src/style/_container.scss b/src/style/_container.scss
+index 1ce4eb8..8ac8fba 100644
+--- a/src/style/_container.scss
++++ b/src/style/_container.scss
+@@ -1,11 +1,15 @@
+ .main-container {
+ 	height: 100%;
+ 	overflow: auto;
+-	padding: 1em;
++	padding: 0.5em 1.5em 1.5em;
++
++	@media screen and (max-width: 700px) {
++		padding: 0.5em 0.9em 1.2em;
++	}
+ }
+ 
+ .main-container--bot-profile {
+-  width: 400px;
++  width: 430px;
+ 
+   @media screen and (max-width: 530px) {
+     width: auto;
+@@ -20,12 +24,10 @@
+ 
+ .container {
+ 	background: var(--color-background-light);
+-	border-radius: 3px;
+-	border-top: 3px solid var(--color-theme);
+-	box-shadow: 0 1px 1px rgba(0, 0, 0, 0.1);
++	border-radius: 20px;
+ 	margin-bottom: 1em;
+ 	max-width: 100%;
+-	padding: 1em;
++	padding: 1.4em;
+ 
+ 	&:last-child {
+ 		margin-bottom: 0;
+diff --git a/src/style/_form.scss b/src/style/_form.scss
+index 0807289..a707b99 100644
+--- a/src/style/_form.scss
++++ b/src/style/_form.scss
+@@ -83,20 +83,20 @@
+ }
+ 
+ .form-item__input {
+-	background-color: var(--color-background);
+-	border: 1px solid rgba($color-text-dark, 0.1);
+-	border-radius: 0.1875em;
++	background-color: var(--color-input);
++	border: 0;
++	border-radius: 999px;
+ 	box-shadow: none;
+ 	box-sizing: border-box;
+ 	color: inherit;
+ 	display: block;
+ 	font-size: 0.9375em;
+ 	height: 2.66667em;
+-	padding: 0 8px;
++	padding: 0 1.2em;
+ 	width: 100%;
+ 
+ 	&:focus, &.form-item__input--focus {
+-		outline: var(--color-theme) auto 5px;
++		outline: 2px solid var(--color-text-dark); outline-offset: -2px;
+ 	}
+ }
+ 
+@@ -106,6 +106,7 @@
+ }
+ 
+ .form-item__input--tag-wrapper {
++	border-radius: 20px;
+ 	display: flex;
+ 	flex-wrap: wrap;
+ 	height: auto;
+@@ -130,7 +131,9 @@
+ }
+ 
+ .form-item__textarea {
+-	border-color: var(--color-border);
++	background: var(--color-input);
++	border: 0;
++	border-radius: 16px;
+ 	box-sizing: border-box;
+ 	max-width: 100%;
+ 	padding: 0.5em;
+@@ -144,10 +147,10 @@
+ 
+ .form-item__tag {
+ 	align-items: center;
+-	background: var(--color-navigation);
++	background: var(--color-button-default);
+ 	border: 0 solid transparent;
+-	border-radius: 0.1875em;
+-	color: var(--color-text);
++	border-radius: 999px;
++	color: var(--color-button-text);
+ 	display: inline-flex;
+ 	flex-shrink: 0;
+ 	font-size: 0.9375em;
+@@ -155,7 +158,7 @@
+ 	line-height: 1.2;
+ 	margin: 0 0.5em 0.5em 0;
+ 	min-height: 0;
+-	padding: 0.25em 0.5em;
++	padding: 0.3em 0.8em;
+ 	transition: background .5s;
+ }
+ 
+@@ -170,7 +173,7 @@
+ }
+ 
+ .form-item__description {
+-	color: var(--color-text-dark);
++	color: var(--color-text-secondary);
+ 	font-size: 0.85em;
+ 	grid-area: description;
+ 	margin-right: 0.1em;
+@@ -179,8 +182,9 @@
+ 
+ .form-item__description-content {
+ 	a {
+-		color: var(--color-theme);
+-		text-decoration: none;
++		color: var(--color-text-dark);
++		font-weight: 600;
++		text-decoration: underline;
+ 	}
+ 
+ 	td, th {
+@@ -201,7 +205,7 @@
+ }
+ 
+ .form-group {
+-	border: 0 solid var(--color-theme-dark);
++	border: 0 solid var(--color-border);
+ 	border-top-width: 1px;
+ 	font-family: inherit;
+ 	margin-bottom: 1em;
+@@ -218,7 +222,7 @@
+ }
+ 
+ .form-group__legend {
+-	color: var(--color-theme);
++	color: var(--color-text-dark);
+ 	font-size: 0.75em;
+ 	font-weight: 600;
+ 	line-height: 0;
+@@ -263,9 +267,12 @@
+ 	align-items: center;
+ 	background: var(--color-button-default);
+ 	border: 0 solid transparent;
+-	border-radius: 0.1875em;
++	border-radius: 999px;
+ 	box-sizing: border-box;
+-	color: var(--color-text);
++	color: var(--color-button-text);
++	font-weight: 600;
++	gap: 0.6em;
++	letter-spacing: -0.01em;
+ 	cursor: pointer;
+ 	display: inline-flex;
+ 	font-size: 0.9375em;
+@@ -274,12 +281,21 @@
+ 	margin: 0;
+ 	min-height: 2.66667em;
+ 	outline: none;
+-	padding: 0.5em 1.5em;
++	padding: 0.5em 1.4em;
+ 	text-align: center;
+ 	transition: background .3s;
+ 
+ 	&:hover, &.button--active {
+-		background: var(--color-theme);
++		background: var(--color-theme-light);
++	}
++
++	&::after {
++		background: var(--color-button-text);
++		border-radius: 50%;
++		content: '';
++		flex: none;
++		height: 0.42em;
++		width: 0.42em;
+ 	}
+ }
+ 
+@@ -298,20 +314,26 @@
+ }
+ 
+ .button--confirm {
+-	background: var(--color-theme);
++	background: var(--color-button-default);
+ 
+ 	&:hover, &.button--active {
+ 		background: var(--color-theme-light);
+ 	}
+ }
+ 
++.button--small::after, .button--link::after, .checkbox .button::after, .button.input-option__item::after {
++	content: none;
++}
++
+ .button--link {
+ 	background: transparent;
+-	color: var(--color-theme);
++	color: var(--color-text-dark);
++	text-decoration: underline;
++	text-underline-offset: 4px;
+ 
+ 	&:hover, &.button--active {
+ 		background: transparent;
+-		color: var(--color-theme-light);
++		color: var(--color-text-secondary);
+ 	}
+ 
+ 	&:disabled {
+@@ -336,15 +358,15 @@
+ .button-group {
+ 	.button {
+ 		border-radius: 0;
+-		border-right: 1px solid rgba(0, 0, 0, 0.1);
++		border-right: 1px solid rgba(128, 128, 128, 0.25);
+ 		margin-right: 0;
+ 
+ 		&:first-of-type {
+-			border-radius: 0.1875em 0 0 0.1875em;
++			border-radius: 999px 0 0 999px;
+ 		}
+ 
+ 		&:last-of-type {
+-			border-radius: 0 0.1875em 0.1875em 0;
++			border-radius: 0 999px 999px 0;
+ 			border-right: 0;
+ 		}
+ 	}
+@@ -372,7 +394,7 @@ table {
+ 	}
+ 
+ 	tr {
+-		background-color: var(--color-background);
++		background-color: var(--color-input);
+ 
+ 		&:nth-child(2n) {
+ 			background-color: var(--color-background-light);
+diff --git a/src/style/_terminal.scss b/src/style/_terminal.scss
+index eb4686c..5d846be 100644
+--- a/src/style/_terminal.scss
++++ b/src/style/_terminal.scss
+@@ -1,16 +1,16 @@
+ @import './settings';
+ 
+ .terminal {
+-	background: black;
+-	box-shadow: 0 1px 1px rgba(0, 0, 0, 0.1);
++	background: #0a0a0a;
++	border-radius: 20px;
+ 	box-sizing: border-box;
+-	color: var(--color-text);
++	color: #fff;
+ 	cursor: text;
+ 	font-family: monospace, monospace;
+ 	height: 100%;
+ 	line-height: 1;
+ 	overflow-y: auto;
+-	padding: 0.5em 1em;
++	padding: 1em 1.25em;
+ 	width: 100%;
+ 
+ 	@media screen and (max-width: 600px) {
+diff --git a/src/style/_tooltip.scss b/src/style/_tooltip.scss
+index afb002f..b1f5375 100644
+--- a/src/style/_tooltip.scss
++++ b/src/style/_tooltip.scss
+@@ -7,7 +7,7 @@
+ 	.tooltip-inner {
+ 		background: var(--color-navigation);
+ 		color: var(--color-text);
+-		border-radius: 4px;
++		border-radius: 999px;
+ 		padding: 0.25em 0.75em;
+ 	}
+ 
+diff --git a/src/style/_typhography.scss b/src/style/_typhography.scss
+index ad66b12..267790c 100644
+--- a/src/style/_typhography.scss
++++ b/src/style/_typhography.scss
+@@ -3,7 +3,7 @@
+ 	text-align: center;
+ 
+ 	&:after {
+-		border-bottom: 2px solid var(--color-theme);
++		border-bottom: 2px solid var(--color-text-dark);
+ 		bottom: -0.25em;
+ 		content: '';
+ 		left: 50%;
+diff --git a/src/style/partials/_multiselect.scss b/src/style/partials/_multiselect.scss
+index ce9513a..22a92d8 100644
+--- a/src/style/partials/_multiselect.scss
++++ b/src/style/partials/_multiselect.scss
+@@ -2,7 +2,7 @@
+ 
+ .multiselect {
+   border: 1px solid rgba(var(--color-text-dark), 0.1);
+-  border-radius: 0.1875em;
++  border-radius: 999px;
+ 
+   @media screen and (max-height: 835px), screen and (max-width: 1366px) {
+     min-height: 20px;
+@@ -27,7 +27,7 @@
+ .multiselect__input,
+ .multiselect__single {
+   font-size: inherit;
+-  background: var(--color-background);
++  background: var(--color-input);
+ }
+ 
+ .multiselect__single {
+@@ -53,13 +53,13 @@
+ 
+ .multiselect__tags,
+ .multiselect__spinner {
+-  background: var(--color-background);
++  background: var(--color-input);
+   border-color: var(--color-border);
+ }
+ 
+ .multiselect__content-wrapper {
+   top: 35px;
+-  background: var(--color-background);
++  background: var(--color-input);
+   border-color: var(--color-border);
+   color: var(--color-text-dark);
+ }
+@@ -114,7 +114,7 @@
+ 
+ .multiselect__option--selected {
+   color: var(--color-theme);
+-  background: var(--color-background);
++  background: var(--color-input);
+ }
+ 
+ .multiselect__option--selected.multiselect__option--highlight:hover {
+diff --git a/src/style/settings.scss b/src/style/settings.scss
+index 119de36..ccba686 100644
+--- a/src/style/settings.scss
++++ b/src/style/settings.scss
+@@ -9,10 +9,10 @@ $color-text: #fff;
+ $color-text-dark: #111113;
+ $color-text-info: #ff7300;
+ 
+-$color-status-disabled: #bfc3cb;
+-$color-status-offline: #898989;
+-$color-status-online: #57cbde;
+-$color-status-farming: #90ba3c;
++$color-status-disabled: #c9cfc9;
++$color-status-offline: #8a8f8a;
++$color-status-online: #22c55e;
++$color-status-farming: #e86a2c;
+ 
+ $size-navigation: 15rem;
+ $size-navigation-small: 3rem;
 diff --git a/src/utils/commandsList.js b/src/utils/commandsList.js
 new file mode 100644
 index 0000000..92e2d89
@@ -13205,10 +14471,22 @@ index 65bddb2..245cc85 100644
    }
  
 diff --git a/src/views/Bots.vue b/src/views/Bots.vue
-index 48d515c..417876a 100644
+index 48d515c..bdf816a 100644
 --- a/src/views/Bots.vue
 +++ b/src/views/Bots.vue
-@@ -7,9 +7,9 @@
+@@ -1,15 +1,22 @@
+ <template>
+   <main class="main-container main-container--fullheight bots-overview">
+     <AsfFarmingInfo></AsfFarmingInfo>
++    <div class="bots-toolbar">
++      <h1 class="bots-toolbar__title">{{ $t('bots') }} <span class="bots-toolbar__count">— {{ onlineCount }} online</span></h1>
++      <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-create' }">
++        <button class="button" @click="navigate">{{ $t('bot-new') }}</button>
++      </router-link>
++    </div>
+     <AsfBots></AsfBots>
+     <AsfBotsFilter></AsfBotsFilter>
+   </main>
  </template>
  
  <script>
@@ -13218,9 +14496,54 @@ index 48d515c..417876a 100644
 +  import AsfFarmingInfo from '../components/XRF/FarmingInfo.vue';
 +  import AsfBots from '../components/XRF/Bots.vue';
 +  import AsfBotsFilter from '../components/XRF/BotsFilter.vue';
++  import { mapGetters } from 'vuex';
  
    export default {
      name: 'BotsOverview',
+@@ -19,14 +26,41 @@
+       };
+     },
+     components: { AsfBots, AsfFarmingInfo, AsfBotsFilter },
++    computed: {
++      ...mapGetters({ bots: 'bots/bots' }),
++      onlineCount() {
++        return this.bots.filter(bot => bot.isConnected).length;
++      },
++    },
+   };
+ </script>
+ 
+ <style lang="scss">
+   .bots-overview {
+     display: grid;
+-    grid-gap: 1rem;
++    grid-gap: 0.85rem;
+     grid-template-columns: 1fr;
+-    grid-template-rows: min-content min-content;
++    grid-template-rows: min-content min-content min-content;
++  }
++
++  .bots-toolbar {
++    align-items: center;
++    display: flex;
++    flex-wrap: wrap;
++    gap: 0.6rem;
++    justify-content: space-between;
++    margin-top: 0.4rem;
++  }
++
++  .bots-toolbar__title {
++    font-size: 1.25rem;
++    font-weight: 600;
++    letter-spacing: -0.025em;
++    margin: 0;
++  }
++
++  .bots-toolbar__count {
++    color: var(--color-text-secondary);
++    font-weight: 500;
+   }
+ </style>
 diff --git a/src/views/Commands.vue b/src/views/Commands.vue
 index 45901f5..579febe 100644
 --- a/src/views/Commands.vue
@@ -13655,11 +14978,17 @@ index 621304f..9639a38 100644
      },
    };
 diff --git a/src/views/modals/Bot.vue b/src/views/modals/Bot.vue
-index 15878f1..c5b7a23 100644
+index 15878f1..2135eda 100644
 --- a/src/views/modals/Bot.vue
 +++ b/src/views/modals/Bot.vue
-@@ -21,13 +21,13 @@
-       <div class="bot-profile__actions">
+@@ -18,19 +18,20 @@
+         <p class="bot-profile__status">{{ bot.statusText }}</p>
+       </div>
+ 
+-      <div class="bot-profile__actions">
++    </div>
++
++    <div class="bot-profile__actions">
          <BotLink v-tooltip="$t('bot-fav-buttons-config')" icon="wrench" :link="{ name: 'bot-config', params: { bot: bot.name } }"></BotLink>
          <BotLink v-tooltip="$t('bot-fav-buttons-bgr')" icon="key" :link="{ name: 'bot-bgr', params: { bot: bot.name } }"></BotLink>
 -        <BotLink v-tooltip="$t('bot-fav-buttons-2fa')" icon="lock" :link="{ name: 'bot-2fa', params: { bot: bot.name } }"></BotLink>
@@ -13676,8 +15005,11 @@ index 15878f1..c5b7a23 100644
 +        <BotAction v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="hand" @click="stop"></BotAction>
  
          <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="pull-right"></BotLink>
-       </div>
-@@ -51,6 +51,7 @@
+-      </div>
+     </div>
+ 
+     <div class="bot-farming-info">
+@@ -51,6 +52,7 @@
    import BotFarmingInfo from '../../components/Bot/FarmingInfo.vue';
    import BotGames from '../../components/Bot/Games.vue';
    import BotLink from '../../components/Bot/Link.vue';
@@ -13685,7 +15017,7 @@ index 15878f1..c5b7a23 100644
    import getUserInputType from '../../utils/getUserInputType';
  
    export default {
-@@ -58,9 +59,10 @@
+@@ -58,9 +60,10 @@
      components: {
        BotAction, BotFarmingInfo, BotGames, BotLink,
      },
@@ -13697,7 +15029,7 @@ index 15878f1..c5b7a23 100644
        }),
        bot() {
          return this.$store.getters['bots/bot'](this.$route.params.bot);
-@@ -102,6 +104,8 @@
+@@ -102,6 +105,8 @@
          await this.update({ paused: false });
        },
        async start() {
@@ -13706,7 +15038,7 @@ index 15878f1..c5b7a23 100644
          const inputType = getUserInputType(this.bot.requiredInput);
  
          if (this.isRunningHeadless && inputType !== 'None') {
-@@ -109,12 +113,18 @@
+@@ -109,12 +114,18 @@
            return;
          }
  
@@ -13729,6 +15061,103 @@ index 15878f1..c5b7a23 100644
        },
      },
    };
+@@ -122,23 +133,22 @@
+ 
+ <style lang="scss">
+   .bot-profile {
++    align-items: center;
+     display: grid;
+-    grid-column-gap: 0.5em;
+-    grid-template-areas: 'avatar meta' 'avatar actions';
++    gap: 0.8em;
+     grid-template-columns: auto 1fr;
+-    grid-template-rows: auto auto;
++    padding-right: 2.2em;
+   }
+ 
+   .bot-profile__avatar-wrapper {
+-    background: var(--color-status);
+-    grid-area: avatar;
+-    height: 75px;
+-    padding: 2px;
+-    width: 75px;
++    height: 52px;
++    width: 52px;
+   }
+ 
+   .bot-profile__avatar {
++    border-radius: 50%;
+     height: 100%;
++    object-fit: cover;
+     width: 100%;
+   }
+ 
+@@ -147,22 +157,28 @@
+   }
+ 
+   .bot-profile__info {
+-    display: flex;
+     align-items: center;
++    display: flex;
+   }
+ 
+   .bot-profile__wallet {
++    color: var(--color-text-secondary);
++    font-size: 0.85em;
+     text-align: right;
+     white-space: nowrap;
+   }
+ 
+   .bot-profile__name {
++    font-size: 1.15em;
++    font-weight: 600;
++    letter-spacing: -0.025em;
+     margin: 0;
+   }
+ 
+   .bot-profile__status {
+-    font-style: italic;
+-    margin: 0;
++    color: var(--color-text-secondary);
++    font-size: 0.85em;
++    margin: 0.15em 0 0;
+   }
+ 
+   .bot-profile__name,
+@@ -174,26 +190,18 @@
+     width: 100%;
+   }
+ 
+-  .bot-profile__buttons {
+-    grid-area: buttons;
+-  }
+-
+   .bot-profile__actions {
+     align-items: center;
+-    grid-area: actions;
+     display: flex;
++    gap: 0.5em;
++    margin-top: 1em;
+   }
+ 
+   .bot-farming-info {
+-    display: grid;
+-    grid-gap: 0.7em;
+-    grid-template-columns: repeat(3, 1fr);
+-    margin: 1em 0 0;
+-    width: 100%;
+-
+-    @media screen and (max-width: 530px) {
+-      grid-gap: 0.5em;
+-      grid-template-columns: 1fr;
+-    }
++    display: flex;
++    flex-wrap: wrap;
++    gap: 0.4em;
++    justify-content: flex-start;
++    margin: 0.85em 0 0;
+   }
+ </style>
 diff --git a/src/views/modals/Bot2FA.vue b/src/views/modals/Bot2FA.vue
 deleted file mode 100644
 index 4c6b205..0000000
