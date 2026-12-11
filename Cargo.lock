@@ -3133,11 +3133,11 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xrf-commands"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "xrf-config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "xrf-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -3164,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "xrf-ipc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "serde",
@@ -3177,7 +3177,7 @@ dependencies = [
 
 [[package]]
 name = "xrf-steam"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "prost",
@@ -3191,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "xrfarm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
  "sha1 0.10.7",

@@ -9,7 +9,7 @@
 XRFarm logs into your Steam accounts, plays your games for you, and collects the
 trading cards that drop. You control everything from a simple web page in your
 browser. No Steam client needs to be running, and it uses very little memory
-(about 70 MB with five bots), so it is happy on a small home server, a VPS, or
+(about 30–70 MB with five bots), so it is happy on a small home server, a VPS, or
 a Raspberry Pi.
 
 It is a from-scratch Rust rewrite inspired by
@@ -64,34 +64,34 @@ You need: a computer or server that stays on, and a Steam account.
 
 2. **Extract** it anywhere you like, for example your home folder.
 
-3. **Create a folder named `config`** inside the extracted folder, next to the
-   `xrfarm` program. This is where your bots and settings will live.
-
-   ```
-   XRFarm/
-   ├── xrfarm        (xrfarm.exe on Windows)
-   ├── www/          (the web panel)
-   ├── config/       ← create this folder
-   ├── LICENSE
-   └── README.md
-   ```
-
-4. **Run it:**
+3. **Run it:**
    - Linux: `./xrfarm` (if it refuses to start, run `chmod +x xrfarm` once)
    - Windows: double-click `xrfarm.exe`
 
    Leave this window/program running — closing it stops your bots.
 
-5. **Open the panel** in your browser: <http://localhost:1242>
+   On first run XRFarm creates a `config/` folder next to the program by
+   itself — that is where your bots and settings live:
+
+   ```
+   XRFarm/
+   ├── xrfarm        (xrfarm.exe on Windows)
+   ├── www/          (the web panel)
+   ├── config/       ← created automatically on first run
+   ├── LICENSE
+   └── README.md
+   ```
+
+4. **Open the panel** in your browser: <http://localhost:1242>
    (If XRFarm runs on another machine, use that machine's address instead,
    for example `http://192.168.1.10:1242`.)
 
-6. **Set a panel password** (strongly recommended — anyone who can open the
+5. **Set a panel password** (strongly recommended — anyone who can open the
    panel can control your bots). Go to **XRF config**, set **IPCPassword** to a
-   password of your choice, save, then restart XRFarm. From now on the panel
-   asks for that password.
+   password of your choice and save. It applies immediately — no restart
+   needed — and from then on the panel asks for that password.
 
-7. **Add your first bot.** Go to **Bots → Create new bot** and fill in:
+6. **Add your first bot.** Go to **Bots → Create new bot** and fill in:
    - **Name** — any name you like, e.g. `MyBot`
    - **SteamLogin** — the account's Steam username
    - **SteamPassword** — the account's password
@@ -103,7 +103,7 @@ You need: a computer or server that stays on, and a Steam account.
    list once it is connected — if the login fails, nothing is saved, so you
    can simply try again.
 
-8. **Done!** Your bot starts farming cards by itself. Repeat step 7 for more
+7. **Done!** Your bot starts farming cards by itself. Repeat step 6 for more
    accounts.
 
 ## Good to know
