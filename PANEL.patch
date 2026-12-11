@@ -3209,7 +3209,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..c5e6bae 100644
+index d25fe57..91d588a 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -3390,7 +3390,7 @@ index d25fe57..c5e6bae 100644
    "success": "Success",
    "tag-placeholder": "Press enter to save Steam ID",
 -  "terminal-available-commands": "Available ASF commands: {commands}\n\nAvailable ASF-ui commands: {uiCommands}",
-+  "terminal-available-commands": "Available XRF commands: {commands}\n\nAvailable XRF commands: {uiCommands}",
++  "terminal-available-commands": "Available XRF commands: {commands}\n\nAvailable UI commands: {uiCommands}",
    "terminal-command-clear": "Clears the entire terminal output",
    "terminal-command-clear-history": "Clears the entire terminal history",
    "terminal-command-cleared": "Terminal history has been cleared.",
@@ -12652,6 +12652,73 @@ index 79ec151..d51fff9 100644
        commit('updateMemoryUsage', response.MemoryUsage);
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
+diff --git a/src/utils/commandsList.js b/src/utils/commandsList.js
+new file mode 100644
+index 0000000..92e2d89
+--- /dev/null
++++ b/src/utils/commandsList.js
+@@ -0,0 +1,61 @@
++// The commands XRFarm actually understands, with plain-language help.
++// Shown on the Commands page: the `commands` list, `help <command>`
++// and tab-completion all read this. It replaces the old runtime
++// download of the ASF wiki Commands table, which listed ASF commands
++// XRFarm does not have (POINTS and friends) in ASF's wording.
++// Syntax tokens in <angle brackets> are required, [square brackets]
++// optional; <Bots> is a bot name, or XRF for all bots at once.
++// Access is the minimum Steam-chat permission for the command
++// (SteamUserPermissions / SteamOwnerID); in this panel every command
++// runs as owner. ENCRYPT and HASH are parsed by the server but have
++// no handler, so they are deliberately not listed.
++export default [
++  { command: '2fa <Bots>', access: 'Master', description: "Shows the current Steam Guard code for the bot's account, if a mobile authenticator file (.maFile) is set up for it." },
++  { command: '2fano [<Bots>]', access: 'Master', description: 'Rejects all pending mobile confirmations (trades and market listings) for the bot.' },
++  { command: '2faok [<Bots>]', access: 'Master', description: 'Accepts all pending mobile confirmations (trades and market listings) for the bot.' },
++  { command: 'addlicense <Bots> <AppIDs>', access: 'Operator', description: "Adds a free game or package to the bot's account by AppID, for example: addlicense Friday 730. Separate several AppIDs with commas. This is how free Steam promotions are claimed." },
++  { command: 'al <Bots> <AppIDs>', access: 'Operator', description: 'Short for addlicense.' },
++  { command: 'ala <AppIDs>', access: 'Operator', description: "Adds a free game or package to every bot's account by AppID. Short for addlicense XRF." },
++  { command: 'balance [<Bots>]', access: 'Master', description: "Shows the Steam wallet balance of the bot's account." },
++  { command: 'bgr [<Bots>]', access: 'Master', description: 'Shows game keys that are waiting to be redeemed in the background.' },
++  { command: 'bgrclear [<Bots>]', access: 'Master', description: 'Clears the list of game keys waiting to be redeemed in the background.' },
++  { command: 'exit', access: 'Owner', description: 'Shuts XRFarm down. Only works from the server console, not from this panel or Steam chat.' },
++  { command: 'farm [<Bots>]', access: 'Master', description: 'Shows which games the bot still has to farm for trading cards, and how many card drops are left.' },
++  { command: 'fb [<Bots>]', access: 'Master', description: "Shows the bot's farming blacklist: games that are never farmed." },
++  { command: 'fbadd <Bots> <AppIDs>', access: 'Master', description: "Adds games, by AppID, to the bot's farming blacklist so they are never farmed." },
++  { command: 'fbrm <Bots> <AppIDs>', access: 'Master', description: "Removes games, by AppID, from the bot's farming blacklist." },
++  { command: 'fq [<Bots>]', access: 'Master', description: "Shows the bot's farming queue: games that are farmed before all others." },
++  { command: 'fqadd <Bots> <AppIDs>', access: 'Master', description: "Adds games, by AppID, to the bot's farming queue so they are farmed first." },
++  { command: 'fqrm <Bots> <AppIDs>', access: 'Master', description: "Removes games, by AppID, from the bot's farming queue." },
++  { command: 'input <Bots> <Type> <Value>', access: 'Master', description: 'Answers a question the bot is waiting on, for example a Steam Guard code: input Friday SteamGuard 12345. Types: Login, Password, SteamGuard, SteamParentalCode, TwoFactorAuthentication, DeviceID.' },
++  { command: 'inventory [<Bots>]', access: 'Operator', description: "Counts the items in the bot's Steam inventory." },
++  { command: 'level [<Bots>]', access: 'Master', description: "Shows the Steam level of the bot's account." },
++  { command: 'loot <Bots>', access: 'Master', description: "Sends the bot's farmed items (trading cards, booster packs and the like) to the master account in a trade offer. Which item types are sent is set by LootableTypes in the bot config." },
++  { command: 'mab [<Bots>]', access: 'Master', description: "Shows the bot's SteamTradeMatcher blacklist: accounts it will not match trades with." },
++  { command: 'mabadd <Bots> <SteamIDs>', access: 'Master', description: "Adds accounts, by SteamID, to the bot's SteamTradeMatcher blacklist." },
++  { command: 'mabrm <Bots> <SteamIDs>', access: 'Master', description: "Removes accounts, by SteamID, from the bot's SteamTradeMatcher blacklist." },
++  { command: 'nickname <Bots> [<Nickname>]', access: 'Master', description: "Changes the bot's Steam profile name. Without a nickname it resets to the account name." },
++  { command: 'owns <Bots> [<Game>]', access: 'Operator', description: 'Checks whether the bot owns a game, by name or AppID. Without a game it lists everything the bot owns.' },
++  { command: 'pause <Bots>', access: 'FamilySharing', description: 'Pauses farming. The bot stays online and plays its idle games instead, and resumes by itself after a while. See also pause~ and pause&.' },
++  { command: 'pause& <Bots> [<Seconds>]', access: 'FamilySharing', description: 'Pauses farming and resumes automatically after the given number of seconds.' },
++  { command: 'pause~ <Bots>', access: 'Operator', description: 'Pauses farming until you resume it yourself with the resume command. No automatic resume.' },
++  { command: 'play <Bots> <AppIDs>', access: 'Master', description: 'Makes the bot play the given games, by AppID, until farming takes over again. Separate several AppIDs with commas.' },
++  { command: 'privacy <Bots> <Settings>', access: 'Master', description: "Changes the bot's Steam profile privacy: Private, FriendsOnly or Public." },
++  { command: 'redeem <Bots> <Keys>', access: 'Operator', description: "Redeems one or more Steam keys on the bot's account. Separate keys with commas." },
++  { command: 'redeem^ <Bots> <Modes> <Keys>', access: 'Operator', description: 'Redeems Steam keys with extra options (modes), for example distributing keys to other bots. Most people can use plain redeem instead.' },
++  { command: 'reset [<Bots>]', access: 'Master', description: 'Makes the bot re-check its badges right away instead of waiting for the next farming check.' },
++  { command: 'restart [<Bots>]', access: 'Owner', description: 'Restarts the bot: it logs out of Steam and back in.' },
++  { command: 'resume <Bots>', access: 'FamilySharing', description: 'Resumes farming after a pause.' },
++  { command: 'start <Bots>', access: 'Master', description: 'Starts the bot: it logs in to Steam and begins farming. A bot you stopped stays stopped across restarts until you start it again.' },
++  { command: 'stats [<Bots>]', access: 'Owner', description: 'Shows farming statistics for the bot.' },
++  { command: 'status [<Bots>]', access: 'FamilySharing', description: 'Shows what a bot is doing right now: online, farming (and which game), paused or offline. Use XRF as the bot name to see all bots at once.' },
++  { command: 'stop <Bots>', access: 'Master', description: 'Stops the bot and logs it out of Steam. It stays stopped across restarts until you start it again.' },
++  { command: 'tb [<Bots>]', access: 'Master', description: "Shows the bot's trading blacklist: accounts whose trade offers are always declined." },
++  { command: 'tbadd <Bots> <SteamIDs>', access: 'Master', description: "Adds accounts, by SteamID, to the bot's trading blacklist." },
++  { command: 'tbrm <Bots> <SteamIDs>', access: 'Master', description: "Removes accounts, by SteamID, from the bot's trading blacklist." },
++  { command: 'transfer <Bots> <DestinationBot>', access: 'Master', description: "Moves the bot's items to another bot's account, for example: transfer Friday Main. Which item types are moved is set by TransferableTypes in the bot config." },
++  { command: 'transfer^ <Bots> <DestinationBot> [<AppIDs>]', access: 'Master', description: "Like transfer, but only moves items belonging to the given games, by AppID." },
++  { command: 'unpack [<Bots>]', access: 'Master', description: "Opens all booster packs in the bot's inventory." },
++  { command: 'update', access: 'Owner', description: 'XRFarm does not update itself, so this command only explains that.' },
++  { command: 'version', access: 'FamilySharing', description: 'Shows the XRFarm version.' },
++];
 diff --git a/src/utils/compareVersion.js b/src/utils/compareVersion.js
 deleted file mode 100644
 index 0caf3bd..0000000
@@ -12695,6 +12762,18 @@ index 9ecd8e2..6eaff5a 100644
    { name: Vue.i18n.translate('log'), fields: [Vue.i18n.translate('log-previous-amount'), Vue.i18n.translate('log-information'), Vue.i18n.translate('log-timestamp')] },
  ];
  
+diff --git a/src/utils/createVirtualDOM.js b/src/utils/createVirtualDOM.js
+deleted file mode 100644
+index 35fbb98..0000000
+--- a/src/utils/createVirtualDOM.js
++++ /dev/null
+@@ -1,6 +0,0 @@
+-export default function createVirtualDOM(html) {
+-  const virtualDocument = document.implementation.createHTMLDocument();
+-  const virtualDocumentHMLT = virtualDocument.createElement('html');
+-  virtualDocumentHMLT.innerHTML = html;
+-  return virtualDocumentHMLT;
+-}
 diff --git a/src/utils/fetchConfigSchema.js b/src/utils/fetchConfigSchema.js
 index 58a207a..cc54a79 100644
 --- a/src/utils/fetchConfigSchema.js
@@ -12710,6 +12789,52 @@ index 58a207a..cc54a79 100644
  };
  
  const numericFormats = {
+diff --git a/src/utils/fetchWiki.js b/src/utils/fetchWiki.js
+deleted file mode 100644
+index 6c1aa02..0000000
+--- a/src/utils/fetchWiki.js
++++ /dev/null
+@@ -1,31 +0,0 @@
+-import * as http from '../plugins/http';
+-import getLocaleForWiki from './getLocaleForWiki';
+-
+-async function getEndpoint(page, version, locale) {
+-  const wikiLocale = getLocaleForWiki(locale);
+-  const defaultEndpoint = `www/github/wiki/page/${page}${wikiLocale}`;
+-
+-  if (!version) return defaultEndpoint;
+-
+-  const currentRelease = await http.get('www/github/release');
+-  if (version >= currentRelease.Version) return defaultEndpoint;
+-
+-  const oldRelease = await http.get(`www/github/release/${version}`);
+-  const nextReleaseTime = new Date(oldRelease.ReleasedAt);
+-  const wikiHistory = await http.get(`www/github/wiki/history/${page}${wikiLocale}`);
+-
+-  const wikiRevisions = Object.entries(wikiHistory).map(revision => ({
+-    id: revision[0],
+-    releaseTime: new Date(revision[1]),
+-  }));
+-
+-  wikiRevisions.sort((a, b) => new Date(b.releaseTime) - new Date(a.releaseTime));
+-
+-  const latestWikiRevision = wikiRevisions.find(({ releaseTime }) => releaseTime < nextReleaseTime);
+-  return (latestWikiRevision) ? `${defaultEndpoint}?revision=${latestWikiRevision.id}` : defaultEndpoint;
+-}
+-
+-export default async function fetchWiki(page, version, locale) {
+-  const endpoint = await getEndpoint(page, version, locale);
+-  return http.get(endpoint);
+-}
+diff --git a/src/utils/getLocaleForWiki.js b/src/utils/getLocaleForWiki.js
+deleted file mode 100644
+index 30c9231..0000000
+--- a/src/utils/getLocaleForWiki.js
++++ /dev/null
+@@ -1,3 +0,0 @@
+-export default function getLocaleForWiki(locale) {
+-  return (locale !== 'en-US') ? `-${locale}` : '';
+-}
 diff --git a/src/utils/getStatus.js b/src/utils/getStatus.js
 index 50e6fe8..2fb8dfa 100644
 --- a/src/utils/getStatus.js
@@ -12943,10 +13068,28 @@ index 48d515c..417876a 100644
    export default {
      name: 'BotsOverview',
 diff --git a/src/views/Commands.vue b/src/views/Commands.vue
-index 45901f5..0f1dcab 100644
+index 45901f5..579febe 100644
 --- a/src/views/Commands.vue
 +++ b/src/views/Commands.vue
-@@ -94,7 +94,7 @@
+@@ -31,9 +31,8 @@
+ <script>
+   import { mapGetters } from 'vuex';
+   import * as storage from '../utils/storage';
+-  import fetchWiki from '../utils/fetchWiki';
+   import getSelectedText from '../utils/getSelectedText';
+-  import createVirtualDOM from '../utils/createVirtualDOM';
++  import commandsList from '../utils/commandsList';
+ 
+   class CommandsCache {
+     constructor(maxLength) {
+@@ -88,18 +87,18 @@
+         log: [],
+         commandHistory: new CommandsCache(20),
+         commandHistoryIndex: -1,
+-        asfCommands: [],
++        xrfCommands: commandsList,
+         lastTabPressTime: 0,
+       };
      },
      computed: {
        ...mapGetters({
@@ -12955,8 +13098,17 @@ index 45901f5..0f1dcab 100644
          timestamps: 'settings/timestamps',
        }),
        commands() {
-@@ -191,7 +191,7 @@
+         return [
+-          ...this.asfCommands.filter(({ command }) => command !== 'help'),
++          ...this.xrfCommands,
+           { command: 'oa', description: this.$t('terminal-command-oa') },
+           { command: 'r', description: this.$t('terminal-command-r') },
+           { command: 'r^', description: this.$t('terminal-command-r-mode') },
+@@ -189,9 +188,10 @@
+         switch (this.currentParameter.toLowerCase()) {
+           case '[bot]':
            case '[bots]':
++          case '<bots>':
            case '<targetbot>':
              // eslint-disable-next-line no-case-declarations
 -            const botGroups = ['ASF', '@ALL', '@FARMING', '@IDLE', '@OFFLINE', '@ONLINE'];
@@ -12964,7 +13116,27 @@ index 45901f5..0f1dcab 100644
  
              // eslint-disable-next-line no-case-declarations
              const suggestedBot = [...this.$store.getters['bots/bots'].map(bot => bot.name), ...botGroups]
-@@ -311,9 +311,9 @@
+@@ -209,7 +209,7 @@
+                 .find(name => name.toLowerCase().startsWith(this.currentParameterValue.toLowerCase()));
+             }
+ 
+-            if (this.selectedCommand === 'redeem^') {
++            if (this.selectedCommand === 'redeem^' || this.selectedCommand === 'transfer^') {
+               return ['FD', 'FF', 'FKMD', 'SD', 'SF', 'SI', 'SKMG', 'V']
+                 .find(name => name.toLowerCase().startsWith(this.currentParameterValue.toLowerCase()));
+             }
+@@ -240,9 +240,8 @@
+         });
+       },
+     },
+-    async created() {
++    created() {
+       this.commandHistory.load();
+-      this.asfCommands = await this.loadCommands();
+     },
+     mounted() {
+       this.log.push({ type: 'in', time: this.getTimestamp(), message: this.$t('commands-default') });
+@@ -311,9 +310,9 @@
  
            this.command = [...splitCommand.slice(0, -1), [...splitCurrentParameter.slice(0, -1), this.suggestedParameterValue].join(',')].join(' ');
          } else if (this.command === 'oa') {
@@ -12976,6 +13148,41 @@ index 45901f5..0f1dcab 100644
          } else if (this.command === 'r') {
            this.command = 'redeem';
          } else if (this.command === 'r^') {
+@@ -368,34 +367,6 @@
+         this.removeBeforeCursor();
+         this.jumpToStart();
+       },
+-      parseCommandsHTML(commandsWikiRaw) {
+-        const virtualDOM = createVirtualDOM(commandsWikiRaw);
+-        const commandsTableHTML = virtualDOM.querySelector('.markdown-heading > h2').parentElement.nextElementSibling;
+-
+-        return Array.from(commandsTableHTML.querySelectorAll('tbody tr'))
+-          .map(tableRow => tableRow.textContent.trim().split('\n'))
+-          .map(([command, access, description]) => ({ command, access, description }));
+-      },
+-      async fetchCommands() {
+-        const { locale } = this.$i18n;
+-        const wiki = await fetchWiki('Commands', this.version, locale);
+-        const commands = this.parseCommandsHTML(wiki);
+-
+-        storage.set(`cache:asf-commands:${locale}`, { timestamp: Date.now(), commands });
+-
+-        return commands;
+-      },
+-      async loadCommands() {
+-        const { locale } = this.$i18n;
+-        const commandsCache = storage.get(`cache:asf-commands:${locale}`);
+-
+-        if (commandsCache) {
+-          const { timestamp, commands } = commandsCache;
+-          if (timestamp > Date.now() - 6 * 60 * 60 * 1000) return commands;
+-        }
+-
+-        return this.fetchCommands();
+-      },
+     },
+   };
+ </script>
 diff --git a/src/views/Log.vue b/src/views/Log.vue
 index a6e3a40..67fbe8a 100644
 --- a/src/views/Log.vue
