@@ -2230,6 +2230,167 @@ index f0fd337..eefef8d 100644
            case 'uint32':
            case 'uint16':
            case 'byte':
+diff --git a/src/components/Config/Fields/EnumDropdown.vue b/src/components/Config/Fields/EnumDropdown.vue
+new file mode 100644
+index 0000000..b77920a
+--- /dev/null
++++ b/src/components/Config/Fields/EnumDropdown.vue
+@@ -0,0 +1,155 @@
++<template>
++  <div class="enum-dropdown" :class="{ 'enum-dropdown--open': open }">
++    <button type="button" class="form-item__input enum-dropdown__button" :disabled="disabled" @click="toggle">
++      <span>{{ selectedName }}</span>
++      <span class="enum-dropdown__chevron"></span>
++    </button>
++    <div v-if="open" class="enum-dropdown__menu">
++      <button
++        v-for="option in visibleOptions"
++        :key="option.name"
++        type="button"
++        class="enum-dropdown__option"
++        :class="{ 'enum-dropdown__option--selected': option.value === value }"
++        @click="select(option.value)"
++      >
++        <span>{{ option.name }}</span>
++        <span v-if="option.value === value" class="enum-dropdown__check">✔</span>
++      </button>
++      <p v-if="!visibleOptions.length && emptyText" class="enum-dropdown__empty">{{ emptyText }}</p>
++    </div>
++  </div>
++</template>
++
++<script>
++  export default {
++    name: 'EnumDropdown',
++    props: {
++      value: { type: [String, Number], default: null },
++      // [{ name, value, hidden }]
++      options: { type: Array, required: true },
++      placeholder: { type: String, default: '' },
++      emptyText: { type: String, default: '' },
++      disabled: { type: Boolean, default: false },
++    },
++    data() {
++      return { open: false };
++    },
++    computed: {
++      visibleOptions() {
++        return this.options.filter(option => !option.hidden);
++      },
++      selectedName() {
++        const selected = this.options.find(option => option.value === this.value);
++        return selected ? selected.name : this.placeholder;
++      },
++    },
++    mounted() {
++      document.addEventListener('click', this.closeOnOutsideClick);
++    },
++    beforeDestroy() {
++      document.removeEventListener('click', this.closeOnOutsideClick);
++    },
++    methods: {
++      toggle() {
++        if (!this.disabled) this.open = !this.open;
++      },
++      select(value) {
++        this.$emit('input', value);
++        this.open = false;
++      },
++      closeOnOutsideClick(event) {
++        if (!this.$el.contains(event.target)) this.open = false;
++      },
++    },
++  };
++</script>
++
++<style lang="scss">
++  .enum-dropdown {
++    min-width: 0;
++    position: relative;
++  }
++
++  .enum-dropdown__button {
++    align-items: center;
++    cursor: pointer;
++    display: flex;
++    font: inherit;
++    justify-content: space-between;
++    text-align: left;
++
++    &:disabled {
++      cursor: default;
++      opacity: 0.6;
++    }
++  }
++
++  .enum-dropdown__chevron {
++    border-bottom: 2px solid var(--color-text-secondary);
++    border-right: 2px solid var(--color-text-secondary);
++    flex: none;
++    height: 7px;
++    margin-left: 1rem;
++    transform: rotate(45deg) translateY(-2px);
++    transition: transform .2s;
++    width: 7px;
++  }
++
++  .enum-dropdown--open .enum-dropdown__chevron {
++    transform: rotate(225deg) translateY(-2px);
++  }
++
++  .enum-dropdown__menu {
++    background: var(--color-background-light);
++    border-radius: 16px;
++    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
++    left: 0;
++    max-height: 16rem;
++    overflow-y: auto;
++    padding: 0.4rem;
++    position: absolute;
++    right: 0;
++    scrollbar-width: none;
++    top: calc(100% + 0.5rem);
++    z-index: 60;
++
++    &::-webkit-scrollbar {
++      display: none;
++    }
++  }
++
++  .enum-dropdown__option {
++    align-items: center;
++    background: transparent;
++    border: 0;
++    border-radius: 999px;
++    color: var(--color-text-dark);
++    cursor: pointer;
++    display: flex;
++    font: inherit;
++    font-size: 0.9375em;
++    justify-content: space-between;
++    padding: 0.6rem 1rem;
++    text-align: left;
++    width: 100%;
++
++    &:hover {
++      background: var(--color-input);
++    }
++  }
++
++  .enum-dropdown__option--selected {
++    font-weight: 600;
++  }
++
++  .enum-dropdown__check {
++    font-size: 0.8em;
++  }
++
++  .enum-dropdown__empty {
++    color: var(--color-text-secondary);
++    margin: 0;
++    padding: 0.6rem 1rem;
++  }
++</style>
 diff --git a/src/components/Config/Fields/InputBoolean.vue b/src/components/Config/Fields/InputBoolean.vue
 index 9b1311a..ef98ddb 100644
 --- a/src/components/Config/Fields/InputBoolean.vue
@@ -2309,11 +2470,51 @@ index 9b1311a..ef98ddb 100644
 +    }
 +  }
 +</style>
+diff --git a/src/components/Config/Fields/InputDictionary.vue b/src/components/Config/Fields/InputDictionary.vue
+index ed0e516..c61bfc8 100644
+--- a/src/components/Config/Fields/InputDictionary.vue
++++ b/src/components/Config/Fields/InputDictionary.vue
+@@ -6,11 +6,7 @@
+       <div class="input-option__field input-option__field--three">
+         <input v-if="keyIsString" :id="`${field}-key`" v-model="elementKey" class="form-item__input" type="text" @keydown.enter="addElement">
+ 
+-        <select v-if="valueIsEnum" :id="`${field}-value`" v-model="elementValue" class="form-item__input">
+-          <option v-for="(enumValue, name) in schema.value.values" :key="name" :value="enumValue">
+-            {{ name }}
+-          </option>
+-        </select>
++        <EnumDropdown v-if="valueIsEnum" v-model="elementValue" :options="valueOptions"></EnumDropdown>
+ 
+         <button class="button" @click.prevent="addElement">
+           {{ $t('add') }}
+@@ -29,10 +25,12 @@
+ </template>
+ 
+ <script>
++  import EnumDropdown from './EnumDropdown.vue';
+   import Input from './Input.vue';
+ 
+   export default {
+     name: 'InputDictionary',
++    components: { EnumDropdown },
+     mixins: [Input],
+     data() {
+       return {
+@@ -41,6 +39,9 @@
+       };
+     },
+     computed: {
++      valueOptions() {
++        return Object.entries(this.schema.value.values).map(([name, value]) => ({ name, value }));
++      },
+       keyIsString() {
+         return ['string', 'uint64'].includes(this.schema.key.type);
+       },
 diff --git a/src/components/Config/Fields/InputEnum.vue b/src/components/Config/Fields/InputEnum.vue
-index 6a8139c..4acdc8e 100644
+index 6a8139c..c8d5ec5 100644
 --- a/src/components/Config/Fields/InputEnum.vue
 +++ b/src/components/Config/Fields/InputEnum.vue
-@@ -3,11 +3,26 @@
+@@ -3,11 +3,7 @@
      <input-label :label="label" :hasDescription="hasDescription"></input-label>
  
      <div class="form-item__value">
@@ -2322,146 +2523,86 @@ index 6a8139c..4acdc8e 100644
 -          {{ name }}
 -        </option>
 -      </select>
-+      <div class="enum-dropdown" :class="{ 'enum-dropdown--open': open }">
-+        <button type="button" class="form-item__input enum-dropdown__button" @click="toggle">
-+          <span>{{ selectedName }}</span>
-+          <span class="enum-dropdown__chevron"></span>
-+        </button>
-+        <div v-if="open" class="enum-dropdown__menu">
-+          <button
-+            v-for="(enumValue, name) in values"
-+            v-if="!(name === 'Max' && isLastValue(enumValue))"
-+            :key="name"
-+            type="button"
-+            class="enum-dropdown__option"
-+            :class="{ 'enum-dropdown__option--selected': enumValue === value }"
-+            @click="select(enumValue)"
-+          >
-+            <span>{{ name }}</span>
-+            <span v-if="enumValue === value" class="enum-dropdown__check">✔</span>
-+          </button>
-+        </div>
-+      </div>
++      <EnumDropdown v-model="value" :options="options"></EnumDropdown>
      </div>
  
      <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
-@@ -20,15 +35,116 @@
+@@ -15,15 +11,24 @@
+ </template>
+ 
+ <script>
++  import EnumDropdown from './EnumDropdown.vue';
+   import Input from './Input.vue';
+ 
    export default {
      name: 'InputEnum',
++    components: { EnumDropdown },
      mixins: [Input],
-+    data() {
-+      return {
-+        open: false,
-+      };
-+    },
      computed: {
        values() {
          return this.schema.values;
        },
-+      selectedName() {
-+        return Object.keys(this.values).find(name => this.values[name] === this.value) || this.value;
++      options() {
++        return Object.entries(this.values).map(([name, value]) => ({
++          name,
++          value,
++          hidden: name === 'Max' && this.isLastValue(value),
++        }));
 +      },
-+    },
-+    mounted() {
-+      document.addEventListener('click', this.closeOnOutsideClick);
-+    },
-+    beforeDestroy() {
-+      document.removeEventListener('click', this.closeOnOutsideClick);
      },
      methods: {
        isLastValue(value) {
-         return value === Math.max(...Object.values(this.values));
-       },
-+      toggle() {
-+        this.open = !this.open;
-+      },
-+      select(enumValue) {
-+        this.value = enumValue;
-+        this.open = false;
-+      },
-+      closeOnOutsideClick(event) {
-+        if (!this.$el.contains(event.target)) this.open = false;
-+      },
+@@ -32,3 +37,4 @@
      },
    };
  </script>
 +
-+<style lang="scss">
-+  .enum-dropdown {
-+    position: relative;
-+  }
-+
-+  .enum-dropdown__button {
-+    align-items: center;
-+    cursor: pointer;
-+    display: flex;
-+    font: inherit;
-+    justify-content: space-between;
-+    text-align: left;
-+  }
-+
-+  .enum-dropdown__chevron {
-+    border-bottom: 2px solid var(--color-text-secondary);
-+    border-right: 2px solid var(--color-text-secondary);
-+    flex: none;
-+    height: 7px;
-+    margin-left: 1rem;
-+    transform: rotate(45deg) translateY(-2px);
-+    transition: transform .2s;
-+    width: 7px;
-+  }
-+
-+  .enum-dropdown--open .enum-dropdown__chevron {
-+    transform: rotate(225deg) translateY(-2px);
-+  }
-+
-+  .enum-dropdown__menu {
-+    background: var(--color-background-light);
-+    border-radius: 16px;
-+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
-+    left: 0;
-+    max-height: 16rem;
-+    overflow-y: auto;
-+    padding: 0.4rem;
-+    position: absolute;
-+    right: 0;
-+    scrollbar-width: none;
-+    top: calc(100% + 0.5rem);
-+    z-index: 60;
-+
-+    &::-webkit-scrollbar {
-+      display: none;
-+    }
-+  }
-+
-+  .enum-dropdown__option {
-+    align-items: center;
-+    background: transparent;
-+    border: 0;
-+    border-radius: 999px;
-+    color: var(--color-text-dark);
-+    cursor: pointer;
-+    display: flex;
-+    font: inherit;
-+    font-size: 0.9375em;
-+    justify-content: space-between;
-+    padding: 0.6rem 1rem;
-+    text-align: left;
-+    width: 100%;
-+
-+    &:hover {
-+      background: var(--color-input);
-+    }
-+  }
-+
-+  .enum-dropdown__option--selected {
-+    font-weight: 600;
-+  }
-+
-+  .enum-dropdown__check {
-+    font-size: 0.8em;
-+  }
-+</style>
+diff --git a/src/components/Config/Fields/InputFlag.vue b/src/components/Config/Fields/InputFlag.vue
+index f0d38dc..15cd791 100644
+--- a/src/components/Config/Fields/InputFlag.vue
++++ b/src/components/Config/Fields/InputFlag.vue
+@@ -3,12 +3,7 @@
+     <input-label :label="label" :hasDescription="hasDescription"></input-label>
+ 
+     <div class="form-item__value">
+-      <select :id="field" v-model="selectedElement" class="form-item__input" @change="addFlag($event.target.value)">
+-        <option :value="null" disabled selected hidden>{{ $t('input-select-enum-value') }}</option>
+-        <option v-for="(enumValue, name) in flags" v-show="enumValue === 0 || !((value & enumValue) === enumValue)" :key="name" :value="enumValue">
+-          {{ name }}
+-        </option>
+-      </select>
++      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" @input="addFlag"></EnumDropdown>
+ 
+       <div class="input-option__items">
+         <button v-for="enumValue in getSelectedFlagValues()" :key="enumValue" class="button input-option__item" @click.prevent="removeFlag(enumValue)">
+@@ -22,10 +17,12 @@
+ </template>
+ 
+ <script>
++  import EnumDropdown from './EnumDropdown.vue';
+   import Input from './Input.vue';
+ 
+   export default {
+     name: 'InputFlag',
++    components: { EnumDropdown },
+     mixins: [Input],
+     data() {
+       return {
+@@ -33,6 +30,14 @@
+       };
+     },
+     computed: {
++      options() {
++        return Object.entries(this.flags).map(([name, value]) => ({
++          name,
++          value,
++          // eslint-disable-next-line no-bitwise
++          hidden: !(value === 0 || !((this.value & value) === value)),
++        }));
++      },
+       flags() {
+         return this.schema.values;
+       },
 diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
 index 23e3071..785725a 100644
 --- a/src/components/Config/Fields/InputGames.vue
@@ -2634,6 +2775,145 @@ index c18e604..916eb5e 100644
            || this.label === 'SteamPassword' && this.$route.name === 'bot-config';
        },
      },
+diff --git a/src/components/Config/Fields/InputList.vue b/src/components/Config/Fields/InputList.vue
+index fb6b92d..4559a95 100644
+--- a/src/components/Config/Fields/InputList.vue
++++ b/src/components/Config/Fields/InputList.vue
+@@ -3,15 +3,7 @@
+     <input-label :label="label" :hasDescription="hasDescription"></input-label>
+ 
+     <div class="form-item__value">
+-      <select :id="field" v-model="selectedElement" class="form-item__input" :disabled="!availableEnumValues.length" @change="addElement($event.target.value)">
+-        <option :value="null" disabled selected hidden>{{ $t('input-select-enum-value') }}</option>
+-        <option v-for="(enumValue, name) in enumValues" v-show="!value.includes(enumValue)" :key="name" :value="enumValue">
+-          {{ name }}
+-        </option>
+-        <option v-if="!availableEnumValues.length" :value="undefined" disabled>
+-          {{ $t('input-all-selected') }}
+-        </option>
+-      </select>
++      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :empty-text="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
+ 
+       <div class="input-option__items">
+         <button v-for="(item, index) in value" :key="index" class="button input-option__item" @click.prevent="removeElementAtIndex(index)">
+@@ -25,10 +17,12 @@
+ </template>
+ 
+ <script>
++  import EnumDropdown from './EnumDropdown.vue';
+   import Input from './Input.vue';
+ 
+   export default {
+     name: 'InputList',
++    components: { EnumDropdown },
+     mixins: [Input],
+     data() {
+       return {
+@@ -36,6 +30,13 @@
+       };
+     },
+     computed: {
++      options() {
++        return Object.entries(this.enumValues).map(([name, value]) => ({
++          name,
++          value,
++          hidden: this.value.includes(value),
++        }));
++      },
+       availableEnumValues() {
+         const availableEnumValues = [];
+ 
+diff --git a/src/components/Config/Fields/InputSelect.vue b/src/components/Config/Fields/InputSelect.vue
+index 4f81172..51433b3 100644
+--- a/src/components/Config/Fields/InputSelect.vue
++++ b/src/components/Config/Fields/InputSelect.vue
+@@ -23,11 +23,7 @@
+         >
+         </Multiselect>
+ 
+-        <select v-if="valueIsEnum" :id="`${field}-value`" v-model="elementValue" class="form-item__input">
+-          <option v-for="(enumValue, name) in schema.value.values" :key="name" :value="enumValue">
+-            {{ name }}
+-          </option>
+-        </select>
++        <EnumDropdown v-if="valueIsEnum" v-model="elementValue" :options="valueOptions"></EnumDropdown>
+ 
+         <button class="button" @click.prevent="addElement">
+           {{ $t('add') }}
+@@ -48,13 +44,13 @@
+ <script>
+   import { mapGetters } from 'vuex';
+   import Multiselect from 'vue-multiselect';
++  import EnumDropdown from './EnumDropdown.vue';
+   import Input from './Input.vue';
+ 
+   export default {
+     name: 'InputSelect',
+     components: {
+-      Multiselect,
+-    },
++      Multiselect, EnumDropdown },
+     mixins: [Input],
+     data() {
+       return {
+@@ -63,6 +59,9 @@
+       };
+     },
+     computed: {
++      valueOptions() {
++        return Object.entries(this.schema.value.values).map(([name, value]) => ({ name, value }));
++      },
+       ...mapGetters({
+         bots: 'bots/bots',
+       }),
+diff --git a/src/components/Config/Fields/InputSet.vue b/src/components/Config/Fields/InputSet.vue
+index 0172bf2..950c1b5 100644
+--- a/src/components/Config/Fields/InputSet.vue
++++ b/src/components/Config/Fields/InputSet.vue
+@@ -3,15 +3,7 @@
+     <input-label :label="label" :hasDescription="hasDescription"></input-label>
+ 
+     <div class="form-item__value">
+-      <select :id="field" v-model="selectedElement" class="form-item__input" :disabled="!availableEnumValues.length" @change="addElement($event.target.value)">
+-        <option :value="null" disabled selected hidden>{{ $t('input-select-enum-value') }}</option>
+-        <option v-for="(enumValue, name) in enumValues" v-show="!value.includes(enumValue)" :key="name" :value="enumValue">
+-          {{ name }}
+-        </option>
+-        <option v-if="!availableEnumValues.length" :value="undefined" disabled>
+-          {{ $t('input-all-selected') }}
+-        </option>
+-      </select>
++      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :empty-text="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
+ 
+       <div class="input-option__items">
+         <button v-for="(item, index) in value" :key="index" class="button input-option__item" @click.prevent="removeElement(item)">
+@@ -25,10 +17,12 @@
+ </template>
+ 
+ <script>
++  import EnumDropdown from './EnumDropdown.vue';
+   import Input from './Input.vue';
+ 
+   export default {
+     name: 'InputSet',
++    components: { EnumDropdown },
+     mixins: [Input],
+     data() {
+       return {
+@@ -36,6 +30,13 @@
+       };
+     },
+     computed: {
++      options() {
++        return Object.entries(this.enumValues).map(([name, value]) => ({
++          name,
++          value,
++          hidden: this.value.includes(value),
++        }));
++      },
+       availableEnumValues() {
+         const availableEnumValues = [];
+ 
 diff --git a/src/components/Config/Fields/InputString.vue b/src/components/Config/Fields/InputString.vue
 index 1c0965e..c59d91d 100644
 --- a/src/components/Config/Fields/InputString.vue
