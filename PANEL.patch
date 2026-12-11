@@ -1369,7 +1369,7 @@ index c2e28bd..0000000
 -  }
 -</style>
 diff --git a/src/components/App/partials/SideMenuSwitch.vue b/src/components/App/partials/SideMenuSwitch.vue
-index 4304594..e0dad22 100644
+index 4304594..73a21c2 100644
 --- a/src/components/App/partials/SideMenuSwitch.vue
 +++ b/src/components/App/partials/SideMenuSwitch.vue
 @@ -1,12 +1,11 @@
@@ -1406,7 +1406,7 @@ index 4304594..e0dad22 100644
        checked: {
          type: Boolean,
          required: true,
-@@ -33,19 +24,55 @@
+@@ -33,19 +24,67 @@
  <style lang="scss">
    .side-menu__switch {
      align-items: center;
@@ -1417,51 +1417,63 @@ index 4304594..e0dad22 100644
 -    padding: 1em 1em 0.5em;
 +  }
 +
++  /* Precise geometry: 60x32 track, 26px knob, 3px inset, 28px travel.
++     Icon centers sit exactly on the knob centers (16px and 44px). */
 +  .switch-track {
 +    background: var(--color-background-light);
 +    border-radius: 999px;
++    box-sizing: border-box;
 +    flex: none;
-+    height: 2rem;
++    height: 32px;
 +    position: relative;
 +    transition: background .3s;
-+    width: 3.75rem;
++    width: 60px;
 +  }
 +
 +  .switch-track__icon {
-+    font-size: 0.75em;
++    color: var(--color-text-secondary);
++    font-size: 12px;
 +    position: absolute;
 +    top: 50%;
-+    transform: translateY(-50%);
++    transform: translate(-50%, -50%);
++    transition: color .3s;
 +    z-index: 2;
 +  }
 +
 +  .switch-track__icon--left {
-+    color: var(--color-text-secondary);
-+    left: 0.55em;
++    color: var(--color-button-text);
++    left: 16px;
 +  }
 +
 +  .switch-track__icon--right {
-+    color: var(--color-text-secondary);
-+    right: 0.55em;
++    left: 44px;
 +  }
 +
 +  .switch-knob {
 +    background: var(--color-button-default);
 +    border-radius: 50%;
-+    height: 1.6rem;
-+    left: 0.2rem;
++    height: 26px;
++    left: 3px;
 +    position: absolute;
-+    top: 0.2rem;
++    top: 3px;
 +    transition: transform .3s;
-+    width: 1.6rem;
++    width: 26px;
 +    z-index: 1;
++  }
++
++  .switch-track--on .switch-knob {
++    transform: translateX(28px);
++  }
++
++  .switch-track--on .switch-track__icon--left {
++    color: var(--color-text-secondary);
 +  }
  
 -    > svg[data-icon="times-circle"] {
 -      color: var(--color-text-disabled);
 -    }
-+  .switch-track--on .switch-knob {
-+    transform: translateX(1.75rem);
++  .switch-track--on .switch-track__icon--right {
++    color: var(--color-button-text);
    }
  
 -  .side-menu__switch-left-side {
