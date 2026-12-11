@@ -838,7 +838,7 @@ index 67648d2..c8bb2cd 100644
 -  }
  </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..911be4f 100644
+index 4f27b44..8702236 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
 @@ -2,20 +2,21 @@
@@ -876,7 +876,7 @@ index 4f27b44..911be4f 100644
      </div>
    </header>
  </template>
-@@ -23,79 +24,133 @@
+@@ -23,79 +24,136 @@
  <script>
    import { mapActions, mapGetters } from 'vuex';
    import NavigationBrand from '../Navigation/Brand.vue';
@@ -932,13 +932,14 @@ index 4f27b44..911be4f 100644
  <style lang="scss">
    .upper-navigation {
 -    background: var(--color-theme);
+-    display: flex;
+-    height: var(--navigation-height);
 +    align-items: center;
 +    background: transparent;
 +    box-sizing: border-box;
-     display: flex;
--    height: var(--navigation-height);
++    display: grid;
 +    gap: 1rem;
-+    justify-content: space-between;
++    grid-template-columns: 1fr auto 1fr;
 +    left: 0;
 +    padding: 0.85rem 1.5rem;
      position: fixed;
@@ -970,15 +971,12 @@ index 4f27b44..911be4f 100644
 +    padding: 0.25rem 0.6rem;
 +    scrollbar-width: none;
 +    width: fit-content;
- 
--    &.navigation__button--active, &:hover {
--      background: var(--color-theme-dark);
++
 +    &::-webkit-scrollbar {
 +      display: none;
-     }
-   }
- 
--  .navigation__menu {
++    }
++  }
++
 +  .header-nav__link {
 +    border-radius: 999px;
 +    color: var(--color-text-dark);
@@ -988,15 +986,19 @@ index 4f27b44..911be4f 100644
 +    letter-spacing: -0.015em;
 +    padding: 0.55rem 1rem;
 +    white-space: nowrap;
-+
+ 
+-    &.navigation__button--active, &:hover {
+-      background: var(--color-theme-dark);
 +    &:hover, &.router-link-active {
 +      text-decoration: underline;
 +      text-underline-offset: 5px;
-+    }
-+  }
-+
+     }
+   }
+ 
+-  .navigation__menu {
 +  .header-actions {
 +    align-items: center;
++    justify-self: end;
 +    background: var(--color-background-light);
 +    border-radius: 999px;
 +    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.10);
@@ -1032,7 +1034,9 @@ index 4f27b44..911be4f 100644
 +
 +  @media screen and (max-width: 1100px) {
 +    .upper-navigation {
++      display: flex;
 +      flex-wrap: wrap;
++      justify-content: space-between;
 +      padding: 0.7rem 1rem;
 +      row-gap: 0.6rem;
 +    }
@@ -2499,7 +2503,7 @@ index 0000000..fe445f5
 +  }
 +</style>
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
-index 3525596..05fafdb 100644
+index 3525596..101bdd2 100644
 --- a/src/components/Navigation/Brand.vue
 +++ b/src/components/Navigation/Brand.vue
 @@ -1,7 +1,7 @@
@@ -2594,7 +2598,7 @@ index 3525596..05fafdb 100644
            this.$info(this.$t('shutdown-message'));
            this.brandMenu = false;
          } catch (err) {
-@@ -148,92 +148,79 @@
+@@ -148,92 +148,80 @@
  <style lang="scss">
    .brand {
      align-items: center;
@@ -2612,6 +2616,7 @@ index 3525596..05fafdb 100644
 -    justify-content: space-between;
 -    padding: 0 1em;
 +    flex: none;
++    justify-self: start;
      position: relative;
 -    transition: ease-in-out width .3s;
 -    width: var(--navigation-width);
