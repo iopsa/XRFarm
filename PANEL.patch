@@ -13633,7 +13633,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..1dbe644 100644
+index 1ce4eb8..6a29c1e 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13669,7 +13669,7 @@ index 1ce4eb8..1dbe644 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,81 @@
+@@ -40,3 +42,82 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -13694,7 +13694,7 @@ index 1ce4eb8..1dbe644 100644
 +	border-radius: 20px;
 +	display: flow-root;
 +	margin: 0 0 1em;
-+	padding: 1.6em 1.6em 1.85em;
++	padding: 2.2em 2.4em 2.6em;
 +
 +	&:last-child {
 +		margin-bottom: 0;
@@ -13711,7 +13711,8 @@ index 1ce4eb8..1dbe644 100644
 +	font-weight: 600;
 +	letter-spacing: -0.02em;
 +	line-height: 1.2;
-+	margin: 0 0 0.9em;
++	margin: 0 0 1.5em;
++	text-align: center;
 +	padding: 0;
 +	text-transform: none;
 +	width: 100%;
@@ -13723,7 +13724,7 @@ index 1ce4eb8..1dbe644 100644
 +
 +/* Neat spacing inside config category cards */
 +.config-category .form-item, .config-uncategorized .form-item {
-+	margin-bottom: 0.95em;
++	margin-bottom: 1.4em;
 +
 +	&:last-child {
 +		margin-bottom: 0;
