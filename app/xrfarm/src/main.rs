@@ -4220,6 +4220,14 @@ async fn main() {
         let _ = h.stop_inner();
     }
     if process_action == 2 {
+        // Under systemd (INVOCATION_ID is set), a spawned child dies with
+        // this process's cgroup when we exit, so Restart would kill the
+        // app for good. Exit non-zero instead and let systemd's
+        // Restart=on-failure bring up the new process.
+        if std::env::var_os("INVOCATION_ID").is_some() {
+            elog("Restart: exiting for systemd to restart the service.");
+            std::process::exit(75);
+        }
         // ASF's Restart: re-exec ourselves with the original arguments;
         // the new process retries the IPC bind until this one exits.
         match std::env::current_exe() {
