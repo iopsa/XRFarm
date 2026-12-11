@@ -13633,7 +13633,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..cc96f5a 100644
+index 1ce4eb8..3763e3f 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13669,7 +13669,7 @@ index 1ce4eb8..cc96f5a 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,82 @@
+@@ -40,3 +42,96 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -13751,6 +13751,20 @@ index 1ce4eb8..cc96f5a 100644
 +
 +.config-category .input-option__items, .config-uncategorized .input-option__items {
 +	margin-top: 0.45em;
++}
++
++/* Bot config: always the mobile single-column layout (label above input),
++   even on desktop (user request 2026-12-11) */
++.main-container--bot-config .form-item--config {
++	grid-column-gap: 0;
++	grid-template-areas: 'label' 'value' 'description';
++	grid-template-columns: 1fr;
++	grid-template-rows: auto auto auto;
++}
++
++.main-container--bot-config .form-item__label {
++	height: auto;
++	margin-bottom: 4px;
 +}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
 index 0807289..a707b99 100644
