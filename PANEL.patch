@@ -13775,7 +13775,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..75d8730 100644
+index 1ce4eb8..54690cb 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13918,7 +13918,7 @@ index 1ce4eb8..75d8730 100644
 +   bottom-center, follows scroll (user request 2026-12-11). */
 +.container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child,
 +.container:has(.config-editor) > .form-item > .button--confirm:first-child {
-+	bottom: 3.4em;
++	bottom: 1.2rem;
 +	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 +	left: 50%;
 +	padding: 0.95em 2.6em;
@@ -13947,7 +13947,7 @@ index 1ce4eb8..75d8730 100644
 +}
 +
 +.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:nth-child(2) {
-+	bottom: 3.4em;
++	bottom: 1.2rem;
 +	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 +	left: calc(50% + 0.4em);
 +	padding: 0.95em 2.2em;
