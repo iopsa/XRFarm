@@ -13996,7 +13996,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..54690cb 100644
+index 1ce4eb8..d271a6f 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -14032,7 +14032,7 @@ index 1ce4eb8..54690cb 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,142 @@
+@@ -40,3 +42,143 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -14064,8 +14064,9 @@ index 1ce4eb8..54690cb 100644
 +	}
 +}
 +
++/* Bot config cards use the same surface color as the Config page cards (user request 2026-12-11) */
 +.modal .config-editor .config-category, .modal .config-editor .config-uncategorized {
-+	background: var(--color-background);
++	background: var(--color-background-light);
 +}
 +
 +.config-category .form-group__legend {
