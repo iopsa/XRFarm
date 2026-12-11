@@ -651,7 +651,7 @@ index f9a2f92..0000000
 -  }
 -</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..c37634f 100644
+index 67648d2..43ca9ad 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
 @@ -1,14 +1,7 @@
@@ -671,7 +671,7 @@ index 67648d2..c37634f 100644
        <span class="footer__statistic-value">{{ versionString }}</span>
      </div>
    </footer>
-@@ -16,58 +9,24 @@
+@@ -16,94 +9,52 @@
  
  <script>
    import { mapGetters } from 'vuex';
@@ -733,33 +733,41 @@ index 67648d2..c37634f 100644
      },
    };
  </script>
-@@ -75,35 +34,22 @@
+ 
  <style lang="scss">
++  /* Floating version pill, bottom-right, sized to its text (user sketch 2026-12-11) */
    .footer {
-     align-items: center;
--    background: var(--color-background-light);
+-    align-items: center;
+     background: var(--color-background-light);
 -    border-top: 1px solid var(--color-border);
++    border-radius: 999px;
++    bottom: 1.2rem;
++    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
      box-sizing: border-box;
-+    color: var(--color-text-secondary);
-     display: flex;
+-    display: flex;
 -    font-size: 0.9em;
-+    font-size: 0.82em;
-     grid-area: footer;
+-    grid-area: footer;
 -    height: var(--navigation-height);
 -    padding: 0 0.5em;
-+    justify-content: center;
-+    padding: 1.1rem 0.5rem 1.4rem;
-     width: 100%;
-   }
- 
+-    width: 100%;
+-  }
+-
 -  .footer__links {
 -    display: flex;
 -    height: 100%;
--  }
--
++    color: var(--color-text-secondary);
++    font-size: 0.82em;
++    padding: 0.65rem 1.15rem;
++    position: fixed;
++    right: 1.2rem;
++    width: fit-content;
++    z-index: 55;
+   }
+ 
    .footer__statistic {
 -    margin-left: auto;
      text-align: center;
++    white-space: nowrap;
    }
  
    .footer__statistic-name {
