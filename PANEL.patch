@@ -2075,6 +2075,82 @@ index f0fd337..eefef8d 100644
            case 'uint32':
            case 'uint16':
            case 'byte':
+diff --git a/src/components/Config/Fields/InputBoolean.vue b/src/components/Config/Fields/InputBoolean.vue
+index 9b1311a..96de6f4 100644
+--- a/src/components/Config/Fields/InputBoolean.vue
++++ b/src/components/Config/Fields/InputBoolean.vue
+@@ -3,14 +3,17 @@
+     <input-label :label="label" :hasDescription="hasDescription"></input-label>
+ 
+     <div class="form-item__value">
+-      <div class="form-item__buttons">
+-        <button class="button" :class="{ 'button--active': value }" @click.prevent="value = true">
+-          ✔
+-        </button>
+-        <button class="button" :class="{ 'button--cancel': !value }" @click.prevent="value = false">
+-          ✖
+-        </button>
+-      </div>
++      <button
++        type="button"
++        class="toggle-slider"
++        :class="{ 'toggle-slider--on': value }"
++        role="switch"
++        :aria-checked="value ? 'true' : 'false'"
++        :aria-label="label"
++        @click.prevent="value = !value"
++      >
++        <span class="toggle-slider__knob">{{ value ? '✔' : '✖' }}</span>
++      </button>
+     </div>
+ 
+     <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
+@@ -25,3 +28,45 @@
+     mixins: [Input],
+   };
+ </script>
++
++<style lang="scss">
++  .toggle-slider {
++    background: var(--color-background-input);
++    border: 0;
++    border-radius: 999px;
++    cursor: pointer;
++    display: inline-flex;
++    height: 2em;
++    padding: 0.22em;
++    transition: background 0.25s ease;
++    width: 3.7em;
++
++    &:focus-visible {
++      outline: 2px solid var(--color-theme);
++      outline-offset: 2px;
++    }
++  }
++
++  .toggle-slider__knob {
++    align-items: center;
++    background: var(--color-background-light);
++    border-radius: 50%;
++    color: var(--color-text-secondary);
++    display: inline-flex;
++    font-size: 0.72em;
++    height: 100%;
++    justify-content: center;
++    transition: transform 0.25s ease, background 0.25s ease, color 0.25s ease;
++    width: 1.56em;
++  }
++
++  .toggle-slider--on {
++    background: var(--color-theme);
++
++    .toggle-slider__knob {
++      background: var(--color-background-light);
++      color: var(--color-text-dark);
++      transform: translateX(1.7em);
++    }
++  }
++</style>
 diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
 index 23e3071..785725a 100644
 --- a/src/components/Config/Fields/InputGames.vue
