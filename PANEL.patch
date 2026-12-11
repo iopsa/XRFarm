@@ -14971,10 +14971,10 @@ index 45901f5..579febe 100644
  </script>
 diff --git a/src/views/Config.vue b/src/views/Config.vue
 new file mode 100644
-index 0000000..7fefae7
+index 0000000..d4d5e55
 --- /dev/null
 +++ b/src/views/Config.vue
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,115 @@
 +<template>
 +  <main class="main-container main-container--fullheight config-merged">
 +    <div class="config-section-heading">
@@ -15045,7 +15045,9 @@ index 0000000..7fefae7
 +  }
 +
 +  .config-merged .main-container {
++    height: auto;
 +    min-height: 0;
++    overflow: visible;
 +    padding-bottom: 0;
 +    padding-top: 0;
 +  }
