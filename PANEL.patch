@@ -13632,7 +13632,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..c3c12d3 100644
+index 1ce4eb8..c5b87fe 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13668,7 +13668,7 @@ index 1ce4eb8..c3c12d3 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,49 @@
+@@ -40,3 +42,73 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -13691,8 +13691,9 @@ index 1ce4eb8..c3c12d3 100644
 +	background: var(--color-background-light);
 +	border: 0;
 +	border-radius: 20px;
++	display: flow-root;
 +	margin: 0 0 1em;
-+	padding: 1.4em 1.4em 1.7em;
++	padding: 1.6em;
 +
 +	&:last-child {
 +		margin-bottom: 0;
@@ -13717,6 +13718,29 @@ index 1ce4eb8..c3c12d3 100644
 +
 +.config-category .form-item:first-of-type {
 +	clear: both;
++}
++
++/* Neat spacing inside config category cards */
++.config-category .form-item, .config-uncategorized .form-item {
++	margin-bottom: 1.15em;
++
++	&:last-child {
++		margin-bottom: 0;
++	}
++}
++
++.config-category .form-item__description, .config-uncategorized .form-item__description {
++	line-height: 1.55;
++	margin-top: 0.55em;
++	padding: 0 0.2em;
++}
++
++.config-category .form-item__label, .config-uncategorized .form-item__label {
++	padding-right: 0.5em;
++}
++
++.container:has(.config-editor) > .form-item {
++	margin: 1.2em 0 0;
 +}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
 index 0807289..a707b99 100644
