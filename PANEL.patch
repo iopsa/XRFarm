@@ -13632,7 +13632,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..8ac8fba 100644
+index 1ce4eb8..fb607a3 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13668,6 +13668,21 @@ index 1ce4eb8..8ac8fba 100644
  
  	&:last-child {
  		margin-bottom: 0;
+@@ -40,3 +42,14 @@
+ 	box-sizing: border-box;
+ 	height: 100%;
+ }
++
++/* Config editor: half width, centered (user request 2026-12-11) */
++.container:has(.config-editor) {
++	margin-left: auto;
++	margin-right: auto;
++	max-width: 50%;
++
++	@media screen and (max-width: 1100px) {
++		max-width: 100%;
++	}
++}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
 index 0807289..a707b99 100644
 --- a/src/style/_form.scss
