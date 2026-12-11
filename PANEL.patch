@@ -849,7 +849,7 @@ index 67648d2..71fb6f8 100644
    }
  </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..351fd00 100644
+index 4f27b44..8e62537 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
 @@ -2,20 +2,27 @@
@@ -893,7 +893,7 @@ index 4f27b44..351fd00 100644
      </div>
    </header>
  </template>
-@@ -23,79 +30,184 @@
+@@ -23,79 +30,185 @@
  <script>
    import { mapActions, mapGetters } from 'vuex';
    import NavigationBrand from '../Navigation/Brand.vue';
@@ -1053,6 +1053,7 @@ index 4f27b44..351fd00 100644
      align-items: center;
 -    color: var(--color-text);
 -    cursor: pointer;
++    grid-column: 3;
 +    justify-self: end;
 +    background: var(--color-background-light);
 +    border-radius: 999px;
