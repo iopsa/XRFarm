@@ -2207,27 +2207,6 @@ index 0000000..37f4926
 +    },
 +  },
 +};
-diff --git a/src/components/Config/Editor.vue b/src/components/Config/Editor.vue
-index f0fd337..eefef8d 100644
---- a/src/components/Config/Editor.vue
-+++ b/src/components/Config/Editor.vue
-@@ -32,6 +32,7 @@
-   import ConfigCategory from './Category.vue';
-   import InputSelect from './Fields/InputSelect.vue';
-   import InputGames from './Fields/InputGames.vue';
-+  import InputTheme from './Fields/InputTheme.vue';
- 
-   export default {
-     name: 'ConfigEditor',
-@@ -95,6 +96,8 @@
-             return InputString;
-           case 'boolean':
-             return InputBoolean;
-+          case 'theme':
-+            return InputTheme;
-           case 'uint32':
-           case 'uint16':
-           case 'byte':
 diff --git a/src/components/Config/Fields/EnumDropdown.vue b/src/components/Config/Fields/EnumDropdown.vue
 new file mode 100644
 index 0000000..b77920a
@@ -2940,67 +2919,6 @@ index 1c0965e..c59d91d 100644
      methods: {
        onBlur() {
          if (this.value === '') this.value = this.defaultValue;
-diff --git a/src/components/Config/Fields/InputTheme.vue b/src/components/Config/Fields/InputTheme.vue
-new file mode 100644
-index 0000000..fe445f5
---- /dev/null
-+++ b/src/components/Config/Fields/InputTheme.vue
-@@ -0,0 +1,55 @@
-+<template>
-+  <div class="form-item">
-+    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+
-+    <div class="form-item__value">
-+      <div class="theme-picker">
-+        <div v-for="theme in themes" :key="theme" class="theme-picker__theme" :class="[`theme-${theme}`, { 'theme-picker__theme--active': value === theme }]" @click.prevent="value = theme"></div>
-+      </div>
-+    </div>
-+
-+    <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
-+  </div>
-+</template>
-+
-+<script>
-+  import Input from './Input.vue';
-+
-+  export default {
-+    name: 'InputTheme',
-+    mixins: [Input],
-+    computed: {
-+      themes() {
-+        return this.schema.values || [];
-+      },
-+    },
-+  };
-+</script>
-+
-+<style lang="scss">
-+  .theme-picker {
-+    display: flex;
-+    flex-wrap: wrap;
-+    gap: 0.75em;
-+    padding: 0.3em;
-+  }
-+
-+  .theme-picker__theme {
-+    background: var(--color-theme);
-+    border: 3px solid var(--color-theme);
-+    border-radius: 50%;
-+    box-sizing: border-box;
-+    cursor: pointer;
-+    height: 24px;
-+    transition: background .3s, box-shadow .3s;
-+    width: 24px;
-+
-+    &:hover {
-+      background: var(--color-theme-dark);
-+    }
-+  }
-+
-+  .theme-picker__theme--active {
-+    box-shadow: 0 0 0 2px var(--color-background), 0 0 0 4px var(--color-text-dark);
-+  }
-+</style>
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
 index 3525596..039976b 100644
 --- a/src/components/Navigation/Brand.vue
@@ -15069,7 +14987,7 @@ index 0caf3bd..0000000
 -  return 0;
 -}
 diff --git a/src/utils/configCategories.js b/src/utils/configCategories.js
-index 9ecd8e2..102894d 100644
+index 9ecd8e2..5fc0fff 100644
 --- a/src/utils/configCategories.js
 +++ b/src/utils/configCategories.js
 @@ -1,26 +1,26 @@
@@ -15108,14 +15026,6 @@ index 9ecd8e2..102894d 100644
 -  { name: Vue.i18n.translate('customization'), fields: ['RemoteCommunication', 'SteamMasterClanID', 'UserInterfaceMode', 'GamingDeviceType', 'MachineName', 'OnlinePreferences', 'OnlineFlags', 'RedeemingPreferences', 'GamesPlayedWhileIdle', 'CustomGamePlayedWhileFarming', 'CustomGamePlayedWhileIdle'] },
 +  { name: Vue.i18n.translate('customization'), fields: ['GamingDeviceType', 'MachineName', 'OnlineFlags', 'RedeemingPreferences', 'GamesPlayedWhileIdle'] },
    { name: Vue.i18n.translate('performance'), fields: ['HoursUntilCardDrops'] },
- ];
- 
-@@ -32,6 +32,7 @@ const uiCategories = [
-   { name: Vue.i18n.translate('general'), fields: [Vue.i18n.translate('default-page'), Vue.i18n.translate('notification-position'), Vue.i18n.translate('notify-release'), Vue.i18n.translate('display-categories'), Vue.i18n.translate('tooltip-delay')] },
-   { name: Vue.i18n.translate('bots'), fields: [Vue.i18n.translate('bot-nicknames'), Vue.i18n.translate('bot-game-name'), Vue.i18n.translate('bot-order-numeric'), Vue.i18n.translate('bot-order-disabled'), Vue.i18n.translate('bot-fav-buttons')] },
-   { name: Vue.i18n.translate('commands'), fields: [Vue.i18n.translate('timestamps')] },
-+  { name: Vue.i18n.translate('sidebar-theme'), fields: [Vue.i18n.translate('sidebar-theme')] },
-   { name: Vue.i18n.translate('log'), fields: [Vue.i18n.translate('log-previous-amount'), Vue.i18n.translate('log-information'), Vue.i18n.translate('log-timestamp')] },
  ];
  
 diff --git a/src/utils/createVirtualDOM.js b/src/utils/createVirtualDOM.js
@@ -16254,7 +16164,7 @@ index 7c76f5d..d973e47 100644
  </style>
 +
 diff --git a/src/views/UIConfig.vue b/src/views/UIConfig.vue
-index b28a355..d90e211 100644
+index b28a355..696abb7 100644
 --- a/src/views/UIConfig.vue
 +++ b/src/views/UIConfig.vue
 @@ -3,7 +3,7 @@
@@ -16298,21 +16208,7 @@ index b28a355..d90e211 100644
              [this.$t('mass-editor')]: 'mass-editor',
              [this.$t('last-visited-page')]: '_last-visited-page',
            },
-@@ -77,6 +81,13 @@
-           type: 'boolean',
-           description: this.$t('timestamps-description'),
-         },
-+        {
-+          param: this.$t('sidebar-theme'),
-+          paramName: 'theme',
-+          type: 'theme',
-+          defaultValue: 'blue',
-+          values: ['blue', 'red', 'teal', 'purple', 'green', 'orange'],
-+        },
-         {
-           param: this.$t('bot-nicknames'),
-           paramName: 'nicknames',
-@@ -108,11 +119,10 @@
+@@ -108,11 +112,10 @@
            defaultValue: 0,
            values: {
              [this.$t('none')]: 0,
@@ -16325,7 +16221,7 @@ index b28a355..d90e211 100644
            },
            description: this.$t('bot-fav-buttons-description'),
          },
-@@ -177,7 +187,7 @@
+@@ -177,7 +180,7 @@
          fields,
          categories: uiCategories,
          model: {
@@ -16334,15 +16230,7 @@ index b28a355..d90e211 100644
            notificationPosition: this.$store.getters['settings/notificationPosition'],
            notifyRelease: this.$store.getters['settings/notifyRelease'],
            displayCategories: this.$store.getters['settings/displayCategories'],
-@@ -191,6 +201,7 @@
-           logInformation: this.$store.getters['settings/logInformation'],
-           logTimestamp: this.$store.getters['settings/logTimestamp'],
-           orderBotsNumeric: this.$store.getters['settings/orderBotsNumeric'],
-+          theme: this.$store.getters['storage/theme'],
-         },
-       };
-     },
-@@ -200,7 +211,7 @@
+@@ -200,7 +203,7 @@
        }),
      },
      methods: {
@@ -16351,14 +16239,7 @@ index b28a355..d90e211 100644
          this.$store.dispatch('settings/setDefaultView', this.model.defaultView);
          this.$store.dispatch('settings/setNotificationPosition', this.model.notificationPosition);
          this.$store.dispatch('settings/setNotifyRelease', this.model.notifyRelease);
-@@ -215,12 +226,16 @@
-         this.$store.dispatch('settings/setLogInformation', this.model.logInformation);
-         this.$store.dispatch('settings/setLogTimestamp', this.model.logTimestamp);
-         this.$store.dispatch('settings/setOrderBotsNumeric', this.model.orderBotsNumeric);
-+        this.$store.dispatch('storage/changeTheme', this.model.theme || 'blue');
- 
-         this.$snotify.setDefaults({
-           toast: {
+@@ -221,6 +224,9 @@
              position: this.model.notificationPosition,
            },
          });
