@@ -1125,7 +1125,7 @@ index 4f27b44..a9b0ca3 100644
    }
  </style>
 diff --git a/src/components/App/Modal.vue b/src/components/App/Modal.vue
-index 6036a5d..1d01d03 100644
+index 6036a5d..c77789e 100644
 --- a/src/components/App/Modal.vue
 +++ b/src/components/App/Modal.vue
 @@ -90,7 +90,7 @@
@@ -1137,7 +1137,7 @@ index 6036a5d..1d01d03 100644
      bottom: 0;
      left: 0;
      position: fixed;
-@@ -106,13 +106,12 @@
+@@ -106,13 +106,13 @@
  
    .modal__main {
      background: var(--color-background-modal);
@@ -1150,10 +1150,11 @@ index 6036a5d..1d01d03 100644
      max-height: 80vh;
 -    max-width: 80vw;
 +    max-width: min(92vw, 720px);
++    width: min(92vw, 720px);
      position: relative;
      z-index: 21;
  
-@@ -124,12 +123,16 @@
+@@ -124,12 +124,16 @@
    }
  
    .modal__close {
@@ -1174,7 +1175,7 @@ index 6036a5d..1d01d03 100644
    }
  
    .modal-enter, .modal-leave-to {
-@@ -144,7 +147,7 @@
+@@ -144,7 +148,7 @@
    }
  
    .modal__arrow {
@@ -14251,9 +14252,18 @@ index 1ce4eb8..2a8f47b 100644
 +	}
 +}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
-index 0807289..fe22599 100644
+index 0807289..0fa050f 100644
 --- a/src/style/_form.scss
 +++ b/src/style/_form.scss
+@@ -73,7 +73,7 @@
+ .form-item__code {
+   display: grid;
+   grid-column-gap: 0.5em;
+-  grid-template-columns: 1fr auto;
++  grid-template-columns: minmax(0, 1fr) auto;
+   align-items: flex-end;
+   padding-bottom: 1em;
+ 
 @@ -83,20 +83,20 @@
  }
  
@@ -14361,6 +14371,24 @@ index 0807289..fe22599 100644
  	font-size: 0.75em;
  	font-weight: 600;
  	line-height: 0;
+@@ -231,7 +235,7 @@
+ .input-option__field {
+ 	display: grid;
+ 	grid-column-gap: 1em;
+-	grid-template-columns: 1fr auto;
++	grid-template-columns: minmax(0, 1fr) auto;
+ 
+ 	.button {
+ 		max-height: 3em;
+@@ -239,7 +243,7 @@
+ }
+ 
+ .input-option__field--three {
+-	grid-template-columns: 1fr 1fr auto;
++	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+ }
+ 
+ .input-option__items {
 @@ -263,9 +267,12 @@
  	align-items: center;
  	background: var(--color-button-default);
@@ -14525,7 +14553,7 @@ index ad66b12..267790c 100644
  		content: '';
  		left: 50%;
 diff --git a/src/style/partials/_multiselect.scss b/src/style/partials/_multiselect.scss
-index ce9513a..22a92d8 100644
+index ce9513a..4863440 100644
 --- a/src/style/partials/_multiselect.scss
 +++ b/src/style/partials/_multiselect.scss
 @@ -2,7 +2,7 @@
@@ -14571,6 +14599,86 @@ index ce9513a..22a92d8 100644
  }
  
  .multiselect__option--selected.multiselect__option--highlight:hover {
+@@ -132,3 +132,79 @@
+ .multiselect__option--selected.multiselect__option--highlight:after {
+   color: #f44336;
+ }
++
++/* Match the custom enum dropdown design (user analysis 2026-12-11):
++   same pill field, floating rounded menu, pill options. Also stop the
++   multiselect from widening its card/modal when opened. */
++.multiselect {
++  min-width: 0;
++  width: 100%;
++}
++
++.multiselect__tags {
++  align-items: center;
++  border-radius: 999px;
++  display: flex;
++  min-height: 2.66667em;
++  padding: 0.35em 2.6em 0.35em 1.2em;
++}
++
++.multiselect__single,
++.multiselect__input,
++.multiselect__placeholder {
++  background: transparent;
++  font-size: 0.9375em;
++  margin: 0;
++  padding: 0;
++  top: 0;
++}
++
++.multiselect__content-wrapper {
++  background: var(--color-background-light);
++  border: 0;
++  border-radius: 16px;
++  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
++  max-width: 100%;
++  padding: 0.4rem;
++  top: calc(100% + 0.5rem);
++}
++
++.multiselect__content {
++  display: block !important;
++  width: 100%;
++}
++
++.multiselect__option {
++  border-radius: 999px;
++  font-size: 0.9375em;
++  min-height: 0;
++  padding: 0.6rem 1rem;
++  white-space: normal;
++}
++
++.multiselect__option--highlight,
++.multiselect__option--highlight:after {
++  background: var(--color-input);
++  color: var(--color-text-dark);
++}
++
++.multiselect__option--selected {
++  background: transparent;
++  color: var(--color-text-dark);
++  font-weight: 600;
++}
++
++.multiselect__option--selected.multiselect__option--highlight,
++.multiselect__option--selected.multiselect__option--highlight:after {
++  background: var(--color-input);
++  color: var(--color-text-dark);
++  font-weight: 600;
++}
++
++.multiselect__tag {
++  background: var(--color-text-dark);
++  border-radius: 999px;
++  color: var(--color-background-light);
++  margin: 0.15em 0.35em 0.15em 0;
++  padding: 0.35em 2em 0.35em 0.9em;
++}
 diff --git a/src/style/settings.scss b/src/style/settings.scss
 index 119de36..ccba686 100644
 --- a/src/style/settings.scss
