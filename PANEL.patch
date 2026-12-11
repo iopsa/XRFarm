@@ -12742,15 +12742,44 @@ index 0caf3bd..0000000
 -  return 0;
 -}
 diff --git a/src/utils/configCategories.js b/src/utils/configCategories.js
-index 9ecd8e2..6eaff5a 100644
+index 9ecd8e2..8c5c4bf 100644
 --- a/src/utils/configCategories.js
 +++ b/src/utils/configCategories.js
-@@ -20,7 +20,7 @@ const botCategories = [
+@@ -1,26 +1,26 @@
+ import Vue from 'vue';
+ 
++// Only fields the panel actually shows (see hiddenFields in
++// fetchConfigSchema.js): categories that held nothing but dead
++// ASF-compat fields - performance, updates, plugins, advanced -
++// are gone with them.
+ const asfCategories = [
+   { name: Vue.i18n.translate('basic'), fields: ['SteamOwnerID'] },
+-  { name: Vue.i18n.translate('trade'), fields: ['MaxTradeHoldDuration', 'FilterBadBots', 'LicenseID'] },
+-  { name: Vue.i18n.translate('customization'), fields: ['AutoRestart', 'Blacklist', 'CommandPrefix', 'CurrentCulture', 'SteamMessagePrefix'] },
+-  { name: Vue.i18n.translate('remote-access'), fields: ['Headless', 'IPC', 'IPCPassword', 'IPCPasswordFormat'] },
+-  { name: Vue.i18n.translate('connection'), fields: ['ConnectionTimeout', 'SteamProtocols', 'WebProxy', 'WebProxyPassword', 'WebProxyUsername'] },
+-  { name: Vue.i18n.translate('farming'), fields: ['FarmingDelay', 'IdleFarmingPeriod', 'MaxFarmingTime', 'MinFarmingDelayAfterBlock', 'ShutdownIfPossible'] },
+-  { name: Vue.i18n.translate('performance'), fields: ['OptimizationMode', 'ConfirmationsLimiterDelay', 'GiftsLimiterDelay', 'InventoryLimiterDelay', 'LoginLimiterDelay', 'WebLimiterDelay'] },
+-  { name: Vue.i18n.translate('updates'), fields: ['UpdateChannel', 'UpdatePeriod'] },
+-  { name: Vue.i18n.translate('plugins'), fields: ['PluginsUpdateMode', 'PluginsUpdateList'] },
+-  { name: Vue.i18n.translate('advanced'), fields: ['Debug', 'DefaultBot'] },
++  { name: Vue.i18n.translate('trade'), fields: ['MaxTradeHoldDuration'] },
++  { name: Vue.i18n.translate('customization'), fields: ['Blacklist'] },
++  { name: Vue.i18n.translate('remote-access'), fields: ['IPC', 'IPCPassword', 'IPCPasswordFormat'] },
++  { name: Vue.i18n.translate('connection'), fields: ['WebProxy', 'WebProxyPassword', 'WebProxyUsername'] },
++  { name: Vue.i18n.translate('farming'), fields: ['FarmingDelay', 'MaxFarmingTime', 'MinFarmingDelayAfterBlock'] },
+ ];
+ 
+ const botCategories = [
+   { name: Vue.i18n.translate('basic'), fields: ['Name', 'SteamLogin', 'SteamPassword', 'Enabled', 'OnlineStatus', 'BotBehaviour'] },
+-  { name: Vue.i18n.translate('security'), fields: ['PasswordFormat', 'UseLoginKeys'] },
++  { name: Vue.i18n.translate('security'), fields: ['PasswordFormat'] },
+   { name: Vue.i18n.translate('access'), fields: ['SteamUserPermissions', 'SteamParentalCode'] },
    { name: Vue.i18n.translate('connection'), fields: ['WebProxy', 'WebProxyUsername', 'WebProxyPassword'] },
    { name: Vue.i18n.translate('trade'), fields: ['SteamTradeToken', 'AcceptGifts', 'TradeCheckPeriod', 'SendTradePeriod', 'CompleteTypesToSend', 'TradingPreferences', 'LootableTypes', 'TransferableTypes', 'MatchableTypes'] },
    { name: Vue.i18n.translate('farming'), fields: ['FarmingPreferences', 'FarmingOrders'] },
 -  { name: Vue.i18n.translate('customization'), fields: ['RemoteCommunication', 'SteamMasterClanID', 'UserInterfaceMode', 'GamingDeviceType', 'MachineName', 'OnlinePreferences', 'OnlineFlags', 'RedeemingPreferences', 'GamesPlayedWhileIdle', 'CustomGamePlayedWhileFarming', 'CustomGamePlayedWhileIdle'] },
-+  { name: Vue.i18n.translate('customization'), fields: ['RemoteCommunication', 'SteamMasterClanID', 'UserInterfaceMode', 'GamingDeviceType', 'MachineName', 'OnlinePreferences', 'OnlineFlags', 'RedeemingPreferences', 'GamesPlayedWhileIdle'] },
++  { name: Vue.i18n.translate('customization'), fields: ['GamingDeviceType', 'MachineName', 'OnlineFlags', 'RedeemingPreferences', 'GamesPlayedWhileIdle'] },
    { name: Vue.i18n.translate('performance'), fields: ['HoursUntilCardDrops'] },
  ];
  
@@ -12775,10 +12804,10 @@ index 35fbb98..0000000
 -  return virtualDocumentHMLT;
 -}
 diff --git a/src/utils/fetchConfigSchema.js b/src/utils/fetchConfigSchema.js
-index 58a207a..cc54a79 100644
+index 58a207a..ce66ab9 100644
 --- a/src/utils/fetchConfigSchema.js
 +++ b/src/utils/fetchConfigSchema.js
-@@ -4,8 +4,8 @@ import { getRequestBody } from './swagger/parse';
+@@ -4,8 +4,46 @@ import { getRequestBody } from './swagger/parse';
  // unwindType() keeps accepting the .NET type names the views always passed
  // The config schemas are read from the request bodies the UI posts them with, which is where ASF inlines them in its OpenAPI document
  const configSchemas = {
@@ -12786,9 +12815,56 @@ index 58a207a..cc54a79 100644
 -  'ArchiSteamFarm.Storage.GlobalConfig': { path: '/Api/ASF', property: 'GlobalConfig' },
 +  'XRF.Steam.Storage.BotConfig': { path: '/Api/Bot/{botNames}', property: 'BotConfig' },
 +  'XRF.Storage.GlobalConfig': { path: '/Api/XRF', property: 'GlobalConfig' },
++};
++
++// Config fields XRFarm keeps only so ASF config files keep loading:
++// the server never reads them (verified against the Rust sources
++// 2026-12-11), so the panel does not show them either - same
++// treatment as RemoteCommunication before them. Values already in a
++// config file survive panel saves untouched, because the editors
++// post the whole loaded model back and unrendered fields are never
++// modified.
++const hiddenFields = {
++  'XRF.Steam.Storage.BotConfig': new Set([
++    'UseLoginKeys',
++  ]),
++  'XRF.Storage.GlobalConfig': new Set([
++    'AutoRestart',
++    'CommandPrefix',
++    'ConfirmationsLimiterDelay',
++    'ConnectionTimeout',
++    'CurrentCulture',
++    'Debug',
++    'DefaultBot',
++    'FilterBadBots',
++    'GiftsLimiterDelay',
++    'Headless',
++    'IdleFarmingPeriod',
++    'InventoryLimiterDelay',
++    'LicenseID',
++    'LoginLimiterDelay',
++    'OptimizationMode',
++    'PluginsUpdateList',
++    'PluginsUpdateMode',
++    'ShutdownIfPossible',
++    'SteamMessagePrefix',
++    'SteamProtocols',
++    'UpdateChannel',
++    'UpdatePeriod',
++    'WebLimiterDelay',
++  ]),
  };
  
  const numericFormats = {
+@@ -109,6 +147,8 @@ async function unwindType(type) {
+   };
+ 
+   Object.keys(schema.properties).forEach(param => {
++    if (hiddenFields[type]?.has(param)) return;
++
+     // uint64 properties are listed twice, the "s_" copy is the string representation ASF serializes to avoid precision loss in JS
+     // We derive paramName from the numeric property instead of exposing the copy as a separate field
+     if (param.startsWith('s_')) return;
 diff --git a/src/utils/fetchWiki.js b/src/utils/fetchWiki.js
 deleted file mode 100644
 index 6c1aa02..0000000
