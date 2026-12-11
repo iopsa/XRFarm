@@ -4835,7 +4835,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..de83a21 100644
+index d25fe57..9a9e1ae 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -5030,7 +5030,7 @@ index d25fe57..de83a21 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +270,11 @@
+@@ -279,8 +270,12 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
@@ -5042,7 +5042,8 @@ index d25fe57..de83a21 100644
 +  "console": "Console",
 +  "xrf-bans-hint": "IP addresses blocked from the panel",
 +  "login-welcome": "Welcome back",
-+  "login-subtitle": "Enter the panel password to continue."
++  "login-subtitle": "Enter the panel password to continue.",
++  "login-button": "LogIn"
  }
 diff --git a/src/i18n/locale/el-GR.json b/src/i18n/locale/el-GR.json
 deleted file mode 100644
@@ -16029,7 +16030,7 @@ index 34dd9d9..0000000
 -  };
 -</script>
 diff --git a/src/views/Setup.vue b/src/views/Setup.vue
-index 7c76f5d..345edb8 100644
+index 7c76f5d..d973e47 100644
 --- a/src/views/Setup.vue
 +++ b/src/views/Setup.vue
 @@ -1,43 +1,40 @@
@@ -16099,7 +16100,7 @@ index 7c76f5d..345edb8 100644
  <script>
    import { mapGetters } from 'vuex';
    import { STATUS } from '../utils/getStatus';
-@@ -61,7 +58,8 @@
+@@ -61,12 +58,13 @@
        };
      },
      computed: {
@@ -16109,6 +16110,12 @@ index 7c76f5d..345edb8 100644
        buttonText() {
          switch (this.status) {
            case STATUS.UNAUTHORIZED:
+           case STATUS.AUTHENTICATED:
+-            return this.$t('continue');
++            return this.$t('login-button');
+           default:
+             return this.$t('refresh');
+         }
 @@ -219,15 +217,130 @@
  </script>
  
