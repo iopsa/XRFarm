@@ -1,18 +1,20 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..fb64703 100644
+index 0fd55f4..da876a7 100644
 --- a/src/App.vue
 +++ b/src/App.vue
-@@ -1,8 +1,6 @@
+@@ -1,8 +1,8 @@
  <template>
 -  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--boxed-layout': boxedLayout, 'app--dark-mode': darkMode }, themeClass]">
 +  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--dark-mode': darkMode }, themeClass]">
      <AppHeader></AppHeader>
 -    <AppNavigation></AppNavigation>
 -    <AppSideMenu></AppSideMenu>
++    <div class="edge-blur edge-blur--top"></div>
++    <div class="edge-blur edge-blur--bottom"></div>
  
      <section class="content">
        <router-view></router-view>
-@@ -17,31 +15,27 @@
+@@ -17,31 +17,27 @@
  <script>
    import { mapGetters, mapActions } from 'vuex';
    import AppHeader from './components/App/Header.vue';
@@ -49,7 +51,7 @@ index 0fd55f4..fb64703 100644
          status: 'auth/status',
        }),
        themeClass() {
-@@ -52,7 +46,7 @@
+@@ -52,7 +48,7 @@
        darkMode: {
          immediate: true,
          handler(value) {
@@ -58,7 +60,7 @@ index 0fd55f4..fb64703 100644
          },
        },
        $route: {
-@@ -103,33 +97,35 @@
+@@ -103,33 +99,35 @@
    :root {
      --navigation-width: #{$size-navigation};
      --navigation-height: #{$size-navigation-small};
@@ -108,7 +110,7 @@ index 0fd55f4..fb64703 100644
      font-size: 16px;
      height: 100%;
    }
-@@ -168,7 +164,9 @@
+@@ -168,7 +166,9 @@
    }
  
    .app {
@@ -119,7 +121,7 @@ index 0fd55f4..fb64703 100644
      color: var(--color-text-dark);
      width: 100%;
      -webkit-overflow-scrolling: touch;
-@@ -178,68 +176,32 @@
+@@ -178,68 +178,32 @@
      --navigation-width: #{$size-navigation-small};
    }
  
@@ -203,7 +205,7 @@ index 0fd55f4..fb64703 100644
  
    .content {
      box-sizing: border-box;
-@@ -247,8 +209,7 @@
+@@ -247,8 +211,7 @@
      grid-template-rows: 1fr auto;
      grid-template-areas: 'main' 'footer';
      min-height: 100vh;
@@ -213,7 +215,7 @@ index 0fd55f4..fb64703 100644
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +219,12 @@
+@@ -258,12 +221,38 @@
        min-width: 0;
  
        &.main-container--fullheight {
@@ -228,6 +230,32 @@ index 0fd55f4..fb64703 100644
 +      padding-top: 8rem;
      }
    }
++
++  /* Smooth blur fade where content passes under the floating header/bottom
++     (user request 2026-12-11) */
++  .edge-blur {
++    backdrop-filter: blur(7px);
++    -webkit-backdrop-filter: blur(7px);
++    left: 0;
++    pointer-events: none;
++    position: fixed;
++    right: 0;
++    z-index: 90;
++  }
++
++  .edge-blur--top {
++    height: 6.5rem;
++    mask-image: linear-gradient(to bottom, black 55%, transparent);
++    -webkit-mask-image: linear-gradient(to bottom, black 55%, transparent);
++    top: 0;
++  }
++
++  .edge-blur--bottom {
++    bottom: 0;
++    height: 5rem;
++    mask-image: linear-gradient(to top, black 45%, transparent);
++    -webkit-mask-image: linear-gradient(to top, black 45%, transparent);
++  }
  </style>
 diff --git a/src/components/ASF/Plugins.vue b/src/components/ASF/Plugins.vue
 deleted file mode 100644
@@ -651,7 +679,7 @@ index f9a2f92..0000000
 -  }
 -</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..43ca9ad 100644
+index 67648d2..5e2b8ed 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
 @@ -1,14 +1,7 @@
@@ -761,7 +789,7 @@ index 67648d2..43ca9ad 100644
 +    position: fixed;
 +    right: 1.2rem;
 +    width: fit-content;
-+    z-index: 55;
++    z-index: 95;
    }
  
    .footer__statistic {
