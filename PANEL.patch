@@ -13712,7 +13712,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..009ffd9 100644
+index 1ce4eb8..75d8730 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13748,7 +13748,7 @@ index 1ce4eb8..009ffd9 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,118 @@
+@@ -40,3 +42,142 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -13866,6 +13866,30 @@ index 1ce4eb8..009ffd9 100644
 +
 +.main-container:has(.config-editor) {
 +	padding-bottom: 7em;
++}
++
++/* Bot config modal: hide the scrollbar (still scrollable), and Copy bot
++   floats beside Save as a centered pair (user request 2026-12-11) */
++.modal .main-container {
++	scrollbar-width: none;
++
++	&::-webkit-scrollbar {
++		display: none;
++	}
++}
++
++.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child {
++	left: calc(50% - 0.4em);
++	transform: translateX(-100%);
++}
++
++.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:nth-child(2) {
++	bottom: 3.4em;
++	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
++	left: calc(50% + 0.4em);
++	padding: 0.95em 2.2em;
++	position: fixed;
++	z-index: 200;
 +}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
 index 0807289..a707b99 100644
