@@ -849,10 +849,10 @@ index 67648d2..71fb6f8 100644
    }
  </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..a9b0ca3 100644
+index 4f27b44..351fd00 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
-@@ -2,20 +2,30 @@
+@@ -2,20 +2,27 @@
    <header class="upper-navigation">
      <NavigationBrand></NavigationBrand>
  
@@ -883,9 +883,6 @@ index 4f27b44..a9b0ca3 100644
 +        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><path d="M17 13v8M13 17h8"/></svg>
 +      </router-link>
 +    </nav>
-+    <nav v-else class="header-nav" style="max-width: 51rem;">
-+      <router-link class="header-nav__link" :to="{ name: 'setup' }">{{ $t('setup') }}</router-link>
-+    </nav>
  
 -      <div v-if="status === 'AUTHENTICATED' && password" v-tooltip="$t('logout-title')" class="navigation__button" @click="logout">
 -        <FontAwesomeIcon icon="sign-out-alt" fixedWidth></FontAwesomeIcon>
@@ -896,7 +893,7 @@ index 4f27b44..a9b0ca3 100644
      </div>
    </header>
  </template>
-@@ -23,79 +33,184 @@
+@@ -23,79 +30,184 @@
  <script>
    import { mapActions, mapGetters } from 'vuex';
    import NavigationBrand from '../Navigation/Brand.vue';
@@ -4837,7 +4834,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..ce3fc74 100644
+index d25fe57..de83a21 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -4999,7 +4996,7 @@ index d25fe57..ce3fc74 100644
 -  "setup-no-ipc-password": "You forgot to set <code>IPCPassword</code> in ASF config. Read more about it <a target='_blank' rel='noreferrer noopener' href='https://github.com/JustArchiNET/ArchiSteamFarm/wiki/IPC#why-am-i-getting-403-forbidden-error-when-not-using-ipcpassword'>here</a>.",
 -  "setup-not-connected": "Unable to connect to ASF IPC server. Make sure ASF is running!",
 +  "setup-network-error": "Lost connection to XRF. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
-+  "setup-no-ipc-password": "You forgot to set <code>IPCPassword</code> in XRF config. Read more about it <a target='_blank' rel='noreferrer noopener' href='https://github.com/JustArchiNET/ArchiSteamFarm/wiki/IPC#why-am-i-getting-403-forbidden-error-when-not-using-ipcpassword'>here</a>.",
++  "setup-no-ipc-password": "You forgot to set <code>IPCPassword</code> in the XRF config.",
 +  "setup-not-connected": "Unable to connect to XRF IPC server. Make sure XRF is running!",
    "setup-rate-limited": "You have been rate limited due to too many failed tries. Please try again in an hour.",
    "setup-restart": "Restart in progress, please wait...",
@@ -5032,7 +5029,7 @@ index d25fe57..ce3fc74 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -279,8 +270,9 @@
+@@ -279,8 +270,11 @@
    "update-trying": "New release available! Trying to update...",
    "updates": "Updates",
    "welcome": "Welcome",
@@ -5042,7 +5039,9 @@ index d25fe57..ce3fc74 100644
    "welcome-message-todo": "The following things should be done:",
 -  "wiki": "Wiki"
 +  "console": "Console",
-+  "xrf-bans-hint": "IP addresses blocked from the panel"
++  "xrf-bans-hint": "IP addresses blocked from the panel",
++  "login-welcome": "Welcome back",
++  "login-subtitle": "Enter the panel password to continue."
  }
 diff --git a/src/i18n/locale/el-GR.json b/src/i18n/locale/el-GR.json
 deleted file mode 100644
@@ -16028,6 +16027,224 @@ index 34dd9d9..0000000
 -    components: { AsfReleases },
 -  };
 -</script>
+diff --git a/src/views/Setup.vue b/src/views/Setup.vue
+index 7c76f5d..345edb8 100644
+--- a/src/views/Setup.vue
++++ b/src/views/Setup.vue
+@@ -1,43 +1,40 @@
+ <template>
+   <main class="main-container main-container--center">
+-    <div class="container container--small">
+-      <h2 class="title">{{ $t('setup') }}</h2>
++    <div class="login-card">
++      <img class="login-card__logo" :src="logo" alt="XinuRustyFarm">
++      <h2 class="login-card__title">{{ $t('login-welcome') }}</h2>
++      <p v-if="status === 'UNAUTHORIZED'" class="login-card__subtitle">{{ $t('login-subtitle') }}</p>
+ 
+       <div v-if="status === 'AUTHENTICATED'">
+-        <p v-if="$route.params.restart" class="status-text">{{ $t('setup-restart') }}</p>
+-        <p v-else-if="$route.params.update" class="status-text">{{ $t('setup-update') }}</p>
+-        <p v-else class="status-text">{{ $t('setup-authenticated') }}</p>
++        <p v-if="$route.params.restart" class="login-card__subtitle">{{ $t('setup-restart') }}</p>
++        <p v-else-if="$route.params.update" class="login-card__subtitle">{{ $t('setup-update') }}</p>
++        <p v-else class="login-card__subtitle">{{ $t('setup-authenticated') }}</p>
+       </div>
+ 
+-      <p v-if="statusText" class="status-text" v-html="statusText"></p>
+-
+-      <div v-if="status === 'UNAUTHORIZED'" class="form-item">
+-        <div class="form-item__code">
+-          <div>
+-            <label for="password" class="form-item__label">{{ $t('password') }}</label>
+-            <input id="password" v-model="password" class="form-item__input" type="password" @keydown.enter="updatePassword">
+-          </div>
+-          <div class="form-item__buttons form-item__buttons--column">
+-            <button v-tooltip="tooltip" class="button button--helper" @click="switchInputType">
+-              <FontAwesomeIcon v-if="inputHidden" icon="eye" size="lg"></FontAwesomeIcon>
+-              <FontAwesomeIcon v-else icon="eye-slash" size="lg"></FontAwesomeIcon>
+-            </button>
+-          </div>
+-        </div>
+-      </div>
++      <p v-if="statusText && status !== 'UNAUTHORIZED'" class="login-card__subtitle" v-html="statusText"></p>
+ 
+-      <div v-if="status !== 'AUTHENTICATED'" class="form-item">
+-        <div class="form-item__buttons form-item__buttons--center">
+-          <button class="button button--confirm" @click="onButtonClick">
+-            <FontAwesomeIcon v-if="processing" icon="spinner" spin></FontAwesomeIcon>
+-            <span v-else>{{ buttonText }}</span>
++      <div v-if="status === 'UNAUTHORIZED'" class="login-card__field">
++        <label for="password" class="login-card__label">{{ $t('password') }}</label>
++        <div class="login-card__input-wrap">
++          <input id="password" v-model="password" class="login-card__input" type="password" autocomplete="current-password" @keydown.enter="updatePassword">
++          <button v-tooltip="tooltip" class="login-card__eye" @click="switchInputType">
++            <FontAwesomeIcon v-if="inputHidden" icon="eye"></FontAwesomeIcon>
++            <FontAwesomeIcon v-else icon="eye-slash"></FontAwesomeIcon>
+           </button>
+         </div>
+       </div>
++
++      <button v-if="status !== 'AUTHENTICATED'" class="login-card__button" @click="onButtonClick">
++        <FontAwesomeIcon v-if="processing" icon="spinner" spin></FontAwesomeIcon>
++        <template v-else>{{ buttonText }} <span class="login-card__dot"></span></template>
++      </button>
++
++      <p class="login-card__foot">XinuRustyFarm<span v-if="version"> · XRF {{ version }}</span></p>
+     </div>
+   </main>
+ </template>
+ 
++
+ <script>
+   import { mapGetters } from 'vuex';
+   import { STATUS } from '../utils/getStatus';
+@@ -61,7 +58,8 @@
+       };
+     },
+     computed: {
+-      ...mapGetters({ status: 'auth/status' }),
++      ...mapGetters({ status: 'auth/status', version: 'xrf/version' }),
++      logo() { return `${window.__BASE_PATH__ || '/'}images/logo.png`; },
+       buttonText() {
+         switch (this.status) {
+           case STATUS.UNAUTHORIZED:
+@@ -219,15 +217,130 @@
+ </script>
+ 
+ <style lang="scss">
+-  .status-text {
++  /* Login card (user design 2026-12-11): centered rounded card, logo,
++     pill password field with eye inside, black pill button with dot. */
++  .login-card {
++    background: var(--color-background-light);
++    border-radius: 28px;
++    box-shadow: 0 18px 50px rgba(60, 48, 28, 0.13);
++    box-sizing: border-box;
++    margin: 4vh auto;
++    padding: 2.6rem 2.4rem 2.2rem;
+     text-align: center;
++    width: min(92vw, 400px);
+ 
+-    a {
+-      color: var(--color-theme);
++    &__logo {
++      border-radius: 22px;
++      box-shadow: 0 12px 28px rgba(22, 28, 38, 0.28);
++      height: 76px;
++      margin-bottom: 1.1rem;
++      width: 76px;
++    }
++
++    &__title {
++      font-size: 1.55rem;
++      letter-spacing: -0.03em;
++      margin: 0;
++    }
++
++    &__subtitle {
++      color: var(--color-text-secondary);
++      font-size: 0.92rem;
++      margin: 0.45rem 0 0;
++
++      a { color: var(--color-theme); }
++    }
++
++    &__field {
++      margin-top: 1.9rem;
++      text-align: left;
++    }
++
++    &__label {
++      color: var(--color-text-secondary);
++      display: block;
++      font-size: 0.8rem;
++      font-weight: 600;
++      letter-spacing: 0.02em;
++      margin: 0 0 0.45rem 0.9rem;
+     }
+-  }
+ 
+-  .button--helper {
+-    max-width: 2em;
++    &__input-wrap { position: relative; }
++
++    &__input {
++      background: var(--color-input);
++      border: 0;
++      border-radius: 999px;
++      box-sizing: border-box;
++      color: var(--color-text-dark);
++      font: inherit;
++      font-size: 1rem;
++      letter-spacing: 0.12em;
++      outline: 0;
++      padding: 1rem 3.2rem 1rem 1.3rem;
++      width: 100%;
++
++      &:focus { box-shadow: 0 0 0 2px var(--color-text-dark) inset; }
++    }
++
++    &__eye {
++      align-items: center;
++      background: transparent;
++      border: 0;
++      border-radius: 50%;
++      color: var(--color-text-secondary);
++      cursor: pointer;
++      display: grid;
++      height: 38px;
++      justify-items: center;
++      position: absolute;
++      right: 0.45rem;
++      top: 50%;
++      transform: translateY(-50%);
++      width: 38px;
++
++      &:hover {
++        background: var(--color-background-light);
++        color: var(--color-text-dark);
++      }
++    }
++
++    &__button {
++      align-items: center;
++      background: var(--color-button-default);
++      border: 0;
++      border-radius: 999px;
++      color: var(--color-button-text);
++      cursor: pointer;
++      display: flex;
++      font: inherit;
++      font-size: 1rem;
++      font-weight: 600;
++      gap: 0.55rem;
++      justify-content: center;
++      letter-spacing: -0.01em;
++      margin-top: 1.1rem;
++      padding: 1rem;
++      transition: transform 0.2s;
++      width: 100%;
++
++      &:hover { transform: translateY(-2px); }
++      &:active { transform: scale(0.98); }
++    }
++
++    &__dot {
++      background: #e86a2c;
++      border-radius: 50%;
++      display: block;
++      height: 7px;
++      width: 7px;
++    }
++
++    &__foot {
++      color: var(--color-text-disabled);
++      font-size: 0.78rem;
++      margin: 1.6rem 0 0;
++    }
+   }
+ </style>
++
 diff --git a/src/views/UIConfig.vue b/src/views/UIConfig.vue
 index b28a355..d90e211 100644
 --- a/src/views/UIConfig.vue
