@@ -3710,10 +3710,45 @@ impl IpcBotApi for IpcBots {
             .save(&self.config_dir.join("XRF.json"))
             .map_err(|e| format!("Couldn't save XRF.json: {e}"))?;
         *STEAM_OWNER_ID.lock().unwrap() = parsed.steam_owner_id;
+        let password_changed = {
+            let cache = self.global_config.lock().unwrap();
+            cache.is_object()
+                && (cache.get("IPCPassword").and_then(|v| v.as_str())
+                    != parsed.ipc_password.as_deref()
+                    || cache
+                        .get("IPCPasswordFormat")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        != u64::from(parsed.ipc_password_format))
+        };
         *self.global_config.lock().unwrap() =
             serde_json::to_value(&parsed).unwrap_or(serde_json::Value::Null);
+        if password_changed {
+            // The IPC layer hot-swaps the live password from
+            // stored_ipc_password() right after this save returns.
+            elog("IPC password updated via config save, effective immediately.");
+        }
         elog("Global config updated via IPC (some settings apply after restart).");
         Ok(true)
+    }
+    fn stored_ipc_password(&self) -> Option<(Option<String>, u8)> {
+        // Exactly what was just saved to XRF.json (post-hashing), so
+        // the hot-swap matches what a restart would load. A
+        // non-object cache means the saved form is unknown; leave
+        // the live password unchanged then.
+        let cache = self.global_config.lock().unwrap();
+        if !cache.is_object() {
+            return None;
+        }
+        let password = cache
+            .get("IPCPassword")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let format = cache
+            .get("IPCPasswordFormat")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u8;
+        Some((password, format))
     }
     fn xrf_action(&self, action: &str) -> Result<String, String> {
         match action {

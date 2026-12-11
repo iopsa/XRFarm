@@ -23,7 +23,7 @@
 //!   is responsible for binding to a safe address in that mode).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -213,6 +213,15 @@ pub trait BotApi: Send + Sync {
     fn update_global_config(&self, _config: serde_json::Value) -> Result<bool, String> {
         Err("Updating the global config is not supported by this IPC handler.".into())
     }
+    /// The IPC password as stored after a successful global-config
+    /// save (post-hashing form + IPCPasswordFormat), so the auth
+    /// layer can hot-swap it without a restart. Outer `None` means
+    /// this handler does not manage the password (leave the live one
+    /// unchanged); `Some((None, _))` means the saved config clears
+    /// it (open mode), exactly as a restart would load it.
+    fn stored_ipc_password(&self) -> Option<(Option<String>, u8)> {
+        None
+    }
     /// Process-level ASF actions: "exit", "restart", "update"
     /// (ASF's POST /Api/ASF/Exit|Restart|Update).
     fn xrf_action(&self, _action: &str) -> Result<String, String> {
@@ -291,14 +300,25 @@ pub trait BotApi: Send + Sync {
 // Application state
 // ---------------------------------------------------------------------------
 
+/// The stored IPC password and the EHashingMethod it uses (ASF's
+/// IPCPassword + IPCPasswordFormat; format 0 = PlainText). Held
+/// behind a lock in [`AppState`] so a global-config save can swap
+/// it live instead of waiting for a restart.
+#[derive(Clone, Default)]
+pub struct IpcPassword {
+    /// `None` (or empty) = open mode, no `Authentication` header required.
+    pub password: Option<String>,
+    pub format: u8,
+}
+
 /// Everything the HTTP handlers need: the known bot names, the bot
 /// implementation behind them, and the optional IPC password.
 #[derive(Clone)]
 pub struct AppState {
     pub bot_names: Vec<String>,
     pub handler: Arc<dyn BotApi>,
-    /// `None` (or empty) = open mode, no `Authentication` header required.
-    pub ipc_password: Option<String>,
+    /// Live IPC password; swapped in place on global-config saves.
+    pub ipc_password: Arc<RwLock<IpcPassword>>,
     /// Version string reported by GET /Api/ASF.
     pub version: String,
     /// ASF Storage endpoint backing map (ASF-ui keeps its settings here).
@@ -307,28 +327,65 @@ pub struct AppState {
     /// ApiAuthenticationMiddleware: 5 failures = banned, counters
     /// cleared hourly).
     pub failed_auth: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (u8, std::time::Instant)>>>,
-    /// EHashingMethod the stored IPC password uses (ASF's
-    /// IPCPasswordFormat); 0 = PlainText.
-    pub ipc_password_format: u8,
 }
 
 impl AppState {
     pub fn new(handler: Arc<dyn BotApi>) -> Self {
         let bot_names = handler.bot_names();
-        Self { bot_names, handler, ipc_password: None, version: env!("CARGO_PKG_VERSION").to_owned(), storage: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), failed_auth: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), ipc_password_format: 0 }
+        Self { bot_names, handler, ipc_password: Arc::new(RwLock::new(IpcPassword::default())), version: env!("CARGO_PKG_VERSION").to_owned(), storage: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), failed_auth: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())) }
     }
 
-    pub fn with_ipc_password(mut self, password: Option<String>) -> Self {
-        self.ipc_password = password.filter(|p| !p.is_empty());
+    pub fn with_ipc_password(self, password: Option<String>) -> Self {
+        self.ipc_password
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .password = password.filter(|p| !p.is_empty());
         self
     }
 
     /// The stored IPC password is hashed with the given EHashingMethod
     /// (ASF's IPCPasswordFormat); presented passwords are verified
     /// against it with ASF's ArchiCryptoHelper.VerifyHash.
-    pub fn with_ipc_password_format(mut self, format: u8) -> Self {
-        self.ipc_password_format = format;
+    pub fn with_ipc_password_format(self, format: u8) -> Self {
+        self.ipc_password
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .format = format;
         self
+    }
+
+    fn ipc_password_snapshot(&self) -> IpcPassword {
+        self.ipc_password
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hot-swap the live IPC password after a successful
+    /// global-config save, so the change applies immediately
+    /// instead of at the next restart. Returns true when the stored
+    /// password or format actually changed; an unchanged save is a
+    /// no-op. On a real change the failed-auth counters are
+    /// cleared: the save authenticated under the old password, so
+    /// the owner proved knowledge of it, and stale failures (e.g.
+    /// the panel still polling with the old password) must not lock
+    /// them out under the new one.
+    pub fn set_ipc_password(&self, password: Option<String>, format: u8) -> bool {
+        // Same normalization as boot (with_ipc_password): an empty
+        // stored password means open mode.
+        let password = password.filter(|p| !p.is_empty());
+        {
+            let mut current = self
+                .ipc_password
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if current.password == password && current.format == format {
+                return false;
+            }
+            *current = IpcPassword { password, format };
+        }
+        self.clear_bans();
+        true
     }
 
     /// Client IP for ban bookkeeping: the first X-Forwarded-For entry
@@ -421,10 +478,6 @@ impl AppState {
     pub fn with_version(mut self, version: impl Into<String>) -> Self {
         self.version = version.into();
         self
-    }
-
-    fn password_required(&self) -> Option<&str> {
-        self.ipc_password.as_deref().filter(|p| !p.is_empty())
     }
 
     /// Resolve an ASF `botNames` path segment: `"ASF"` means all bots,
@@ -1088,7 +1141,17 @@ async fn xrf_post(
         .cloned();
     match config {
         Some(config) => match state.handler.update_global_config(config) {
-            Ok(done) => ok(done),
+            Ok(done) => {
+                // The save authenticated under the old password;
+                // every request after it uses the saved one, no
+                // restart needed. A failed save changes nothing.
+                if done {
+                    if let Some((password, format)) = state.handler.stored_ipc_password() {
+                        state.set_ipc_password(password, format);
+                    }
+                }
+                ok(done)
+            }
             Err(message) => fail(message),
         },
         None => fail("\"GlobalConfig\" is empty!"),
@@ -1894,7 +1957,8 @@ async fn require_authentication(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if let Some(password) = state.password_required() {
+    let stored = state.ipc_password_snapshot();
+    if let Some(password) = stored.password.as_deref().filter(|p| !p.is_empty()) {
         let remote = request
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -1910,10 +1974,10 @@ async fn require_authentication(
         }
         let provided = headers.get("Authentication").and_then(|v| v.to_str().ok());
         let check = |candidate: &str| {
-            if state.ipc_password_format == 0 {
+            if stored.format == 0 {
                 candidate == password
             } else {
-                xrf_config::crypto::verify_hash(state.ipc_password_format, candidate, password)
+                xrf_config::crypto::verify_hash(stored.format, candidate, password)
             }
         };
         let mut valid = provided.map(&check).unwrap_or(false);
@@ -2374,6 +2438,10 @@ mod tests {
     struct FakeApi {
         running: Mutex<BTreeMap<String, bool>>,
         searches: Mutex<Vec<String>>,
+        /// Stored IPC password after a global-config save, in the
+        /// same post-hashing form the real handler reports.
+        global_password: Mutex<Option<(Option<String>, u8)>>,
+        save_global_fails: Mutex<bool>,
     }
 
     impl FakeApi {
@@ -2381,6 +2449,8 @@ mod tests {
             Self {
                 running: Mutex::new(names.iter().map(|n| (n.to_string(), false)).collect()),
                 searches: Mutex::new(Vec::new()),
+                global_password: Mutex::new(None),
+                save_global_fails: Mutex::new(false),
             }
         }
     }
@@ -2424,6 +2494,24 @@ mod tests {
                 Some(_) => Ok(true),
                 None => Err(format!("Couldn't find any bot named {name}!")),
             }
+        }
+        fn update_global_config(&self, config: serde_json::Value) -> Result<bool, String> {
+            if *self.save_global_fails.lock().unwrap() {
+                return Err("save failed".into());
+            }
+            let password = config
+                .get("IPCPassword")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let format = config
+                .get("IPCPasswordFormat")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u8;
+            *self.global_password.lock().unwrap() = Some((password, format));
+            Ok(true)
+        }
+        fn stored_ipc_password(&self) -> Option<(Option<String>, u8)> {
+            self.global_password.lock().unwrap().clone()
         }
         fn picker_game_search(
             &self,
@@ -2638,6 +2726,159 @@ mod tests {
 
         // Swagger stays reachable without a password, as in ASF.
         let (status, _) = call(app, get("/swagger/XRF/swagger.json")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    // -- IPC password hot-swap tests ---------------------------------------
+
+    fn get_with_auth(uri: &str, password: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(password) = password {
+            builder = builder.header("Authentication", password);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    fn save_global_config(password: Option<&str>, format: u8, auth: Option<&str>) -> Request<Body> {
+        let body = serde_json::json!({
+            "GlobalConfig": { "IPCPassword": password, "IPCPasswordFormat": format }
+        })
+        .to_string();
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/Api/XRF")
+            .header("content-type", "application/json");
+        if let Some(auth) = auth {
+            builder = builder.header("Authentication", auth);
+        }
+        builder.body(Body::from(body)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ipc_password_change_applies_without_restart() {
+        let state = test_state().with_ipc_password(Some("old-pass".into()));
+        let app = router(state);
+
+        // The save itself authenticates under the OLD password: the
+        // new one does not work yet.
+        let (status, _) = call(
+            app.clone(),
+            save_global_config(Some("new-pass"), 0, Some("new-pass")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, json) = call(
+            app.clone(),
+            save_global_config(Some("new-pass"), 0, Some("old-pass")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+
+        // Immediately after the save, old is rejected and new works.
+        let (status, _) = call(app.clone(), get_with_auth("/Api/XRF", Some("old-pass"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, json) = call(app, get_with_auth("/Api/XRF", Some("new-pass"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+    }
+
+    #[tokio::test]
+    async fn unchanged_password_save_is_noop_and_keeps_bans() {
+        let state = test_state().with_ipc_password(Some("same-pass".into()));
+        for _ in 0..5 {
+            state.note_failed_auth("203.0.113.7");
+        }
+        assert!(state.is_banned("203.0.113.7"));
+        let app = router(state.clone());
+
+        let (status, _) = call(
+            app.clone(),
+            save_global_config(Some("same-pass"), 0, Some("same-pass")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // No change: bans survive, password keeps working.
+        assert!(state.is_banned("203.0.113.7"));
+        let (status, _) = call(app, get_with_auth("/Api/XRF", Some("same-pass"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn password_change_clears_failed_auth_bans() {
+        let state = test_state().with_ipc_password(Some("old-pass".into()));
+        for _ in 0..5 {
+            state.note_failed_auth("203.0.113.7");
+        }
+        assert!(state.is_banned("203.0.113.7"));
+        let app = router(state.clone());
+
+        let (status, _) = call(
+            app,
+            save_global_config(Some("new-pass"), 0, Some("old-pass")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!state.is_banned("203.0.113.7"));
+    }
+
+    #[tokio::test]
+    async fn clearing_and_setting_password_hot_applies() {
+        // Start protected, clear to open mode.
+        let state = test_state().with_ipc_password(Some("old-pass".into()));
+        let app = router(state);
+        let (status, _) = call(app.clone(), save_global_config(None, 0, Some("old-pass"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(app.clone(), get_with_auth("/Api/XRF", None)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Set a password from open mode; it applies at once.
+        let (status, _) = call(app.clone(), save_global_config(Some("set-pass"), 0, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(app.clone(), get_with_auth("/Api/XRF", None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(app, get_with_auth("/Api/XRF", Some("set-pass"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn failed_global_save_keeps_live_password() {
+        let api = Arc::new(FakeApi::with_bots(&["bot1"]));
+        *api.save_global_fails.lock().unwrap() = true;
+        let state = AppState::new(api)
+            .with_version("9.9.9-test")
+            .with_ipc_password(Some("old-pass".into()));
+        let app = router(state);
+
+        let (_, json) = call(
+            app.clone(),
+            save_global_config(Some("new-pass"), 0, Some("old-pass")),
+        )
+        .await;
+        assert_eq!(json["Success"], false);
+        let (status, _) = call(app.clone(), get_with_auth("/Api/XRF", Some("new-pass"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(app, get_with_auth("/Api/XRF", Some("old-pass"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn hashed_format_password_hot_applies() {
+        // Stored form is the PBKDF2 hash (format 2), as the real
+        // handler reports it after hashing the panel-submitted plain
+        // value; auth verifies the presented plain password.
+        let stored = xrf_config::crypto::hash(2, "new-pass");
+        let state = test_state().with_ipc_password(Some("old-pass".into()));
+        let app = router(state);
+
+        let (status, _) = call(
+            app.clone(),
+            save_global_config(Some(&stored), 2, Some("old-pass")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(app.clone(), get_with_auth("/Api/XRF", Some("old-pass"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(app, get_with_auth("/Api/XRF", Some("new-pass"))).await;
         assert_eq!(status, StatusCode::OK);
     }
 }
