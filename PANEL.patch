@@ -12742,7 +12742,7 @@ index 0caf3bd..0000000
 -  return 0;
 -}
 diff --git a/src/utils/configCategories.js b/src/utils/configCategories.js
-index 9ecd8e2..8c5c4bf 100644
+index 9ecd8e2..102894d 100644
 --- a/src/utils/configCategories.js
 +++ b/src/utils/configCategories.js
 @@ -1,26 +1,26 @@
@@ -12765,7 +12765,7 @@ index 9ecd8e2..8c5c4bf 100644
 -  { name: Vue.i18n.translate('advanced'), fields: ['Debug', 'DefaultBot'] },
 +  { name: Vue.i18n.translate('trade'), fields: ['MaxTradeHoldDuration'] },
 +  { name: Vue.i18n.translate('customization'), fields: ['Blacklist'] },
-+  { name: Vue.i18n.translate('remote-access'), fields: ['IPC', 'IPCPassword', 'IPCPasswordFormat'] },
++  { name: Vue.i18n.translate('remote-access'), fields: ['IPCPassword', 'IPCPasswordFormat'] },
 +  { name: Vue.i18n.translate('connection'), fields: ['WebProxy', 'WebProxyPassword', 'WebProxyUsername'] },
 +  { name: Vue.i18n.translate('farming'), fields: ['FarmingDelay', 'MaxFarmingTime', 'MinFarmingDelayAfterBlock'] },
  ];
@@ -12804,10 +12804,10 @@ index 35fbb98..0000000
 -  return virtualDocumentHMLT;
 -}
 diff --git a/src/utils/fetchConfigSchema.js b/src/utils/fetchConfigSchema.js
-index 58a207a..ce66ab9 100644
+index 58a207a..cb1832c 100644
 --- a/src/utils/fetchConfigSchema.js
 +++ b/src/utils/fetchConfigSchema.js
-@@ -4,8 +4,46 @@ import { getRequestBody } from './swagger/parse';
+@@ -4,8 +4,49 @@ import { getRequestBody } from './swagger/parse';
  // unwindType() keeps accepting the .NET type names the views always passed
  // The config schemas are read from the request bodies the UI posts them with, which is where ASF inlines them in its OpenAPI document
  const configSchemas = {
@@ -12841,6 +12841,9 @@ index 58a207a..ce66ab9 100644
 +    'Headless',
 +    'IdleFarmingPeriod',
 +    'InventoryLimiterDelay',
++    // IPC is built in and always on (server ignores the toggle), so
++    // there is nothing to switch here.
++    'IPC',
 +    'LicenseID',
 +    'LoginLimiterDelay',
 +    'OptimizationMode',
@@ -12856,7 +12859,7 @@ index 58a207a..ce66ab9 100644
  };
  
  const numericFormats = {
-@@ -109,6 +147,8 @@ async function unwindType(type) {
+@@ -109,6 +150,8 @@ async function unwindType(type) {
    };
  
    Object.keys(schema.properties).forEach(param => {
@@ -12995,7 +12998,7 @@ index db02699..2ca0e2a 100644
  }
 diff --git a/src/utils/parameterDescriptions.js b/src/utils/parameterDescriptions.js
 new file mode 100644
-index 0000000..70f9207
+index 0000000..f23c76a
 --- /dev/null
 +++ b/src/utils/parameterDescriptions.js
 @@ -0,0 +1,77 @@
@@ -13052,7 +13055,7 @@ index 0000000..70f9207
 +  Headless: "In ASF this runs without a console, so Steam Guard codes must come from the panel. XRFarm always works that way, so this setting currently has no effect.",
 +  IdleFarmingPeriod: "In ASF this is how often idle bots re-check for cards, in hours. XRFarm uses FarmingDelay instead, so this setting currently has no effect.",
 +  InventoryLimiterDelay: "In ASF this slows down inventory checks to avoid Steam rate limits. XRFarm paces itself, so this setting currently has no effect.",
-+  IPC: "Turns this web panel and its API on or off. If you turn it off you lose this panel and can only control XRFarm from the server console. Default: on.",
++  IPC: "This web panel and its API are built in and always on; they cannot be turned off.",
 +  IPCPassword: "The password for this web panel. Empty means no password: anyone who can reach the panel can control your bots, so always set one. A new password takes effect as soon as you save.",
 +  IPCPasswordFormat: "How the panel password is stored: as plain text, or hashed (SCrypt or Pbkdf2) so it cannot be read back from the file. The key icon next to IPCPassword can hash it for you. Default: PlainText.",
 +  LicenseID: "An ASF licence identifier. XRFarm is free and needs no licence, so this setting has no effect.",
