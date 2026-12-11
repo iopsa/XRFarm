@@ -4053,7 +4053,7 @@ async fn main() {
 
     let global = xrf_config::GlobalConfig::load(&config_dir.join("XRF.json"))
         .ok().flatten().unwrap_or_default();
-    println!("Global config: headless={} ipc={}", global.headless, global.ipc);
+    println!("Global config: headless={}", global.headless);
     // Self-update is fully disabled (user decision, 2026-12-06):
     // GlobalConfig.UpdatePeriod is still parsed for ASF config
     // compatibility but never acted on.
@@ -4090,7 +4090,11 @@ async fn main() {
     // waits on Steam Guard (or fails slowly) must never make the panel
     // look dead — the old order (bots first, IPC last) caused exactly
     // that, twice. Bots register into the shared list as they start.
-    let ipc_server = if global.ipc {
+    // IPC is built in and cannot be disabled (user decision,
+    // 2026-12-11): GlobalConfig.IPC is still parsed for ASF config
+    // compatibility but never acted on, so a config with IPC=false
+    // can no longer lock the owner out of the panel.
+    let ipc_server = {
         let start_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let ipc = IpcBots {
@@ -4118,8 +4122,6 @@ async fn main() {
                 eprintln!("IPC server error: {e}");
             }
         }))
-    } else {
-        None
     };
     let mut starters: Vec<(String, Arc<BotHandle>)> = Vec::new();
     for (name, mut cfg) in load_bots(&config_dir) {
