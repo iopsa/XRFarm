@@ -838,7 +838,7 @@ index 67648d2..c8bb2cd 100644
 -  }
  </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..8dc3b3a 100644
+index 4f27b44..620d6b8 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
 @@ -2,20 +2,30 @@
@@ -965,7 +965,7 @@ index 4f27b44..8dc3b3a 100644
 +    display: flex;
 +    gap: 0.25rem;
 +    justify-content: center;
-+    overflow-x: auto;
++    overflow: visible;
 +    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.10);
 +    padding: 0.25rem 0.6rem;
 +    box-sizing: border-box;
