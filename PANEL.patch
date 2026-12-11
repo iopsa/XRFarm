@@ -13632,7 +13632,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..fb607a3 100644
+index 1ce4eb8..3275e44 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13668,20 +13668,55 @@ index 1ce4eb8..fb607a3 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,14 @@
+@@ -40,3 +42,49 @@
  	box-sizing: border-box;
  	height: 100%;
  }
 +
-+/* Config editor: half width, centered (user request 2026-12-11) */
++/* Config editor: half width, centered (user request 2026-12-11).
++   Each category is its own card; the outer container is transparent. */
 +.container:has(.config-editor) {
++	background: transparent;
 +	margin-left: auto;
 +	margin-right: auto;
 +	max-width: 50%;
++	padding: 0;
 +
 +	@media screen and (max-width: 1100px) {
 +		max-width: 100%;
 +	}
++}
++
++.config-category, .config-uncategorized {
++	background: var(--color-background-light);
++	border: 0;
++	border-radius: 20px;
++	margin: 0 0 1em;
++	padding: 1.4em;
++
++	&:last-child {
++		margin-bottom: 0;
++	}
++}
++
++.modal .config-category, .modal .config-uncategorized {
++	background: var(--color-background);
++}
++
++.config-category .form-group__legend {
++	float: left;
++	font-size: 1.05em;
++	font-weight: 600;
++	letter-spacing: -0.02em;
++	line-height: 1.2;
++	margin: 0 0 0.9em;
++	padding: 0;
++	text-transform: none;
++	width: 100%;
++}
++
++.config-category .form-item:first-of-type {
++	clear: both;
 +}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
 index 0807289..a707b99 100644
