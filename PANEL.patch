@@ -2076,7 +2076,7 @@ index f0fd337..eefef8d 100644
            case 'uint16':
            case 'byte':
 diff --git a/src/components/Config/Fields/InputBoolean.vue b/src/components/Config/Fields/InputBoolean.vue
-index 9b1311a..96de6f4 100644
+index 9b1311a..ef98ddb 100644
 --- a/src/components/Config/Fields/InputBoolean.vue
 +++ b/src/components/Config/Fields/InputBoolean.vue
 @@ -3,14 +3,17 @@
@@ -2105,22 +2105,23 @@ index 9b1311a..96de6f4 100644
      </div>
  
      <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
-@@ -25,3 +28,45 @@
+@@ -25,3 +28,48 @@
      mixins: [Input],
    };
  </script>
 +
 +<style lang="scss">
 +  .toggle-slider {
-+    background: var(--color-background-input);
++    background: var(--color-input);
 +    border: 0;
 +    border-radius: 999px;
++    box-sizing: border-box;
 +    cursor: pointer;
 +    display: inline-flex;
-+    height: 2em;
-+    padding: 0.22em;
++    height: 30px;
++    padding: 3px;
 +    transition: background 0.25s ease;
-+    width: 3.7em;
++    width: 56px;
 +
 +    &:focus-visible {
 +      outline: 2px solid var(--color-theme);
@@ -2132,22 +2133,24 @@ index 9b1311a..96de6f4 100644
 +    align-items: center;
 +    background: var(--color-background-light);
 +    border-radius: 50%;
++    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
 +    color: var(--color-text-secondary);
 +    display: inline-flex;
-+    font-size: 0.72em;
-+    height: 100%;
++    flex: none;
++    font-size: 11px;
++    height: 24px;
 +    justify-content: center;
-+    transition: transform 0.25s ease, background 0.25s ease, color 0.25s ease;
-+    width: 1.56em;
++    line-height: 1;
++    transition: transform 0.25s ease, color 0.25s ease;
++    width: 24px;
 +  }
 +
 +  .toggle-slider--on {
 +    background: var(--color-theme);
 +
 +    .toggle-slider__knob {
-+      background: var(--color-background-light);
 +      color: var(--color-text-dark);
-+      transform: translateX(1.7em);
++      transform: translateX(26px);
 +    }
 +  }
 +</style>
