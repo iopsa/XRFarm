@@ -1698,7 +1698,7 @@ index 0000000..99c9de1
 +  }
 +</style>
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
-index 3525596..1a92915 100644
+index 3525596..ec48089 100644
 --- a/src/components/Navigation/Brand.vue
 +++ b/src/components/Navigation/Brand.vue
 @@ -1,7 +1,7 @@
@@ -1706,7 +1706,7 @@ index 3525596..1a92915 100644
    <div class="brand" @click="toggleBrandMenu">
 -    <span class="brand__name brand__name--small"><b>A</b>SF</span>
 -    <span class="brand__name brand__name--big"><b>Archi</b>SteamFarm</span>
-+    <span class="brand__name brand__name--small"><b>X</b>RF</span>
++    <img class="brand__logo" :src="logoSrc" alt="XRF logo">
 +    <span class="brand__name brand__name--big"><b>Xinu</b>RustyFarm</span>
      <div v-if="authenticated" class="brand__icon">
        <FontAwesomeIcon v-if="brandMenu" icon="times"></FontAwesomeIcon>
@@ -1720,21 +1720,32 @@ index 3525596..1a92915 100644
    import { isReleaseAvailable } from '../../utils/ui';
  
    export default {
-@@ -43,10 +43,9 @@
+@@ -41,13 +41,17 @@
+         updating: false,
+       };
      },
-     computed: mapGetters({
-       authenticated: 'auth/authenticated',
+-    computed: mapGetters({
+-      authenticated: 'auth/authenticated',
 -      version: 'asf/version',
 -      updatesEnabled: 'asf/updatesEnabled',
 -      sideMenu: 'layout/sideMenu',
 -      canUpdate: 'asf/canUpdate',
-+      version: 'xrf/version',
-+      updatesEnabled: 'xrf/updatesEnabled',
-+      canUpdate: 'xrf/canUpdate',
-     }),
+-    }),
++    computed: {
++      logoSrc() {
++        return `${window.__BASE_PATH__ || '/'}images/logo.png`;
++      },
++      ...mapGetters({
++        authenticated: 'auth/authenticated',
++        version: 'xrf/version',
++        updatesEnabled: 'xrf/updatesEnabled',
++        canUpdate: 'xrf/canUpdate',
++      }),
++    },
      watch: {
        brandMenu(value) {
-@@ -58,11 +57,7 @@
+         if (value) window.addEventListener('click', this.onWindowClick);
+@@ -58,11 +62,7 @@
        window.removeEventListener('click', this.onWindowClick);
      },
      methods: {
@@ -1746,7 +1757,7 @@ index 3525596..1a92915 100644
          this.brandMenu = !this.brandMenu;
        },
        extractVersions(err) {
-@@ -70,7 +65,7 @@
+@@ -70,7 +70,7 @@
            // Extract version from result, if available
            return {
              remoteVersion: err.result,
@@ -1755,7 +1766,7 @@ index 3525596..1a92915 100644
            };
          }
  
-@@ -97,7 +92,7 @@
+@@ -97,7 +97,7 @@
          }
  
          try {
@@ -1764,7 +1775,7 @@ index 3525596..1a92915 100644
            this.brandMenu = false;
            this.$router.push({ name: 'setup', params: { update: true } });
          } catch (err) {
-@@ -114,7 +109,7 @@
+@@ -114,7 +114,7 @@
          this.restarting = true;
  
          try {
@@ -1773,7 +1784,7 @@ index 3525596..1a92915 100644
            this.$info(this.$t('restart-initiated'));
            this.brandMenu = false;
            this.$router.push({ name: 'setup', params: { restart: true } });
-@@ -126,7 +121,7 @@
+@@ -126,7 +126,7 @@
        },
        async shutdown() {
          try {
@@ -1782,6 +1793,52 @@ index 3525596..1a92915 100644
            this.$info(this.$t('shutdown-message'));
            this.brandMenu = false;
          } catch (err) {
+@@ -154,7 +154,7 @@
+     cursor: pointer;
+     display: flex;
+     height: var(--navigation-height);
+-    justify-content: space-between;
++    justify-content: flex-start;
+     padding: 0 1em;
+     position: relative;
+     transition: ease-in-out width .3s;
+@@ -184,15 +184,36 @@
+     }
+   }
+ 
++  .brand__logo {
++    border-radius: 22%;
++    flex: none;
++    height: 2em;
++    margin-right: 0.6em;
++    width: 2em;
++  }
++
++  .app--small-navigation .brand__logo {
++    margin-right: 0;
++  }
++
++  .app--small-navigation .brand__icon {
++    margin-left: 0;
++  }
++
+   .brand__name {
+     font-size: 1.25em;
+     overflow: hidden;
++    white-space: nowrap;
+   }
+ 
+   .brand__name--small {
+     display: none;
+   }
+ 
++  .brand__icon {
++    margin-left: auto;
++  }
++
+   .brand__menu {
+     left: 0;
+     position: absolute;
 diff --git a/src/components/Navigation/LanguageSwitch.vue b/src/components/Navigation/LanguageSwitch.vue
 deleted file mode 100644
 index 48f734d..0000000
@@ -12140,7 +12197,7 @@ index 88cd9de..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/index.html b/src/index.html
-index af85175..b6a9001 100644
+index af85175..4ed0763 100644
 --- a/src/index.html
 +++ b/src/index.html
 @@ -1,7 +1,7 @@
@@ -12152,13 +12209,14 @@ index af85175..b6a9001 100644
      <meta charset="utf-8">
      <meta name="robots" content="noindex">
      <meta content="IE=edge,chrome=1" http-equiv="X-UA-Compatible">
-@@ -11,7 +11,13 @@
+@@ -11,7 +11,14 @@
      <link href="/images/logo.png" rel="shortcut icon">
    </head>
    <body>
 -    <div id="app"></div>
 +    <div id="app">
 +      <div style="position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; background:#1e2a33; color:#cfd8dc; font-family:'Source Sans Pro',sans-serif;">
++        <img id="xrf-loading-logo" src="/images/logo.png" alt="XRF" style="width:84px; height:84px; border-radius:22%;">
 +        <div style="font-size:28px; font-weight:600; letter-spacing:2px;">XRF</div>
 +        <div style="width:26px; height:26px; border-radius:50%; border:3px solid rgba(255,255,255,.25); border-top-color:#fff; animation:xrf-spin 0.8s linear infinite;"></div>
 +      </div>
@@ -12167,7 +12225,7 @@ index af85175..b6a9001 100644
  
      <script>
        const mainScript = document.querySelector('script[src^="/scripts/main"]');
-@@ -40,8 +46,8 @@
+@@ -40,8 +47,8 @@
        function createLoadHandler(onError) {
          return function() {
            // onLoad is fired when script is loaded. We do not want to be fooled by server returning index.html
@@ -12178,6 +12236,15 @@ index af85175..b6a9001 100644
  
            // It is possible we loaded main script on first attempt
            if (!window.__BASE_PATH__) {
+@@ -54,6 +61,8 @@
+           }
+ 
+           document.querySelector('link[rel="shortcut icon"]').setAttribute('href', `${__BASE_PATH__}images/logo.png`);
++          const loadingLogo = document.getElementById('xrf-loading-logo');
++          if (loadingLogo) loadingLogo.setAttribute('src', `${__BASE_PATH__}images/logo.png`);
+           document.querySelector('link[rel="manifest"]').setAttribute('href', `${__BASE_PATH__}manifest.json`);
+         };
+       }
 diff --git a/src/index.js b/src/index.js
 index 4b8cd2a..24592b5 100644
 --- a/src/index.js
@@ -12436,10 +12503,10 @@ index 4336414..97ec41a 100644
      },
      meta: {
 diff --git a/src/static/images/logo.png b/src/static/images/logo.png
-index a15ad07..d6d85b1 100644
+index a15ad07..db25f2d 100644
 Binary files a/src/static/images/logo.png and b/src/static/images/logo.png differ
 diff --git a/src/static/manifest.json b/src/static/manifest.json
-index 329976c..35e7c73 100644
+index 329976c..254564a 100644
 --- a/src/static/manifest.json
 +++ b/src/static/manifest.json
 @@ -1,7 +1,7 @@
@@ -12453,6 +12520,14 @@ index 329976c..35e7c73 100644
    "icons": [
      {
        "src": "images/logo.png",
+@@ -25,5 +25,6 @@
+     }
+   ],
+   "display": "standalone",
+-  "background_color": "#222d32"
++  "background_color": "#161c26",
++  "theme_color": "#161c26"
+ }
 diff --git a/src/store/modules/bots.js b/src/store/modules/bots.js
 index 8fcc50e..7514cf1 100644
 --- a/src/store/modules/bots.js

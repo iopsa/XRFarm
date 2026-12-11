@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" alt="Xinu Rusty Farm logo" width="120">
+</p>
+
 # Xinu Rusty Farm (XRFarm)
 
 **A lightweight Steam trading-card farming bot with a web panel — written in Rust.**
