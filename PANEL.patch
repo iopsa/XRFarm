@@ -15178,7 +15178,7 @@ index 34dd9d9..0000000
 -  };
 -</script>
 diff --git a/src/views/UIConfig.vue b/src/views/UIConfig.vue
-index b28a355..4a10d12 100644
+index b28a355..d90e211 100644
 --- a/src/views/UIConfig.vue
 +++ b/src/views/UIConfig.vue
 @@ -3,7 +3,7 @@
@@ -15190,7 +15190,13 @@ index b28a355..4a10d12 100644
          <button class="button button--confirm" @click="save">{{ $t('save') }}</button>
        </div>
      </div>
-@@ -24,6 +24,12 @@
+@@ -19,11 +19,18 @@
+   export default {
+     name: 'UiConfig',
+     metaInfo() {
++      if (this.embedded) return {};
+       return {
+         title: this.$t('ui-config'),
        };
      },
      components: { ConfigEditor },
@@ -15203,7 +15209,7 @@ index b28a355..4a10d12 100644
      data() {
        const fields = [
          {
-@@ -34,11 +40,8 @@
+@@ -34,11 +41,8 @@
            values: {
              [this.$t('bots')]: 'bots',
              [this.$t('commands')]: 'commands',
@@ -15216,7 +15222,7 @@ index b28a355..4a10d12 100644
              [this.$t('mass-editor')]: 'mass-editor',
              [this.$t('last-visited-page')]: '_last-visited-page',
            },
-@@ -77,6 +80,13 @@
+@@ -77,6 +81,13 @@
            type: 'boolean',
            description: this.$t('timestamps-description'),
          },
@@ -15230,7 +15236,7 @@ index b28a355..4a10d12 100644
          {
            param: this.$t('bot-nicknames'),
            paramName: 'nicknames',
-@@ -108,11 +118,10 @@
+@@ -108,11 +119,10 @@
            defaultValue: 0,
            values: {
              [this.$t('none')]: 0,
@@ -15243,7 +15249,7 @@ index b28a355..4a10d12 100644
            },
            description: this.$t('bot-fav-buttons-description'),
          },
-@@ -177,7 +186,7 @@
+@@ -177,7 +187,7 @@
          fields,
          categories: uiCategories,
          model: {
@@ -15252,7 +15258,7 @@ index b28a355..4a10d12 100644
            notificationPosition: this.$store.getters['settings/notificationPosition'],
            notifyRelease: this.$store.getters['settings/notifyRelease'],
            displayCategories: this.$store.getters['settings/displayCategories'],
-@@ -191,6 +200,7 @@
+@@ -191,6 +201,7 @@
            logInformation: this.$store.getters['settings/logInformation'],
            logTimestamp: this.$store.getters['settings/logTimestamp'],
            orderBotsNumeric: this.$store.getters['settings/orderBotsNumeric'],
@@ -15260,7 +15266,7 @@ index b28a355..4a10d12 100644
          },
        };
      },
-@@ -200,7 +210,7 @@
+@@ -200,7 +211,7 @@
        }),
      },
      methods: {
@@ -15269,7 +15275,7 @@ index b28a355..4a10d12 100644
          this.$store.dispatch('settings/setDefaultView', this.model.defaultView);
          this.$store.dispatch('settings/setNotificationPosition', this.model.notificationPosition);
          this.$store.dispatch('settings/setNotifyRelease', this.model.notifyRelease);
-@@ -215,12 +225,16 @@
+@@ -215,12 +226,16 @@
          this.$store.dispatch('settings/setLogInformation', this.model.logInformation);
          this.$store.dispatch('settings/setLogTimestamp', this.model.logTimestamp);
          this.$store.dispatch('settings/setOrderBotsNumeric', this.model.orderBotsNumeric);
@@ -15371,10 +15377,10 @@ index 6bc3e20..a8f3118 100644
      grid-gap: 1em;
      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
 diff --git a/src/views/ASFConfig.vue b/src/views/XRFConfig.vue
-similarity index 88%
+similarity index 87%
 rename from src/views/ASFConfig.vue
 rename to src/views/XRFConfig.vue
-index 621304f..afc7817 100644
+index 621304f..40a4613 100644
 --- a/src/views/ASFConfig.vue
 +++ b/src/views/XRFConfig.vue
 @@ -17,7 +17,7 @@
@@ -15386,13 +15392,14 @@ index 621304f..afc7817 100644
                <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
                <span v-else>{{ $t('save') }}</span>
              </button>
-@@ -42,13 +42,19 @@
+@@ -42,13 +42,20 @@
    import isSameConfig from '../utils/isSameConfig';
  
    export default {
 -    name: 'ASFConfig',
 +    name: 'XRFConfig',
      metaInfo() {
++      if (this.embedded) return {};
        return {
 -        title: this.$t('asf-config'),
 +        title: this.$t('xrf-config'),
@@ -15408,7 +15415,7 @@ index 621304f..afc7817 100644
      data() {
        return {
          loading: false,
-@@ -61,7 +67,7 @@
+@@ -61,7 +68,7 @@
      },
      computed: {
        ...mapGetters({
@@ -15417,7 +15424,7 @@ index 621304f..afc7817 100644
          displayCategories: 'settings/displayCategories',
        }),
      },
-@@ -69,7 +75,7 @@
+@@ -69,7 +76,7 @@
        $route: {
          immediate: true,
          async handler() {
@@ -15426,7 +15433,7 @@ index 621304f..afc7817 100644
            await this.loadConfig();
          },
        },
-@@ -86,8 +92,8 @@
+@@ -86,8 +93,8 @@
              { body: fields },
              descriptions,
            ] = await Promise.all([
@@ -15437,7 +15444,7 @@ index 621304f..afc7817 100644
              loadParameterDescriptions(this.version, this.$i18n.locale),
            ]);
  
-@@ -97,7 +103,7 @@
+@@ -97,7 +104,7 @@
  
            this.model = model;
  
@@ -15446,7 +15453,7 @@ index 621304f..afc7817 100644
            // came from PasswordHash.vue and want to set ipc data from params
            if (Object.keys(this.$route.params).length !== 0) {
              // only set the values if they exist in the params
-@@ -136,13 +142,13 @@
+@@ -136,13 +143,13 @@
  
          try {
            // fetch current ASF config
@@ -15462,7 +15469,7 @@ index 621304f..afc7817 100644
            }
  
            // check if LicenseID is valid guid
-@@ -157,17 +163,19 @@
+@@ -157,17 +164,19 @@
              }
            }
  
