@@ -27,9 +27,9 @@ familiar — but it is a single small program with no runtime to install.
 | --- | --- |
 | ![A bot farming cards](docs/screenshots/bot-farming.png) | ![A bot idling games](docs/screenshots/bot-idle.png) |
 
-| Bot settings (with game picker) | Commands |
+| Bot settings (with game picker) | Console |
 | --- | --- |
-| ![Bot configuration](docs/screenshots/bot-config.png) | ![Commands terminal](docs/screenshots/commands.png) |
+| ![Bot configuration](docs/screenshots/bot-config.png) | ![Console terminal](docs/screenshots/commands.png) |
 
 ## Features
 
@@ -41,7 +41,7 @@ familiar — but it is a single small program with no runtime to install.
   pick (for playtime). Just search by name in the settings — any playable game
   can be added, even one the account does not own.
 - **Web panel** — dashboard, per-bot pages with game artwork, a full settings
-  editor, a commands terminal, and live logs. Dark mode included.
+  editor, a console terminal, and live logs. Dark mode included.
 - **Easy Steam Guard** — when you add a bot, approve the sign-in in the Steam
   mobile app, or type the Guard code (or email code) into the panel. Whichever
   you do first wins. After the first login, bots reconnect by themselves.
@@ -87,7 +87,7 @@ You need: a computer or server that stays on, and a Steam account.
    for example `http://192.168.1.10:1242`.)
 
 5. **Set a panel password** (strongly recommended — anyone who can open the
-   panel can control your bots). Go to **XRF config**, set **IPCPassword** to a
+   panel can control your bots). Go to **Config**, set **IPCPassword** to a
    password of your choice and save. It applies immediately — no restart
    needed — and from then on the panel asks for that password.
 
@@ -120,7 +120,7 @@ You need: a computer or server that stays on, and a Steam account.
   stays online and idles its chosen games instead.
 - **Idle games:** in a bot's settings, search under **GamesPlayedWhileIdle**
   and pick up to 32 games to "play" while there is nothing to farm.
-- **Commands:** the **Commands** page is a terminal for text commands such as
+- **Console:** the **Console** page is a terminal for text commands such as
   `status`, `pause`, `resume`, `owns`, and `addlicense`. Type `help` to see
   what is available. Commands can target one bot, several bots, or all of
   them at once.
