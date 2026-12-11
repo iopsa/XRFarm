@@ -813,10 +813,10 @@ index 67648d2..5e2b8ed 100644
 -  }
  </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..274885a 100644
+index 4f27b44..911be4f 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
-@@ -2,20 +2,22 @@
+@@ -2,20 +2,21 @@
    <header class="upper-navigation">
      <NavigationBrand></NavigationBrand>
  
@@ -834,9 +834,8 @@ index 4f27b44..274885a 100644
 +      <router-link class="header-nav__link" :to="{ name: 'bots' }">{{ $t('bots') }}</router-link>
 +      <router-link class="header-nav__link" :to="{ name: 'commands' }">{{ $t('commands') }}</router-link>
 +      <router-link class="header-nav__link" :to="{ name: 'log' }">{{ $t('log') }}</router-link>
-+      <router-link class="header-nav__link" :to="{ name: 'xrf-config' }">{{ $t('xrf-config') }}</router-link>
 +      <router-link class="header-nav__link" :to="{ name: 'xrf-bans' }">{{ $t('xrf-bans') }}</router-link>
-+      <router-link class="header-nav__link" :to="{ name: 'ui-config' }">{{ $t('ui-config') }}</router-link>
++      <router-link class="header-nav__link" :to="{ name: 'config' }">{{ $t('config') }}</router-link>
 +      <router-link class="header-nav__link" :to="{ name: 'mass-editor' }">{{ $t('mass-editor') }}</router-link>
 +    </nav>
 +    <nav v-else class="header-nav" style="max-width: 51rem;">
@@ -852,7 +851,7 @@ index 4f27b44..274885a 100644
      </div>
    </header>
  </template>
-@@ -23,79 +25,133 @@
+@@ -23,79 +24,133 @@
  <script>
    import { mapActions, mapGetters } from 'vuex';
    import NavigationBrand from '../Navigation/Brand.vue';
@@ -2373,7 +2372,7 @@ index 23e3071..785725a 100644
          this.value.push(appid);
        },
 diff --git a/src/components/Config/Fields/InputLabel.vue b/src/components/Config/Fields/InputLabel.vue
-index c18e604..6feb80d 100644
+index c18e604..916eb5e 100644
 --- a/src/components/Config/Fields/InputLabel.vue
 +++ b/src/components/Config/Fields/InputLabel.vue
 @@ -15,7 +15,7 @@
@@ -2381,7 +2380,7 @@ index c18e604..6feb80d 100644
      computed: {
        showKey() {
 -        return this.label === 'IPCPassword' && this.$route.name === 'asf-config'
-+        return this.label === 'IPCPassword' && this.$route.name === 'xrf-config'
++        return this.label === 'IPCPassword' && this.$route.name === 'config'
            || this.label === 'SteamPassword' && this.$route.name === 'bot-config';
        },
      },
@@ -13446,7 +13445,7 @@ index 9e34627..aedcfe5 100644
    faPlus,
    faSpinner,
 diff --git a/src/router/routes.js b/src/router/routes.js
-index 4336414..97ec41a 100644
+index 4336414..9696aa2 100644
 --- a/src/router/routes.js
 +++ b/src/router/routes.js
 @@ -2,11 +2,9 @@ import store from '../store';
@@ -13463,7 +13462,14 @@ index 4336414..97ec41a 100644
    botBgr: 'bot-bgr',
    botConfig: 'bot-config',
    botCopy: 'bot-copy',
-@@ -21,8 +19,6 @@ const routes = {
+@@ -15,14 +13,13 @@ const routes = {
+   botInput: 'bot-input',
+   bots: 'bots',
+   commands: 'commands',
++  config: 'config',
+   home: 'home',
+   log: 'log',
+   massEditor: 'mass-editor',
    notFound: '404',
    passwordEncrypt: 'password-encrypt',
    passwordHash: 'password-hash',
@@ -13472,7 +13478,24 @@ index 4336414..97ec41a 100644
    setup: 'setup',
    uiConfig: 'ui-config',
    welcome: 'welcome',
-@@ -90,16 +86,6 @@ export default [
+@@ -79,10 +76,15 @@ export default [
+       update: false,
+     },
+   },
++  {
++    path: '/config',
++    name: routes.config,
++    component: () => import('../views/Config.vue'),
++  },
+   {
+     path: '/ui-config',
+     name: routes.uiConfig,
+-    component: () => import('../views/UIConfig.vue'),
++    redirect: { name: routes.config },
+   },
+   {
+     path: '/welcome',
+@@ -90,16 +92,6 @@ export default [
      component: () => import('../views/Welcome.vue'),
      meta: { noPasswordRequired: true },
    },
@@ -13489,7 +13512,7 @@ index 4336414..97ec41a 100644
    {
      path: '/bots',
      name: routes.bots,
-@@ -168,32 +154,6 @@ export default [
+@@ -168,32 +160,6 @@ export default [
        closeRoute: routes.bots,
      },
    },
@@ -13522,7 +13545,7 @@ index 4336414..97ec41a 100644
    {
      path: '/bot/:bot/input/:type',
      name: routes.botInput,
-@@ -245,20 +205,20 @@ export default [
+@@ -245,20 +211,20 @@ export default [
      component: () => import('../views/Log.vue'),
    },
    {
@@ -13530,7 +13553,7 @@ index 4336414..97ec41a 100644
 +    path: '/xrf-config',
      name: routes.asfConfig,
 -    component: () => import('../views/ASFConfig.vue'),
-+    component: () => import('../views/XRFConfig.vue'),
++    redirect: { name: routes.config },
    },
    {
 -    path: '/asf-bans',
@@ -14946,6 +14969,125 @@ index 45901f5..579febe 100644
      },
    };
  </script>
+diff --git a/src/views/Config.vue b/src/views/Config.vue
+new file mode 100644
+index 0000000..7fefae7
+--- /dev/null
++++ b/src/views/Config.vue
+@@ -0,0 +1,113 @@
++<template>
++  <main class="main-container main-container--fullheight config-merged">
++    <div class="config-section-heading">
++      <span class="config-section-heading__line"></span>
++      <h2 class="config-section-heading__title">{{ $t('xrf-config') }}</h2>
++      <span class="config-section-heading__line"></span>
++    </div>
++
++    <XRFConfig ref="xrf" embedded></XRFConfig>
++
++    <div class="config-section-heading">
++      <span class="config-section-heading__line"></span>
++      <h2 class="config-section-heading__title">{{ $t('ui-config') }}</h2>
++      <span class="config-section-heading__line"></span>
++    </div>
++
++    <UIConfig ref="ui" embedded></UIConfig>
++
++    <button class="button button--confirm config-merged__save" @click="saveAll">
++      <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
++      <span v-else>{{ $t('save') }}</span>
++    </button>
++  </main>
++</template>
++
++<script>
++  import XRFConfig from './XRFConfig.vue';
++  import UIConfig from './UIConfig.vue';
++
++  export default {
++    name: 'Config',
++    metaInfo() {
++      return {
++        title: this.$t('config'),
++      };
++    },
++    components: { XRFConfig, UIConfig },
++    data() {
++      return {
++        saving: false,
++      };
++    },
++    methods: {
++      async saveAll() {
++        if (this.saving) return;
++        this.saving = true;
++
++        try {
++          // UI settings first (silent); XRF save may restart the app,
++          // which reloads the panel and applies the UI settings too.
++          this.$refs.ui.applySettings();
++          const xrfSaved = await this.$refs.xrf.onSave();
++
++          // XRF unchanged: finish with the normal UI save (toast + reload
++          // so theme/tooltip changes apply).
++          if (!xrfSaved) await this.$refs.ui.save();
++        } finally {
++          this.saving = false;
++        }
++      },
++    },
++  };
++</script>
++
++<style lang="scss">
++  .config-merged {
++    padding-bottom: 7em;
++  }
++
++  .config-merged .main-container {
++    min-height: 0;
++    padding-bottom: 0;
++    padding-top: 0;
++  }
++
++  .config-section-heading {
++    align-items: center;
++    display: flex;
++    gap: 1.2rem;
++    margin: 1.6rem auto 1.4rem;
++    max-width: 50%;
++
++    @media screen and (max-width: 1100px) {
++      max-width: 100%;
++    }
++  }
++
++  .config-section-heading__line {
++    background: color-mix(in srgb, var(--color-text-secondary) 35%, transparent);
++    border-radius: 999px;
++    flex: 1;
++    height: 2px;
++  }
++
++  .config-section-heading__title {
++    color: var(--color-text-dark);
++    font-size: 1.35rem;
++    font-weight: 700;
++    letter-spacing: -0.02em;
++    margin: 0;
++    white-space: nowrap;
++  }
++
++  .config-merged__save {
++    bottom: 1.2rem;
++    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
++    left: 50%;
++    padding: 0.95em 2.6em;
++    position: fixed;
++    transform: translateX(-50%);
++    z-index: 200;
++  }
++</style>
 diff --git a/src/views/Log.vue b/src/views/Log.vue
 index a6e3a40..67fbe8a 100644
 --- a/src/views/Log.vue
@@ -15036,10 +15178,32 @@ index 34dd9d9..0000000
 -  };
 -</script>
 diff --git a/src/views/UIConfig.vue b/src/views/UIConfig.vue
-index b28a355..f54dcdd 100644
+index b28a355..4a10d12 100644
 --- a/src/views/UIConfig.vue
 +++ b/src/views/UIConfig.vue
-@@ -34,10 +34,8 @@
+@@ -3,7 +3,7 @@
+     <div class="container">
+       <ConfigEditor :fields="fields" :categories="displayCategories ? categories : null" :model="model"></ConfigEditor>
+ 
+-      <div class="form-item">
++      <div v-if="!embedded" class="form-item">
+         <button class="button button--confirm" @click="save">{{ $t('save') }}</button>
+       </div>
+     </div>
+@@ -24,6 +24,12 @@
+       };
+     },
+     components: { ConfigEditor },
++    props: {
++      embedded: {
++        type: Boolean,
++        default: false,
++      },
++    },
+     data() {
+       const fields = [
+         {
+@@ -34,11 +40,8 @@
            values: {
              [this.$t('bots')]: 'bots',
              [this.$t('commands')]: 'commands',
@@ -15047,11 +15211,12 @@ index b28a355..f54dcdd 100644
 -            [this.$t('plugins')]: 'plugins',
              [this.$t('log')]: 'log',
 -            [this.$t('asf-config')]: 'asf-config',
-+            [this.$t('xrf-config')]: 'xrf-config',
-             [this.$t('ui-config')]: 'ui-config',
+-            [this.$t('ui-config')]: 'ui-config',
++            [this.$t('config')]: 'config',
              [this.$t('mass-editor')]: 'mass-editor',
              [this.$t('last-visited-page')]: '_last-visited-page',
-@@ -77,6 +75,13 @@
+           },
+@@ -77,6 +80,13 @@
            type: 'boolean',
            description: this.$t('timestamps-description'),
          },
@@ -15065,7 +15230,7 @@ index b28a355..f54dcdd 100644
          {
            param: this.$t('bot-nicknames'),
            paramName: 'nicknames',
-@@ -108,11 +113,10 @@
+@@ -108,11 +118,10 @@
            defaultValue: 0,
            values: {
              [this.$t('none')]: 0,
@@ -15078,7 +15243,16 @@ index b28a355..f54dcdd 100644
            },
            description: this.$t('bot-fav-buttons-description'),
          },
-@@ -191,6 +195,7 @@
+@@ -177,7 +186,7 @@
+         fields,
+         categories: uiCategories,
+         model: {
+-          defaultView: this.$store.getters['settings/defaultView'],
++          defaultView: ['xrf-config', 'ui-config'].includes(this.$store.getters['settings/defaultView']) ? 'config' : this.$store.getters['settings/defaultView'],
+           notificationPosition: this.$store.getters['settings/notificationPosition'],
+           notifyRelease: this.$store.getters['settings/notifyRelease'],
+           displayCategories: this.$store.getters['settings/displayCategories'],
+@@ -191,6 +200,7 @@
            logInformation: this.$store.getters['settings/logInformation'],
            logTimestamp: this.$store.getters['settings/logTimestamp'],
            orderBotsNumeric: this.$store.getters['settings/orderBotsNumeric'],
@@ -15086,7 +15260,16 @@ index b28a355..f54dcdd 100644
          },
        };
      },
-@@ -215,6 +220,7 @@
+@@ -200,7 +210,7 @@
+       }),
+     },
+     methods: {
+-      async save() {
++      applySettings() {
+         this.$store.dispatch('settings/setDefaultView', this.model.defaultView);
+         this.$store.dispatch('settings/setNotificationPosition', this.model.notificationPosition);
+         this.$store.dispatch('settings/setNotifyRelease', this.model.notifyRelease);
+@@ -215,12 +225,16 @@
          this.$store.dispatch('settings/setLogInformation', this.model.logInformation);
          this.$store.dispatch('settings/setLogTimestamp', this.model.logTimestamp);
          this.$store.dispatch('settings/setOrderBotsNumeric', this.model.orderBotsNumeric);
@@ -15094,6 +15277,15 @@ index b28a355..f54dcdd 100644
  
          this.$snotify.setDefaults({
            toast: {
+             position: this.model.notificationPosition,
+           },
+         });
++      },
++      async save() {
++        this.applySettings();
+ 
+         this.$success(this.$t('settings-saved'));
+ 
 diff --git a/src/views/ASFBans.vue b/src/views/XRFBans.vue
 similarity index 84%
 rename from src/views/ASFBans.vue
@@ -15179,13 +15371,22 @@ index 6bc3e20..a8f3118 100644
      grid-gap: 1em;
      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
 diff --git a/src/views/ASFConfig.vue b/src/views/XRFConfig.vue
-similarity index 92%
+similarity index 88%
 rename from src/views/ASFConfig.vue
 rename to src/views/XRFConfig.vue
-index 621304f..9639a38 100644
+index 621304f..afc7817 100644
 --- a/src/views/ASFConfig.vue
 +++ b/src/views/XRFConfig.vue
-@@ -42,10 +42,10 @@
+@@ -17,7 +17,7 @@
+ 
+         <div class="form-item">
+           <div class="form-item__buttons">
+-            <button class="button button--confirm" @click="onSave">
++            <button v-if="!embedded" class="button button--confirm" @click="onSave">
+               <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
+               <span v-else>{{ $t('save') }}</span>
+             </button>
+@@ -42,13 +42,19 @@
    import isSameConfig from '../utils/isSameConfig';
  
    export default {
@@ -15198,7 +15399,16 @@ index 621304f..9639a38 100644
        };
      },
      components: { ConfigEditor },
-@@ -61,7 +61,7 @@
++    props: {
++      embedded: {
++        type: Boolean,
++        default: false,
++      },
++    },
+     data() {
+       return {
+         loading: false,
+@@ -61,7 +67,7 @@
      },
      computed: {
        ...mapGetters({
@@ -15207,16 +15417,16 @@ index 621304f..9639a38 100644
          displayCategories: 'settings/displayCategories',
        }),
      },
-@@ -69,7 +69,7 @@
+@@ -69,7 +75,7 @@
        $route: {
          immediate: true,
          async handler() {
 -          if (this.$route.name !== 'asf-config') return;
-+          if (this.$route.name !== 'xrf-config') return;
++          if (!['xrf-config', 'config'].includes(this.$route.name)) return;
            await this.loadConfig();
          },
        },
-@@ -86,8 +86,8 @@
+@@ -86,8 +92,8 @@
              { body: fields },
              descriptions,
            ] = await Promise.all([
@@ -15227,7 +15437,7 @@ index 621304f..9639a38 100644
              loadParameterDescriptions(this.version, this.$i18n.locale),
            ]);
  
-@@ -97,7 +97,7 @@
+@@ -97,7 +103,7 @@
  
            this.model = model;
  
@@ -15236,7 +15446,7 @@ index 621304f..9639a38 100644
            // came from PasswordHash.vue and want to set ipc data from params
            if (Object.keys(this.$route.params).length !== 0) {
              // only set the values if they exist in the params
-@@ -136,7 +136,7 @@
+@@ -136,13 +142,13 @@
  
          try {
            // fetch current ASF config
@@ -15245,7 +15455,14 @@ index 621304f..9639a38 100644
  
            // we do not want to save identical config
            if (isSameConfig(this.model, oldConfig)) {
-@@ -157,7 +157,7 @@
+             this.$info(this.$t('config-no-changes'));
+             this.$info(this.$t('config-not-saved'));
+-            return;
++            return false;
+           }
+ 
+           // check if LicenseID is valid guid
+@@ -157,17 +163,19 @@
              }
            }
  
@@ -15253,8 +15470,12 @@ index 621304f..9639a38 100644
 +          await this.$http.post('xrf', { globalConfig: this.model });
            this.$info(this.$t('restart-initiated'));
            this.$router.push({ name: 'setup', params: { restart: true } });
++          return true;
          } catch (err) {
-@@ -167,7 +167,7 @@
+           this.$error(err.message);
++          return false;
+         } finally {
+           this.saving = false;
          }
        },
        onDownload() {
@@ -16354,7 +16575,7 @@ index e313c2f..8ac0471 100644
              StringToEncrypt: this.password,
            });
 diff --git a/src/views/modals/PasswordHash.vue b/src/views/modals/PasswordHash.vue
-index 39fc55d..acf5fd7 100644
+index 39fc55d..9697b53 100644
 --- a/src/views/modals/PasswordHash.vue
 +++ b/src/views/modals/PasswordHash.vue
 @@ -66,7 +66,7 @@
@@ -16371,7 +16592,7 @@ index 39fc55d..acf5fd7 100644
      },
      async created() {
 -      if (!this.label) this.$router.replace({ name: 'asf-config' });
-+      if (!this.label) this.$router.replace({ name: 'xrf-config' });
++      if (!this.label) this.$router.replace({ name: 'config' });
  
        const [
          { GlobalConfig: model },
@@ -16399,7 +16620,7 @@ index 39fc55d..acf5fd7 100644
  
            this.$info(this.$t('hash-success'));
 -          this.$router.push({ name: 'asf-config', params });
-+          this.$router.push({ name: 'xrf-config', params });
++          this.$router.push({ name: 'config', params });
          } finally {
            this.saving = false;
          }
