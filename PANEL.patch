@@ -2277,10 +2277,10 @@ index 1c0965e..c59d91d 100644
          if (this.value === '') this.value = this.defaultValue;
 diff --git a/src/components/Config/Fields/InputTheme.vue b/src/components/Config/Fields/InputTheme.vue
 new file mode 100644
-index 0000000..99c9de1
+index 0000000..fe445f5
 --- /dev/null
 +++ b/src/components/Config/Fields/InputTheme.vue
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,55 @@
 +<template>
 +  <div class="form-item">
 +    <input-label :label="label" :hasDescription="hasDescription"></input-label>
@@ -2313,13 +2313,14 @@ index 0000000..99c9de1
 +  .theme-picker {
 +    display: flex;
 +    flex-wrap: wrap;
-+    gap: 0.5em;
++    gap: 0.75em;
++    padding: 0.3em;
 +  }
 +
 +  .theme-picker__theme {
 +    background: var(--color-theme);
 +    border: 3px solid var(--color-theme);
-+    border-radius: 4px;
++    border-radius: 50%;
 +    box-sizing: border-box;
 +    cursor: pointer;
 +    height: 24px;
@@ -13632,7 +13633,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..c5b87fe 100644
+index 1ce4eb8..1dbe644 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13668,7 +13669,7 @@ index 1ce4eb8..c5b87fe 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,73 @@
+@@ -40,3 +42,81 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -13693,7 +13694,7 @@ index 1ce4eb8..c5b87fe 100644
 +	border-radius: 20px;
 +	display: flow-root;
 +	margin: 0 0 1em;
-+	padding: 1.6em;
++	padding: 1.6em 1.6em 1.85em;
 +
 +	&:last-child {
 +		margin-bottom: 0;
@@ -13722,7 +13723,7 @@ index 1ce4eb8..c5b87fe 100644
 +
 +/* Neat spacing inside config category cards */
 +.config-category .form-item, .config-uncategorized .form-item {
-+	margin-bottom: 1.15em;
++	margin-bottom: 0.95em;
 +
 +	&:last-child {
 +		margin-bottom: 0;
@@ -13741,6 +13742,14 @@ index 1ce4eb8..c5b87fe 100644
 +
 +.container:has(.config-editor) > .form-item {
 +	margin: 1.2em 0 0;
++}
++
++.config-category .form-item__label, .config-uncategorized .form-item__label {
++	flex-wrap: wrap;
++}
++
++.config-category .input-option__items, .config-uncategorized .input-option__items {
++	margin-top: 0.45em;
 +}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
 index 0807289..a707b99 100644
