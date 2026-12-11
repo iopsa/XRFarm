@@ -13633,7 +13633,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..3763e3f 100644
+index 1ce4eb8..ea04e3e 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -13669,7 +13669,7 @@ index 1ce4eb8..3763e3f 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,96 @@
+@@ -40,3 +42,101 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -13765,6 +13765,11 @@ index 1ce4eb8..3763e3f 100644
 +.main-container--bot-config .form-item__label {
 +	height: auto;
 +	margin-bottom: 4px;
++}
++
++/* Bot config only: full width, not the 50% page column */
++.main-container--bot-config .container:has(.config-editor) {
++	max-width: 100%;
 +}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
 index 0807289..a707b99 100644
