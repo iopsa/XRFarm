@@ -334,6 +334,22 @@ pub struct AppState {
     pub global_config_update_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
+/// Failed-auth counters kept at most (see note_failed_auth).
+const MAX_FAILED_AUTH_ENTRIES: usize = 10_000;
+
+/// Drop failed-auth entries whose one-hour window has expired.
+/// Called on every read/write of the map, so expired entries never
+/// accumulate for the process lifetime; entries inside their window
+/// (banned or counting) are untouched.
+fn prune_failed_auth(
+    map: &mut std::collections::HashMap<String, (u8, std::time::Instant)>,
+    now: std::time::Instant,
+) {
+    map.retain(|_, (_, since)| {
+        now.duration_since(*since) < std::time::Duration::from_secs(3600)
+    });
+}
+
 impl AppState {
     pub fn new(handler: Arc<dyn BotApi>) -> Self {
         let bot_names = handler.bot_names();
@@ -417,26 +433,36 @@ impl AppState {
     /// are cleared hourly, so a ban (and the count leading to it) only
     /// lives inside a one-hour window from the first failure.
     fn is_banned(&self, ip: &str) -> bool {
-        self.failed_auth
-            .lock()
-            .map(|map| {
-                map.get(ip)
-                    .map(|(count, since)| {
-                        *count >= 5
-                            && since.elapsed() < std::time::Duration::from_secs(3600)
-                    })
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        if let Ok(mut map) = self.failed_auth.lock() {
+            prune_failed_auth(&mut map, std::time::Instant::now());
+            map.get(ip).map(|(count, _)| *count >= 5).unwrap_or(false)
+        } else {
+            false
+        }
     }
 
     fn note_failed_auth(&self, ip: &str) {
         if let Ok(mut map) = self.failed_auth.lock() {
             let now = std::time::Instant::now();
-            let entry = map.entry(ip.to_owned()).or_insert((0, now));
-            if entry.1.elapsed() >= std::time::Duration::from_secs(3600) {
-                *entry = (0, now);
+            prune_failed_auth(&mut map, now);
+            if !map.contains_key(ip) && map.len() >= MAX_FAILED_AUTH_ENTRIES {
+                // Bound the map under an address-rotating flood:
+                // evict the oldest non-banned counter to make room.
+                // Banned entries are never evicted early — the ban
+                // semantics (5 failures inside the hour) hold.
+                let oldest = map
+                    .iter()
+                    .filter(|(_, (count, _))| *count < 5)
+                    .min_by_key(|(_, (_, since))| *since)
+                    .map(|(ip, _)| ip.clone());
+                match oldest {
+                    Some(oldest) => {
+                        map.remove(&oldest);
+                    }
+                    None => return,
+                }
             }
+            let entry = map.entry(ip.to_owned()).or_insert((0, now));
             entry.0 = entry.0.saturating_add(1);
         }
     }
@@ -450,18 +476,15 @@ impl AppState {
 
     /// Currently banned IPs (ASF's IPCBans GET).
     pub fn banned_ips(&self) -> Vec<String> {
-        self.failed_auth
-            .lock()
-            .map(|map| {
-                map.iter()
-                    .filter(|(_, (count, since))| {
-                        *count >= 5
-                            && since.elapsed() < std::time::Duration::from_secs(3600)
-                    })
-                    .map(|(ip, _)| ip.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        if let Ok(mut map) = self.failed_auth.lock() {
+            prune_failed_auth(&mut map, std::time::Instant::now());
+            map.iter()
+                .filter(|(_, (count, _))| *count >= 5)
+                .map(|(ip, _)| ip.clone())
+                .collect()
+        } else {
+            Vec::new()
+        }
     }
 
     /// ASF's IPCBans DELETE /{ip}: true when the IP was banned.
@@ -672,21 +695,25 @@ async fn bot_pause(
 ) -> Envelope {
     // ASF's BotPauseRequest; ASF-ui posts camelCase keys, ASF's own
     // clients PascalCase — accept both, defaulting to a plain pause.
-    let (permanent, resume_in_seconds) = body
-        .map(|Json(v)| {
-            let flag = v
-                .get("Permanent")
-                .or_else(|| v.get("permanent"))
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
-            let secs = v
-                .get("ResumeInSeconds")
-                .or_else(|| v.get("resumeInSeconds"))
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0) as u32;
-            (flag, secs)
-        })
-        .unwrap_or((false, 0));
+    let parsed = body.map(|Json(v)| {
+        let flag = v
+            .get("Permanent")
+            .or_else(|| v.get("permanent"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let secs = match v.get("ResumeInSeconds").or_else(|| v.get("resumeInSeconds")) {
+            None => Some(0),
+            Some(x) => x.as_u64().and_then(|n| u32::try_from(n).ok()),
+        };
+        secs.map(|secs| (flag, secs))
+    });
+    let (permanent, resume_in_seconds) = match parsed {
+        None => (false, 0),
+        Some(Some(pair)) => pair,
+        // Out-of-range values are an error, never a silent wrap to
+        // a different pause duration.
+        Some(None) => return fail("\"ResumeInSeconds\" is invalid!"),
+    };
     bot_action_blocking(&state, &bot_names, move |handler, name| {
         handler.pause_bot(name, permanent, resume_in_seconds)
     })
@@ -775,16 +802,75 @@ async fn github_release_get(State(state): State<AppState>) -> Envelope {
     }))
 }
 
+/// Wiki pages cached with a TTL and hard caps: the page name comes
+/// from the URL, so an unbounded cache is an unbounded memory sink
+/// for anyone who can call the route.
+const WIKI_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+const MAX_WIKI_CACHE_ENTRIES: usize = 32;
+const MAX_WIKI_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A wiki page name is a single path segment of plain name
+/// characters. Anything else (`..`, `/`, URL escapes) could walk
+/// the github.com URL into a different path.
+fn valid_wiki_page(page: &str) -> bool {
+    !page.is_empty()
+        && page.len() <= 128
+        && !page.contains("..")
+        && page
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Insert into the wiki cache, expiring stale entries and evicting
+/// oldest-first until both caps hold. A page larger than the whole
+/// byte budget is served but not cached.
+fn wiki_cache_insert(
+    cache: &mut std::collections::HashMap<String, (std::time::Instant, String)>,
+    page: String,
+    text: String,
+    now: std::time::Instant,
+) {
+    cache.retain(|_, (at, _)| now.duration_since(*at) < WIKI_CACHE_TTL);
+    if text.len() > MAX_WIKI_CACHE_BYTES {
+        return;
+    }
+    cache.insert(page, (now, text));
+    loop {
+        let bytes: usize = cache.values().map(|(_, t)| t.len()).sum();
+        if cache.len() <= MAX_WIKI_CACHE_ENTRIES && bytes <= MAX_WIKI_CACHE_BYTES {
+            break;
+        }
+        let oldest = cache
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(page, _)| page.clone());
+        match oldest {
+            Some(oldest) => {
+                cache.remove(&oldest);
+            }
+            None => break,
+        }
+    }
+}
+
 /// GET Api/WWW/GitHub/Wiki/Page/{page} — ASF proxies the project's wiki
 /// page (the `markdown-body` fragment) for ASF-ui's parameter
 /// descriptions. We fetch it live the same way and cache it in memory.
 async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
+    if !valid_wiki_page(&page) {
+        return fail("Invalid wiki page!");
+    }
     use std::sync::OnceLock;
-    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>,
+    > = OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Some(html) = cache.lock().ok().and_then(|c| c.get(&page).cloned()) {
-        return ok(html);
+    if let Ok(mut c) = cache.lock() {
+        let now = std::time::Instant::now();
+        c.retain(|_, (at, _)| now.duration_since(*at) < WIKI_CACHE_TTL);
+        if let Some((_, html)) = c.get(&page) {
+            return ok(html.clone());
+        }
     }
     let url = format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}");
     // Blocking HTTP on a worker thread: this handler is async.
@@ -810,7 +896,12 @@ async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
                 fragment = strip_wiki_parameter(&fragment, "UserInterfaceMode");
             }
             if let Ok(mut c) = cache.lock() {
-                c.insert(page, fragment.clone());
+                wiki_cache_insert(
+                    &mut c,
+                    page,
+                    fragment.clone(),
+                    std::time::Instant::now(),
+                );
             }
             ok(fragment)
         }
@@ -949,12 +1040,31 @@ async fn storage_get(State(state): State<AppState>, Path(key): Path<String>) -> 
     }
 }
 
+/// Authenticated storage bounds: ASF-ui keeps small settings here;
+/// without caps an authenticated client could grow the map (and
+/// the process) without limit. Updating an existing key always
+/// works; only new keys past the cap are refused.
+const MAX_STORAGE_ENTRIES: usize = 256;
+const MAX_STORAGE_KEY_BYTES: usize = 256;
+const MAX_STORAGE_VALUE_BYTES: usize = 256 * 1024;
+
 async fn storage_post(
     State(state): State<AppState>,
     Path(key): Path<String>,
     Json(value): Json<serde_json::Value>,
 ) -> Envelope {
+    if key.len() > MAX_STORAGE_KEY_BYTES {
+        return fail("Storage key is too long!");
+    }
+    if serde_json::to_string(&value).map(|s| s.len()).unwrap_or(usize::MAX)
+        > MAX_STORAGE_VALUE_BYTES
+    {
+        return fail("Storage value is too large!");
+    }
     if let Ok(mut store) = state.storage.lock() {
+        if !store.contains_key(&key) && store.len() >= MAX_STORAGE_ENTRIES {
+            return fail("Storage is full!");
+        }
         store.insert(key, value);
     }
     ok(true)
@@ -1172,10 +1282,18 @@ async fn xrf_post(
 /// An ASF enum field given as a number or a friendly name.
 fn enum_value(value: Option<&serde_json::Value>, names: &[&str]) -> Option<u8> {
     match value {
-        Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v as u8),
-        Some(serde_json::Value::String(s)) => {
-            names.iter().position(|n| n.eq_ignore_ascii_case(s)).map(|i| i as u8)
-        }
+        // A number outside the enum's own range is invalid, not a
+        // truncated alias of a valid method (256 must not become
+        // PlainText).
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v < names.len())
+            .and_then(|v| u8::try_from(v).ok()),
+        Some(serde_json::Value::String(s)) => names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(s))
+            .and_then(|i| u8::try_from(i).ok()),
         _ => None,
     }
 }
@@ -1230,29 +1348,31 @@ async fn xrf_update(State(state): State<AppState>) -> Envelope {
     }
 }
 
-/// Shared body shape of the license endpoints: { Apps: [...], Packages: [...] }.
-fn apps_from_body(body: &serde_json::Value) -> Vec<u32> {
-    let mut apps = Vec::new();
-    for key in ["Apps", "Packages"] {
-        if let Some(list) = body.get(key).and_then(|v| v.as_array()) {
-            for item in list {
-                match item {
-                    serde_json::Value::Number(n) => {
-                        if let Some(v) = n.as_u64() {
-                            apps.push(v as u32);
-                        }
-                    }
-                    serde_json::Value::String(s) => {
-                        if let Ok(v) = s.parse() {
-                            apps.push(v);
-                        }
-                    }
-                    _ => {}
-                }
+/// One ID list from an AddLicense body field, range-checked: an
+/// out-of-range or malformed entry invalidates the request instead
+/// of being truncated or silently dropped.
+fn ids_from_body(body: &serde_json::Value, key: &str) -> Result<Vec<u32>, String> {
+    let mut ids = Vec::new();
+    let Some(list) = body.get(key) else {
+        return Ok(ids);
+    };
+    let Some(list) = list.as_array() else {
+        return Err(format!("\"{key}\" is invalid!"));
+    };
+    for item in list {
+        let id = match item {
+            serde_json::Value::Number(n) => {
+                n.as_u64().and_then(|v| u32::try_from(v).ok())
             }
+            serde_json::Value::String(s) => s.trim().parse::<u32>().ok(),
+            _ => None,
+        };
+        match id {
+            Some(id) if id != 0 => ids.push(id),
+            _ => return Err(format!("\"{key}\" contains an invalid ID!")),
         }
     }
-    apps
+    Ok(ids)
 }
 
 async fn bot_add_license(
@@ -1260,7 +1380,28 @@ async fn bot_add_license(
     Path(bot_names): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
-    let apps = apps_from_body(&body);
+    // AppIDs and package (sub) IDs are different namespaces and are
+    // never merged: package IDs used to be silently treated as
+    // AppIDs, granting (or failing on) an unrelated app. XRFarm
+    // claims free licenses by AppID only (the s/<subID> form is
+    // deliberately not implemented), so a Packages list is an
+    // explicit error and nothing is granted.
+    let packages = match ids_from_body(&body, "Packages") {
+        Ok(packages) => packages,
+        Err(message) => return fail(message),
+    };
+    if !packages.is_empty() {
+        return fail(
+            "Package IDs are not supported by AddLicense; pass the AppID of the game instead.",
+        );
+    }
+    let apps = match ids_from_body(&body, "Apps") {
+        Ok(apps) => apps,
+        Err(message) => return fail(message),
+    };
+    if apps.is_empty() {
+        return fail("\"Apps\" is empty!");
+    }
     bot_action_blocking(&state, &bot_names, move |handler, name| {
         handler.add_license(name, apps.clone())
     })
@@ -1295,11 +1436,13 @@ async fn bot_input(
     // ASF-ui posts { type, value } in camelCase; ASF's binding accepts
     // any casing, so read both — PascalCase-only reads made every
     // panel-typed Guard code arrive as type 0 with an empty value.
-    let input_type = body
-        .get("Type")
-        .or_else(|| body.get("type"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0) as i32;
+    let input_type = match body.get("Type").or_else(|| body.get("type")) {
+        None => 0,
+        Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(n) => n,
+            None => return fail("\"Type\" is invalid!"),
+        },
+    };
     let value = body
         .get("Value")
         .or_else(|| body.get("value"))
@@ -1678,6 +1821,9 @@ async fn github_release_version_get(
 /// GET /Api/WWW/GitHub/Wiki/History/{page} — like the wiki page proxy,
 /// against the page's _history view.
 async fn github_wiki_history_get(Path(page): Path<String>) -> Envelope {
+    if !valid_wiki_page(&page) {
+        return fail("Invalid wiki page!");
+    }
     let url =
         format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}/_history");
     let fetched = tokio::task::spawn_blocking(move || {
@@ -2411,6 +2557,142 @@ mod tests {
         assert_eq!(AppState::client_ip(&headers, direct), "203.0.113.7");
         let proxied: Option<std::net::SocketAddr> = Some("127.0.0.1:8080".parse().unwrap());
         assert_eq!(AppState::client_ip(&headers, proxied), "198.51.100.9");
+    }
+
+    #[test]
+    fn failed_auth_entries_expire_and_ban_semantics_hold() {
+        let state = AppState::new(Arc::new(FakeApi::default()));
+        state.failed_auth.lock().unwrap().insert(
+            "192.0.2.1".into(),
+            (
+                5,
+                std::time::Instant::now() - std::time::Duration::from_secs(3601),
+            ),
+        );
+        assert!(!state.is_banned("192.0.2.1"));
+        assert!(state.failed_auth.lock().unwrap().is_empty());
+        for _ in 0..4 {
+            state.note_failed_auth("192.0.2.2");
+        }
+        assert!(!state.is_banned("192.0.2.2"));
+        state.note_failed_auth("192.0.2.2");
+        assert!(state.is_banned("192.0.2.2"));
+        assert_eq!(state.banned_ips(), vec!["192.0.2.2".to_string()]);
+    }
+
+    #[test]
+    fn enum_value_rejects_out_of_range_numbers() {
+        let names = ["PlainText", "AES", "ProtectedDataForCurrentUser"];
+        assert_eq!(enum_value(Some(&serde_json::json!(1)), &names), Some(1));
+        assert_eq!(enum_value(Some(&serde_json::json!("aes")), &names), Some(1));
+        assert_eq!(enum_value(Some(&serde_json::json!(256)), &names), None);
+        assert_eq!(enum_value(Some(&serde_json::json!(3)), &names), None);
+        assert_eq!(enum_value(Some(&serde_json::json!(-1)), &names), None);
+    }
+
+    #[test]
+    fn add_license_ids_are_range_checked() {
+        let body = serde_json::json!({"Apps": [730, "570"]});
+        assert_eq!(ids_from_body(&body, "Apps").unwrap(), vec![730, 570]);
+        for bad in [
+            serde_json::json!({"Apps": [4294967296u64]}),
+            serde_json::json!({"Apps": [0]}),
+            serde_json::json!({"Apps": [-1]}),
+            serde_json::json!({"Apps": ["s/1929633"]}),
+            serde_json::json!({"Apps": "730"}),
+        ] {
+            assert!(ids_from_body(&bad, "Apps").is_err(), "{bad}");
+        }
+        assert!(ids_from_body(&serde_json::json!({}), "Apps").unwrap().is_empty());
+    }
+
+    #[test]
+    fn wiki_page_names_cannot_traverse() {
+        assert!(valid_wiki_page("Configuration"));
+        assert!(valid_wiki_page("Commands-2_x"));
+        for bad in ["", "..", "../secret", "a/b", "a%2fb", "a b", "a?x=1"] {
+            assert!(!valid_wiki_page(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wiki_cache_is_capped_and_expires() {
+        let mut cache = std::collections::HashMap::new();
+        let now = std::time::Instant::now();
+        for i in 0..(MAX_WIKI_CACHE_ENTRIES + 5) {
+            wiki_cache_insert(
+                &mut cache,
+                format!("page{i}"),
+                "x".into(),
+                now + std::time::Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(cache.len(), MAX_WIKI_CACHE_ENTRIES);
+        assert!(!cache.contains_key("page0"));
+        wiki_cache_insert(
+            &mut cache,
+            "fresh".into(),
+            "y".into(),
+            now + WIKI_CACHE_TTL + std::time::Duration::from_secs(60),
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("fresh"));
+    }
+
+    #[tokio::test]
+    async fn storage_post_enforces_caps_but_allows_updates() {
+        let state = test_state();
+        let post = |key: &str, value: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/Api/Storage/{key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(value.to_string()))
+                .unwrap()
+        };
+        let (_, json) = call(router(state.clone()), post("theme", serde_json::json!("dark"))).await;
+        assert_eq!(json["Success"], true);
+        let big = serde_json::json!("x".repeat(MAX_STORAGE_VALUE_BYTES + 1));
+        let (_, json) = call(router(state.clone()), post("big", big)).await;
+        assert_eq!(json["Success"], false);
+        {
+            let mut store = state.storage.lock().unwrap();
+            for i in 0..MAX_STORAGE_ENTRIES {
+                store.insert(format!("k{i}"), serde_json::json!(i));
+            }
+        }
+        let (_, json) = call(router(state.clone()), post("new-key", serde_json::json!(1))).await;
+        assert_eq!(json["Success"], false);
+        let (_, json) = call(router(state.clone()), post("k0", serde_json::json!(99))).await;
+        assert_eq!(json["Success"], true);
+    }
+
+    #[tokio::test]
+    async fn add_license_rejects_packages_and_overflow() {
+        let post = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/Api/Bot/bot1/AddLicense")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let (_, json) = call(
+            router(test_state()),
+            post(serde_json::json!({"Apps": [730], "Packages": [1929633]})),
+        )
+        .await;
+        assert_eq!(json["Success"], false);
+        assert!(
+            json["Message"].as_str().unwrap().contains("Package IDs are not supported"),
+            "{json}"
+        );
+        let (_, json) = call(
+            router(test_state()),
+            post(serde_json::json!({"Apps": [4294967296u64]})),
+        )
+        .await;
+        assert_eq!(json["Success"], false);
     }
 
     #[test]

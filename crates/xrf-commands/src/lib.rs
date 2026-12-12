@@ -55,9 +55,16 @@ pub enum Command {
     Owns { target: String, query: Option<String> },
     Play { target: String, app_ids: Vec<u32> },
     Redeem { target: String, keys: Vec<String>, foreground: bool, flags: Vec<String> },
-    Loot { target: String, args: Vec<String> },
+    /// `variant` is the suffix: `'\0'` plain LOOT, `'^'`/`'@'`
+    /// loot only the given AppIDs, `'%'` loot everything except
+    /// the given AppIDs, `'&'` ASF's rarity form (unsupported:
+    /// answered honestly, never as plain loot).
+    Loot { target: String, args: Vec<String>, variant: char },
     Transfer { target: String, destination: Option<String> },
-    TransferAdvanced { target: String, args: Vec<String> },
+    /// Same suffix scheme as `Loot`, destination first in `args`
+    /// (the panel's `transfer^ <Bots> <DestinationBot> [<AppIDs>]`
+    /// shape).
+    TransferAdvanced { target: String, args: Vec<String>, variant: char },
     Nickname { target: String, nickname: Option<String> },
     Privacy { target: String, settings: Vec<String> },
     Input { target: String, property: String, value: String },
@@ -202,13 +209,17 @@ pub fn parse(input: &str) -> Option<Command> {
             keys: csv::<String>(&args, 2),
             foreground: true,
         },
-        "loot" | "loot^" | "loot&" | "loot@" | "loot%" => {
-            Command::Loot { target: target?, args: args.iter().skip(1).cloned().collect() }
-        }
+        "loot" | "loot^" | "loot&" | "loot@" | "loot%" => Command::Loot {
+            target: target?,
+            args: args.iter().skip(1).cloned().collect(),
+            variant: name.chars().nth(4).unwrap_or('\0'),
+        },
         "transfer" => Command::Transfer { target: target?, destination: tail(&args, 1) },
-        "transfer^" | "transfer&" | "transfer@" | "transfer%" => {
-            Command::TransferAdvanced { target: target?, args: args.iter().skip(1).cloned().collect() }
-        }
+        "transfer^" | "transfer&" | "transfer@" | "transfer%" => Command::TransferAdvanced {
+            target: target?,
+            args: args.iter().skip(1).cloned().collect(),
+            variant: name.chars().nth(8).unwrap_or('\0'),
+        },
         "nickname" => Command::Nickname { target: target?, nickname: tail(&args, 1) },
         "privacy" => Command::Privacy {
             target: target?,
@@ -704,7 +715,16 @@ mod tests {
         assert_eq!(parse("!redeem^ bot1 FD,SI KEY1,KEY2"),
             Some(Command::Redeem { target: "bot1".into(), flags: vec!["FD".into(), "SI".into()], keys: vec!["KEY1".into(), "KEY2".into()], foreground: true }));
         assert_eq!(parse("!loot bot1"),
-            Some(Command::Loot { target: "bot1".into(), args: vec![] }));
+            Some(Command::Loot { target: "bot1".into(), args: vec![], variant: '\0' }));
+        // Suffix variants keep their suffix: loot^/@ filter to the
+        // given AppIDs, loot% excludes them, loot& is the rarity
+        // form the app answers as unsupported.
+        assert_eq!(parse("!loot^ bot1 730,570"),
+            Some(Command::Loot { target: "bot1".into(), args: vec!["730,570".into()], variant: '^' }));
+        assert_eq!(parse("!loot% bot1 730"),
+            Some(Command::Loot { target: "bot1".into(), args: vec!["730".into()], variant: '%' }));
+        assert_eq!(parse("!transfer@ bot1 bot2 730"),
+            Some(Command::TransferAdvanced { target: "bot1".into(), args: vec!["bot2".into(), "730".into()], variant: '@' }));
         assert_eq!(parse("!transfer bot1 bot2"),
             Some(Command::Transfer { target: "bot1".into(), destination: Some("bot2".into()) }));
         assert_eq!(parse("!nickname bot1 New Name"),

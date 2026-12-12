@@ -102,7 +102,11 @@ pub fn parse_getlist(body: &str) -> Result<Vec<Confirmation>, String> {
                 id: parse_u64("id"),
                 nonce: parse_u64("key"),
                 creator_id: parse_u64("creator_id"),
-                conf_type: item.get("type").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                conf_type: item
+                    .get("type")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(0),
                 type_name: item
                     .get("type_name")
                     .and_then(|v| v.as_str())

@@ -210,7 +210,7 @@ struct BotHandle {
     db_corrupt_logged: std::sync::atomic::AtomicBool,
     /// ASF's `Trading.HandledTradeOfferIDs`: offers already decided
     /// in this process run (retryable outcomes remove themselves).
-    handled_trades: Mutex<std::collections::BTreeSet<u64>>,
+    handled_trades: Mutex<std::collections::BTreeMap<u64, std::time::Instant>>,
     /// ASF's `Actions.HandledGifts`: guest passes already redeemed.
     handled_gifts: Mutex<std::collections::BTreeSet<u64>>,
     /// Guest passes whose redemption failed: `take_guest_passes`
@@ -340,19 +340,17 @@ impl BotHandle {
             op_stopped: std::sync::atomic::AtomicBool::new(true),
             discovery_schedule: Mutex::new(None),
             db_corrupt_logged: std::sync::atomic::AtomicBool::new(false),
-            handled_trades: Mutex::new(std::collections::BTreeSet::new()),
+            handled_trades: Mutex::new(std::collections::BTreeMap::new()),
             handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
         })
     }
 
     #[cfg(feature = "steamkit")]
-    fn live(name: String, config: xrf_config::BotConfig, ma: Option<MaData>, tokens_path: PathBuf) -> Arc<Self> {
+    fn live(name: String, config: xrf_config::BotConfig, ma: Option<MaData>, tokens_path: PathBuf, config_dir: PathBuf) -> Arc<Self> {
         let client = xrf_steam::SteamKitClient::new().expect("steamkit client init");
         let awaiting_probe = client.awaiting_probe();
         let manual_code = client.manual_code_slot();
         let guard_rejections_probe = client.guard_rejections_probe();
-        let config_dir = tokens_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("config"));
-        xrf_steam::init_app_id_cache(config_dir.join("AppID.json"));
         Arc::new_cyclic(|weak| Self {
             name: name.clone(),
             inner: Inner::Live(Mutex::new(Bot::new(name, config, client))),
@@ -380,7 +378,7 @@ impl BotHandle {
             op_stopped: std::sync::atomic::AtomicBool::new(true),
             discovery_schedule: Mutex::new(None),
             db_corrupt_logged: std::sync::atomic::AtomicBool::new(false),
-            handled_trades: Mutex::new(std::collections::BTreeSet::new()),
+            handled_trades: Mutex::new(std::collections::BTreeMap::new()),
             handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
         })
     }
@@ -763,20 +761,33 @@ impl BotHandle {
         if !self.config_snapshot().accept_gifts {
             return;
         }
-        let mut passes = match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().take_guest_passes(),
+        // Snapshot, not drain: until Steam has listed passes this
+        // session there is nothing to act on, and a pass missing
+        // from the latest list has disappeared (redeemed elsewhere,
+        // expired, revoked) so its handled/retry/backoff state is
+        // evicted instead of lingering for the process lifetime.
+        let Some(passes) = (match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().guest_passes_snapshot(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().take_guest_passes(),
+            Inner::Live(bot) => bot.lock().unwrap().guest_passes_snapshot(),
+        }) else {
+            return;
         };
-        // take_guest_passes drains the client's list, so a pass whose
-        // redemption failed would be gone for the rest of the session
-        // even though it leaves the handled set below for a retry:
-        // failed passes wait in a retry set and merge back in here.
-        passes.extend(self.guest_pass_retries.lock().unwrap().iter().copied());
-        passes.sort_unstable();
-        passes.dedup();
+        let listed: std::collections::BTreeSet<u64> = passes.into_iter().collect();
+        self.handled_gifts
+            .lock()
+            .unwrap()
+            .retain(|gid| listed.contains(gid));
+        self.guest_pass_retries
+            .lock()
+            .unwrap()
+            .retain(|gid| listed.contains(gid));
+        self.guest_pass_backoff
+            .lock()
+            .unwrap()
+            .retain_keys(&listed);
         let now = std::time::Instant::now();
-        for gid in passes {
+        for gid in listed {
             if self.handled_gifts.lock().unwrap().contains(&gid) {
                 continue;
             }
@@ -790,13 +801,29 @@ impl BotHandle {
                 Inner::Live(bot) => bot.lock().unwrap().redeem_guest_pass(gid),
             };
             elog(&format!("Bot {}: accepting guest pass {gid}: {ok}.", self.name));
-            if !ok {
-                self.handled_gifts.lock().unwrap().remove(&gid);
-                self.guest_pass_retries.lock().unwrap().insert(gid);
-                self.guest_pass_backoff.lock().unwrap().note_failure(gid, now);
-            } else {
+            if ok {
                 self.guest_pass_retries.lock().unwrap().remove(&gid);
                 self.guest_pass_backoff.lock().unwrap().note_success(&gid);
+            } else {
+                let failures = self
+                    .guest_pass_backoff
+                    .lock()
+                    .unwrap()
+                    .note_failure(gid, now);
+                if failures >= xrf_core::MAX_ITEM_ATTEMPTS {
+                    // Terminal: Steam refused this pass on every
+                    // attempt across the full escalating schedule.
+                    // Keep it handled (no more retries) until it
+                    // disappears from Steam list, which evicts it.
+                    elog(&format!(
+                        "Bot {}: guest pass {gid} refused {failures} times; giving up until it disappears from the guest pass list.",
+                        self.name
+                    ));
+                    self.guest_pass_retries.lock().unwrap().remove(&gid);
+                } else {
+                    self.handled_gifts.lock().unwrap().remove(&gid);
+                    self.guest_pass_retries.lock().unwrap().insert(gid);
+                }
             }
         }
     }
@@ -834,18 +861,37 @@ impl BotHandle {
             self.name,
             active.len()
         ));
+        // Evict handled-trade records for offers Steam no longer
+        // lists as active (accepted, declined, cancelled, expired),
+        // plus a 7-day catch-all: an ignored/rejected-not-declined
+        // outcome is re-decided at most weekly instead of pinning
+        // the ID for the process lifetime.
+        {
+            let active_ids: std::collections::BTreeSet<u64> =
+                active.iter().map(|offer| offer.id).collect();
+            let now = std::time::Instant::now();
+            self.handled_trades.lock().unwrap().retain(|id, at| {
+                active_ids.contains(id)
+                    && now.duration_since(*at)
+                        < std::time::Duration::from_secs(7 * 24 * 3600)
+            });
+        }
         if active.is_empty() {
             return;
         }
         let owner = *STEAM_OWNER_ID.lock().unwrap();
-        let all_bots = ALL_BOT_IDS.lock().unwrap().clone();
+        let all_bots = live_bot_ids();
         let db = self.load_db();
         let mut handled_sets: std::collections::BTreeSet<xrf_core::trading::SetKey> =
             std::collections::BTreeSet::new();
         let mut inventory: Option<Vec<Asset>> = None;
         for offer_data in active {
-            if !self.handled_trades.lock().unwrap().insert(offer_data.id) {
-                continue; // Already decided in an earlier round.
+            {
+                let mut handled = self.handled_trades.lock().unwrap();
+                if handled.contains_key(&offer_data.id) {
+                    continue; // Already decided in an earlier round.
+                }
+                handled.insert(offer_data.id, std::time::Instant::now());
             }
             let view = TradeOfferView {
                 id: offer_data.id,
@@ -1215,7 +1261,7 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
                 }
                 // Register our SteamID for other bots' trading checks.
                 if let Some(id) = handle.steam_id() {
-                    ALL_BOT_IDS.lock().unwrap().insert(id);
+                    register_bot_id(id, &handle.name);
                 }
                 // ASF's TradeCheckTimer (TradeCheckPeriod minutes),
                 // driven by accumulated real time, not tick counts.
@@ -1248,6 +1294,31 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
     }
 }
 
+/// Record a store-artwork miss, bounded: entries older than a day
+/// expire (the store may describe the app by then) and the map is
+/// capped oldest-first, so details polling cannot grow it forever.
+fn note_image_miss(
+    misses: &mut std::collections::HashMap<u32, std::time::Instant>,
+    app_id: u32,
+) {
+    const MAX_IMAGE_MISSES: usize = 4096;
+    let now = std::time::Instant::now();
+    misses.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(24 * 3600));
+    misses.insert(app_id, now);
+    while misses.len() > MAX_IMAGE_MISSES {
+        let oldest = misses
+            .iter()
+            .min_by_key(|(_, at)| *at)
+            .map(|(id, _)| *id);
+        match oldest {
+            Some(oldest) => {
+                misses.remove(&oldest);
+            }
+            None => break,
+        }
+    }
+}
+
 impl BotHandle {
     /// ASF's full `Bot` object for the IPC (ASF-ui's dashboard data).
     fn details(&self) -> serde_json::Value {
@@ -1261,10 +1332,18 @@ impl BotHandle {
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.try_lock().is_err(),
         };
-        if busy {
-            return self.details_skeleton();
+        let mut value = if busy {
+            self.details_skeleton()
+        } else {
+            self.details_full()
+        };
+        // Secrets never leave in an API response (see
+        // MASKED_SECRET): the panel editor round-trips the mask
+        // and the save path keeps the real value.
+        if let Some(config) = value.get_mut("BotConfig") {
+            mask_secret_fields(config, BOT_SECRET_FIELDS);
         }
-        self.details_full()
+        value
     }
 
     /// Everything the panel needs to show what a mid-logon bot is
@@ -1346,10 +1425,11 @@ impl BotHandle {
         // appdetails endpoint and kept in the AppID cache. Apps the
         // store cannot describe are remembered for this process, so
         // a details poll never turns into a fetch loop.
-        static IMAGE_MISSES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
-            std::sync::OnceLock::new();
+        static IMAGE_MISSES: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<u32, std::time::Instant>>,
+        > = std::sync::OnceLock::new();
         let image_misses = IMAGE_MISSES
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut images: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
         // Two phases, and the shared cache lock is never held across
         // the network: phase one (locked, in-memory only) splits the
@@ -1376,7 +1456,15 @@ impl BotHandle {
                         continue;
                     }
                 }
-                if image_misses.lock().map(|s| s.contains(&id)).unwrap_or(false) {
+                if image_misses
+                    .lock()
+                    .map(|s| {
+                        s.get(&id)
+                            .map(|at| at.elapsed() < std::time::Duration::from_secs(24 * 3600))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 miss_ids.push(id);
@@ -1411,7 +1499,7 @@ impl BotHandle {
                         }
                         if image.is_empty() {
                             if let Ok(mut s) = image_misses.lock() {
-                                s.insert(id);
+                                note_image_miss(&mut s, id);
                             }
                         } else {
                             images.insert(id, image);
@@ -1419,7 +1507,7 @@ impl BotHandle {
                     }
                     None => {
                         if let Ok(mut s) = image_misses.lock() {
-                            s.insert(id);
+                            note_image_miss(&mut s, id);
                         }
                     }
                 }
@@ -2541,8 +2629,40 @@ static MAX_TRADE_HOLD_DURATION: Mutex<u8> = Mutex::new(15);
 /// by process startup.
 static GLOBAL_DB_LOCK: Mutex<()> = Mutex::new(());
 
-static ALL_BOT_IDS: Mutex<std::collections::BTreeSet<u64>> =
-    Mutex::new(std::collections::BTreeSet::new());
+static ALL_BOT_IDS: Mutex<std::collections::BTreeMap<u64, (String, std::time::Instant)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Refresh one bot entry in the ID registry (called every loop
+/// tick by the bot itself).
+fn register_bot_id(steam_id: u64, name: &str) {
+    ALL_BOT_IDS
+        .lock()
+        .unwrap()
+        .insert(steam_id, (name.to_owned(), std::time::Instant::now()));
+}
+
+/// The SteamIDs that are bots right now. Entries prune when the
+/// owning bot stops refreshing (deleted, replaced, account changed
+/// so the old ID is never refreshed again) or when no live peer
+/// handle carries that name any more.
+fn live_bot_ids() -> std::collections::BTreeSet<u64> {
+    let now = std::time::Instant::now();
+    let mut registry = ALL_BOT_IDS.lock().unwrap();
+    registry.retain(|_, (name, at)| {
+        now.duration_since(*at) < std::time::Duration::from_secs(600)
+            && peer_name_alive(name)
+    });
+    registry.keys().copied().collect()
+}
+
+fn peer_name_alive(name: &str) -> bool {
+    let peers = PEER_HANDLES.lock().unwrap();
+    peers.iter().any(|w| {
+        w.upgrade()
+            .map(|h| !h.is_retired() && h.name == name)
+            .unwrap_or(false)
+    })
+}
 
 /// ASF's effective redeem switches (Commands.cs `ResponseRedeem`):
 /// each behavior is on when its `R^` Skip flag is absent AND (its Force
@@ -2758,7 +2878,7 @@ impl BotHandle {
         &self,
         destination: &BotHandle,
         types: &std::collections::BTreeSet<xrf_config::EAssetType>,
-        app_filter: Option<&[u32]>,
+        app_filter: Option<(&[u32], bool)>,
     ) -> Result<String, String> {
         let dest_id = destination
             .steam_id()
@@ -2771,10 +2891,19 @@ impl BotHandle {
         let selected: Vec<&InvItem> = items
             .iter()
             .filter(|i| i.tradable && types.contains(&i.asset_type()))
-            .filter(|i| {
-                app_filter
-                    .map(|apps| i.market_fee_app.map(|a| apps.contains(&a)).unwrap_or(false))
-                    .unwrap_or(true)
+            .filter(|i| match app_filter {
+                // Include form (loot^/loot@/transfer^/transfer@):
+                // only items of the given games; an item with no
+                // known game is not one of them.
+                Some((apps, false)) => {
+                    i.market_fee_app.map(|a| apps.contains(&a)).unwrap_or(false)
+                }
+                // Exclude form (loot%/transfer%): everything except
+                // the given games, unknown-game items included.
+                Some((apps, true)) => {
+                    i.market_fee_app.map(|a| !apps.contains(&a)).unwrap_or(true)
+                }
+                None => true,
             })
             .collect();
         if selected.is_empty() {
@@ -3435,6 +3564,60 @@ impl GlobalApi for Global {
     }
     fn exit(&self) -> Result<String, String> { Err("Exit is only available from the console.".into()) }
     fn update(&self) -> Result<String, String> { Err("Self-update is disabled in XinuRustyFarm.".into()) }
+    /// ENCRYPT/HASH (owner-only, deliberately absent from the panel
+    /// commands help): the crypto itself is ASF's ArchiCryptoHelper
+    /// port, the same code the IPC Encrypt/Hash endpoints use. An
+    /// unknown method is an error, never a plaintext fallback.
+    fn handle(&self, cmd: &xrf_commands::Command) -> Result<String, String> {
+        use xrf_commands::Command;
+        match cmd {
+            Command::Encrypt { method, text } => {
+                let parsed = parse_crypto_method(method).ok_or_else(|| {
+                    format!(
+                        "Unknown encryption method: {method}. Use PlainText, AES, ProtectedDataForCurrentUser, EnvironmentVariable or File (or 0-4)."
+                    )
+                })?;
+                xrf_config::crypto::encrypt(parsed, text).ok_or_else(|| {
+                    format!(
+                        "Encryption method {method} is not available on this platform."
+                    )
+                })
+            }
+            Command::Hash { method, text } => {
+                let parsed = parse_hashing_method(method).ok_or_else(|| {
+                    format!(
+                        "Unknown hashing method: {method}. Use PlainText, SCrypt or Pbkdf2 (or 0-2)."
+                    )
+                })?;
+                Ok(xrf_config::crypto::hash(parsed, text))
+            }
+            _ => Err(format!("Command {} is not available.", cmd.name())),
+        }
+    }
+}
+
+fn parse_crypto_method(method: &str) -> Option<u8> {
+    match method.to_ascii_lowercase().as_str() {
+        "plaintext" | "0" => Some(xrf_config::e_crypto_method::PLAIN_TEXT),
+        "aes" | "1" => Some(xrf_config::e_crypto_method::AES),
+        "protecteddataforcurrentuser" | "2" => {
+            Some(xrf_config::e_crypto_method::PROTECTED_DATA_FOR_CURRENT_USER)
+        }
+        "environmentvariable" | "3" => {
+            Some(xrf_config::e_crypto_method::ENVIRONMENT_VARIABLE)
+        }
+        "file" | "4" => Some(xrf_config::e_crypto_method::FILE),
+        _ => None,
+    }
+}
+
+fn parse_hashing_method(method: &str) -> Option<u8> {
+    match method.to_ascii_lowercase().as_str() {
+        "plaintext" | "0" => Some(xrf_config::e_hashing_method::PLAIN_TEXT),
+        "scrypt" | "1" => Some(xrf_config::e_hashing_method::S_CRYPT),
+        "pbkdf2" | "2" => Some(xrf_config::e_hashing_method::PBKDF2),
+        _ => None,
+    }
 }
 
 struct Resolver<'a> {
@@ -3467,6 +3650,28 @@ impl BotResolver for Resolver<'_> {
 /// LOOT/TRANSFER need two bots at once (sender + destination), which
 /// the per-bot command dispatch cannot express; they are intercepted
 /// here, where all handles are visible.
+/// The AppID list of a loot/transfer suffix variant: comma-separated
+/// AppIDs, every entry range-checked. A malformed entry is an
+/// error, never silently dropped (dropping it would loot or
+/// transfer a different set than asked).
+fn parse_app_id_args(arg: Option<&String>) -> Result<Vec<u32>, String> {
+    let Some(arg) = arg else {
+        return Ok(Vec::new());
+    };
+    let mut apps = Vec::new();
+    for part in arg.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.parse::<u32>() {
+            Ok(id) if id != 0 => apps.push(id),
+            _ => return Err(format!("Invalid AppID: {part}")),
+        }
+    }
+    Ok(apps)
+}
+
 fn run_transfer_family(
     handles: &[Arc<BotHandle>],
     cmd: &xrf_commands::Command,
@@ -3489,7 +3694,7 @@ fn run_transfer_family(
     let run = |source: &BotHandle,
                dest: &BotHandle,
                types: &std::collections::BTreeSet<xrf_config::EAssetType>,
-               apps: Option<&[u32]>| {
+               apps: Option<(&[u32], bool)>| {
         let result = source.transfer_items_to(dest, types, apps);
         let text = result.unwrap_or_else(|e| e);
         format!("<{}> {text}", source.name)
@@ -3509,31 +3714,42 @@ fn run_transfer_family(
                 .collect();
             Some(lines.join("\n"))
         }
-        Command::TransferAdvanced { target, args } => {
+        Command::TransferAdvanced { target, args, variant } => {
+            if *variant == '&' {
+                return Some(
+                    "<XRF> transfer& (rarity-based transfer) is not supported by XinuRustyFarm."
+                        .into(),
+                );
+            }
             let dest_name = args.first()?;
             let Some(dest) = find(dest_name) else {
                 return Some(format!("<XRF> Couldn't find any bot named {dest_name}!"));
             };
-            let apps: Vec<u32> = args
-                .get(1)
-                .map(|s| {
-                    s.split(',')
-                        .filter_map(|p| p.trim().parse().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let apps_ref: Option<&[u32]> =
-                if apps.is_empty() { None } else { Some(&apps) };
+            let apps = match parse_app_id_args(args.get(1)) {
+                Ok(apps) => apps,
+                Err(message) => return Some(format!("<XRF> {message}")),
+            };
+            if apps.is_empty() {
+                return Some(format!(
+                    "<XRF> transfer{variant} needs at least one AppID: transfer{variant} <Bots> <DestinationBot> <AppIDs>."
+                ));
+            }
+            let exclude = *variant == '%';
             let lines: Vec<String> = sources(target, dest)
                 .iter()
                 .map(|s| {
                     let types = s.config_snapshot().transferable_types;
-                    run(s, dest, &types, apps_ref)
+                    run(s, dest, &types, Some((&apps, exclude)))
                 })
                 .collect();
             Some(lines.join("\n"))
         }
-        Command::Loot { target, .. } => {
+        Command::Loot { target, args, variant } => {
+            if *variant == '&' {
+                return Some(
+                    "<XRF> loot& (rarity-based loot) is not supported by XinuRustyFarm.".into(),
+                );
+            }
             // ASF loots to the master account's bot: the bot whose
             // SteamID is the configured SteamOwnerID.
             let owner = *STEAM_OWNER_ID.lock().unwrap();
@@ -3543,11 +3759,30 @@ fn run_transfer_family(
                     "<XRF> Couldn't find the master bot (SteamOwnerID) to loot to!".into(),
                 );
             };
+            let filter = if *variant == '\0' {
+                None
+            } else {
+                let apps = match parse_app_id_args(args.first()) {
+                    Ok(apps) => apps,
+                    Err(message) => return Some(format!("<XRF> {message}")),
+                };
+                if apps.is_empty() {
+                    return Some(format!(
+                        "<XRF> loot{variant} needs at least one AppID: loot{variant} <Bots> <AppIDs>."
+                    ));
+                }
+                Some((apps, *variant == '%'))
+            };
             let lines: Vec<String> = sources(target, dest)
                 .iter()
                 .map(|s| {
                     let types = s.config_snapshot().lootable_types;
-                    run(s, dest, &types, None)
+                    run(
+                        s,
+                        dest,
+                        &types,
+                        filter.as_ref().map(|(apps, exclude)| (apps.as_slice(), *exclude)),
+                    )
                 })
                 .collect();
             Some(lines.join("\n"))
@@ -3634,6 +3869,95 @@ fn bot_name_lock(name: &str) -> Arc<Mutex<()>> {
     lock
 }
 
+/// Placeholder returned in place of secret config values in API
+/// responses. The panel config editor round-trips the whole model,
+/// so on save this exact value means "keep the existing secret";
+/// a genuinely new value replaces it and an empty value clears it
+/// (the prior semantics). A literal password equal to the
+/// placeholder therefore cannot be set through the panel.
+const MASKED_SECRET: &str = "__XRF_MASKED_SECRET__";
+const BOT_SECRET_FIELDS: &[&str] = &[
+    "SteamPassword",
+    "SteamParentalCode",
+    "SteamTradeToken",
+    "WebProxyPassword",
+];
+const GLOBAL_SECRET_FIELDS: &[&str] = &["IPCPassword", "WebProxyPassword"];
+
+/// Replace non-empty secret string fields with the mask, in place.
+fn mask_secret_fields(value: &mut serde_json::Value, fields: &[&str]) {
+    if let Some(obj) = value.as_object_mut() {
+        for field in fields {
+            if let Some(slot) = obj.get_mut(*field) {
+                if slot.as_str().map(|s| !s.is_empty()).unwrap_or(false) {
+                    *slot = serde_json::Value::String(MASKED_SECRET.to_owned());
+                }
+            }
+        }
+    }
+}
+
+fn is_masked(value: Option<&serde_json::Value>) -> bool {
+    value.and_then(|v| v.as_str()) == Some(MASKED_SECRET)
+}
+
+/// The bot config stored in `<name>.json`, with SteamPassword
+/// decrypted to plain form (the form the panel contract posts).
+/// Read from the file, not the live handle, so a save never blocks
+/// behind a Guard-parked bot mutex.
+fn stored_bot_config(
+    config_dir: &Path,
+    name: &str,
+) -> Option<xrf_config::BotConfig> {
+    let mut cfg = xrf_config::BotConfig::load(
+        &config_dir.join(format!("{name}.json")),
+    )
+    .ok()??;
+    if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
+        if let Some(stored) = cfg.steam_password.take() {
+            cfg.steam_password =
+                xrf_config::crypto::decrypt(cfg.password_format, &stored);
+        }
+    }
+    Some(cfg)
+}
+
+/// Find a stored bot config with the same SteamLogin: the panel
+/// copy path posts the source bot masked config under a new name,
+/// and the secrets must follow the account, not leak or vanish.
+fn stored_bot_config_by_login(
+    config_dir: &Path,
+    login: &str,
+) -> Option<xrf_config::BotConfig> {
+    let entries = std::fs::read_dir(config_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.eq_ignore_ascii_case("XRF")
+            || stem.eq_ignore_ascii_case("AppID")
+            || stem.ends_with(".tokens")
+        {
+            continue;
+        }
+        if let Some(cfg) = stored_bot_config(config_dir, stem) {
+            if cfg
+                .steam_login
+                .as_deref()
+                .map(|l| l.eq_ignore_ascii_case(login))
+                .unwrap_or(false)
+            {
+                return Some(cfg);
+            }
+        }
+    }
+    None
+}
+
 /// ASF's release version, for the IPC version field (crate version).
 struct IpcBots {
     handles: Arc<Mutex<Vec<Arc<BotHandle>>>>,
@@ -3660,21 +3984,25 @@ impl IpcBots {
     fn find(&self, name: &str) -> Option<Arc<BotHandle>> {
         self.snapshot().into_iter().find(|h| h.name.eq_ignore_ascii_case(name))
     }
-    fn make_handle(&self, name: &str, mut cfg: xrf_config::BotConfig) -> Arc<BotHandle> {
-        // ASF decrypts SteamPassword per PasswordFormat when a bot is
-        // loaded (AES / env-var / file via ArchiCryptoHelper).
-        if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
-            if let Some(stored) = cfg.steam_password.take() {
-                cfg.steam_password =
-                    xrf_config::crypto::decrypt(cfg.password_format, &stored);
-            }
-        }
+    fn make_handle(&self, name: &str, cfg: xrf_config::BotConfig) -> Arc<BotHandle> {
+        // Contract: cfg.steam_password is PLAIN here. The panel posts
+        // plain (save encrypts the on-disk copy per PasswordFormat);
+        // stored-form configs (boot, rename) are decrypted by their
+        // loader before reaching this point. Decrypting again here
+        // turned a posted plain password into None whenever
+        // PasswordFormat was not PlainText.
         let ma = load_ma_data(&self.config_dir, name);
         let tokens_path = self.config_dir.join(format!("{name}.tokens.json"));
         let handle = if self.live {
             #[cfg(feature = "steamkit")]
             {
-                BotHandle::live(name.to_owned(), cfg, ma, tokens_path)
+                BotHandle::live(
+                    name.to_owned(),
+                    cfg,
+                    ma,
+                    tokens_path,
+                    self.config_dir.clone(),
+                )
             }
             #[cfg(not(feature = "steamkit"))]
             {
@@ -3789,18 +4117,6 @@ fn session_config_changed(old: &xrf_config::BotConfig, new: &xrf_config::BotConf
         || old.web_proxy_password != new.web_proxy_password
 }
 
-/// The config as a live bot must hold it: ASF stores SteamPassword per
-/// PasswordFormat, so a posted value in a non-plain format is decrypted
-/// before use (the same step make_handle performs for a fresh handle).
-fn decrypt_posted_config(mut cfg: xrf_config::BotConfig) -> xrf_config::BotConfig {
-    if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
-        if let Some(stored) = cfg.steam_password.take() {
-            cfg.steam_password = xrf_config::crypto::decrypt(cfg.password_format, &stored);
-        }
-    }
-    cfg
-}
-
 impl IpcBotApi for IpcBots {
     fn bot_names(&self) -> Vec<String> {
         self.snapshot().iter().map(|h| h.name.clone()).collect()
@@ -3888,6 +4204,54 @@ impl IpcBotApi for IpcBots {
                 obj.insert("SteamMasterClanID".into(), serde_json::json!(0));
             }
         }
+        // Masked secrets (see MASKED_SECRET): a posted mask keeps
+        // the existing secret. Source is this bot stored file, or
+        // for a panel copy under a new name, the stored bot with
+        // the same SteamLogin. A mask with no source is an error:
+        // the placeholder itself must never be saved as a secret.
+        if BOT_SECRET_FIELDS.iter().any(|f| is_masked(config.get(f))) {
+            let login = config
+                .get("SteamLogin")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let source = stored_bot_config(&self.config_dir, name).or_else(|| {
+                if login.is_empty() {
+                    None
+                } else {
+                    stored_bot_config_by_login(&self.config_dir, &login)
+                }
+            });
+            let Some(source) = source else {
+                return Err(
+                    "Masked secret fields were posted but no existing bot config holds the real values; enter the actual secrets."
+                        .into(),
+                );
+            };
+            let secrets: [(&str, &Option<String>); 4] = [
+                ("SteamPassword", &source.steam_password),
+                ("SteamParentalCode", &source.steam_parental_code),
+                ("SteamTradeToken", &source.steam_trade_token),
+                ("WebProxyPassword", &source.web_proxy_password),
+            ];
+            if let Some(obj) = config.as_object_mut() {
+                for (field, value) in secrets {
+                    if is_masked(obj.get(field)) {
+                        match value {
+                            Some(value) => {
+                                obj.insert(
+                                    field.to_owned(),
+                                    serde_json::Value::String(value.clone()),
+                                );
+                            }
+                            None => {
+                                obj.insert(field.to_owned(), serde_json::Value::Null);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         let cfg = xrf_config::BotConfig::from_json(&text)
             .map_err(|e| format!("Invalid bot config: {e}"))?;
@@ -3942,7 +4306,7 @@ impl IpcBotApi for IpcBots {
                 let old_cfg = existing.config_snapshot();
                 if !session_config_changed(&old_cfg, &cfg) {
                     let was_enabled = old_cfg.enabled;
-                    existing.apply_config(decrypt_posted_config(cfg.clone()));
+                    existing.apply_config(cfg.clone());
                     if was_enabled && !enabled {
                         // Enabled switched off: an internal stop (not the
                         // persistent user stop); the bot stays registered.
@@ -4269,7 +4633,11 @@ impl IpcBotApi for IpcBots {
         LOG_BUFFER.lock().unwrap().iter().cloned().collect()
     }
     fn global_config(&self) -> Option<serde_json::Value> {
-        Some(self.global_config.lock().unwrap().clone())
+        // Masked copy only; the cache keeps the stored form for
+        // stored_ipc_password and masked-save substitution.
+        let mut value = self.global_config.lock().unwrap().clone();
+        mask_secret_fields(&mut value, GLOBAL_SECRET_FIELDS);
+        Some(value)
     }
     fn process_start_time(&self) -> Option<String> {
         Some(self.process_start_time.clone())
@@ -4282,12 +4650,86 @@ impl IpcBotApi for IpcBots {
         // rejected by GlobalConfig::from_json before anything is
         // written.
         let _save_guard = self.global_config_lock.lock().unwrap();
+        let mut config = config;
+        let ipc_password_was_masked = is_masked(config.get("IPCPassword"));
+        // Masked secrets keep the stored values (see MASKED_SECRET).
+        if GLOBAL_SECRET_FIELDS.iter().any(|f| is_masked(config.get(f))) {
+            let stored = {
+                let cache = self.global_config.lock().unwrap();
+                if cache.is_object() {
+                    Some(cache.clone())
+                } else {
+                    None
+                }
+            }
+            .or_else(|| {
+                xrf_config::GlobalConfig::load(&self.config_dir.join("XRF.json"))
+                    .ok()
+                    .flatten()
+                    .and_then(|g| serde_json::to_value(&g).ok())
+            });
+            let Some(stored) = stored else {
+                return Err(
+                    "Masked secret fields were posted but no stored global config holds the real values; enter the actual secrets."
+                        .into(),
+                );
+            };
+            // Changing IPCPasswordFormat while the password itself
+            // is masked cannot work: the plain password is unknown
+            // here, so it cannot be rehashed under the new format.
+            if is_masked(config.get("IPCPassword")) {
+                let posted_format = config
+                    .get("IPCPasswordFormat")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let stored_format = stored
+                    .get("IPCPasswordFormat")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if posted_format != stored_format {
+                    return Err(
+                        "Enter the actual IPC password to change IPCPasswordFormat; a masked password cannot be rehashed."
+                            .into(),
+                    );
+                }
+            }
+            if let Some(obj) = config.as_object_mut() {
+                for field in GLOBAL_SECRET_FIELDS {
+                    if is_masked(obj.get(*field)) {
+                        let value = stored
+                            .get(*field)
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        obj.insert((*field).to_owned(), value);
+                    }
+                }
+            }
+            // The substituted IPCPassword is already in stored
+            // (hashed) form: mark it so the hashing step below
+            // does not hash the hash.
+            if ipc_password_was_masked {
+                // Handled after parsing via stored-form flag below.
+                if let Some(obj) = config.as_object_mut() {
+                    obj.insert(
+                        "__xrf_ipc_password_stored_form".into(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+            }
+        }
+        let ipc_password_stored_form = config
+            .as_object_mut()
+            .and_then(|obj| obj.remove("__xrf_ipc_password_stored_form"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let text = serde_json::to_string(&config).map_err(|e| e.to_string())?;
         let mut parsed = xrf_config::GlobalConfig::from_json(&text)
             .map_err(|e| format!("Invalid global config: {e}"))?;
         // ASF stores IPCPassword hashed per IPCPasswordFormat; the API
         // receives the plain value and the stored form is the hash.
-        if parsed.ipc_password_format != xrf_config::e_hashing_method::PLAIN_TEXT {
+        if !ipc_password_stored_form
+            && parsed.ipc_password_format != xrf_config::e_hashing_method::PLAIN_TEXT
+        {
             if let Some(plain) = parsed.ipc_password.take() {
                 parsed.ipc_password = Some(xrf_config::crypto::hash(
                     parsed.ipc_password_format,
@@ -4333,10 +4775,10 @@ impl IpcBotApi for IpcBots {
             .get("IPCPassword")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
-        let format = cache
-            .get("IPCPasswordFormat")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u8;
+        let format = match cache.get("IPCPasswordFormat") {
+            None => 0,
+            Some(v) => u8::try_from(v.as_u64()?).ok()?,
+        };
         Some((password, format))
     }
     fn xrf_action(&self, action: &str) -> Result<String, String> {
@@ -4443,9 +4885,16 @@ impl IpcBotApi for IpcBots {
         }
         // Pre-load the config before quiescing anything: a load
         // failure must leave the running bot untouched.
-        let cfg = xrf_config::BotConfig::load(&old_path)
+        let mut cfg = xrf_config::BotConfig::load(&old_path)
             .map_err(|e| format!("Couldn't load the bot config for {canonical}: {e}"))?
             .ok_or_else(|| format!("Couldn't load the bot config for {canonical}."))?;
+        // Stored form -> plain, the make_handle contract.
+        if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
+            if let Some(stored) = cfg.steam_password.take() {
+                cfg.steam_password =
+                    xrf_config::crypto::decrypt(cfg.password_format, &stored);
+            }
+        }
         let enabled = cfg.enabled;
         let was_paused = *old.paused.lock().unwrap();
         // The InvalidPassword latch travels with the bot: renaming
@@ -4702,6 +5151,9 @@ async fn main() {
         std::process::exit(1);
     }
     elog(&format!("XinuRustyFarm {VERSION} — config dir: {}", config_dir.display()));
+    // AppID cache lives in the configured dir for every mode
+    // (live, dry-run, fake): initialized once here, not per bot.
+    xrf_steam::init_app_id_cache(config_dir.join("AppID.json"));
 
     // Fail closed on a corrupt/unreadable EXISTING global config:
     // falling back to defaults silently discarded the IPC password
@@ -4823,7 +5275,7 @@ async fn main() {
         let handle = if live {
             #[cfg(feature = "steamkit")]
             {
-                BotHandle::live(name.clone(), cfg.clone(), ma, tokens_path.clone())
+                BotHandle::live(name.clone(), cfg.clone(), ma, tokens_path.clone(), config_dir.clone())
             }
             #[cfg(not(feature = "steamkit"))]
             {
@@ -5592,6 +6044,188 @@ mod tests {
         assert!(result.is_err());
         assert!(!dir.join("XRF.json").exists(), "invalid save must write nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn masked_bot_secrets_round_trip_without_leaking_or_clobbering() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("MaskBot");
+        // Stored config with real secrets (plain format).
+        std::fs::write(
+            dir.join("MaskBot.json"),
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "test",
+                "SteamPassword": "real-password",
+                "SteamParentalCode": "1234",
+                "SteamTradeToken": "token-abc",
+                "WebProxyPassword": "proxy-pw"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Details expose only the mask.
+        let details = handle.details();
+        let text = details.to_string();
+        assert!(!text.contains("real-password"), "{text}");
+        assert!(!text.contains("token-abc"), "{text}");
+        assert!(text.contains(crate::MASKED_SECRET), "{text}");
+        // Saving the masked model back preserves every secret and
+        // applies in place (no session change).
+        let ipc = ipc_bots(dir.clone(), vec![handle.clone()]);
+        ipc.upsert_bot(
+            "MaskBot",
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "test",
+                "SteamPassword": crate::MASKED_SECRET,
+                "SteamParentalCode": crate::MASKED_SECRET,
+                "SteamTradeToken": crate::MASKED_SECRET,
+                "WebProxyPassword": crate::MASKED_SECRET
+            }),
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(dir.join("MaskBot.json")).unwrap();
+        assert!(saved.contains("real-password"), "{saved}");
+        assert!(saved.contains("token-abc"), "{saved}");
+        assert!(!saved.contains(crate::MASKED_SECRET), "{saved}");
+        // Copy under a new name with the same login carries secrets.
+        ipc.upsert_bot(
+            "MaskCopy",
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "test",
+                "SteamPassword": crate::MASKED_SECRET
+            }),
+        )
+        .unwrap();
+        let copied = std::fs::read_to_string(dir.join("MaskCopy.json")).unwrap();
+        assert!(copied.contains("real-password"), "{copied}");
+        // A mask with no source is refused, nothing written.
+        let result = ipc.upsert_bot(
+            "MaskOrphan",
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "nobody-else",
+                "SteamPassword": crate::MASKED_SECRET
+            }),
+        );
+        assert!(result.is_err());
+        assert!(!dir.join("MaskOrphan.json").exists());
+        // Explicit empty clears, prior semantics.
+        ipc.upsert_bot(
+            "MaskBot",
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "test",
+                "SteamPassword": ""
+            }),
+        )
+        .unwrap();
+        let cleared = std::fs::read_to_string(dir.join("MaskBot.json")).unwrap();
+        assert!(!cleared.contains("real-password"), "{cleared}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn masked_global_secrets_keep_stored_form() {
+        use xrf_ipc::BotApi as _;
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-global-mask-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipc = ipc_bots(dir.clone(), Vec::new());
+        ipc.update_global_config(serde_json::json!({
+            "IPCPassword": "panel-pw",
+            "IPCPasswordFormat": 2,
+            "WebProxyPassword": "proxy-pw"
+        }))
+        .unwrap();
+        let stored_before =
+            std::fs::read_to_string(dir.join("XRF.json")).unwrap();
+        assert!(!stored_before.contains("panel-pw"), "stored form is hashed");
+        // GET masks both secrets.
+        let shown = ipc.global_config().unwrap();
+        assert_eq!(shown["IPCPassword"], crate::MASKED_SECRET);
+        assert_eq!(shown["WebProxyPassword"], crate::MASKED_SECRET);
+        // Masked save keeps the exact stored hash (no hash-of-hash).
+        ipc.update_global_config(serde_json::json!({
+            "IPCPassword": crate::MASKED_SECRET,
+            "IPCPasswordFormat": 2,
+            "WebProxyPassword": crate::MASKED_SECRET
+        }))
+        .unwrap();
+        let stored_after =
+            std::fs::read_to_string(dir.join("XRF.json")).unwrap();
+        let before: serde_json::Value =
+            serde_json::from_str(&stored_before).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&stored_after).unwrap();
+        assert_eq!(before["IPCPassword"], after["IPCPassword"]);
+        assert_eq!(after["WebProxyPassword"], "proxy-pw");
+        // Mask + format change is refused.
+        assert!(ipc
+            .update_global_config(serde_json::json!({
+                "IPCPassword": crate::MASKED_SECRET,
+                "IPCPasswordFormat": 1
+            }))
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypt_hash_commands_are_honest() {
+        let (handle, dir) = temp_handle("CryptoCmd");
+        let handles = vec![handle];
+        let reply = crate::run_command(&handles, "hash PlainText abc").unwrap();
+        assert!(reply.contains("abc"), "{reply}");
+        let reply = crate::run_command(&handles, "encrypt AES secret-text").unwrap();
+        assert!(!reply.contains("secret-text"), "{reply}");
+        let reply = crate::run_command(&handles, "encrypt Bogus x").unwrap();
+        assert!(reply.contains("Unknown encryption method"), "{reply}");
+        let reply = crate::run_command(&handles, "hash SHA256 abc").unwrap();
+        assert!(reply.contains("Unknown hashing method"), "{reply}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loot_transfer_variants_never_fake_plain_behavior() {
+        let (handle, dir) = temp_handle("LootVariant");
+        let handles = vec![handle];
+        // Rarity form: clear not-supported, not plain loot.
+        let reply = crate::run_command(&handles, "loot& LootVariant").unwrap();
+        assert!(reply.contains("not supported"), "{reply}");
+        let reply =
+            crate::run_command(&handles, "transfer& LootVariant Other").unwrap();
+        assert!(reply.contains("not supported"), "{reply}");
+        // Filtered forms without AppIDs error instead of looting all.
+        let reply = crate::run_command(&handles, "loot^ LootVariant").unwrap();
+        assert!(
+            reply.contains("needs at least one AppID")
+                || reply.contains("master bot"),
+            "{reply}"
+        );
+        // Malformed AppID errors.
+        assert_eq!(
+            crate::parse_app_id_args(Some(&"730,abc".to_owned())).unwrap_err(),
+            "Invalid AppID: abc"
+        );
+        assert_eq!(
+            crate::parse_app_id_args(Some(&"730, 570".to_owned())).unwrap(),
+            vec![730, 570]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_misses_are_bounded() {
+        let mut misses = std::collections::HashMap::new();
+        for id in 0..5000u32 {
+            crate::note_image_miss(&mut misses, id);
+        }
+        assert!(misses.len() <= 4096);
     }
 
     #[test]

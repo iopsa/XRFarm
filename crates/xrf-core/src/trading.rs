@@ -132,7 +132,8 @@ fn get_inventory_state(inventory: &[Asset]) -> BTreeMap<SetKey, BTreeMap<u64, u3
 
     for item in inventory {
         let set = state.entry(item.key()).or_default();
-        *set.entry(item.class_id).or_insert(0) += item.amount;
+        let total = set.entry(item.class_id).or_insert(0);
+        *total = total.saturating_add(item.amount);
     }
 
     state
@@ -160,12 +161,14 @@ pub fn is_fair_exchange(items_to_give: &[Asset], items_to_receive: &[Asset]) -> 
 
     let mut give_amounts: BTreeMap<SetKey, u32> = BTreeMap::new();
     for item in items_to_give {
-        *give_amounts.entry(item.key()).or_insert(0) += item.amount;
+        let total = give_amounts.entry(item.key()).or_insert(0);
+        *total = total.saturating_add(item.amount);
     }
 
     let mut receive_amounts: BTreeMap<SetKey, u32> = BTreeMap::new();
     for item in items_to_receive {
-        *receive_amounts.entry(item.key()).or_insert(0) += item.amount;
+        let total = receive_amounts.entry(item.key()).or_insert(0);
+        *total = total.saturating_add(item.amount);
     }
 
     // Ensure that amount of items to give is at least amount of items to
@@ -227,8 +230,14 @@ pub fn is_trade_neutral_or_better(
         }
 
         if amount_to_give > 0 {
-            // ASF: throw new InvalidOperationException(nameof(amountToGive))
-            panic!("InvalidOperationException: amountToGive");
+            // The offer asks for more of this item than the
+            // inventory holds — reachable with cumulative duplicate
+            // entries for one stack, each individually satisfiable.
+            // ASF throws InvalidOperationException here; for a trade
+            // decision the honest answer is simply "not neutral":
+            // we cannot give what we do not have, and a panic in
+            // the trade round must never be the outcome.
+            return false;
         }
 
         if !items_to_remove.is_empty() {
@@ -271,13 +280,14 @@ pub fn is_trade_neutral_or_better(
 
         // Neutrality is the running difference of the sorted amounts,
         // starting from the amounts we have the least of; it may never dip
-        // below zero at any point (ASF does the subtraction unchecked, in
-        // wrapping uint arithmetic cast to int — mirrored here).
-        let mut neutrality: i32 = 0;
+        // below zero at any point. Computed in i64: ASF does the
+        // subtraction in wrapping uint arithmetic cast to int, which
+        // flips sign for amounts near u32::MAX; the mathematical
+        // difference is the decision ASF means to make.
+        let mut neutrality: i64 = 0;
 
         for i in 0..after_amounts.len() {
-            neutrality = neutrality
-                .wrapping_add(after_amounts[i].wrapping_sub(before_amounts[i]) as i32);
+            neutrality += i64::from(after_amounts[i]) - i64::from(before_amounts[i]);
 
             if neutrality < 0 {
                 return false;
@@ -975,6 +985,21 @@ mod tests {
             item(6, 23),
         ];
         assert!(is_fair_exchange(&give, &receive));
+        assert!(is_trade_neutral_or_better(&inventory, &give, &receive));
+    }
+
+    #[test]
+    fn cumulative_duplicate_give_beyond_inventory_rejects_without_panic() {
+        // Each duplicate entry is individually satisfiable from the
+        // single stack of 2, but together they ask for 3: this used
+        // to panic (ASF throws); the decision is a plain reject.
+        let inventory = vec![item(1, 2), item(2, 2)];
+        let give = vec![item(1, 2), create_item(1)];
+        let receive = vec![item(2, 3)];
+        assert!(!is_trade_neutral_or_better(&inventory, &give, &receive));
+        // A duplicate split that exactly consumes the stack is fine.
+        let give = vec![create_item(1), create_item(1)];
+        let receive = vec![item(1, 2)];
         assert!(is_trade_neutral_or_better(&inventory, &give, &receive));
     }
 

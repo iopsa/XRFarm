@@ -222,6 +222,16 @@ pub trait SteamClient {
     fn take_guest_passes(&mut self) -> Vec<u64> {
         Vec::new()
     }
+    /// The redeemable guest passes Steam most recently listed this
+    /// session, WITHOUT draining them: `None` until a guest-pass
+    /// list has actually arrived (so "no list yet" is never mistaken
+    /// for "every pass disappeared"), `Some(list)` afterwards —
+    /// including an empty list, which is how a pass that vanished
+    /// (redeemed elsewhere, expired, revoked) is detected and its
+    /// retry/handled state evicted. Default: no list ever arrives.
+    fn guest_passes_snapshot(&mut self) -> Option<Vec<u64>> {
+        None
+    }
     /// Redeem one guest pass (ASF's `ArchiHandler.RedeemGuestPass`).
     /// Default: unsupported.
     fn redeem_guest_pass(&mut self, _guest_pass_id: u64) -> bool {
@@ -290,6 +300,16 @@ mod steamkit_client;
 pub use steamkit_client::SteamKitClient;
 pub use app_id_cache::init_app_id_cache;
 
+/// Append to a test-observability list, keeping only the most
+/// recent entries so a long dry-run cannot grow it without bound.
+fn push_bounded(list: &mut Vec<u64>, value: u64) {
+    const MAX_OBSERVED: usize = 1024;
+    if list.len() >= MAX_OBSERVED {
+        list.drain(..list.len() + 1 - MAX_OBSERVED);
+    }
+    list.push(value);
+}
+
 /// In-memory fake for tests and `--dry-run`. Never touches the network.
 #[derive(Default)]
 pub struct FakeSteamClient {
@@ -304,6 +324,7 @@ pub struct FakeSteamClient {
     declined_friend_invites: Vec<u64>,
     declined_group_invites: Vec<u64>,
     guest_passes: Vec<u64>,
+    guest_pass_list_received: bool,
     redeemed_guest_passes: Vec<u64>,
     refresh_token: Option<String>,
     reject_refresh_token: bool,
@@ -345,6 +366,7 @@ impl FakeSteamClient {
     /// Inject redeemable guest passes as if Steam had listed them.
     pub fn set_guest_passes(&mut self, passes: Vec<u64>) {
         self.guest_passes = passes;
+        self.guest_pass_list_received = true;
     }
 
     /// Guest passes redeemed so far (test observability).
@@ -397,7 +419,19 @@ impl SteamClient for FakeSteamClient {
         self.connected = true;
         Ok(LoggedOn { steam_id: 76_561_197_960_265_728, account_name: login.to_owned() })
     }
-    fn log_off(&mut self) { self.connected = false; }
+    fn log_off(&mut self) {
+        self.connected = false;
+        // Per-session state ends with the session, like the live
+        // client: invites, guest passes and parental settings from
+        // this logon must not leak into the next one. (The
+        // accepted/declined/redeemed observability lists are test
+        // history and intentionally survive.)
+        self.friend_invites.clear();
+        self.group_invites.clear();
+        self.guest_passes.clear();
+        self.guest_pass_list_received = false;
+        self.parental = None;
+    }
     fn is_connected(&self) -> bool { self.connected }
     fn owned_app_ids(&self) -> Vec<u32> { vec![730, 570] }
     fn owned_games(&self) -> Vec<(u32, String)> {
@@ -419,24 +453,28 @@ impl SteamClient for FakeSteamClient {
     }
     fn accept_friend_invite(&mut self, steam_id: u64) -> bool {
         self.friend_invites.retain(|id| *id != steam_id);
-        self.accepted_invites.push(steam_id);
+        push_bounded(&mut self.accepted_invites, steam_id);
         true
     }
     fn decline_friend_invite(&mut self, steam_id: u64) -> bool {
         self.friend_invites.retain(|id| *id != steam_id);
-        self.declined_friend_invites.push(steam_id);
+        push_bounded(&mut self.declined_friend_invites, steam_id);
         true
     }
     fn decline_group_invite(&mut self, clan_id: u64) -> bool {
         self.group_invites.retain(|id| *id != clan_id);
-        self.declined_group_invites.push(clan_id);
+        push_bounded(&mut self.declined_group_invites, clan_id);
         true
     }
     fn take_guest_passes(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.guest_passes)
     }
+    fn guest_passes_snapshot(&mut self) -> Option<Vec<u64>> {
+        self.guest_pass_list_received.then(|| self.guest_passes.clone())
+    }
     fn redeem_guest_pass(&mut self, guest_pass_id: u64) -> bool {
-        self.redeemed_guest_passes.push(guest_pass_id);
+        self.guest_passes.retain(|id| *id != guest_pass_id);
+        push_bounded(&mut self.redeemed_guest_passes, guest_pass_id);
         true
     }
 }

@@ -57,6 +57,14 @@ const BADGE_429_MAX_RETRIES: u32 = 1;
 /// the periodic discovery can simply try again later.
 const BADGE_429_RETRY_AFTER_CAP_SECS: u64 = 120;
 
+/// Total 429 retry waiting one discovery may spend across all its
+/// pages. Without a budget, a scrape whose every page is throttled
+/// once (Retry-After up to the cap each) could hold the process-wide
+/// scrape lock for hours; with it, the worst case is bounded by
+/// this budget plus 100 paced page fetches (400 ms pacing and the
+/// web layer's 30 s request timeout each).
+const BADGE_429_TOTAL_WAIT_BUDGET_SECS: u64 = 180;
+
 /// Seconds to wait before retry `attempt` (1-based) of a badge page
 /// that answered HTTP 429: Steam's Retry-After when it sent one
 /// (capped), otherwise the 5 s first step of the old exponential
@@ -91,13 +99,19 @@ pub fn discovery_delay_minutes(
     }
 }
 
+/// Total attempts allowed for one stuck item (guest pass, invite)
+/// before it is left alone until it disappears from Steam's list:
+/// a permanently refused item must not be retried hourly forever.
+pub const MAX_ITEM_ATTEMPTS: u32 = 8;
+
 /// Per-item retry backoff for small Steam actions that used to be
 /// retried every minute forever when they kept failing (guest-pass
 /// redemption, friend/group invite accept/decline): one stuck item
-/// meant ~1,440 CM requests a day against Steam. The first failure
-/// defers the next attempt by 15 minutes, later failures by 60
-/// minutes (the cap). Success — or the item disappearing from
-/// Steam's list (`retain_keys`) — resets the item completely.
+/// meant ~1,440 CM requests a day against Steam. Failures defer the
+/// next attempt by 15 minutes, then 60 minutes, then 4 hours, then
+/// a day; callers stop after [`MAX_ITEM_ATTEMPTS`] attempts in
+/// total. Success — or the item disappearing from Steam's list
+/// (`retain_keys`) — resets the item completely.
 #[derive(Debug, Default)]
 pub struct ItemRetryBackoff<K: Ord + Clone> {
     entries: std::collections::BTreeMap<K, (u32, std::time::Instant)>,
@@ -117,16 +131,34 @@ impl<K: Ord + Clone> ItemRetryBackoff<K> {
         }
     }
 
-    /// Record a failed attempt: the next one is deferred 15 minutes
-    /// after the first failure, 60 minutes after every later one.
-    pub fn note_failure(&mut self, key: K, now: std::time::Instant) {
+    /// Record a failed attempt and return the failure count: the
+    /// next attempt is deferred 15 minutes after the first failure,
+    /// 60 minutes after the second, 4 hours after the third and a
+    /// day after every later one, so a permanently refused item
+    /// decays to a daily probe even before the attempt cap bites.
+    pub fn note_failure(&mut self, key: K, now: std::time::Instant) -> u32 {
         let failures = self.entries.get(&key).map(|(n, _)| *n).unwrap_or(0) + 1;
-        let delay = if failures <= 1 {
-            std::time::Duration::from_secs(15 * 60)
-        } else {
-            std::time::Duration::from_secs(60 * 60)
+        let delay_secs = match failures {
+            0 | 1 => 15 * 60,
+            2 => 60 * 60,
+            3 => 4 * 60 * 60,
+            _ => 24 * 60 * 60,
         };
-        self.entries.insert(key, (failures, now + delay));
+        self.entries
+            .insert(key, (failures, now + std::time::Duration::from_secs(delay_secs)));
+        failures
+    }
+
+    /// Failures recorded for `key` so far (0 = never failed / reset).
+    pub fn failures(&self, key: &K) -> u32 {
+        self.entries.get(key).map(|(n, _)| *n).unwrap_or(0)
+    }
+
+    /// Whether `key` has exhausted its attempts and must be left
+    /// alone until it disappears from Steam's list (which resets it
+    /// through `retain_keys`) or succeeds some other way.
+    pub fn exhausted(&self, key: &K) -> bool {
+        self.failures(key) >= MAX_ITEM_ATTEMPTS
     }
 
     /// A successful attempt clears the item's backoff entirely.
@@ -340,6 +372,12 @@ impl<C: SteamClient> Bot<C> {
         self.client.take_guest_passes()
     }
 
+    /// Redeemable guest passes as Steam last listed them this
+    /// session (see `SteamClient::guest_passes_snapshot`).
+    pub fn guest_passes_snapshot(&mut self) -> Option<Vec<u64>> {
+        self.client.guest_passes_snapshot()
+    }
+
     /// Redeem one guest pass (ASF's `ArchiHandler.RedeemGuestPass`).
     pub fn redeem_guest_pass(&mut self, guest_pass_id: u64) -> bool {
         self.client.redeem_guest_pass(guest_pass_id)
@@ -373,7 +411,7 @@ impl<C: SteamClient> Bot<C> {
         self.invite_backoff.retain_keys(&present);
         for steam_id in friend_invites {
             let key = (0u8, steam_id);
-            if !self.invite_backoff.due(&key, now) {
+            if self.invite_backoff.exhausted(&key) || !self.invite_backoff.due(&key, now) {
                 continue;
             }
             let acted = if self.get_access(steam_id, owner_id) >= e_bot_user_access::FAMILY_SHARING {
@@ -385,20 +423,30 @@ impl<C: SteamClient> Bot<C> {
             };
             match acted {
                 Some(true) => self.invite_backoff.note_success(&key),
-                Some(false) => self.invite_backoff.note_failure(key, now),
+                Some(false) => {
+                    if self.invite_backoff.note_failure(key, now) >= MAX_ITEM_ATTEMPTS {
+                        eprintln!(
+                            "bot {}: friend invite from {steam_id} still refused after {MAX_ITEM_ATTEMPTS} attempts; leaving it pending until it disappears",
+                            self.name
+                        );
+                    }
+                }
                 None => {}
             }
         }
         if self.config.bot_behaviour & behaviour::REJECT_INVALID_GROUP_INVITES != 0 {
             for clan_id in group_invites {
                 let key = (1u8, clan_id);
-                if !self.invite_backoff.due(&key, now) {
+                if self.invite_backoff.exhausted(&key) || !self.invite_backoff.due(&key, now) {
                     continue;
                 }
                 if self.client.decline_group_invite(clan_id) {
                     self.invite_backoff.note_success(&key);
-                } else {
-                    self.invite_backoff.note_failure(key, now);
+                } else if self.invite_backoff.note_failure(key, now) >= MAX_ITEM_ATTEMPTS {
+                    eprintln!(
+                        "bot {}: group invite from {clan_id} still refused after {MAX_ITEM_ATTEMPTS} attempts; leaving it pending until it disappears",
+                        self.name
+                    );
                 }
             }
         }
@@ -602,6 +650,7 @@ impl<C: SteamClient> Bot<C> {
         session: &xrf_steam::web::WebSession,
         url: &str,
         page: u32,
+        wait_budget_secs: &mut u64,
     ) -> Result<(u16, String), (BadgeFailureKind, String)> {
         let mut retries = 0u32;
         loop {
@@ -617,6 +666,13 @@ impl<C: SteamClient> Bot<C> {
                     }
                     retries += 1;
                     let wait = badge_429_wait_secs(retry_after, retries);
+                    if wait > *wait_budget_secs {
+                        return Err((
+                            BadgeFailureKind::RateLimited,
+                            "badge scrape rate-limited (HTTP 429) and its retry-wait budget is spent".to_owned(),
+                        ));
+                    }
+                    *wait_budget_secs -= wait;
                     eprintln!(
                         "badge discovery for {}: page {page} rate-limited (HTTP 429), retry {retries}/{BADGE_429_MAX_RETRIES} in {wait}s",
                         self.name
@@ -664,32 +720,19 @@ impl<C: SteamClient> Bot<C> {
         }
     }
 
-    fn refresh_farming_inner(&mut self) -> bool {
-        // One badge scrape at a time, process-wide: the bots share
-        // one public IP, and phase-aligned periodic cycles used to
-        // scrape steamcommunity.com from several bots in the same
-        // minute. Serializing every discovery (logon-time, periodic,
-        // RESET) guarantees scrapes never overlap; the per-bot
-        // schedule offset in the app loop spreads their start times
-        // on top of this. A poisoned lock still serializes — the
-        // guard is only a turnstile, its payload carries no state.
-        static BADGE_SCRAPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _scrape_turn = BADGE_SCRAPE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(session) = self.web_session() else {
-            let reason = if self.steam_id.is_none() {
-                "not logged on"
-            } else if self.client.access_token().is_none() {
-                "no web access token this session (the logon-time token mint did not produce one)"
-            } else {
-                "web session unavailable (parental unlock failed)"
-            };
-            self.note_badge_failure(BadgeFailureKind::Other, reason);
-            return false;
-        };
+    /// The serialized badge-page walk itself: fetch pages until an
+    /// empty/repeated page (at most 100), returning the raw games or
+    /// the failure kind + reason. Runs under BADGE_SCRAPE_LOCK (see
+    /// refresh_farming_inner); everything else discovery does —
+    /// session creation, failure handling, cache save, play
+    /// selection — runs outside that lock.
+    fn scrape_badge_pages(
+        &self,
+        session: &xrf_steam::web::WebSession,
+    ) -> Result<Vec<crate::cards::FarmGame>, (BadgeFailureKind, String)> {
         let mut games = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
+        let mut wait_budget_secs = BADGE_429_TOTAL_WAIT_BUDGET_SECS;
         for page in 1..=100u32 {
             if page > 1 {
                 // Pacing between consecutive page fetches (see
@@ -701,26 +744,19 @@ impl<C: SteamClient> Bot<C> {
                 "https://steamcommunity.com/profiles/{}/badges/?l=english&p={page}",
                 session.steam_id()
             );
-            let (status, body) = match self.fetch_badge_page(&session, &url, page) {
-                Ok(pair) => pair,
-                Err((kind, reason)) => {
-                    self.note_badge_failure(kind, &reason);
-                    return false;
-                }
-            };
+            let (status, body) =
+                self.fetch_badge_page(session, &url, page, &mut wait_budget_secs)?;
             if status != 200 {
-                self.note_badge_failure(
+                return Err((
                     BadgeFailureKind::Other,
-                    &format!("badge page answered HTTP {status}"),
-                );
-                return false;
+                    format!("badge page answered HTTP {status}"),
+                ));
             }
             if !xrf_steam::web::WebSession::looks_logged_in(&body) {
-                self.note_badge_failure(
+                return Err((
                     BadgeFailureKind::Other,
-                    "badge page did not recognize the web session (logged-out page)",
-                );
-                return false;
+                    "badge page did not recognize the web session (logged-out page)".to_owned(),
+                ));
             }
             let rows_on_page = body.matches("badge_row_inner").count();
             let mut added = 0usize;
@@ -736,6 +772,54 @@ impl<C: SteamClient> Bot<C> {
                 break;
             }
         }
+        Ok(games)
+    }
+
+    fn refresh_farming_inner(&mut self) -> bool {
+        // The web session is built BEFORE taking the scrape lock:
+        // creating it can involve a parental-unlock request, and
+        // that must not park every other bot's discovery behind it.
+        // Only the badge-page walk itself is serialized (below).
+        let Some(session) = self.web_session() else {
+            let reason = if self.steam_id.is_none() {
+                "not logged on"
+            } else if self.client.access_token().is_none() {
+                "no web access token this session (the logon-time token mint did not produce one)"
+            } else {
+                "web session unavailable (parental unlock failed)"
+            };
+            self.note_badge_failure(BadgeFailureKind::Other, reason);
+            return false;
+        };
+        // One badge scrape at a time, process-wide: the bots share
+        // one public IP, and phase-aligned periodic cycles used to
+        // scrape steamcommunity.com from several bots in the same
+        // minute. Serializing the page walk (logon-time, periodic,
+        // RESET) guarantees scrapes never overlap; the per-bot
+        // schedule offset in the app loop spreads their start times
+        // on top of this. The lock covers ONLY the walk: session
+        // creation happened above, and failure handling, the AppID
+        // cache save and play selection all run after it is dropped
+        // (note_badge_failure can trigger a PICS owned-games query,
+        // which must never run under this lock). Worst case inside
+        // the lock: 100 pages x (400 ms pacing + one 30 s-timeout
+        // fetch) plus at most BADGE_429_TOTAL_WAIT_BUDGET_SECS of
+        // 429 retry waiting. A poisoned lock still serializes — the
+        // guard is only a turnstile, its payload carries no state.
+        static BADGE_SCRAPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let scrape_result = {
+            let _scrape_turn = BADGE_SCRAPE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.scrape_badge_pages(&session)
+        };
+        let mut games = match scrape_result {
+            Ok(games) => games,
+            Err((kind, reason)) => {
+                self.note_badge_failure(kind, &reason);
+                return false;
+            }
+        };
         eprintln!(
             "badge discovery for {}: {} game(s) with card drops remaining",
             self.name,
@@ -816,6 +900,10 @@ impl<C: SteamClient> Bot<C> {
         {
             return Ok(());
         }
+        // Per-session state from any previous logon is stale now:
+        // the parental resolution belongs to the old session's
+        // settings and must be re-resolved from this logon's.
+        self.reset_parental_cache();
         self.state = BotState::Connecting;
         // Persona + logon presentation come from the config (ASF applies
         // them on every logon): OnlineStatus/OnlineFlags (A1),
@@ -1065,6 +1153,7 @@ impl<C: SteamClient> Bot<C> {
     }
 
     pub fn stop(&mut self) {
+        self.reset_parental_cache();
         self.played_games.clear();
         self.client.set_games_played(&[]);
         self.client.log_off();
@@ -1332,9 +1421,15 @@ mod tests {
         backoff.note_failure(7, t0 + 15 * min);
         assert!(!backoff.due(&7, t0 + 15 * min + 59 * min));
         assert!(backoff.due(&7, t0 + 75 * min));
+        // Third failure escalates to 4 hours instead of staying hourly.
         backoff.note_failure(7, t0 + 75 * min);
         assert!(!backoff.due(&7, t0 + 75 * min + 59 * min));
-        assert!(backoff.due(&7, t0 + 135 * min));
+        assert!(!backoff.due(&7, t0 + 75 * min + 239 * min));
+        assert!(backoff.due(&7, t0 + 315 * min));
+        // Later failures decay to a daily probe.
+        backoff.note_failure(7, t0 + 315 * min);
+        assert!(!backoff.due(&7, t0 + 315 * min + 23 * 60 * min));
+        assert!(backoff.due(&7, t0 + 315 * min + 24 * 60 * min));
         // Other items are unaffected.
         assert!(backoff.due(&8, t0));
         // Success resets completely.
@@ -1345,6 +1440,22 @@ mod tests {
         assert!(!backoff.due(&7, t0 + min));
         backoff.retain_keys(&std::collections::BTreeSet::new());
         assert!(backoff.due(&7, t0 + min));
+    }
+
+    #[test]
+    fn item_retry_backoff_exhausts_after_attempt_cap() {
+        let t0 = std::time::Instant::now();
+        let mut backoff: ItemRetryBackoff<u64> = ItemRetryBackoff::new();
+        for attempt in 1..MAX_ITEM_ATTEMPTS {
+            assert_eq!(backoff.note_failure(7, t0), attempt);
+            assert!(!backoff.exhausted(&7));
+        }
+        assert_eq!(backoff.note_failure(7, t0), MAX_ITEM_ATTEMPTS);
+        assert!(backoff.exhausted(&7));
+        // Disappearing from Steam's list resets even an exhausted item.
+        backoff.retain_keys(&std::collections::BTreeSet::new());
+        assert!(!backoff.exhausted(&7));
+        assert_eq!(backoff.failures(&7), 0);
     }
 
     #[test]

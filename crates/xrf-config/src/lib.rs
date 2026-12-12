@@ -648,6 +648,16 @@ impl Default for BotConfig {
 impl BotConfig {
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
         let mut config: Self = serde_json::from_str(text)?;
+        // Fail closed on an unknown PasswordFormat, like the global
+        // IPCPasswordFormat: encrypt/decrypt have no meaning for it,
+        // and silently treating it as plaintext would store or use
+        // the Steam password in a form nobody chose.
+        if config.password_format > e_crypto_method::FILE {
+            return Err(serde::de::Error::custom(format!(
+                "invalid PasswordFormat {}: expected 0 (PlainText), 1 (AES), 2 (ProtectedDataForCurrentUser), 3 (EnvironmentVariable) or 4 (File)",
+                config.password_format
+            )));
+        }
         // ASF's `s_SteamMasterClanID` setter assigns SteamMasterClanID.
         if let Some(text) = config.s_steam_master_clan_id.take() {
             if let Ok(value) = text.parse::<u64>() {

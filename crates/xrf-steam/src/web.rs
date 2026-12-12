@@ -775,12 +775,12 @@ fn trade_item_from_json(
     let instance_id = json_u64(asset.get("instanceid"));
     let description = descriptions.get(&(class_id, instance_id));
     TradeItem {
-        app_id: json_u64(asset.get("appid")) as u32,
+        app_id: u32::try_from(json_u64(asset.get("appid"))).unwrap_or(0),
         context_id: json_u64(asset.get("contextid")),
         asset_id: json_u64(asset.get("assetid")),
         class_id,
         instance_id,
-        amount: json_u64(asset.get("amount")) as u32,
+        amount: u32::try_from(json_u64(asset.get("amount"))).unwrap_or(u32::MAX),
         real_app_id: description.map(|d| derive_real_app_id(d)).unwrap_or(0),
         asset_type: description.map(|d| derive_asset_type(d)).unwrap_or(0),
         rarity: description.map(|d| derive_rarity(d)).unwrap_or(0),
@@ -807,7 +807,7 @@ fn trade_offer_from_json(
     TradeOfferData {
         id: json_u64(offer.get("tradeofferid")),
         other_id: json_u64(offer.get("accountid_other")) + 76_561_197_960_265_728,
-        state: json_u64(offer.get("trade_offer_state")) as u32,
+        state: u32::try_from(json_u64(offer.get("trade_offer_state"))).unwrap_or(0),
         is_our_offer: offer.get("is_our_offer").and_then(|v| v.as_bool()).unwrap_or(false),
         escrow_end_date: json_u64(offer.get("escrow_end_date")),
         items_to_give: items("items_to_give"),
@@ -987,7 +987,10 @@ fn pick_free_package(appdetails: &serde_json::Value, app_id: u32) -> Option<u32>
                 .is_some_and(|t| t.contains("Promotional"))
         })
         .or_else(|| free.first())?;
-    chosen.get("packageid")?.as_u64().map(|id| id as u32)
+    chosen
+        .get("packageid")?
+        .as_u64()
+        .and_then(|id| u32::try_from(id).ok())
 }
 
 #[cfg(test)]

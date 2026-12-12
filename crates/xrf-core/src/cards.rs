@@ -116,7 +116,7 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
         // Cards remaining: digits inside progress_info_bold (absent = 0).
         let cards_remaining = element_text(block, "progress_info_bold")
             .and_then(|t| first_number(&t))
-            .map(|n| n as u16)
+            .map(|n| n.min(f32::from(u16::MAX)) as u16)
             .unwrap_or(0);
         if cards_remaining == 0 {
             continue;
@@ -147,7 +147,7 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
         let badge_level = block
             .find("Level ")
             .and_then(|i| first_number(&block[i + 6..]))
-            .map(|n| n as u8)
+            .map(|n| n.min(f32::from(u8::MAX)) as u8)
             .unwrap_or(0);
 
         games.push(FarmGame { app_id, name, hours_played, cards_remaining, badge_level });

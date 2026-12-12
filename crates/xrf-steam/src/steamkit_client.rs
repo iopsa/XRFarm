@@ -11,10 +11,16 @@
 //!
 //! Guard codes come from, in order: a code set through the `SteamClient`
 //! trait (CLI `--guard-code`, or a code generated from the bot's `.maFile`),
-//! or a code file (env `XRF_GUARD_CODE_FILE`) that an external helper fills
-//! in while the authenticator waits — used to fetch e-mail codes from the
-//! mailbox API without restarting the logon session (a fresh session would
-//! invalidate the code that was just sent).
+//! or a code file (env `XRF_GUARD_CODE_FILE`, only when explicitly
+//! configured) that an external helper fills in while the authenticator
+//! waits — used to fetch e-mail codes from the mailbox API without
+//! restarting the logon session (a fresh session would invalidate the
+//! code that was just sent). With the env unset there is NO default
+//! file: the old shared predictable `/tmp/guard.txt` let any local
+//! writer — or another bot's helper — feed a code into whichever bot
+//! happened to be waiting. The env value may contain `{login}`, which
+//! is replaced by the bot's Steam login so one setting can still give
+//! every bot its own file.
 //!
 //! The synchronous `SteamClient` trait is bridged with a private tokio
 //! runtime; all `block_on` calls run on a fresh OS thread because the app
@@ -57,6 +63,117 @@ fn note_disconnect(flag: &AtomicBool, connected_flag: &AtomicBool, user_initiate
     if !user_initiated && connected_flag.load(Ordering::SeqCst) {
         flag.store(true, Ordering::SeqCst);
         connected_flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The Guard code file for one logon, from the explicit
+/// `XRF_GUARD_CODE_FILE` env setting only. Unset/empty means no file
+/// polling at all (never a shared default path). `{login}` in the
+/// value is replaced by the sanitized Steam login, so an operator
+/// can scope the file per bot with a single setting; without the
+/// placeholder the configured path is used verbatim, exactly as
+/// before, for the bot the operator targets with it.
+fn guard_code_file(env_value: Option<std::ffi::OsString>, login: &str) -> Option<PathBuf> {
+    let raw = env_value?;
+    let raw = raw.to_string_lossy();
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains("{login}") {
+        let safe: String = login
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Some(PathBuf::from(raw.replace("{login}", &safe)))
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+/// Whether a callback pump of `generation` is still the current
+/// pump: a superseded pump stops draining the shared callback queue
+/// at its next loop turn instead of competing with its successor.
+fn pump_is_current(generation: u64, current: &AtomicU64) -> bool {
+    current.load(Ordering::SeqCst) == generation
+}
+
+/// Pending async CM results keyed by correlation id (friend-added
+/// SteamID, guest-pass job id): the sender registers `None`, the
+/// response callback fills `Some(ok)`, the sender polls briefly.
+/// Entries are removed by the waiter (or cleared at session
+/// boundaries), so the map cannot grow past in-flight actions.
+type PendingResults = Arc<Mutex<std::collections::HashMap<u64, Option<bool>>>>;
+
+fn pending_register(pending: &PendingResults, key: u64) {
+    if let Ok(mut map) = pending.lock() {
+        map.insert(key, None);
+    }
+}
+
+fn pending_complete(pending: &PendingResults, key: u64, ok: bool) {
+    if let Ok(mut map) = pending.lock() {
+        if let Some(slot) = map.get_mut(&key) {
+            *slot = Some(ok);
+        }
+    }
+}
+
+/// Wait up to `timeout` for a registered pending result; always
+/// removes the entry. `None` = no answer in time (not a success:
+/// callers treat it as a failed, backoff-worthy attempt).
+fn pending_wait(pending: &PendingResults, key: u64, timeout: Duration) -> Option<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(mut map) = pending.lock() {
+            match map.get(&key) {
+                Some(Some(ok)) => {
+                    let ok = *ok;
+                    map.remove(&key);
+                    return Some(ok);
+                }
+                Some(None) => {}
+                None => return None,
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            if let Ok(mut map) = pending.lock() {
+                map.remove(&key);
+            }
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Persona avatar hashes kept per client. Only the bot's own hash
+/// is ever read (`avatar_hash`), but Steam reports persona state
+/// for every friend; without a bound a large friends list grows
+/// this map for the process lifetime. Oldest entries evict first.
+const MAX_PERSONA_HASHES: usize = 256;
+
+fn insert_persona_hash(
+    map: &mut std::collections::HashMap<u64, String>,
+    order: &mut std::collections::VecDeque<u64>,
+    steam_id: u64,
+    hash: String,
+) {
+    if map.insert(steam_id, hash).is_none() {
+        order.push_back(steam_id);
+    }
+    while map.len() > MAX_PERSONA_HASHES {
+        match order.pop_front() {
+            Some(oldest) => {
+                map.remove(&oldest);
+            }
+            None => break,
+        }
     }
 }
 
@@ -144,6 +261,13 @@ impl GuardAuthenticator {
                         && Some(code.as_str()) != banned
                         && self.code_file_is_fresh(path)
                     {
+                        // Consume the file: a code is single-use, and
+                        // leaving it in place lets another waiting bot
+                        // (explicit shared env path) or a later session
+                        // pick the same code up. A rejected code is
+                        // banned in memory anyway, so nothing needs
+                        // the file after this read.
+                        let _ = std::fs::remove_file(path);
                         return Some(code);
                     }
                 }
@@ -283,6 +407,7 @@ pub struct SteamKitClient {
     /// logon (see the registration site in `log_on`).
     callbacks_registered: bool,
     personas: Arc<Mutex<std::collections::HashMap<u64, String>>>,
+    personas_order: Arc<Mutex<std::collections::VecDeque<u64>>>,
     games_cache: Arc<Mutex<Vec<(u32, String)>>>,
     manual_code: Arc<Mutex<Option<String>>>,
     awaiting: Arc<AtomicU8>,
@@ -308,6 +433,13 @@ pub struct SteamKitClient {
     group_invites: Arc<Mutex<std::collections::BTreeSet<u64>>>,
     /// Guest pass IDs Steam listed as redeemable (ASF's OnGuestPassList).
     guest_passes: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+    /// A guest-pass list has arrived this session (distinguishes
+    /// "no list yet" from "Steam listed none").
+    guest_pass_list_received: Arc<AtomicBool>,
+    /// In-flight friend-accept results by SteamID and guest-pass
+    /// redeem results by job id (see PendingResults).
+    pending_friend_results: PendingResults,
+    pending_guest_results: PendingResults,
     /// BotConfig.OnlineStatus / OnlineFlags, applied after every logon
     /// (ASF's ResetPersonaState). Defaults mirror ASF's config defaults.
     persona_status: i32,
@@ -318,6 +450,9 @@ pub struct SteamKitClient {
     machine_name: Option<String>,
 
     pump: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Generation of the current callback pump; bumped whenever a
+    /// pump is superseded or stopped (see pump_is_current).
+    pump_generation: Arc<AtomicU64>,
 }
 
 impl SteamKitClient {
@@ -351,6 +486,7 @@ impl SteamKitClient {
             licenses_received: Arc::new(AtomicBool::new(false)),
             callbacks_registered: false,
             personas: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            personas_order: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             games_cache: Arc::new(Mutex::new(Vec::new())),
             manual_code: Arc::new(Mutex::new(None)),
             awaiting: Arc::new(AtomicU8::new(0)),
@@ -361,11 +497,15 @@ impl SteamKitClient {
             friend_invites: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             group_invites: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             guest_passes: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            guest_pass_list_received: Arc::new(AtomicBool::new(false)),
+            pending_friend_results: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_guest_results: Arc::new(Mutex::new(std::collections::HashMap::new())),
             persona_status: 1, // EPersonaState::Online, ASF's default
             persona_flags: 0,
             gaming_device_type: 1, // EGamingDeviceType::StandardPC, ASF's default
             machine_name: None,
             pump: Arc::new(Mutex::new(None)),
+            pump_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -376,6 +516,64 @@ impl SteamKitClient {
         // caller observe the missing result through its Option.
         let Some(runtime) = self.runtime.as_ref() else { return };
         block_on_fresh_thread(runtime, f);
+    }
+
+    /// Drop every piece of per-session state a previous logon left
+    /// behind: licenses, named-games cache, web token, wallet,
+    /// parental settings, pending friend/group invites, guest
+    /// passes, persona hashes, session tokens and in-flight action
+    /// results. Called at every logon start (the reconnect path
+    /// never calls log_off), on log_off, and after a failed logon,
+    /// so no session can observe or act on its predecessor's data.
+    /// Persistent handled/backoff state lives in the app/core layers
+    /// and deliberately survives: it is what stops a refused invite
+    /// or guest pass from being retried from scratch every relogon.
+    fn clear_session_state(&self) {
+        if let Ok(mut l) = self.licenses.lock() {
+            l.clear();
+        }
+        self.licenses_received.store(false, Ordering::SeqCst);
+        if let Ok(mut c) = self.games_cache.lock() {
+            c.clear();
+        }
+        if let Ok(mut w) = self.web_access.lock() {
+            *w = None;
+        }
+        if let Ok(mut w) = self.wallet.lock() {
+            *w = None;
+        }
+        if let Ok(mut p) = self.parental.lock() {
+            *p = None;
+        }
+        if let Ok(mut set) = self.friend_invites.lock() {
+            set.clear();
+        }
+        if let Ok(mut set) = self.group_invites.lock() {
+            set.clear();
+        }
+        if let Ok(mut set) = self.guest_passes.lock() {
+            set.clear();
+        }
+        self.guest_pass_list_received.store(false, Ordering::SeqCst);
+        if let Ok(mut map) = self.personas.lock() {
+            map.clear();
+        }
+        if let Ok(mut order) = self.personas_order.lock() {
+            order.clear();
+        }
+        if let Ok(mut t) = self.tokens.lock() {
+            *t = None;
+        }
+        if let Ok(mut map) = self.pending_friend_results.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = self.pending_guest_results.lock() {
+            map.clear();
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.result = None;
+            s.steam_id = None;
+        }
     }
 
     /// ASF's `Bot.ResetPersonaState` + `ArchiHandler.SetPersonaState`:
@@ -398,8 +596,8 @@ impl SteamKitClient {
             use steamkit_protos::steam::CMsgClientChangeStatus;
             let mut msg =
                 ClientMsgProtobuf::<CMsgClientChangeStatus>::new(EMsg::ClientChangeStatus);
-            msg.body_mut().persona_state = Some(self.persona_status as u32);
-            msg.body_mut().persona_state_flags = Some(self.persona_flags as u32);
+            msg.body_mut().persona_state = u32::try_from(self.persona_status).ok();
+            msg.body_mut().persona_state_flags = u32::try_from(self.persona_flags).ok();
             let _ = self.client.send(&msg);
         }
     }
@@ -821,13 +1019,21 @@ impl SteamClient for SteamKitClient {
             }),
         );
         let personas = Arc::clone(&self.personas);
+        let personas_order = Arc::clone(&self.personas_order);
         self.client.subscribe::<steamkit::steam::handlers::steam_friends::callbacks::PersonaStateCallback>(
             Box::new(move |cb| {
                 if let Some(hash) = cb.avatar_hash() {
                     if !hash.is_empty() && hash.iter().any(|b| *b != 0) {
                         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-                        if let Ok(mut map) = personas.lock() {
-                            map.insert(cb.friend_id().convert_to_u64(), hex);
+                        if let (Ok(mut map), Ok(mut order)) =
+                            (personas.lock(), personas_order.lock())
+                        {
+                            insert_persona_hash(
+                                &mut map,
+                                &mut order,
+                                cb.friend_id().convert_to_u64(),
+                                hex,
+                            );
                         }
                     }
                 }
@@ -849,23 +1055,60 @@ impl SteamClient for SteamKitClient {
                 });
             }
         }));
-        // Guest passes (ASF's OnGuestPassList): when Steam reports
-        // passes to redeem, collect every listed pass ID.
+        // Guest passes (ASF's OnGuestPassList): each list update
+        // REPLACES the known set — including an empty redeem list —
+        // so a pass that disappeared (redeemed elsewhere, expired)
+        // is observed as gone and its retry state can be evicted,
+        // instead of lingering in the set forever.
         let guest_passes = Arc::clone(&self.guest_passes);
+        let guest_pass_list_received = Arc::clone(&self.guest_pass_list_received);
         self.client.subscribe::<
             steamkit::steam::handlers::steam_apps::callbacks::GuestPassListCallback,
         >(Box::new(move |cb| {
-            if cb.count_guest_passes_to_redeem() == 0 {
-                return;
-            }
-            if let Ok(mut set) = guest_passes.lock() {
+            let mut listed = std::collections::BTreeSet::new();
+            if cb.count_guest_passes_to_redeem() > 0 {
                 for pass in cb.guest_passes() {
                     let gid = pass.get("gid").as_unsigned_long(0);
                     if gid != 0 {
-                        set.insert(gid);
+                        listed.insert(gid);
                     }
                 }
             }
+            if let Ok(mut set) = guest_passes.lock() {
+                *set = listed;
+            }
+            guest_pass_list_received.store(true, Ordering::SeqCst);
+        }));
+        // Async result of a friend accept (ClientAddFriendResponse):
+        // correlated by the added SteamID the callback carries (the
+        // vendored callback drops the job id, so the SteamID is the
+        // honest correlation key).
+        let pending_friend_results = Arc::clone(&self.pending_friend_results);
+        self.client.subscribe::<
+            steamkit::steam::handlers::steam_friends::callbacks::FriendAddedCallback,
+        >(Box::new(move |cb| {
+            use steamkit::base::generated::steam_language::EResult;
+            pending_complete(
+                &pending_friend_results,
+                cb.steam_id().convert_to_u64(),
+                cb.result() == EResult::OK,
+            );
+        }));
+        // Async result of a guest-pass redeem
+        // (ClientRedeemGuestPassResponse), correlated by job id:
+        // the redeem message carries our source job id and the
+        // response callback reports it back.
+        let pending_guest_results = Arc::clone(&self.pending_guest_results);
+        self.client.subscribe::<
+            steamkit::steam::handlers::steam_apps::callbacks::RedeemGuestPassResponseCallback,
+        >(Box::new(move |cb| {
+            use steamkit::base::generated::steam_language::EResult;
+            use steamkit::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
+            pending_complete(
+                &pending_guest_results,
+                cb.job_id().value(),
+                cb.result() == EResult::OK,
+            );
         }));
         // Pending invites (ASF's OnFriendsList): track the
         // RequestRecipient entries, split by account type; entries
@@ -914,20 +1157,11 @@ impl SteamClient for SteamKitClient {
         // takes the code path. The slot is emptied either way — a code
         // is spent by the attempt that takes it.
         let submitted_code = self.manual_code.lock().ok().and_then(|mut slot| slot.take());
-        // Nor may it serve the previous session's data: licenses, the
-        // named-games cache and the web session all belong to the
-        // session that just ended. The reconnect path never calls
-        // log_off, so the reset lives here, at every logon.
-        if let Ok(mut l) = self.licenses.lock() {
-            l.clear();
-        }
-        self.licenses_received.store(false, Ordering::SeqCst);
-        if let Ok(mut c) = self.games_cache.lock() {
-            c.clear();
-        }
-        if let Ok(mut w) = self.web_access.lock() {
-            *w = None;
-        }
+        // Nor may it serve the previous session's data (licenses,
+        // invites, guest passes, wallet, parental, ...): the
+        // reconnect path never calls log_off, so the reset lives
+        // here, at every logon.
+        self.clear_session_state();
         let awaiting_flag = Arc::clone(&self.awaiting);
         let manual_slot = Arc::clone(&self.manual_code);
         let authenticator = Arc::new(GuardAuthenticator {
@@ -938,11 +1172,7 @@ impl SteamClient for SteamKitClient {
             awaiting: Arc::clone(&self.awaiting),
             guard_rejections: Arc::clone(&self.guard_rejections),
             session_start: std::time::SystemTime::now(),
-            code_file: Some(
-                std::env::var_os("XRF_GUARD_CODE_FILE")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("/tmp/guard.txt")),
-            ),
+            code_file: guard_code_file(std::env::var_os("XRF_GUARD_CODE_FILE"), login),
         });
         let refresh_token = self.refresh_token.clone();
         let gaming_device_type = self.gaming_device_type;
@@ -951,6 +1181,7 @@ impl SteamClient for SteamKitClient {
         let state = Arc::clone(&self.state);
         let connected_flag = Arc::clone(&self.connected_flag);
         let pump_slot = Arc::clone(&self.pump);
+        let pump_generation = Arc::clone(&self.pump_generation);
 
         self.disconnected_flag.store(false, Ordering::SeqCst);
         if self.refresh_token.is_some() {
@@ -965,10 +1196,24 @@ impl SteamClient for SteamKitClient {
         let out_ref = &mut out;
         self.block_on_fresh_thread(move |runtime| {
             *out_ref = Some(runtime.block_on(async move {
+                // Supersede any previous session's callback pump
+                // BEFORE this attempt's pump starts: abort it and
+                // await its end, and bump the generation so even a
+                // pump that outlives the abort (stuck inside a
+                // callback) stops draining the shared queue at its
+                // next turn. Two pumps must never consume the same
+                // queue during a reconnect.
+                let generation = pump_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                let old_pump = pump_slot.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(old) = old_pump {
+                    old.abort();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), old).await;
+                }
                 // Pump callbacks for the whole attempt.
                 let pump_client = Arc::clone(&client);
+                let pump_gen = Arc::clone(&pump_generation);
                 let pump = tokio::spawn(async move {
-                    loop {
+                    while pump_is_current(generation, &pump_gen) {
                         pump_client
                             .run_wait_all_callbacks(Duration::from_millis(100))
                             .await;
@@ -1220,11 +1465,9 @@ impl SteamClient for SteamKitClient {
                                 }
                             }
                             if let Ok(mut slot) = pump_slot.lock() {
-                                // A reconnect replaces the previous
-                                // session's pump: abort the old one, or
-                                // it keeps draining the same callback
-                                // queue forever (one leaked task per
-                                // reconnect-after-loss).
+                                // The session pump outlives the logon
+                                // attempt; the next logon supersedes
+                                // it before spawning its own (above).
                                 if let Some(old) = slot.replace(pump) {
                                     old.abort();
                                 }
@@ -1311,6 +1554,11 @@ impl SteamClient for SteamKitClient {
                 self.connected = false;
                 self.connected_flag.store(false, Ordering::SeqCst);
                 self.disconnected_flag.store(false, Ordering::SeqCst);
+                // Whatever this attempt's callbacks populated
+                // (invites, wallet, parental, ...) belongs to a
+                // session that never established: drop it now
+                // rather than at the next logon.
+                self.clear_session_state();
                 if e == LogOnError::TokenRejected {
                     self.token_rejected = true;
                     self.refresh_token = None;
@@ -1332,11 +1580,16 @@ impl SteamClient for SteamKitClient {
     }
 
     fn log_off(&mut self) {
+        // Supersede the pump by generation as well as aborting it:
+        // abort is asynchronous, and a pump inside a callback must
+        // not drain the queue into the next session.
+        self.pump_generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut slot) = self.pump.lock() {
             if let Some(pump) = slot.take() {
                 pump.abort();
             }
         }
+        self.clear_session_state();
         let _ = self.user.log_off();
         let client = Arc::clone(&self.client);
         self.block_on_fresh_thread(move |runtime| {
@@ -1372,27 +1625,52 @@ impl SteamClient for SteamKitClient {
     }
 
     fn accept_friend_invite(&mut self, steam_id: u64) -> bool {
+        // Await Steam's ClientAddFriendResponse instead of treating
+        // a successful CM send as acceptance: a refused accept used
+        // to be marked handled and never retried.
+        if !self.connected {
+            return false;
+        }
+        pending_register(&self.pending_friend_results, steam_id);
         let id = steamkit::types::steam_id::SteamID::from_id(steam_id);
-        if self.friends.add_friend_by_steam_id(id).is_ok() {
-            if let Ok(mut set) = self.friend_invites.lock() {
-                set.remove(&steam_id);
+        if self.friends.add_friend_by_steam_id(id).is_err() {
+            if let Ok(mut map) = self.pending_friend_results.lock() {
+                map.remove(&steam_id);
             }
-            true
-        } else {
-            false
+            return false;
+        }
+        match pending_wait(
+            &self.pending_friend_results,
+            steam_id,
+            Duration::from_secs(10),
+        ) {
+            Some(true) => {
+                if let Ok(mut set) = self.friend_invites.lock() {
+                    set.remove(&steam_id);
+                }
+                true
+            }
+            // Refused, or no answer in time: the invite stays
+            // listed and the caller's backoff governs the retry.
+            _ => false,
         }
     }
 
     fn decline_friend_invite(&mut self, steam_id: u64) -> bool {
-        let id = steamkit::types::steam_id::SteamID::from_id(steam_id);
-        if self.friends.remove_friend(id).is_ok() {
-            if let Ok(mut set) = self.friend_invites.lock() {
-                set.remove(&steam_id);
-            }
-            true
-        } else {
-            false
+        // RemoveFriend has no response message in the protocol (and
+        // none in the vendored library): send success is NOT proof
+        // Steam dropped the invite. So the invite is left in the
+        // set and false is returned — the caller's backoff defers
+        // the next attempt, and if Steam did honor the decline the
+        // FriendsList update removes the invite meanwhile, which
+        // prunes the backoff. Returning true here would mark a
+        // possibly-ignored decline as permanently handled.
+        if !self.connected {
+            return false;
         }
+        let id = steamkit::types::steam_id::SteamID::from_id(steam_id);
+        let _ = self.friends.remove_friend(id);
+        false
     }
 
     fn decline_group_invite(&mut self, clan_id: u64) -> bool {        // ASF's ArchiHandler.AcknowledgeClanInvite: a raw
@@ -1418,14 +1696,13 @@ impl SteamClient for SteamKitClient {
         );
         msg.body_mut().clan_id = Some(clan_id);
         msg.body_mut().accept_invite = Some(false);
-        if self.client.send(&msg).is_ok() {
-            if let Ok(mut set) = self.group_invites.lock() {
-                set.remove(&clan_id);
-            }
-            true
-        } else {
-            false
-        }
+        // Like RemoveFriend, AcknowledgeClanInvite has no response
+        // message: send success does not prove the invite is gone.
+        // Leave it listed and report unconfirmed (false) so the
+        // caller's backoff applies; the FriendsList update removes
+        // it if Steam honored the decline.
+        let _ = self.client.send(&msg);
+        false
     }
 
     fn take_guest_passes(&mut self) -> Vec<u64> {
@@ -1435,19 +1712,51 @@ impl SteamClient for SteamKitClient {
             .unwrap_or_default()
     }
 
+    fn guest_passes_snapshot(&mut self) -> Option<Vec<u64>> {
+        if !self.guest_pass_list_received.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(
+            self.guest_passes
+                .lock()
+                .map(|set| set.iter().copied().collect())
+                .unwrap_or_default(),
+        )
+    }
+
     fn redeem_guest_pass(&mut self, guest_pass_id: u64) -> bool {
-        // ASF's ArchiHandler.RedeemGuestPass: a ClientRedeemGuestPass
-        // protobuf message (ASF awaits the response job; the redeem
-        // itself is effected by the message, we do not block on it).
-        use steamkit::base::client_msg::ClientMsgProtobuf;
+        // ASF's ArchiHandler.RedeemGuestPass awaits the response
+        // job; so do we. The message carries a source job id, the
+        // ClientRedeemGuestPassResponse callback reports it back,
+        // and only an OK result counts as redeemed — a refused
+        // pass (already owned, region-locked, ...) used to be
+        // marked handled on mere send success and never retried
+        // or reported.
+        use steamkit::base::client_msg::{ClientMsgProtobuf, IClientMsg};
         use steamkit::base::generated::steam_language::EMsg;
         use steamkit_protos::steam::CMsgClientRedeemGuestPass;
         if !self.connected {
             return false;
         }
+        let job_id = self.client.get_next_job_id();
+        pending_register(&self.pending_guest_results, job_id.value());
         let mut msg = ClientMsgProtobuf::<CMsgClientRedeemGuestPass>::new(EMsg::ClientRedeemGuestPass);
         msg.body_mut().guest_pass_id = Some(guest_pass_id);
-        self.client.send(&msg).is_ok()
+        msg.set_source_job_id(job_id);
+        if self.client.send(&msg).is_err() {
+            if let Ok(mut map) = self.pending_guest_results.lock() {
+                map.remove(&job_id.value());
+            }
+            return false;
+        }
+        matches!(
+            pending_wait(
+                &self.pending_guest_results,
+                job_id.value(),
+                Duration::from_secs(10),
+            ),
+            Some(true)
+        )
     }
 
     fn avatar_hash(&self) -> Option<String> {
@@ -1718,6 +2027,81 @@ mod guard_authenticator_tests {
         note_disconnect(&flag, &connected, false);
         assert!(flag.load(Ordering::SeqCst));
         assert!(!connected.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn guard_code_file_only_when_explicitly_configured() {
+        use std::ffi::OsString;
+        // Unset or empty: no polling, never a shared default path.
+        assert_eq!(guard_code_file(None, "bot1"), None);
+        assert_eq!(guard_code_file(Some(OsString::from("")), "bot1"), None);
+        assert_eq!(guard_code_file(Some(OsString::from("  ")), "bot1"), None);
+        // Explicit path verbatim (the targeted-bot workflow).
+        assert_eq!(
+            guard_code_file(Some(OsString::from("/run/guard-friday.txt")), "pemboy004"),
+            Some(PathBuf::from("/run/guard-friday.txt"))
+        );
+        // {login} scopes one setting per bot, sanitized.
+        assert_eq!(
+            guard_code_file(Some(OsString::from("/run/guard-{login}.txt")), "pemboy004"),
+            Some(PathBuf::from("/run/guard-pemboy004.txt"))
+        );
+        assert_eq!(
+            guard_code_file(Some(OsString::from("/run/{login}")), "../evil"),
+            Some(PathBuf::from("/run/.._evil"))
+        );
+    }
+
+    #[test]
+    fn superseded_pump_stops_being_current() {
+        let current = AtomicU64::new(1);
+        assert!(pump_is_current(1, &current));
+        current.fetch_add(1, Ordering::SeqCst);
+        assert!(!pump_is_current(1, &current));
+        assert!(pump_is_current(2, &current));
+    }
+
+    #[test]
+    fn pending_result_wait_resolves_and_cleans_up() {
+        let pending: PendingResults = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        pending_register(&pending, 42);
+        let completer = Arc::clone(&pending);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            pending_complete(&completer, 42, true);
+        });
+        assert_eq!(
+            pending_wait(&pending, 42, Duration::from_secs(5)),
+            Some(true)
+        );
+        assert!(pending.lock().unwrap().is_empty());
+        // Unanswered registrations time out and are removed.
+        pending_register(&pending, 43);
+        assert_eq!(
+            pending_wait(&pending, 43, Duration::from_millis(60)),
+            None
+        );
+        assert!(pending.lock().unwrap().is_empty());
+        // A completion for an unregistered key is dropped, not stored.
+        pending_complete(&pending, 99, true);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn persona_hashes_are_bounded_oldest_first() {
+        let mut map = std::collections::HashMap::new();
+        let mut order = std::collections::VecDeque::new();
+        for id in 0..(MAX_PERSONA_HASHES as u64 + 10) {
+            insert_persona_hash(&mut map, &mut order, id, format!("h{id}"));
+        }
+        assert_eq!(map.len(), MAX_PERSONA_HASHES);
+        assert!(!map.contains_key(&0));
+        assert!(map.contains_key(&(MAX_PERSONA_HASHES as u64 + 9)));
+        // Updating an existing entry does not evict another.
+        let newest = MAX_PERSONA_HASHES as u64 + 9;
+        insert_persona_hash(&mut map, &mut order, newest, "new".into());
+        assert_eq!(map.len(), MAX_PERSONA_HASHES);
+        assert_eq!(map.get(&newest).map(String::as_str), Some("new"));
     }
 
     #[test]
