@@ -1,5 +1,5 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..b710ee1 100644
+index 0fd55f4..2320dc9 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -1,12 +1,16 @@
@@ -296,7 +296,7 @@ index 0fd55f4..b710ee1 100644
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +224,107 @@
+@@ -258,12 +224,133 @@
        min-width: 0;
  
        &.main-container--fullheight {
@@ -319,10 +319,17 @@ index 0fd55f4..b710ee1 100644
 +  }
 +
 +  /* Smooth blur fade where content passes under the floating header/bottom
-+     (user request 2026-12-11) */
++     (user request 2026-12-11; top matched to bottom quality 2026-12-13).
++     The pills themselves are opaque; all blur comes from these strips.
++     Top used to look worse: its strip was taller (7.5rem) with the mask
++     fully opaque for only 35%, so behind the header pills the blur was
++     already half faded, while the shorter bottom strip (5.5rem, mask 45%)
++     kept full blur across its whole pill zone. Same recipe both ends now,
++     with top geometry in px so the full-blur zone always covers the
++     header row regardless of root font scaling. */
 +  .edge-blur {
-+    backdrop-filter: blur(7px);
-+    -webkit-backdrop-filter: blur(7px);
++    backdrop-filter: blur(12px) saturate(1.4);
++    -webkit-backdrop-filter: blur(12px) saturate(1.4);
 +    left: 0;
 +    pointer-events: none;
 +    position: fixed;
@@ -331,19 +338,38 @@ index 0fd55f4..b710ee1 100644
 +  }
 +
 +  .edge-blur--top {
-+    background: linear-gradient(to bottom, color-mix(in srgb, var(--color-background) 88%, transparent), transparent);
-+    height: 7.5rem;
-+    mask-image: linear-gradient(to bottom, black 35%, transparent);
-+    -webkit-mask-image: linear-gradient(to bottom, black 35%, transparent);
++    background: linear-gradient(to bottom, color-mix(in srgb, var(--color-background) 80%, transparent), transparent);
++    height: 120px;
++    mask-image: linear-gradient(to bottom, black 58%, transparent);
++    -webkit-mask-image: linear-gradient(to bottom, black 58%, transparent);
 +    top: 0;
 +  }
 +
 +  .edge-blur--bottom {
-+    background: linear-gradient(to top, color-mix(in srgb, var(--color-background) 88%, transparent), transparent);
++    background: linear-gradient(to top, color-mix(in srgb, var(--color-background) 80%, transparent), transparent);
 +    bottom: 0;
 +    height: 5.5rem;
 +    mask-image: linear-gradient(to top, black 45%, transparent);
 +    -webkit-mask-image: linear-gradient(to top, black 45%, transparent);
++  }
++
++  /* Two-row header: full-blur zone must cover both rows. */
++  @media screen and (max-width: 1100px) {
++    .edge-blur--top {
++      height: 168px;
++      mask-image: linear-gradient(to bottom, black 68%, transparent);
++      -webkit-mask-image: linear-gradient(to bottom, black 68%, transparent);
++    }
++  }
++
++  /* Mobile: single-row header on top, nav pill at the bottom; mirror
++     the bottom strip exactly. */
++  @media screen and (max-width: 700px) {
++    .edge-blur--top {
++      height: 5.5rem;
++      mask-image: linear-gradient(to bottom, black 45%, transparent);
++      -webkit-mask-image: linear-gradient(to bottom, black 45%, transparent);
++    }
 +  }
 +  /* Spotlight dot grid: glowing dots around the cursor, large layouts
 +     with a fine pointer only (user-approved preview 2026-12-12).
@@ -5100,7 +5126,7 @@ index d8d3ad4..0000000
 -  }
 -</style>
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
-index 3525596..16a37c6 100644
+index 3525596..40b596e 100644
 --- a/src/components/Navigation/Brand.vue
 +++ b/src/components/Navigation/Brand.vue
 @@ -1,27 +1,44 @@
@@ -5170,7 +5196,7 @@ index 3525596..16a37c6 100644
  
    export default {
      name: 'NavigationBrand',
-@@ -38,75 +54,74 @@
+@@ -38,75 +54,84 @@
        return {
          brandMenu: false,
          restarting: false,
@@ -5227,9 +5253,15 @@ index 3525596..16a37c6 100644
 -      ...mapActions({
 -        setSideMenu: 'layout/setSideMenu',
 -      }),
-       toggleBrandMenu() {
+-      toggleBrandMenu() {
 -        if (this.sideMenu) this.setSideMenu(false);
++      toggleBrandMenu(event) {
 +        if (this.confirmAction) return;
++        // Clicks/keys originating inside the menu or the confirmation
++        // dialog must never toggle the brand menu: cancelling the
++        // dialog clears confirmAction before the same event finishes
++        // bubbling, so without this guard it would reopen the menu.
++        if (event && event.target && event.target.closest && event.target.closest('.brand__menu, .brand__confirm')) return;
          this.brandMenu = !this.brandMenu;
        },
 -      extractVersions(err) {
@@ -5252,6 +5284,7 @@ index 3525596..16a37c6 100644
 -        return {};
 +      askConfirm(action) {
 +        this.brandMenu = false;
++        window.removeEventListener('click', this.onWindowClick);
 +        this.confirmAction = action;
        },
 -      async update() {
@@ -5265,37 +5298,40 @@ index 3525596..16a37c6 100644
 -          const notification = this.$snotify.info(this.$t('update-trying'), this.$t('info'));
 -          notification.on('click', toast => this.redirectToLog());
 -        }
-+      cancelConfirm() {
++      cancelConfirm(event) {
++        if (event) event.stopPropagation();
 +        if (this.confirmBusy) return;
 +        this.confirmAction = null;
++        this.brandMenu = false;
 +      },
 +      onConfirmKeydown(event) {
-+        if (event.key === 'Escape') this.cancelConfirm();
++        if (event.key === 'Escape') this.cancelConfirm(event);
 +      },
-+      async doConfirm() {
++      async doConfirm(event) {
++        if (event) event.stopPropagation();
 +        if (this.confirmBusy) return;
 +        const action = this.confirmAction;
 +        this.confirmBusy = true;
  
          try {
 -          await this.$http.post('asf/update', {});
--          this.brandMenu = false;
++          if (action === 'restart') await this.restart();
++          else await this.shutdown();
++          this.confirmAction = null;
+           this.brandMenu = false;
 -          this.$router.push({ name: 'setup', params: { update: true } });
 -        } catch (err) {
 -          if (!err.result && !err.message.includes('≥')) throw err;
 -          const { remoteVersion, localVersion } = this.extractVersions(err);
 -          if (localVersion === remoteVersion) this.$info(this.$t('update-is-up-to-date'));
 -          else this.$info(this.$t('update-is-newest'));
-+          if (action === 'restart') await this.restart();
-+          else await this.shutdown();
-+          this.confirmAction = null;
          } finally {
 -          this.updating = false;
 +          this.confirmBusy = false;
          }
        },
        async restart() {
-@@ -114,7 +129,7 @@
+@@ -114,7 +139,7 @@
          this.restarting = true;
  
          try {
@@ -5304,7 +5340,7 @@ index 3525596..16a37c6 100644
            this.$info(this.$t('restart-initiated'));
            this.brandMenu = false;
            this.$router.push({ name: 'setup', params: { restart: true } });
-@@ -126,7 +141,7 @@
+@@ -126,7 +151,7 @@
        },
        async shutdown() {
          try {
@@ -5313,7 +5349,7 @@ index 3525596..16a37c6 100644
            this.$info(this.$t('shutdown-message'));
            this.brandMenu = false;
          } catch (err) {
-@@ -138,9 +153,6 @@
+@@ -138,9 +163,6 @@
          if (path.includes(this.$el)) return;
          this.brandMenu = false;
        },
@@ -5323,7 +5359,7 @@ index 3525596..16a37c6 100644
      },
    };
  </script>
-@@ -148,92 +160,220 @@
+@@ -148,92 +170,220 @@
  <style lang="scss">
    .brand {
      align-items: center;
