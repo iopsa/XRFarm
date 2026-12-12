@@ -1,8 +1,8 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..dd83b3a 100644
+index 0fd55f4..b710ee1 100644
 --- a/src/App.vue
 +++ b/src/App.vue
-@@ -1,12 +1,14 @@
+@@ -1,12 +1,16 @@
  <template>
 -  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--boxed-layout': boxedLayout, 'app--dark-mode': darkMode }, themeClass]">
 +  <div class="app" :class="{ 'app--not-authorized': !authenticated, 'app--dark-mode': darkMode }">
@@ -15,13 +15,16 @@ index 0fd55f4..dd83b3a 100644
 +    <div class="edge-blur edge-blur--bottom"></div>
  
      <section class="content">
-       <router-view></router-view>
+-      <router-view></router-view>
 -      <AppFooter @click="smallNavigation = !smallNavigation"></AppFooter>
++      <transition name="page" mode="out-in">
++        <router-view :key="pageKey"></router-view>
++      </transition>
 +      <AppFooter></AppFooter>
      </section>
  
      <AppModal></AppModal>
-@@ -15,44 +17,67 @@
+@@ -15,44 +19,72 @@
  </template>
  
  <script>
@@ -47,6 +50,11 @@ index 0fd55f4..dd83b3a 100644
 +      AppHeader, AppFooter, AppModal,
      },
      computed: {
++      pageKey() {
++        // Modal routes keep the Bots page mounted underneath; only real
++        // page changes animate (user-approved preview 2026-12-13).
++        return this.$route.meta.modal ? 'bots' : this.$route.name;
++      },
        ...mapGetters({
          authenticated: 'auth/authenticated',
 -        smallNavigation: 'layout/smallNavigation',
@@ -105,7 +113,7 @@ index 0fd55f4..dd83b3a 100644
          },
        },
        $route: {
-@@ -75,24 +100,6 @@
+@@ -75,24 +107,6 @@
          },
        },
      },
@@ -130,7 +138,7 @@ index 0fd55f4..dd83b3a 100644
    };
  </script>
  
-@@ -101,35 +108,34 @@
+@@ -101,35 +115,34 @@
    @import './style/components';
  
    :root {
@@ -182,7 +190,7 @@ index 0fd55f4..dd83b3a 100644
      font-size: 16px;
      height: 100%;
    }
-@@ -168,77 +174,31 @@
+@@ -168,77 +181,31 @@
    }
  
    .app {
@@ -278,7 +286,7 @@ index 0fd55f4..dd83b3a 100644
    }
  
    .content {
-@@ -247,8 +207,7 @@
+@@ -247,8 +214,7 @@
      grid-template-rows: 1fr auto;
      grid-template-areas: 'main' 'footer';
      min-height: 100vh;
@@ -288,7 +296,7 @@ index 0fd55f4..dd83b3a 100644
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +217,83 @@
+@@ -258,12 +224,107 @@
        min-width: 0;
  
        &.main-container--fullheight {
@@ -371,6 +379,30 @@ index 0fd55f4..dd83b3a 100644
 +
 +    .app--dark-mode .dot-halo {
 +      background: radial-gradient(circle calc(190px * var(--dot-scale, 1)) at var(--dot-x, 50%) var(--dot-y, 40%), rgba(232, 106, 44, 0.07), transparent 70%);
++    }
++  }
++  /* Page transition: fade + rise (user-approved preview 2026-12-13) */
++  .page-enter-active {
++    transition: opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1), transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
++  }
++
++  .page-leave-active {
++    transition: opacity 0.16s ease, transform 0.16s ease;
++  }
++
++  .page-enter {
++    opacity: 0;
++    transform: translateY(14px);
++  }
++
++  .page-leave-to {
++    opacity: 0;
++    transform: translateY(-6px);
++  }
++
++  @media (prefers-reduced-motion: reduce) {
++    .page-enter-active, .page-leave-active {
++      transition: none;
      }
    }
  </style>
@@ -1297,10 +1329,13 @@ index 4f27b44..faa9c8b 100644
    }
  </style>
 diff --git a/src/components/App/Modal.vue b/src/components/App/Modal.vue
-index 6036a5d..22180d8 100644
+index 6036a5d..a23cff0 100644
 --- a/src/components/App/Modal.vue
 +++ b/src/components/App/Modal.vue
-@@ -3,9 +3,9 @@
+@@ -1,11 +1,11 @@
+ <template>
+-  <transition name="modal" duration="200" appear>
++  <transition name="modal" duration="340" appear>
      <div v-if="isShown" class="modal">
        <div class="modal__background" @click.self="close"></div>
        <div class="modal__body">
@@ -1341,7 +1376,13 @@ index 6036a5d..22180d8 100644
      bottom: 0;
      left: 0;
      position: fixed;
-@@ -106,13 +116,13 @@
+@@ -101,18 +111,18 @@
+ 
+   .modal__body {
+     position: relative;
+-    transition: opacity .3s ease-out, transform .3s ease-out;
++    transition: opacity .34s cubic-bezier(.22, 1.4, .36, 1), transform .34s cubic-bezier(.22, 1.4, .36, 1);
+   }
  
    .modal__main {
      background: var(--color-background-modal);
@@ -1396,7 +1437,13 @@ index 6036a5d..22180d8 100644
    }
  
    .modal-enter, .modal-leave-to {
-@@ -144,7 +174,9 @@
+@@ -139,12 +169,14 @@
+ 
+     .modal__body {
+       opacity: 0;
+-      transform: scale(0.75);
++      transform: scale(0.88) translateY(16px);
+     }
    }
  
    .modal__arrow {
@@ -1920,7 +1967,7 @@ index 873a459..12357f9 100644
    }
  </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..a7dda59 100644
+index a5425fc..cf279e9 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
 @@ -1,105 +1,29 @@
@@ -2038,7 +2085,7 @@ index a5425fc..a7dda59 100644
        },
      },
    };
-@@ -107,28 +31,28 @@
+@@ -107,28 +31,64 @@
  
  <style lang="scss" scoped>
    .bot {
@@ -2054,7 +2101,43 @@ index a5425fc..a7dda59 100644
      grid-template-columns: min-content 1fr auto;
 -    padding: 0.5em;
 -    transition: border .3s;
++    overflow: hidden;
 +    padding: 0.8em;
++    position: relative;
++  }
++
++  /* Card spotlight (user-approved preview 2026-12-13): edge + surface
++     glow follows the cursor, using the same --dot-x/--dot-y the
++     background dot grid tracks. Fine-pointer large layouts only. */
++  @media (hover: hover) and (pointer: fine) and (min-width: 701px) {
++    .bot::before, .bot::after {
++      border-radius: inherit;
++      content: '';
++      inset: 0;
++      opacity: 0;
++      pointer-events: none;
++      position: absolute;
++      transition: opacity 0.35s;
++    }
++
++    .bot::before {
++      background: radial-gradient(circle 180px at var(--dot-x, 50%) var(--dot-y, 50%), rgba(232, 106, 44, 0.14), transparent 70%);
++      background-attachment: fixed;
++    }
++
++    .bot::after {
++      background: radial-gradient(circle 150px at var(--dot-x, 50%) var(--dot-y, 50%), rgba(232, 106, 44, 0.85), rgba(232, 106, 44, 0.08) 60%, transparent 75%);
++      background-attachment: fixed;
++      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
++      mask-composite: exclude;
++      padding: 1.5px;
++      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
++      -webkit-mask-composite: xor;
++    }
++
++    .bot:hover::before, .bot:hover::after {
++      opacity: 1;
++    }
    }
  
    .bot__avatar {
@@ -2077,7 +2160,7 @@ index a5425fc..a7dda59 100644
      overflow: hidden;
    }
  
-@@ -140,34 +64,32 @@
+@@ -140,34 +100,32 @@
    }
  
    .bot__status-property--name {
