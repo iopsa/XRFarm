@@ -1,5 +1,5 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..0bc512a 100644
+index 0fd55f4..f5049d7 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -1,8 +1,8 @@
@@ -215,7 +215,7 @@ index 0fd55f4..0bc512a 100644
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +221,40 @@
+@@ -258,12 +221,47 @@
        min-width: 0;
  
        &.main-container--fullheight {
@@ -224,10 +224,16 @@ index 0fd55f4..0bc512a 100644
        }
      }
  
--    @media screen and (max-width: 700px) {
--      padding-left: $size-navigation-small;
 +    @media screen and (max-width: 1100px) {
 +      padding-top: 8rem;
++    }
++
++    /* Mobile: nav lives at the bottom, so the top only needs room
++       for the brand/actions row; extra bottom room for the nav pill. */
+     @media screen and (max-width: 700px) {
+-      padding-left: $size-navigation-small;
++      padding-bottom: 6.5rem;
++      padding-top: 4.8rem;
      }
    }
 +
@@ -681,7 +687,7 @@ index f9a2f92..0000000
 -  }
 -</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..71fb6f8 100644
+index 67648d2..71ba89c 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
 @@ -1,109 +1,94 @@
@@ -830,7 +836,7 @@ index 67648d2..71fb6f8 100644
 -    font-weight: 700;
 +  @media screen and (max-width: 700px) {
 +    .footer {
-+      bottom: 0.8rem;
++      bottom: 5.4rem;
 +      font-size: 0.72em;
 +      padding: 0.5rem 0.8rem;
 +    }
@@ -849,7 +855,7 @@ index 67648d2..71fb6f8 100644
    }
  </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..8e62537 100644
+index 4f27b44..df27069 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
 @@ -2,20 +2,27 @@
@@ -862,10 +868,6 @@ index 4f27b44..8e62537 100644
 -
 -    <div class="navigation__menu">
 -      <NavigationLanguageSwitch></NavigationLanguageSwitch>
--
--      <div v-tooltip="$t('sidebar-toggle')" class="navigation__button" @click="toggleSideMenu">
--        <FontAwesomeIcon icon="cogs" fixedWidth></FontAwesomeIcon>
--      </div>
 +    <nav v-if="authenticated" class="header-nav">
 +      <router-link class="header-nav__link" :to="{ name: 'commands' }" :data-name="$t('console')" :aria-label="$t('console')">
 +        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M12.5 15H17"/></svg>
@@ -884,6 +886,10 @@ index 4f27b44..8e62537 100644
 +      </router-link>
 +    </nav>
  
+-      <div v-tooltip="$t('sidebar-toggle')" class="navigation__button" @click="toggleSideMenu">
+-        <FontAwesomeIcon icon="cogs" fixedWidth></FontAwesomeIcon>
+-      </div>
+-
 -      <div v-if="status === 'AUTHENTICATED' && password" v-tooltip="$t('logout-title')" class="navigation__button" @click="logout">
 -        <FontAwesomeIcon icon="sign-out-alt" fixedWidth></FontAwesomeIcon>
 -      </div>
@@ -893,7 +899,7 @@ index 4f27b44..8e62537 100644
      </div>
    </header>
  </template>
-@@ -23,79 +30,185 @@
+@@ -23,79 +30,225 @@
  <script>
    import { mapActions, mapGetters } from 'vuex';
    import NavigationBrand from '../Navigation/Brand.vue';
@@ -1071,9 +1077,7 @@ index 4f27b44..8e62537 100644
 +  .header-actions .switch-track {
 +    background: var(--color-input);
 +  }
- 
--    &.navigation__button--active, &:hover {
--      background: var(--color-theme-dark);
++
 +  .header-logout {
 +    background: transparent;
 +    border: 0;
@@ -1085,7 +1089,9 @@ index 4f27b44..8e62537 100644
 +    font-weight: 600;
 +    letter-spacing: -0.01em;
 +    padding: 0.55rem 1rem;
-+
+ 
+-    &.navigation__button--active, &:hover {
+-      background: var(--color-theme-dark);
 +    &:hover {
 +      background: var(--color-button-default);
 +      color: var(--color-button-text);
@@ -1109,6 +1115,46 @@ index 4f27b44..8e62537 100644
 +      justify-content: center;
 +      margin: 0 auto;
 +      order: 3;
++    }
++  }
++
++  /* Mobile (<=700px): nav moves to a floating pill at the bottom
++     (user request 2026-12-12); everything else stays as-is. */
++  @media screen and (max-width: 700px) {
++    .upper-navigation {
++      flex-wrap: nowrap;
++    }
++
++    .header-nav {
++      bottom: 1rem;
++      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.18);
++      left: 50%;
++      margin: 0;
++      order: initial;
++      padding: 0.35rem 0.6rem;
++      position: fixed;
++      transform: translateX(-50%);
++      z-index: 1002;
++    }
++
++    .header-nav__link {
++      height: 46px;
++      width: 46px;
++
++      svg {
++        height: 22px;
++        width: 22px;
++      }
++
++      &::after {
++        display: none;
++      }
++
++      &:hover {
++        transform: none;
++
++        svg { transform: none; }
++      }
 +    }
 +  }
 +
@@ -14312,7 +14358,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..2a8f47b 100644
+index 1ce4eb8..6509914 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -14493,13 +14539,13 @@ index 1ce4eb8..2a8f47b 100644
 +	z-index: 200;
 +}
 +
-+/* Mobile: floating Save/Copy sit above the RAM + version pills so the
-+   three never overlap on narrow screens */
++/* Mobile: floating Save/Copy sit above the bottom nav + RAM/version
++   pills so none of them overlap on narrow screens */
 +@media screen and (max-width: 700px) {
 +	.container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child,
 +	.container:has(.config-editor) > .form-item > .button--confirm:first-child,
 +	.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:nth-child(2) {
-+		bottom: 4.3rem;
++		bottom: 8.2rem;
 +	}
 +}
 diff --git a/src/style/_form.scss b/src/style/_form.scss
@@ -15779,7 +15825,7 @@ index 45901f5..9912ad5 100644
  </script>
 diff --git a/src/views/Config.vue b/src/views/Config.vue
 new file mode 100644
-index 0000000..cffbdca
+index 0000000..962622a
 --- /dev/null
 +++ b/src/views/Config.vue
 @@ -0,0 +1,128 @@
@@ -15901,7 +15947,7 @@ index 0000000..cffbdca
 +    bottom: 1.2rem;
 +
 +    @media screen and (max-width: 700px) {
-+      bottom: 4.3rem;
++      bottom: 8.2rem;
 +    }
 +    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 +    left: 50%;
