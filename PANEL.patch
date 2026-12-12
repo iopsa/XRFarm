@@ -406,6 +406,220 @@ index 0fd55f4..b710ee1 100644
      }
    }
  </style>
+diff --git a/src/app.js b/src/app.js
+index 2b12537..396f67d 100644
+--- a/src/app.js
++++ b/src/app.js
+@@ -9,7 +9,9 @@ import Notifications from './plugins/notifications';
+ import Icons from './plugins/icons';
+ import http, { NotificationError } from './plugins/http';
+ import Tooltips from './plugins/tooltips';
++import magnetic from './directives/magnetic';
+ 
++Vue.directive('magnetic', magnetic);
+ Vue.use(Notifications);
+ Vue.use(Tooltips);
+ Vue.use(Icons);
+diff --git a/src/components/ASF/Bots.vue b/src/components/ASF/Bots.vue
+deleted file mode 100644
+index 3369232..0000000
+--- a/src/components/ASF/Bots.vue
++++ /dev/null
+@@ -1,117 +0,0 @@
+-<template>
+-  <div class="bots">
+-    <BotCard v-for="bot in visibleBots" :key="bot.name" :bot="bot"></BotCard>
+-
+-    <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-create' }">
+-      <div class="bot-placeholder status--disabled" :class="{ 'bot-placeholder--big': selectedButtonsCount > 2 }" @click="navigate">
+-        <div class="bot-placeholder__button bot-placeholder__button--add">
+-          <FontAwesomeIcon icon="plus" class="bot-placeholder__icon"></FontAwesomeIcon>
+-          <span class="bot-placeholder__name">{{ $t('bot-new') }}</span>
+-        </div>
+-      </div>
+-    </router-link>
+-  </div>
+-</template>
+-
+-<script>
+-  import { mapGetters } from 'vuex';
+-  import BotCard from '../Bot/Card.vue';
+-  import { BotStatus } from '../../models/Bot';
+-
+-  export default {
+-    name: 'AsfBots',
+-    components: { BotCard },
+-    computed: {
+-      ...mapGetters({
+-        bots: 'bots/bots',
+-        selectedBots: 'settings/selectedBots',
+-        favButtons: 'settings/favButtons',
+-        orderDisabledBotsLast: 'settings/orderDisabledBotsLast',
+-        orderBotsNumeric: 'settings/orderBotsNumeric',
+-      }),
+-      selectedButtonsCount() {
+-        return Array.from(this.favButtons.toString(2)).length;
+-      },
+-      visibleBots() {
+-        const visibleBots = this.bots.filter(bot => bot.isVisible(this.selectedBots)).sort(this.sortDefault());
+-        if (this.orderDisabledBotsLast) return visibleBots.sort(this.sortByStatus());
+-        return visibleBots;
+-      },
+-    },
+-    methods: {
+-      sortDefault() {
+-        if (!this.orderBotsNumeric) return undefined;
+-
+-        return function(a, b) {
+-          return a.name - b.name;
+-        };
+-      },
+-      sortByStatus() {
+-        // Order: farming -> online -> offline -> disabled
+-        // eslint-disable-next-line func-names
+-        return function(a, b) {
+-          if (a.status === b.status) return 0;
+-
+-          if (a.status === BotStatus.DISABLED) return 1;
+-          if (b.status === BotStatus.DISABLED) return -1;
+-
+-          if (a.status === BotStatus.FARMING) return -1;
+-          if (b.status === BotStatus.FARMING) return 1;
+-
+-          if (a.status === BotStatus.ONLINE) return -1;
+-
+-          return 1;
+-        };
+-      },
+-    },
+-  };
+-</script>
+-
+-<style lang="scss">
+-  .bots {
+-    display: grid;
+-    grid-gap: 1em;
+-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+-    min-height: 0;
+-
+-    @media screen and (max-width: 1366px) {
+-      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+-    }
+-
+-    @media screen and (max-width: 400px) {
+-      grid-template-columns: 1fr;
+-    }
+-  }
+-
+-  .bot-placeholder {
+-    align-items: center;
+-    background: var(--color-background-light);
+-    border-radius: 0 0 4px 4px;
+-    border-top: 3px solid var(--color-status);
+-    cursor: pointer;
+-    display: flex;
+-    height: 2.25em;
+-    justify-content: center;
+-    padding: 0.5em;
+-    transition: border .3s;
+-
+-    &--big {
+-      font-size: 1.25rem;
+-      height: auto;
+-    }
+-  }
+-
+-  .bot-placeholder__button {
+-    align-items: center;
+-    display: flex;
+-  }
+-
+-  .bot-placeholder__name {
+-    font-size: 0.8em;
+-    font-weight: 600;
+-  }
+-
+-  .bot-placeholder__icon {
+-    margin-right: 0.5em;
+-  }
+-</style>
+diff --git a/src/components/ASF/FarmingInfoCard.vue b/src/components/ASF/FarmingInfoCard.vue
+deleted file mode 100644
+index 2d7fd44..0000000
+--- a/src/components/ASF/FarmingInfoCard.vue
++++ /dev/null
+@@ -1,71 +0,0 @@
+-<template>
+-  <div class="info-card">
+-    <div class="info-card__icon">
+-      <FontAwesomeIcon :icon="icon"></FontAwesomeIcon>
+-    </div>
+-    <div class="info-card__body">
+-      <p class="info-card__title">
+-        {{ title }}
+-      </p>
+-      <p class="info-card__value">
+-        {{ value }}
+-      </p>
+-    </div>
+-  </div>
+-</template>
+-
+-<script>
+-  export default {
+-    name: 'AsfFarmingInfoCard',
+-    props: {
+-      icon: String,
+-      value: {},
+-      title: String,
+-    },
+-  };
+-</script>
+-
+-<style lang="scss">
+-  .info-card {
+-    background: var(--color-background-light);
+-    display: grid;
+-    grid-template-columns: auto 1fr;
+-  }
+-
+-  .info-card__icon {
+-    align-items: center;
+-    background: var(--color-theme);
+-    color: var(--color-text);
+-    display: flex;
+-    font-size: 2.1em;
+-    height: 4rem;
+-    justify-content: center;
+-    width: 4rem;
+-  }
+-
+-  .info-card__body {
+-    display: flex;
+-    flex-direction: column;
+-    justify-content: space-between;
+-    overflow: hidden;
+-    padding: 5px 10px;
+-  }
+-
+-  .info-card__title {
+-    font-size: 0.9em;
+-    margin: 0;
+-    text-transform: uppercase;
+-    overflow: hidden;
+-    text-overflow: ellipsis;
+-    white-space: nowrap;
+-  }
+-
+-  .info-card__value {
+-    font-weight: 600;
+-    font-size: 1.2em;
+-    margin: 0;
+-    overflow: hidden;
+-    text-overflow: ellipsis;
+-    white-space: nowrap;
+-  }
+-</style>
 diff --git a/src/components/ASF/Plugins.vue b/src/components/ASF/Plugins.vue
 deleted file mode 100644
 index 69201a8..0000000
@@ -1967,7 +2181,7 @@ index 873a459..12357f9 100644
    }
  </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..cf279e9 100644
+index a5425fc..6b6cd4f 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
 @@ -1,105 +1,29 @@
@@ -2085,7 +2299,7 @@ index a5425fc..cf279e9 100644
        },
      },
    };
-@@ -107,28 +31,64 @@
+@@ -107,28 +31,86 @@
  
  <style lang="scss" scoped>
    .bot {
@@ -2104,6 +2318,28 @@ index a5425fc..cf279e9 100644
 +    overflow: hidden;
 +    padding: 0.8em;
 +    position: relative;
++
++    /* Staggered entrance (user-approved preview 2026-12-13) */
++    animation: bot-card-in 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
++    animation-delay: calc(var(--i, 0) * 70ms);
++  }
++
++  @keyframes bot-card-in {
++    from {
++      opacity: 0;
++      transform: translateY(18px) scale(0.97);
++    }
++
++    to {
++      opacity: 1;
++      transform: none;
++    }
++  }
++
++  @media (prefers-reduced-motion: reduce) {
++    .bot {
++      animation: none;
++    }
 +  }
 +
 +  /* Card spotlight (user-approved preview 2026-12-13): edge + surface
@@ -2160,7 +2396,7 @@ index a5425fc..cf279e9 100644
      overflow: hidden;
    }
  
-@@ -140,34 +100,32 @@
+@@ -140,34 +122,69 @@
    }
  
    .bot__status-property--name {
@@ -2198,19 +2434,53 @@ index a5425fc..cf279e9 100644
 -    display: block;
 -    padding: 0.5em;
 -    transition: color .3s;
--
--    &:hover {
--      color: var(--color-text-dark);
--
--      .app--dark-mode & {
--        color: var(--color-text);
--      }
--    }
 +  .bot__chip-dot {
 +    background: var(--color-status);
 +    border-radius: 50%;
++    color: var(--color-status);
 +    height: 0.55em;
++    position: relative;
 +    width: 0.55em;
++  }
+ 
+-    &:hover {
+-      color: var(--color-text-dark);
++  /* Breathing status pulse for live bots (user-approved preview
++     2026-12-13); offline/disabled stay still. */
++  .status--online .bot__chip-dot::after,
++  .status--farming .bot__chip-dot::after {
++    animation: bot-status-pulse 2.2s ease-out infinite;
++    border: 2px solid currentColor;
++    border-radius: 50%;
++    content: '';
++    inset: -4px;
++    position: absolute;
++  }
++
++  @keyframes bot-status-pulse {
++    0% {
++      opacity: 0.75;
++      transform: scale(0.45);
++    }
++
++    70% {
++      opacity: 0;
++      transform: scale(1.25);
++    }
++
++    100% {
++      opacity: 0;
++    }
++  }
+ 
+-      .app--dark-mode & {
+-        color: var(--color-text);
+-      }
++  @media (prefers-reduced-motion: reduce) {
++    .status--online .bot__chip-dot::after,
++    .status--farming .bot__chip-dot::after {
++      animation: none;
+     }
    }
  </style>
 diff --git a/src/components/Bot/FarmingInfo.vue b/src/components/Bot/FarmingInfo.vue
@@ -4830,10 +5100,10 @@ index d8d3ad4..0000000
 -  }
 -</style>
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
-index 3525596..a4025dc 100644
+index 3525596..16a37c6 100644
 --- a/src/components/Navigation/Brand.vue
 +++ b/src/components/Navigation/Brand.vue
-@@ -1,36 +1,30 @@
+@@ -1,27 +1,44 @@
  <template>
 -  <div class="brand" @click="toggleBrandMenu">
 -    <span class="brand__name brand__name--small"><b>A</b>SF</span>
@@ -4855,21 +5125,42 @@ index 3525596..a4025dc 100644
 -
 -        <div class="brand__menu-item" @click="restart">
 +      <div v-if="brandMenu && authenticated" class="brand__menu" @click.stop @keydown.stop>
-+        <button type="button" class="brand__menu-item" @click="restart">
++        <button type="button" class="brand__menu-item" @click="askConfirm('restart')">
            <FontAwesomeIcon class="brand__menu-icon" icon="undo-alt" fixedWidth></FontAwesomeIcon>
            <span>{{ $t('restart') }}</span>
 -        </div>
 +        </button>
  
 -        <div class="brand__menu-item" @click="shutdown">
-+        <button type="button" class="brand__menu-item" @click="shutdown">
++        <button type="button" class="brand__menu-item" @click="askConfirm('shutdown')">
            <FontAwesomeIcon class="brand__menu-icon" icon="power-off" fixedWidth></FontAwesomeIcon>
            <span>{{ $t('shutdown') }}</span>
--        </div>
 +        </button>
++      </div>
++    </transition>
++
++    <transition name="brand__confirm">
++      <div v-if="confirmAction && authenticated" class="brand__confirm" @click.stop @keydown.stop @keydown.esc="cancelConfirm">
++        <div class="brand__confirm-backdrop" @click="cancelConfirm"></div>
++        <div class="brand__confirm-card" role="alertdialog" aria-modal="true" :aria-labelledby="confirmTitleId" :aria-describedby="confirmTextId">
++          <div class="brand__confirm-icon" :class="{ 'brand__confirm-icon--danger': confirmAction === 'shutdown' }">
++            <FontAwesomeIcon :icon="confirmAction === 'shutdown' ? 'power-off' : 'undo-alt'"></FontAwesomeIcon>
++          </div>
++          <h2 :id="confirmTitleId" class="brand__confirm-title">{{ $t(confirmAction === 'shutdown' ? 'shutdown-confirm-title' : 'restart-confirm-title') }}</h2>
++          <p :id="confirmTextId" class="brand__confirm-text">{{ $t(confirmAction === 'shutdown' ? 'shutdown-confirm-text' : 'restart-confirm-text') }}</p>
++          <div class="brand__confirm-actions">
++            <button ref="confirmCancel" type="button" class="brand__confirm-button brand__confirm-button--cancel" :disabled="confirmBusy" @click="cancelConfirm">
++              {{ $t('cancel') }}
++            </button>
++            <button type="button" class="brand__confirm-button brand__confirm-button--yes" :class="{ 'brand__confirm-button--danger': confirmAction === 'shutdown' }" :disabled="confirmBusy" @click="doConfirm">
++              <FontAwesomeIcon v-if="confirmBusy" icon="spinner" spin></FontAwesomeIcon>
++              <span v-else>{{ $t('yes') }}</span>
++            </button>
++          </div>
+         </div>
        </div>
      </transition>
-   </div>
+@@ -29,8 +46,7 @@
  </template>
  
  <script>
@@ -4879,11 +5170,13 @@ index 3525596..a4025dc 100644
  
    export default {
      name: 'NavigationBrand',
-@@ -38,16 +32,17 @@
+@@ -38,75 +54,74 @@
        return {
          brandMenu: false,
          restarting: false,
 -        updating: false,
++        confirmAction: null,
++        confirmBusy: false,
        };
      },
 -    computed: mapGetters({
@@ -4897,6 +5190,12 @@ index 3525596..a4025dc 100644
 +      logoSrc() {
 +        return `${window.__BASE_PATH__ || '/'}images/logo.png`;
 +      },
++      confirmTitleId() {
++        return 'brand-confirm-title';
++      },
++      confirmTextId() {
++        return 'brand-confirm-text';
++      },
 +      ...mapGetters({
 +        authenticated: 'auth/authenticated',
 +        version: 'xrf/version',
@@ -4905,8 +5204,24 @@ index 3525596..a4025dc 100644
      watch: {
        brandMenu(value) {
          if (value) window.addEventListener('click', this.onWindowClick);
-@@ -58,63 +53,15 @@
+         else window.removeEventListener('click', this.onWindowClick);
+       },
++      confirmAction(value) {
++        if (value) {
++          document.addEventListener('keydown', this.onConfirmKeydown);
++          // Focus lands on Cancel: Enter/Space right after opening
++          // can never accidentally confirm, least of all Shutdown.
++          this.$nextTick(() => {
++            if (this.$refs.confirmCancel) this.$refs.confirmCancel.focus();
++          });
++        } else {
++          document.removeEventListener('keydown', this.onConfirmKeydown);
++        }
++      },
+     },
+     beforeDestroy() {
        window.removeEventListener('click', this.onWindowClick);
++      document.removeEventListener('keydown', this.onConfirmKeydown);
      },
      methods: {
 -      ...mapActions({
@@ -4914,6 +5229,7 @@ index 3525596..a4025dc 100644
 -      }),
        toggleBrandMenu() {
 -        if (this.sideMenu) this.setSideMenu(false);
++        if (this.confirmAction) return;
          this.brandMenu = !this.brandMenu;
        },
 -      extractVersions(err) {
@@ -4934,7 +5250,10 @@ index 3525596..a4025dc 100644
 -        // Return empty object to prevent throws on destructing if extraction failed
 -        // Shouldn't happen, but who knows...
 -        return {};
--      },
++      askConfirm(action) {
++        this.brandMenu = false;
++        this.confirmAction = action;
+       },
 -      async update() {
 -        if (this.updating) return;
 -        this.updating = true;
@@ -4946,8 +5265,19 @@ index 3525596..a4025dc 100644
 -          const notification = this.$snotify.info(this.$t('update-trying'), this.$t('info'));
 -          notification.on('click', toast => this.redirectToLog());
 -        }
--
--        try {
++      cancelConfirm() {
++        if (this.confirmBusy) return;
++        this.confirmAction = null;
++      },
++      onConfirmKeydown(event) {
++        if (event.key === 'Escape') this.cancelConfirm();
++      },
++      async doConfirm() {
++        if (this.confirmBusy) return;
++        const action = this.confirmAction;
++        this.confirmBusy = true;
+ 
+         try {
 -          await this.$http.post('asf/update', {});
 -          this.brandMenu = false;
 -          this.$router.push({ name: 'setup', params: { update: true } });
@@ -4956,12 +5286,16 @@ index 3525596..a4025dc 100644
 -          const { remoteVersion, localVersion } = this.extractVersions(err);
 -          if (localVersion === remoteVersion) this.$info(this.$t('update-is-up-to-date'));
 -          else this.$info(this.$t('update-is-newest'));
--        } finally {
++          if (action === 'restart') await this.restart();
++          else await this.shutdown();
++          this.confirmAction = null;
+         } finally {
 -          this.updating = false;
--        }
--      },
++          this.confirmBusy = false;
+         }
+       },
        async restart() {
-         if (this.restarting) return;
+@@ -114,7 +129,7 @@
          this.restarting = true;
  
          try {
@@ -4970,7 +5304,7 @@ index 3525596..a4025dc 100644
            this.$info(this.$t('restart-initiated'));
            this.brandMenu = false;
            this.$router.push({ name: 'setup', params: { restart: true } });
-@@ -126,7 +73,7 @@
+@@ -126,7 +141,7 @@
        },
        async shutdown() {
          try {
@@ -4979,7 +5313,7 @@ index 3525596..a4025dc 100644
            this.$info(this.$t('shutdown-message'));
            this.brandMenu = false;
          } catch (err) {
-@@ -138,9 +85,6 @@
+@@ -138,9 +153,6 @@
          if (path.includes(this.$el)) return;
          this.brandMenu = false;
        },
@@ -4989,7 +5323,7 @@ index 3525596..a4025dc 100644
      },
    };
  </script>
-@@ -148,92 +92,86 @@
+@@ -148,92 +160,220 @@
  <style lang="scss">
    .brand {
      align-items: center;
@@ -5110,21 +5444,153 @@ index 3525596..a4025dc 100644
  
    .brand__menu-icon {
 -    margin-right: 0.5em;
--
++    margin-right: 0.6rem;
++  }
++
++  .brand__menu-enter, .brand__menu-leave-to {
++    opacity: 0;
++    transform: scaleY(0.9);
++  }
++
++  /* Restart/Shutdown confirmation: fixed overlay above header (1002)
++     and route modal (1020); the brand pill itself stays in flow. */
++  .brand__confirm {
++    align-items: center;
++    bottom: 0;
++    cursor: initial;
++    display: flex;
++    justify-content: center;
++    left: 0;
++    padding: 1rem;
++    position: fixed;
++    right: 0;
++    top: 0;
++    z-index: 1030;
++  }
+ 
 -    .app--small-navigation & {
 -      margin-right: 0;
--
++  .brand__confirm-backdrop {
++    background: rgba(10, 10, 10, 0.45);
++    bottom: 0;
++    left: 0;
++    position: fixed;
++    right: 0;
++    top: 0;
++  }
++
++  .brand__confirm-card {
++    background: var(--color-background-modal);
++    border-radius: 24px;
++    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28);
++    box-sizing: border-box;
++    color: var(--color-text-dark);
++    max-width: 24rem;
++    padding: 1.75rem 1.75rem 1.5rem;
++    position: relative;
++    text-align: center;
++    transition: opacity .3s cubic-bezier(.22, 1.4, .36, 1), transform .3s cubic-bezier(.22, 1.4, .36, 1);
++    width: 100%;
++  }
+ 
 -      + span {
 -        display: none;
 -      }
--    }
-+    margin-right: 0.6rem;
++  .brand__confirm-icon {
++    align-items: center;
++    background: var(--color-background);
++    border-radius: 999px;
++    color: var(--color-text-dark);
++    display: flex;
++    font-size: 1.25rem;
++    height: 3.25rem;
++    justify-content: center;
++    margin: 0 auto 1rem;
++    width: 3.25rem;
++
++    &--danger {
++      background: rgba(232, 106, 44, 0.14);
++      color: #e86a2c;
+     }
    }
  
-   .brand__menu-enter, .brand__menu-leave-to {
+-  .brand__menu-enter, .brand__menu-leave-to {
 -    transform: scaleY(0);
-+    opacity: 0;
-+    transform: scaleY(0.9);
++  .brand__confirm-title {
++    font-size: 1.3rem;
++    font-weight: 700;
++    letter-spacing: -0.02em;
++    margin: 0 0 0.5rem;
++  }
++
++  .brand__confirm-text {
++    color: var(--color-text-secondary);
++    line-height: 1.55;
++    margin: 0 0 1.5rem;
++  }
++
++  .brand__confirm-actions {
++    display: flex;
++    gap: 0.75rem;
++    justify-content: center;
++  }
++
++  .brand__confirm-button {
++    border: 0;
++    border-radius: 999px;
++    cursor: pointer;
++    flex: 1;
++    font: inherit;
++    font-weight: 700;
++    max-width: 9rem;
++    padding: 0.75rem 1.5rem;
++    transition: opacity .15s, transform .15s;
++
++    &:hover:not(:disabled) {
++      opacity: 0.88;
++    }
++
++    &:focus-visible {
++      outline: 2px solid #e86a2c;
++      outline-offset: 2px;
++    }
++
++    &:disabled {
++      cursor: wait;
++      opacity: 0.6;
++    }
++
++    &--cancel {
++      background: var(--color-background);
++      box-shadow: inset 0 0 0 1px var(--color-border);
++      color: var(--color-text-dark);
++    }
++
++    &--yes {
++      background: var(--color-button-default);
++      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.22);
++      color: var(--color-button-text);
++    }
++
++    &--danger {
++      background: #c2410c;
++      color: #fff;
++    }
++  }
++
++  .brand__confirm-enter, .brand__confirm-leave-to {
++    .brand__confirm-backdrop {
++      opacity: 0;
++    }
++
++    .brand__confirm-card {
++      opacity: 0;
++      transform: translateY(10px) scale(0.97);
++    }
++  }
++
++  .brand__confirm-backdrop {
++    transition: opacity .25s;
    }
  </style>
 diff --git a/src/components/Navigation/CategoryTitle.vue b/src/components/Navigation/CategoryTitle.vue
@@ -5570,106 +6036,219 @@ index c5babf6..0000000
 -    flex-direction: column;
 -  }
 -</style>
-diff --git a/src/components/ASF/Bots.vue b/src/components/XRF/Bots.vue
-similarity index 55%
-rename from src/components/ASF/Bots.vue
-rename to src/components/XRF/Bots.vue
-index 3369232..1bb03bc 100644
---- a/src/components/ASF/Bots.vue
+diff --git a/src/components/XRF/Bots.vue b/src/components/XRF/Bots.vue
+new file mode 100644
+index 0000000..f1d771b
+--- /dev/null
 +++ b/src/components/XRF/Bots.vue
-@@ -2,14 +2,6 @@
-   <div class="bots">
-     <BotCard v-for="bot in visibleBots" :key="bot.name" :bot="bot"></BotCard>
- 
--    <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-create' }">
--      <div class="bot-placeholder status--disabled" :class="{ 'bot-placeholder--big': selectedButtonsCount > 2 }" @click="navigate">
--        <div class="bot-placeholder__button bot-placeholder__button--add">
--          <FontAwesomeIcon icon="plus" class="bot-placeholder__icon"></FontAwesomeIcon>
--          <span class="bot-placeholder__name">{{ $t('bot-new') }}</span>
--        </div>
--      </div>
--    </router-link>
-   </div>
- </template>
- 
-@@ -25,13 +17,9 @@
-       ...mapGetters({
-         bots: 'bots/bots',
-         selectedBots: 'settings/selectedBots',
--        favButtons: 'settings/favButtons',
-         orderDisabledBotsLast: 'settings/orderDisabledBotsLast',
-         orderBotsNumeric: 'settings/orderBotsNumeric',
-       }),
--      selectedButtonsCount() {
--        return Array.from(this.favButtons.toString(2)).length;
--      },
-       visibleBots() {
-         const visibleBots = this.bots.filter(bot => bot.isVisible(this.selectedBots)).sort(this.sortDefault());
-         if (this.orderDisabledBotsLast) return visibleBots.sort(this.sortByStatus());
-@@ -70,48 +58,14 @@
- <style lang="scss">
-   .bots {
-     display: grid;
--    grid-gap: 1em;
--    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+@@ -0,0 +1,156 @@
++<template>
++  <div class="bots">
++    <template v-if="loading">
++      <div v-for="n in 6" :key="`skel-${n}`" class="bot-skeleton">
++        <span class="bot-skeleton__avatar"></span>
++        <span class="bot-skeleton__lines"><i></i><i></i></span>
++        <span class="bot-skeleton__chip"></span>
++      </div>
++    </template>
++    <BotCard v-for="(bot, index) in visibleBots" v-else :key="bot.name" :bot="bot" :style="{ '--i': index }"></BotCard>
++  </div>
++</template>
++
++<script>
++  import { mapGetters } from 'vuex';
++  import BotCard from '../Bot/Card.vue';
++  import { BotStatus } from '../../models/Bot';
++
++  export default {
++    name: 'AsfBots',
++    components: { BotCard },
++    data() {
++      return { waited: false };
++    },
++    mounted() {
++      // Skeleton shimmer only while the first bot fetch is in flight;
++      // after 2.5s an empty list is a real empty list, not loading.
++      setTimeout(() => { this.waited = true; }, 2500);
++    },
++    computed: {
++      ...mapGetters({
++        bots: 'bots/bots',
++        selectedBots: 'settings/selectedBots',
++        orderDisabledBotsLast: 'settings/orderDisabledBotsLast',
++        orderBotsNumeric: 'settings/orderBotsNumeric',
++      }),
++      loading() {
++        return !this.waited && this.bots.length === 0;
++      },
++      visibleBots() {
++        const visibleBots = this.bots.filter(bot => bot.isVisible(this.selectedBots)).sort(this.sortDefault());
++        if (this.orderDisabledBotsLast) return visibleBots.sort(this.sortByStatus());
++        return visibleBots;
++      },
++    },
++    methods: {
++      sortDefault() {
++        if (!this.orderBotsNumeric) return undefined;
++
++        return function(a, b) {
++          return a.name - b.name;
++        };
++      },
++      sortByStatus() {
++        // Order: farming -> online -> offline -> disabled
++        // eslint-disable-next-line func-names
++        return function(a, b) {
++          if (a.status === b.status) return 0;
++
++          if (a.status === BotStatus.DISABLED) return 1;
++          if (b.status === BotStatus.DISABLED) return -1;
++
++          if (a.status === BotStatus.FARMING) return -1;
++          if (b.status === BotStatus.FARMING) return 1;
++
++          if (a.status === BotStatus.ONLINE) return -1;
++
++          return 1;
++        };
++      },
++    },
++  };
++</script>
++
++<style lang="scss">
++  .bots {
++    display: grid;
 +    align-content: start;
 +    grid-gap: 0.75em;
 +    grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
-     min-height: 0;
- 
--    @media screen and (max-width: 1366px) {
--      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
--    }
--
-     @media screen and (max-width: 400px) {
-       grid-template-columns: 1fr;
-     }
-   }
- 
--  .bot-placeholder {
--    align-items: center;
--    background: var(--color-background-light);
--    border-radius: 0 0 4px 4px;
--    border-top: 3px solid var(--color-status);
--    cursor: pointer;
--    display: flex;
--    height: 2.25em;
--    justify-content: center;
--    padding: 0.5em;
--    transition: border .3s;
--
--    &--big {
--      font-size: 1.25rem;
--      height: auto;
--    }
--  }
--
--  .bot-placeholder__button {
--    align-items: center;
--    display: flex;
--  }
--
--  .bot-placeholder__name {
--    font-size: 0.8em;
--    font-weight: 600;
--  }
--
--  .bot-placeholder__icon {
--    margin-right: 0.5em;
--  }
- </style>
++    min-height: 0;
++
++    @media screen and (max-width: 400px) {
++      grid-template-columns: 1fr;
++    }
++  }
++
++  /* Skeleton shimmer while bots load (user-approved preview 2026-12-13) */
++  .bot-skeleton {
++    align-items: center;
++    background: var(--color-background-light);
++    border-radius: 16px;
++    display: grid;
++    gap: 0.65em;
++    grid-template-columns: min-content 1fr auto;
++    padding: 0.8em;
++
++    span, i {
++      background: var(--color-input);
++      border-radius: 999px;
++      display: block;
++      overflow: hidden;
++      position: relative;
++    }
++
++    span::after, i::after {
++      animation: bot-skeleton-shimmer 1.25s infinite;
++      background: linear-gradient(100deg, transparent 20%, rgba(255, 255, 255, 0.55) 50%, transparent 80%);
++      content: '';
++      inset: 0;
++      position: absolute;
++      transform: translateX(-100%);
++    }
++
++    &__avatar {
++      border-radius: 50%;
++      height: 2.4em;
++      width: 2.4em;
++    }
++
++    &__lines {
++      background: transparent;
++      overflow: visible;
++
++      &::after {
++        display: none;
++      }
++
++      i:first-child {
++        height: 0.85em;
++        margin-bottom: 0.45em;
++        width: 55%;
++      }
++
++      i:last-child {
++        height: 0.7em;
++        width: 75%;
++      }
++    }
++
++    &__chip {
++      height: 1.4em;
++      width: 4.2em;
++    }
++  }
++
++  @keyframes bot-skeleton-shimmer {
++    to { transform: translateX(100%); }
++  }
++
++  @media (prefers-reduced-motion: reduce) {
++    .bot-skeleton span::after, .bot-skeleton i::after {
++      animation: none;
++    }
++  }
++</style>
 diff --git a/src/components/ASF/BotsFilter.vue b/src/components/XRF/BotsFilter.vue
 similarity index 100%
 rename from src/components/ASF/BotsFilter.vue
 rename to src/components/XRF/BotsFilter.vue
 diff --git a/src/components/ASF/FarmingInfo.vue b/src/components/XRF/FarmingInfo.vue
-similarity index 81%
+similarity index 58%
 rename from src/components/ASF/FarmingInfo.vue
 rename to src/components/XRF/FarmingInfo.vue
-index 9a2996f..89fe95a 100644
+index 9a2996f..fca4b98 100644
 --- a/src/components/ASF/FarmingInfo.vue
 +++ b/src/components/XRF/FarmingInfo.vue
-@@ -35,13 +35,23 @@
+@@ -1,7 +1,7 @@
+ <template>
+   <div class="info-cards">
+     <AsfFarmingInfoCard :title="$t('farming-info-games')" :value="gamesRemaining" icon="gamepad"></AsfFarmingInfoCard>
+-    <AsfFarmingInfoCard :title="$t('farming-info-time')" :value="timeRemaining" icon="clock"></AsfFarmingInfoCard>
++    <AsfFarmingInfoCard :title="$t('farming-info-time')" :value="timeRemainingSeconds" :format="formatDuration" icon="clock"></AsfFarmingInfoCard>
+     <AsfFarmingInfoCard :title="$t('farming-info-cards')" :value="cardsRemaining" icon="clone"></AsfFarmingInfoCard>
+   </div>
+ </template>
+@@ -15,19 +15,23 @@
+   export default {
+     name: 'AsfFarmingInfo',
+     components: { AsfFarmingInfoCard },
++    methods: {
++      formatDuration(seconds) {
++        return humanizeDuration(seconds * 1000, { language: getLocaleForHD() });
++      },
++    },
+     computed: {
+       ...mapGetters({ botsFarmingCount: 'bots/botsFarmingCount' }),
+-      timeRemaining() {
+-        if (this.botsFarmingCount === 0) return '-';
+-        const language = getLocaleForHD();
+-        return humanizeDuration(this.$store.getters['bots/timeRemaining'] * 1000, { language });
++      timeRemainingSeconds() {
++        if (this.botsFarmingCount === 0) return null;
++        return this.$store.getters['bots/timeRemaining'];
+       },
+       gamesRemaining() {
+-        if (this.botsFarmingCount === 0) return '-';
++        if (this.botsFarmingCount === 0) return null;
+         return this.$store.getters['bots/gamesRemaining'];
+       },
+       cardsRemaining() {
+-        if (this.botsFarmingCount === 0) return '-';
++        if (this.botsFarmingCount === 0) return null;
+         return this.$store.getters['bots/cardsRemaining'];
+       },
+     },
+@@ -35,13 +39,23 @@
  </script>
  
  <style lang="scss">
@@ -5695,92 +6274,110 @@ index 9a2996f..89fe95a 100644
      }
    }
  </style>
-diff --git a/src/components/ASF/FarmingInfoCard.vue b/src/components/XRF/FarmingInfoCard.vue
-similarity index 52%
-rename from src/components/ASF/FarmingInfoCard.vue
-rename to src/components/XRF/FarmingInfoCard.vue
-index 2d7fd44..65c2b52 100644
---- a/src/components/ASF/FarmingInfoCard.vue
+diff --git a/src/components/XRF/FarmingInfoCard.vue b/src/components/XRF/FarmingInfoCard.vue
+new file mode 100644
+index 0000000..37eb71a
+--- /dev/null
 +++ b/src/components/XRF/FarmingInfoCard.vue
-@@ -1,15 +1,12 @@
- <template>
-   <div class="info-card">
--    <div class="info-card__icon">
--      <FontAwesomeIcon :icon="icon"></FontAwesomeIcon>
--    </div>
-     <div class="info-card__body">
--      <p class="info-card__title">
--        {{ title }}
--      </p>
-       <p class="info-card__value">
-         {{ value }}
-       </p>
+@@ -0,0 +1,98 @@
++<template>
++  <div class="info-card">
++    <div class="info-card__body">
++      <p class="info-card__value">
++        {{ displayValue }}
++      </p>
 +      <p class="info-card__title">
 +        {{ title }}
 +      </p>
-     </div>
-   </div>
- </template>
-@@ -26,46 +23,31 @@
- </script>
- 
- <style lang="scss">
--  .info-card {
--    background: var(--color-background-light);
--    display: grid;
--    grid-template-columns: auto 1fr;
--  }
--
--  .info-card__icon {
--    align-items: center;
--    background: var(--color-theme);
--    color: var(--color-text);
--    display: flex;
--    font-size: 2.1em;
--    height: 4rem;
--    justify-content: center;
--    width: 4rem;
--  }
--
-   .info-card__body {
--    display: flex;
--    flex-direction: column;
--    justify-content: space-between;
-     overflow: hidden;
--    padding: 5px 10px;
-   }
- 
--  .info-card__title {
--    font-size: 0.9em;
++    </div>
++  </div>
++</template>
++
++<script>
++  export default {
++    name: 'AsfFarmingInfoCard',
++    props: {
++      icon: String,
++      // Numeric value to count up to; null shows '-'.
++      value: { type: Number, default: null },
++      // Formats the animated number (e.g. seconds -> humanized duration).
++      format: { type: Function, default: null },
++      title: String,
++    },
++    data() {
++      return { shown: 0 };
++    },
++    computed: {
++      displayValue() {
++        if (this.value === null || this.value === undefined) return '-';
++        return this.format ? this.format(Math.round(this.shown)) : Math.round(this.shown);
++      },
++    },
++    watch: {
++      value: {
++        immediate: true,
++        handler(next) {
++          if (next === null || next === undefined) return;
++          this.animateTo(next);
++        },
++      },
++    },
++    beforeDestroy() {
++      if (this._raf) cancelAnimationFrame(this._raf);
++    },
++    methods: {
++      // Count-up (user-approved preview 2026-12-13): ease-out over 1.1s
++      // from the currently shown number to the new one.
++      animateTo(target) {
++        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
++          this.shown = target;
++          return;
++        }
++        const from = this.shown;
++        const start = performance.now();
++        const step = (now) => {
++          const p = Math.min(1, (now - start) / 1100);
++          const eased = 1 - Math.pow(1 - p, 3);
++          this.shown = from + (target - from) * eased;
++          if (p < 1) this._raf = requestAnimationFrame(step);
++        };
++        if (this._raf) cancelAnimationFrame(this._raf);
++        this._raf = requestAnimationFrame(step);
++      },
++    },
++  };
++</script>
++
++<style lang="scss">
++  .info-card__body {
++    overflow: hidden;
++  }
++
 +  .info-card__value {
 +    font-size: clamp(1em, 4.5vw, 1.5em);
++    font-variant-numeric: tabular-nums;
 +    font-weight: 600;
 +    letter-spacing: -0.03em;
 +    line-height: 1.1;
-     margin: 0;
--    text-transform: uppercase;
-     overflow: hidden;
-     text-overflow: ellipsis;
-     white-space: nowrap;
-   }
- 
--  .info-card__value {
--    font-weight: 600;
--    font-size: 1.2em;
--    margin: 0;
++    margin: 0;
++    overflow: hidden;
++    text-overflow: ellipsis;
++    white-space: nowrap;
++  }
++
 +  .info-card__title {
 +    color: var(--color-text-secondary);
 +    font-size: 0.8em;
 +    margin: 0.3em 0 0;
-     overflow: hidden;
-     text-overflow: ellipsis;
-     white-space: nowrap;
++    overflow: hidden;
++    text-overflow: ellipsis;
++    white-space: nowrap;
 +
 +    &::first-letter {
 +      text-transform: uppercase;
 +    }
-   }
- </style>
++  }
++</style>
 diff --git a/src/components/ASF/Log.vue b/src/components/XRF/Log.vue
 similarity index 100%
 rename from src/components/ASF/Log.vue
@@ -5901,6 +6498,38 @@ index fe1efb0..0000000
 -    width: 20px;
 -  }
 -</style>
+diff --git a/src/directives/magnetic.js b/src/directives/magnetic.js
+new file mode 100644
+index 0000000..193093c
+--- /dev/null
++++ b/src/directives/magnetic.js
+@@ -0,0 +1,26 @@
++// Magnetic hover (user-approved preview 2026-12-13): primary buttons
++// shift a few px toward the cursor and spring back on leave.
++// Fine-pointer large layouts only.
++export default {
++  bind(el, binding) {
++    const base = binding.value || '';
++    if (!window.matchMedia('(hover: hover) and (pointer: fine) and (min-width: 701px)').matches) return;
++    el._magneticMove = (e) => {
++      const r = el.getBoundingClientRect();
++      const dx = (e.clientX - r.left - r.width / 2) / r.width;
++      const dy = (e.clientY - r.top - r.height / 2) / r.height;
++      el.style.transform = `${base} translate(${dx * 7}px, ${dy * 5}px)`;
++    };
++    el._magneticLeave = () => {
++      el.style.transition = 'transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1)';
++      el.style.transform = base;
++      setTimeout(() => { el.style.transition = ''; }, 460);
++    };
++    el.addEventListener('pointermove', el._magneticMove);
++    el.addEventListener('pointerleave', el._magneticLeave);
++  },
++  unbind(el) {
++    if (el._magneticMove) el.removeEventListener('pointermove', el._magneticMove);
++    if (el._magneticLeave) el.removeEventListener('pointerleave', el._magneticLeave);
++  },
++};
 diff --git a/src/i18n/locale/README.md b/src/i18n/locale/README.md
 index 3ae9c5b..4f1d0e4 100644
 --- a/src/i18n/locale/README.md
@@ -7151,7 +7780,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..3ea4216 100644
+index d25fe57..4e50c11 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -7363,7 +7992,7 @@ index d25fe57..3ea4216 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -195,27 +218,14 @@
+@@ -195,31 +218,20 @@
    "notification-position-left-top": "Left top",
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
@@ -7391,7 +8020,13 @@ index d25fe57..3ea4216 100644
    "remote-access": "Remote access",
    "reset": "Reset",
    "restart": "Restart",
-@@ -229,34 +239,25 @@
+   "restart-complete": "Restarted!",
++  "restart-confirm-text": "The panel will disconnect briefly while the app restarts. Bots reconnect automatically.",
++  "restart-confirm-title": "Restart XRFarm?",
+   "restart-failure": "Restart not detected within timeout",
+   "restart-initiated": "Restarting...",
+   "save": "Save",
+@@ -229,34 +241,27 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -7405,6 +8040,8 @@ index d25fe57..3ea4216 100644
    "setup-restart": "Restart in progress, please wait...",
    "setup-update": "Update in progress, please wait...",
    "shutdown": "Shutdown",
++  "shutdown-confirm-text": "The app will stop completely and the panel will go offline until it is started again from the server.",
++  "shutdown-confirm-title": "Shutdown XRFarm?",
    "shutdown-message": "Shutting down, good bye!",
 -  "sidebar-boxed-layout": "Boxed layout",
    "sidebar-dark-mode": "Dark mode",
@@ -7432,7 +8069,7 @@ index d25fe57..3ea4216 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -270,17 +271,18 @@
+@@ -270,17 +275,19 @@
    "tooltip-instant": "Instant",
    "trade": "Trade",
    "ui-config": "UI Config",
@@ -7457,7 +8094,8 @@ index d25fe57..3ea4216 100644
 +  "login-button": "LogIn",
 +  "config-invalid-values": "Some values are invalid. Fix the highlighted fields and try again.",
 +  "config-xrf-save-failed": "The XRF config was not saved. Your edits are still on this page.",
-+  "bot-create-timeout": "The bot did not appear after creation. Check the log, then try again."
++  "bot-create-timeout": "The bot did not appear after creation. Check the log, then try again.",
++  "yes": "Yes"
  }
 diff --git a/src/i18n/locale/el-GR.json b/src/i18n/locale/el-GR.json
 deleted file mode 100644
@@ -20084,7 +20722,7 @@ index 6bc3e20..0000000
 -  }
 -</style>
 diff --git a/src/views/Bots.vue b/src/views/Bots.vue
-index 48d515c..bdf816a 100644
+index 48d515c..e09c92f 100644
 --- a/src/views/Bots.vue
 +++ b/src/views/Bots.vue
 @@ -1,15 +1,22 @@
@@ -20094,7 +20732,7 @@ index 48d515c..bdf816a 100644
 +    <div class="bots-toolbar">
 +      <h1 class="bots-toolbar__title">{{ $t('bots') }} <span class="bots-toolbar__count">— {{ onlineCount }} online</span></h1>
 +      <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-create' }">
-+        <button class="button" @click="navigate">{{ $t('bot-new') }}</button>
++        <button v-magnetic class="button" @click="navigate">{{ $t('bot-new') }}</button>
 +      </router-link>
 +    </div>
      <AsfBots></AsfBots>
@@ -20284,7 +20922,7 @@ index 45901f5..9912ad5 100644
  </script>
 diff --git a/src/views/Config.vue b/src/views/Config.vue
 new file mode 100644
-index 0000000..32f3946
+index 0000000..6d2ae43
 --- /dev/null
 +++ b/src/views/Config.vue
 @@ -0,0 +1,126 @@
@@ -20309,7 +20947,7 @@ index 0000000..32f3946
 +      </section>
 +    </div>
 +
-+    <button type="button" class="button button--confirm config-merged__save" :disabled="saving" @click="saveAll">
++    <button v-magnetic="'translateX(-50%)'" type="button" class="button button--confirm config-merged__save" :disabled="saving" @click="saveAll">
 +      <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
 +      <span v-else>{{ $t('save') }}</span>
 +    </button>
