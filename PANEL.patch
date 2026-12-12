@@ -1,5 +1,5 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..2320dc9 100644
+index 0fd55f4..43b5003 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -1,12 +1,16 @@
@@ -24,7 +24,7 @@ index 0fd55f4..2320dc9 100644
      </section>
  
      <AppModal></AppModal>
-@@ -15,44 +19,72 @@
+@@ -15,44 +19,103 @@
  </template>
  
  <script>
@@ -67,10 +67,10 @@ index 0fd55f4..2320dc9 100644
 +        version: 'xrf/version',
 +        buildVariant: 'xrf/buildVariant',
          status: 'auth/status',
++        bots: 'bots/bots',
        }),
 -      themeClass() {
 -        return `theme-${this.theme}`;
--      },
 +    },
 +    mounted() {
 +      // Spotlight dot grid (user-approved preview 2026-12-12): dots near
@@ -100,10 +100,40 @@ index 0fd55f4..2320dc9 100644
 +      };
 +      loop();
 +    },
++    methods: {
++      // Live favicon (user-approved polish preview 2026-12-13): green
++      // dot on the tab icon while any bot is connected.
++      updateFavicon(online) {
++        if (this._faviconOnline === online) return;
++        this._faviconOnline = online;
++        const link = document.querySelector('link[rel="shortcut icon"]');
++        if (!link) return;
++        if (!online) {
++          link.href = `${window.__BASE_PATH__ || '/'}images/logo.png`;
++          return;
++        }
++        const img = new Image();
++        img.onload = () => {
++          const canvas = document.createElement('canvas');
++          canvas.width = canvas.height = 64;
++          const ctx = canvas.getContext('2d');
++          ctx.drawImage(img, 0, 0, 64, 64);
++          ctx.fillStyle = '#22c55e';
++          ctx.beginPath();
++          ctx.arc(52, 52, 10, 0, Math.PI * 2);
++          ctx.fill();
++          ctx.lineWidth = 4;
++          ctx.strokeStyle = '#f4efe6';
++          ctx.stroke();
++          link.href = canvas.toDataURL('image/png');
++        };
++        img.src = `${window.__BASE_PATH__ || '/'}images/logo.png`;
+       },
+     },
 +    beforeDestroy() {
 +      if (this._dotGlowMove) window.removeEventListener('pointermove', this._dotGlowMove);
 +      if (this._dotGlowRaf) cancelAnimationFrame(this._dotGlowRaf);
-     },
++    },
      watch: {
        darkMode: {
          immediate: true,
@@ -113,7 +143,20 @@ index 0fd55f4..2320dc9 100644
          },
        },
        $route: {
-@@ -75,24 +107,6 @@
+@@ -61,6 +124,12 @@
+           document.body.style.overflowY = (value.meta.modal) ? 'hidden' : 'auto';
+         },
+       },
++      bots: {
++        immediate: true,
++        handler(bots) {
++          this.updateFavicon(bots.some(bot => bot.isConnected));
++        },
++      },
+       status: {
+         immediate: true,
+         handler(value) {
+@@ -75,24 +144,6 @@
          },
        },
      },
@@ -138,7 +181,7 @@ index 0fd55f4..2320dc9 100644
    };
  </script>
  
-@@ -101,35 +115,34 @@
+@@ -101,35 +152,34 @@
    @import './style/components';
  
    :root {
@@ -190,17 +233,38 @@ index 0fd55f4..2320dc9 100644
      font-size: 16px;
      height: 100%;
    }
-@@ -168,77 +181,31 @@
+@@ -152,93 +202,72 @@
+     }
    }
  
-   .app {
+-  ::-webkit-scrollbar {
+-    background-color: var(--color-background-dark);
+-    height: 10px;
+-    width: 10px;
++  /* Polish pack (user-approved preview 2026-12-13): brand selection,
++     focus glow, slim rounded scrollbar. */
++  ::selection {
++    background: rgba(232, 106, 44, 0.28);
+   }
+ 
+-  ::-webkit-scrollbar-thumb {
+-    background: #333;
+-    border-radius: 2px;
+-  }
+-
+-  a {
+-    text-decoration: none;
+-  }
+-
+-  .app {
 -    background: var(--color-background);
-+    background-color: var(--color-background);
-+    background-image: radial-gradient(circle, rgba(60, 48, 28, 0.09) 1px, transparent 1.4px);
-+    background-size: 22px 22px;
-     color: var(--color-text-dark);
-     width: 100%;
-     -webkit-overflow-scrolling: touch;
+-    color: var(--color-text-dark);
+-    width: 100%;
+-    -webkit-overflow-scrolling: touch;
++  input:focus, textarea:focus, select:focus {
++    box-shadow: 0 0 0 3px rgba(232, 106, 44, 0.45);
++    outline: none;
++    transition: box-shadow 0.25s;
    }
  
 -  .app--small-navigation {
@@ -215,65 +279,90 @@ index 0fd55f4..2320dc9 100644
 -      overflow-x: hidden;
 -      position: relative;
 -    }
--  }
--
-   .app--dark-mode {
++  ::-webkit-scrollbar {
++    background-color: transparent;
++    height: 6px;
++    width: 6px;
+   }
+ 
+-  .app--dark-mode {
 -    --color-background: #111;
 -    --color-background-light: #222;
 -    --color-background-modal: #2d2d2d;
 -    --color-text: #e0e0e0;
 -    --color-text-dark: #94999b;
-+    background-image: radial-gradient(circle, rgba(255, 255, 255, 0.07) 1px, transparent 1.4px);
-+    --color-background: #242424;
-+    --color-background-light: #2e2e2e;
-+    --color-background-modal: #2b2b2b;
-+    --color-text: #fff;
-+    --color-text-dark: #fff;
-     --color-text-info: #ffa500;
+-    --color-text-info: #ffa500;
 -    --color-border: rgba(0, 0, 0, .5);
 -    --color-text-secondary: #{darken(#bfbfbf, 10)};
 -    --color-text-disabled: #{darken(#bfbfbf, 20)};
 -    --color-button-default: #4f5454;
 -    --color-releases-pre: var(--color-text-dark);
 -    --color-releases-code: rgb(205 217 229 / 15%);
--  }
--
++  ::-webkit-scrollbar-track {
++    background: transparent;
+   }
+ 
 -  .theme-blue {
 -    --color-theme: #{$color-theme-blue};
 -    --color-theme-dark: #{darken($color-theme-blue, 5)};
 -    --color-theme-light: #{lighten($color-theme-blue, 5)};
--  }
--
++  ::-webkit-scrollbar-thumb {
++    background: rgba(140, 128, 105, 0.45);
++    border-radius: 999px;
+   }
+ 
 -  .theme-red {
 -    --color-theme: #{$color-theme-red};
 -    --color-theme-dark: #{darken($color-theme-red, 5)};
 -    --color-theme-light: #{lighten($color-theme-red, 5)};
 -    --color-button-cancel: #{darken($color-theme-orange, 5)};
 -    --color-button-cancel-active: #{$color-theme-orange};
--  }
--
++  ::-webkit-scrollbar-thumb:hover {
++    background: rgba(232, 106, 44, 0.7);
+   }
+ 
 -  .theme-teal {
 -    --color-theme: #{$color-theme-teal};
 -    --color-theme-dark: #{darken($color-theme-teal, 5)};
 -    --color-theme-light: #{lighten($color-theme-teal, 5)};
--  }
--
++  html {
++    scrollbar-color: rgba(140, 128, 105, 0.45) transparent;
++    scrollbar-width: thin;
+   }
+ 
 -  .theme-purple {
 -    --color-theme: #{$color-theme-purple};
 -    --color-theme-dark: #{darken($color-theme-purple, 5)};
 -    --color-theme-light: #{lighten($color-theme-purple, 5)};
--  }
--
++  a {
++    text-decoration: none;
+   }
+ 
 -  .theme-green {
 -    --color-theme: #{$color-theme-green};
 -    --color-theme-dark: #{darken($color-theme-green, 5)};
 -    --color-theme-light: #{lighten($color-theme-green, 5)};
--  }
--
++  .app {
++    background-color: var(--color-background);
++    background-image: radial-gradient(circle, rgba(60, 48, 28, 0.09) 1px, transparent 1.4px);
++    background-size: 22px 22px;
++    color: var(--color-text-dark);
++    width: 100%;
++    -webkit-overflow-scrolling: touch;
+   }
+ 
 -  .theme-orange {
 -    --color-theme: #{$color-theme-orange};
 -    --color-theme-dark: #{darken($color-theme-orange, 5)};
 -    --color-theme-light: #{lighten($color-theme-orange, 5)};
++  .app--dark-mode {
++    background-image: radial-gradient(circle, rgba(255, 255, 255, 0.07) 1px, transparent 1.4px);
++    --color-background: #242424;
++    --color-background-light: #2e2e2e;
++    --color-background-modal: #2b2b2b;
++    --color-text: #fff;
++    --color-text-dark: #fff;
++    --color-text-info: #ffa500;
 +    --color-border: rgba(255, 255, 255, .1);
 +    --color-text-secondary: #a8a29a;
 +    --color-text-disabled: #8a857c;
@@ -286,7 +375,7 @@ index 0fd55f4..2320dc9 100644
    }
  
    .content {
-@@ -247,8 +214,7 @@
+@@ -247,8 +276,7 @@
      grid-template-rows: 1fr auto;
      grid-template-areas: 'main' 'footer';
      min-height: 100vh;
@@ -296,7 +385,7 @@ index 0fd55f4..2320dc9 100644
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +224,133 @@
+@@ -258,12 +286,133 @@
        min-width: 0;
  
        &.main-container--fullheight {
@@ -2207,7 +2296,7 @@ index 873a459..12357f9 100644
    }
  </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..6b6cd4f 100644
+index a5425fc..622e9a1 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
 @@ -1,105 +1,29 @@
@@ -2325,7 +2414,7 @@ index a5425fc..6b6cd4f 100644
        },
      },
    };
-@@ -107,28 +31,86 @@
+@@ -107,28 +31,99 @@
  
  <style lang="scss" scoped>
    .bot {
@@ -2346,8 +2435,21 @@ index a5425fc..6b6cd4f 100644
 +    position: relative;
 +
 +    /* Staggered entrance (user-approved preview 2026-12-13) */
-+    animation: bot-card-in 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
++    animation: bot-card-in 0.55s cubic-bezier(0.22, 1, 0.36, 1) backwards;
++    box-shadow: 0 8px 24px rgba(60, 48, 28, 0.08);
++    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.28s;
 +    animation-delay: calc(var(--i, 0) * 70ms);
++  }
++
++  /* Hover lift + press (user-approved polish preview 2026-12-13) */
++  .bot:hover {
++    box-shadow: 0 18px 36px rgba(60, 48, 28, 0.15);
++    transform: translateY(-3px);
++  }
++
++  .bot:active {
++    box-shadow: 0 6px 16px rgba(60, 48, 28, 0.10);
++    transform: translateY(0) scale(0.985);
 +  }
 +
 +  @keyframes bot-card-in {
@@ -2422,7 +2524,7 @@ index a5425fc..6b6cd4f 100644
      overflow: hidden;
    }
  
-@@ -140,34 +122,69 @@
+@@ -140,34 +135,69 @@
    }
  
    .bot__status-property--name {
@@ -2468,9 +2570,7 @@ index a5425fc..6b6cd4f 100644
 +    position: relative;
 +    width: 0.55em;
 +  }
- 
--    &:hover {
--      color: var(--color-text-dark);
++
 +  /* Breathing status pulse for live bots (user-approved preview
 +     2026-12-13); offline/disabled stay still. */
 +  .status--online .bot__chip-dot::after,
@@ -2482,7 +2582,9 @@ index a5425fc..6b6cd4f 100644
 +    inset: -4px;
 +    position: absolute;
 +  }
-+
+ 
+-    &:hover {
+-      color: var(--color-text-dark);
 +  @keyframes bot-status-pulse {
 +    0% {
 +      opacity: 0.75;
@@ -2989,10 +3091,10 @@ index f0fd337..f04be3a 100644
 -</style>
 diff --git a/src/components/Config/Fields/EnumDropdown.vue b/src/components/Config/Fields/EnumDropdown.vue
 new file mode 100644
-index 0000000..0ca6fc0
+index 0000000..2c5cdf0
 --- /dev/null
 +++ b/src/components/Config/Fields/EnumDropdown.vue
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,320 @@
 +<template>
 +  <div class="enum-dropdown" :class="{ 'enum-dropdown--open': open }">
 +    <button
@@ -3215,7 +3317,7 @@ index 0000000..0ca6fc0
 +    height: 7px;
 +    margin-left: 1rem;
 +    transform: rotate(45deg) translateY(-2px);
-+    transition: transform .2s;
++    transition: transform .3s cubic-bezier(0.34, 1.56, 0.64, 1);
 +    width: 7px;
 +  }
 +
@@ -3224,6 +3326,7 @@ index 0000000..0ca6fc0
 +  }
 +
 +  .enum-dropdown__menu {
++    animation: enum-menu-in 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 +    background: var(--color-background-light);
 +    border-radius: 16px;
 +    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
@@ -3243,9 +3346,34 @@ index 0000000..0ca6fc0
 +    }
 +  }
 +
++  @keyframes enum-menu-in {
++    from {
++      opacity: 0;
++      transform: translateY(-6px) scale(0.98);
++    }
++
++    to {
++      opacity: 1;
++      transform: none;
++    }
++  }
++
 +  .enum-dropdown__menu--up {
++    animation-name: enum-menu-in-up;
 +    bottom: calc(100% + 0.5rem);
 +    top: auto;
++  }
++
++  @keyframes enum-menu-in-up {
++    from {
++      opacity: 0;
++      transform: translateY(6px) scale(0.98);
++    }
++
++    to {
++      opacity: 1;
++      transform: none;
++    }
 +  }
 +
 +  .enum-dropdown__option {
@@ -19681,7 +19809,7 @@ index eb4686c..5d846be 100644
  
  	@media screen and (max-width: 600px) {
 diff --git a/src/style/_tooltip.scss b/src/style/_tooltip.scss
-index afb002f..b1f5375 100644
+index afb002f..54f5cc2 100644
 --- a/src/style/_tooltip.scss
 +++ b/src/style/_tooltip.scss
 @@ -7,7 +7,7 @@
@@ -19693,6 +19821,23 @@ index afb002f..b1f5375 100644
  		padding: 0.25em 0.75em;
  	}
  
+@@ -84,12 +84,14 @@
+ 	&[aria-hidden='true'] {
+ 		visibility: hidden;
+ 		opacity: 0;
+-		transition: opacity .15s, visibility .15s;
++		transform: scale(0.92);
++		transition: opacity .18s, visibility .18s, transform .18s;
+ 	}
+ 
+ 	&[aria-hidden='false'] {
+ 		visibility: visible;
+ 		opacity: 1;
+-		transition: opacity .15s;
++		transform: scale(1);
++		transition: opacity .22s, transform .22s cubic-bezier(0.34, 1.56, 0.64, 1);
+ 	}
+ }
 diff --git a/src/style/_typhography.scss b/src/style/_typhography.scss
 index ad66b12..267790c 100644
 --- a/src/style/_typhography.scss
