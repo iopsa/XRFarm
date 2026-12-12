@@ -14358,7 +14358,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..8466b40 100644
+index 1ce4eb8..9908b58 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -14394,7 +14394,7 @@ index 1ce4eb8..8466b40 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,167 @@
+@@ -40,3 +42,174 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -14530,9 +14530,16 @@ index 1ce4eb8..8466b40 100644
 +}
 +
 +.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons {
++	align-items: center;
 +	display: flex;
 +	gap: 0.8em;
 +	justify-content: center;
++	position: relative;
++}
++
++.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--link {
++	position: absolute;
++	right: 0;
 +}
 +
 +.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child,
