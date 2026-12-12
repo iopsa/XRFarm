@@ -1,5 +1,5 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..43b5003 100644
+index 0fd55f4..8d24129 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -1,12 +1,16 @@
@@ -261,7 +261,7 @@ index 0fd55f4..43b5003 100644
 -    color: var(--color-text-dark);
 -    width: 100%;
 -    -webkit-overflow-scrolling: touch;
-+  input:focus, textarea:focus, select:focus {
++  input:focus:not(.terminal__input), textarea:focus, select:focus {
 +    box-shadow: 0 0 0 3px rgba(232, 106, 44, 0.45);
 +    outline: none;
 +    transition: box-shadow 0.25s;
