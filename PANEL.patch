@@ -1,5 +1,5 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..8f1f28f 100644
+index 0fd55f4..0b27d47 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -1,12 +1,14 @@
@@ -93,7 +93,7 @@ index 0fd55f4..8f1f28f 100644
 +        // Fade in and out at the same slow rate, radius growing/shrinking
 +        // with alpha, so the glow blooms and dissolves symmetrically
 +        // (user request 2026-12-12).
-+        alpha += (target - alpha) * 0.022;
++        alpha += (target - alpha) * 0.05;
 +        root.style.setProperty('--dot-x', `${x}px`);
 +        root.style.setProperty('--dot-y', `${y}px`);
 +        root.style.setProperty('--dot-alpha', alpha.toFixed(3));
