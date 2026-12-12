@@ -3662,64 +3662,907 @@ index 0000000..bbbddf7
 +    },
 +  };
 +</script>
-diff --git a/src/components/MassEditor/Check.vue b/src/components/MassEditor/Check.vue
-index 4b9d65d..7c88b7d 100644
---- a/src/components/MassEditor/Check.vue
-+++ b/src/components/MassEditor/Check.vue
-@@ -93,7 +93,7 @@
-       async saveConfigForBot(config, bot) {
-         try {
-           // fetch current bot config
--          const { [bot.name]: { BotConfig: oldConfig } } = await this.$http.get(`bot/${bot.name}`);
-+          const { [bot.name]: { BotConfig: oldConfig } } = await this.$http.get(`bot/${encodeURIComponent(bot.name)}`);
+diff --git a/src/components/MassEditor/Bots.vue b/src/components/MassEditor/Bots.vue
+index 431d125..edd9f00 100644
+--- a/src/components/MassEditor/Bots.vue
++++ b/src/components/MassEditor/Bots.vue
+@@ -1,77 +1,134 @@
+ <template>
+-  <div class="mass-editor">
+-    <div class="mass-editor__title">
+-      {{ $t('mass-editor-bots') }}
++  <section class="mass-card" :aria-label="$t('mass-editor-step-bots')">
++    <div class="mass-card__head">
++      <div>
++        <h2 class="mass-card__title">1 · {{ $t('mass-editor-step-bots') }}</h2>
++        <p class="mass-card__desc">{{ $t('mass-editor-bots-desc') }}</p>
++      </div>
++    </div>
  
-           // we do not want to save identical config
-           if (isSameConfig(config, oldConfig)) return;
-@@ -101,7 +101,7 @@
-           // overwrite current bot config with new one
-           const botConfig = { ...oldConfig, ...config };
- 
--          await this.$http.post(`bot/${bot.name}`, { botConfig });
-+          await this.$http.post(`bot/${encodeURIComponent(bot.name)}`, { botConfig });
- 
-           this.savedConfig = true;
-         } catch (err) {
-diff --git a/src/components/MassEditor/Value.vue b/src/components/MassEditor/Value.vue
-index 1210f24..f5c2405 100644
---- a/src/components/MassEditor/Value.vue
-+++ b/src/components/MassEditor/Value.vue
-@@ -8,7 +8,7 @@
-           {{ $t('back') }}
-         </button>
- 
--        <button class="button" @click="$emit('next')">
-+        <button class="button" @click="onNext">
-           {{ $t('next') }}
-         </button>
+-      <div class="mass-editor__navigation pull-right">
+-        <div v-tooltip.left="nextTitle">
+-          <!-- https://stackoverflow.com/questions/53748739/v-tooltip-stops-working-when-element-is-disabled -->
+-          <button class="button" :disabled="isNextDisabled" @click="$emit('next')">
+-            {{ $t('next') }}
++    <div class="mass-bots__tools">
++      <input
++        v-model="search"
++        type="search"
++        class="mass-bots__search"
++        :placeholder="$t('mass-editor-search-bots', { n: bots.length })"
++        :aria-label="$t('mass-editor-search-bots', { n: bots.length })"
++      >
++      <button type="button" class="mass-bots__ghost" @click="$emit('select-all')">{{ $t('mass-editor-bots-select-short') }}</button>
++      <button type="button" class="mass-bots__ghost" @click="$emit('deselect-all')">{{ $t('mass-editor-bots-deselect-short') }}</button>
++      <span class="mass-bots__count">{{ $t('mass-editor-selected-count', { n: selectedBots.length, m: bots.length }) }}</span>
++    </div>
++
++    <div v-if="filteredBots.length" class="mass-bots__scrollwrap">
++      <div ref="scroll" class="mass-bots__scroll" @scroll="updateFade">
++        <div class="mass-bots__grid">
++          <button
++            v-for="bot in filteredBots"
++            :key="bot.name"
++            type="button"
++            class="mass-bot"
++            :class="{
++              'mass-bot--selected': isSelected(bot),
++              'mass-bot--dim': selectedBots.length > 0 && !isSelected(bot)
++            }"
++            :aria-pressed="isSelected(bot) ? 'true' : 'false'"
++            @click="$emit('update', bot)"
++          >
++            <span class="mass-bot__check">✓</span>
++            <img class="mass-bot__avatar" :src="bot.avatarURL" :alt="bot.name">
++            <span class="mass-bot__name">{{ bot.viewableName }}</span>
++            <span class="mass-bot__status">
++              <span class="mass-bot__dot" :class="`mass-bot__dot--${bot.status}`"></span>
++              {{ bot.statusText }}
++            </span>
+           </button>
+         </div>
        </div>
-@@ -16,6 +16,7 @@
+-    </div>
+-
+-    <div class="mass-editor__content">
+-      <div class="mass-editor__content-controls">
+-        <button class="button button--small mb pull-right" @click="$emit('toggle')">
+-          <span>{{ toggleBotsText }}</span>
+-        </button>
++      <div v-if="showFade" class="mass-bots__fade"></div>
++      <div v-if="showFade" class="mass-bots__hint">
++        {{ $t('mass-editor-showing', { n: filteredBots.length, m: bots.length }) }}
+       </div>
++    </div>
++    <p v-else class="mass-card__empty">{{ $t('mass-editor-no-bots-match') }}</p>
  
-     <div class="mass-editor__content">
-       <ConfigEditor
-+        ref="editor"
-         :fields="selectedProperties"
-         :categories="displayCategories ? categories : null"
-         :model="config"
-@@ -47,5 +48,14 @@
-         return this.$t('mass-editor-values', { n: this.selectedProperties.length });
-       },
+-      <BotsView
+-        :selectedBotNames="selectedBotNames"
+-        :selectable="selectable"
+-        :bots="bots"
+-        @update="update"
+-      ></BotsView>
++    <div v-if="selectedBots.length" class="mass-bots__selected">
++      <span class="mass-bots__selected-label">{{ $t('mass-editor-selected') }}</span>
++      <span v-for="bot in visibleSelected" :key="bot.name" class="mass-chip">
++        {{ bot.name }}
++        <button
++          type="button"
++          class="mass-chip__x"
++          :aria-label="`${$t('mass-editor-bots-deselect-short')} ${bot.name}`"
++          @click="$emit('update', bot)"
++        >✕</button>
++      </span>
++      <button v-if="hiddenSelectedCount && !showAllSelected" type="button" class="mass-chip mass-chip--more" @click="showAllSelected = true">
++        {{ $t('mass-editor-more', { n: hiddenSelectedCount }) }}
++      </button>
++      <button v-else-if="showAllSelected && selectedBots.length > 8" type="button" class="mass-chip mass-chip--more" @click="showAllSelected = false">
++        {{ $t('mass-editor-show-less') }}
++      </button>
+     </div>
+-  </div>
++  </section>
+ </template>
+ 
+ <script>
+-  import BotsView from './partials/BotsView.vue';
+-
++  // Bots card: selection grid in a bounded-height scroller, so 50
++  // bots scroll inside the card instead of lengthening the page
++  // (approved 50-bot preview). Search filters by name; the summary
++  // chips under the grid fold after the first eight.
+   export default {
+     name: 'MassEditorBots',
+-    components: {
+-      BotsView,
+-    },
+     props: {
+       selectedBots: { type: Array, required: true },
+-      selectable: { type: Boolean, default: true },
+       bots: { type: Array, required: true },
      },
-+    methods: {
-+      onNext() {
-+        if (this.$refs.editor && !this.$refs.editor.isValid) {
-+          this.$error(this.$t('config-invalid-values'));
-+          return;
-+        }
-+        this.$emit('next');
++    data() {
++      return {
++        search: '',
++        showAllSelected: false,
++        scrolledToBottom: false,
++      };
++    },
+     computed: {
+       selectedBotNames() {
+         return this.selectedBots.map(bot => bot.name);
+       },
+-      nextTitle() {
+-        return (this.selectedBots.length === 0) ? this.$t('mass-editor-bots-disabled') : null;
++      filteredBots() {
++        const query = this.search.trim().toLowerCase();
++        if (!query) return this.bots;
++        return this.bots.filter(bot => bot.name.toLowerCase().includes(query)
++          || (bot.viewableName && bot.viewableName.toLowerCase().includes(query)));
++      },
++      visibleSelected() {
++        return (this.showAllSelected) ? this.selectedBots : this.selectedBots.slice(0, 8);
+       },
+-      isNextDisabled() {
+-        return this.selectedBots.length === 0;
++      hiddenSelectedCount() {
++        return Math.max(0, this.selectedBots.length - 8);
+       },
+-      toggleBotsText() {
+-        if (this.selectedBots.length === this.bots.length) return this.$t('mass-editor-bots-deselect');
+-        return this.$t('mass-editor-bots-select');
++      showFade() {
++        return this.filteredBots.length > 15 && !this.scrolledToBottom;
 +      },
 +    },
++    watch: {
++      search() {
++        this.scrolledToBottom = false;
++        this.$nextTick(this.updateFade);
+       },
+     },
++    mounted() {
++      this.updateFade();
++    },
+     methods: {
+-      update(bot) {
+-        this.$emit('update', bot);
++      isSelected(bot) {
++        return this.selectedBotNames.includes(bot.name);
++      },
++      updateFade() {
++        const el = this.$refs.scroll;
++        if (!el) return;
++        this.scrolledToBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 4;
+       },
+     },
    };
  </script>
+-
+-<style lang="scss">
+-  .mass-editor__content-controls {
+-    display: flex;
+-  }
+-
+-  .mb {
+-      margin-bottom: 1em;
+-    }
+-</style>
+diff --git a/src/components/MassEditor/Check.vue b/src/components/MassEditor/Check.vue
+index 4b9d65d..be882d3 100644
+--- a/src/components/MassEditor/Check.vue
++++ b/src/components/MassEditor/Check.vue
+@@ -1,119 +1,150 @@
+ <template>
+-  <div class="mass-editor">
+-    <div class="mass-editor__title">
+-      {{ title }}
++  <section class="mass-card" :aria-label="$t('mass-editor-step-check')">
++    <h2 class="mass-card__title">4 · {{ $t('mass-editor-step-check') }}</h2>
++    <p class="mass-card__desc">{{ description }}</p>
+ 
+-      <div class="mass-editor__navigation pull-right">
+-        <button v-if="!saving" class="button" @click="$emit('back')">
+-          {{ $t('back') }}
+-        </button>
++    <div class="mass-check__summary">
++      <div class="mass-check__row">
++        <span class="mass-check__key">{{ $t('mass-editor-step-bots') }}</span>
++        <span class="mass-check__value">
++          {{ botsSummary }}
++          <span class="mass-check__sub">
++            {{ $t('mass-editor-bots-summary', { n: selectedBots.length, m: totalBots }) }}
++            <template v-if="selectedBots.length > 3">
++              ·
++              <button type="button" class="mass-check__showall" @click="showAllBots = !showAllBots">
++                {{ showAllBots ? $t('mass-editor-show-less') : $t('mass-editor-show-all') }}
++              </button>
++            </template>
++          </span>
++        </span>
+       </div>
+-    </div>
+-
+-    <div class="mass-editor__content">
+-      <p>{{ selectedBotsText }}</p>
+-      <BotsView :selectedBots="selectedBots" :selectable="false" :bots="sortedBots"></BotsView>
+ 
+-      <p>{{ selectedPropertiesText }}</p>
+-      <pre><code>{{ prettyConfig }}</code></pre>
++      <div v-for="row in propertyRows" :key="row.param" class="mass-check__row">
++        <span class="mass-check__key">{{ row.param }}</span>
++        <span class="mass-check__value">
++          {{ row.value }}
++          <span v-if="row.sub" class="mass-check__sub">{{ row.sub }}</span>
++        </span>
++      </div>
+ 
+-      <div class="form-item">
+-        <button class="button button--confirm" @click="onSave">
+-          <div v-if="saving">
+-            <FontAwesomeIcon icon="spinner" spin></FontAwesomeIcon>
+-            <span>{{ savingText }}</span>
+-          </div>
+-          <span v-else>{{ $t('save') }}</span>
+-        </button>
++      <div class="mass-check__row">
++        <span class="mass-check__key">{{ $t('mass-editor-everything-else') }}</span>
++        <span class="mass-check__value">
++          {{ $t('mass-editor-unchanged') }}
++          <span class="mass-check__sub">{{ $t('mass-editor-unchanged-per-bot') }}</span>
++        </span>
+       </div>
+     </div>
+-  </div>
++
++    <div class="mass-check__note">
++      <span aria-hidden="true">ⓘ</span>
++      <div>{{ $t('mass-editor-check-note') }}</div>
++    </div>
++  </section>
+ </template>
+ 
+ <script>
+   import { sortBy } from 'lodash-es';
+-  import BotsView from './partials/BotsView.vue';
+-  import isSameConfig from '../../utils/isSameConfig';
++
++  // Check card: human-readable summary of what Save will write,
++  // replacing the old raw-JSON dump. Values are formatted from the
++  // same config object the save path posts; secrets never render.
++  const keepUnchangedFields = ['SteamLogin', 'SteamPassword', 'SteamParentalCode'];
+ 
+   export default {
+     name: 'MassEditorCheck',
+-    components: {
+-      BotsView,
+-    },
+     props: {
+       config: { type: Object, required: true },
+       selectedBots: { type: Array, required: true },
+       selectedProperties: { type: Array, required: true },
++      totalBots: { type: Number, required: true },
+     },
+     data() {
+       return {
+-        saving: false,
+-        savingCount: 0,
+-        savedConfig: false,
++        showAllBots: false,
+       };
+     },
+     computed: {
+-      title() {
+-        return this.$t('mass-editor-check', { n: this.selectedBots.length, m: this.selectedProperties.length });
+-      },
+-      selectedBotsText() {
+-        return this.$t('mass-editor-check-bots', { n: this.selectedBots.length });
++      description() {
++        return this.$t('mass-editor-check-desc', {
++          n: this.selectedBots.length,
++          m: this.selectedProperties.length,
++        });
+       },
+-      selectedPropertiesText() {
+-        return this.$t('mass-editor-check-values', { n: Object.keys(this.config).length });
++      sortedBotNames() {
++        return sortBy(this.selectedBots, [bot => bot.name]).map(bot => bot.name);
+       },
+-      prettyConfig() {
+-        return JSON.stringify(this.config, null, 2);
++      botsSummary() {
++        if (!this.sortedBotNames.length) return this.$t('none');
++        if (this.showAllBots || this.sortedBotNames.length <= 3) return this.sortedBotNames.join(', ');
++        const shown = this.sortedBotNames.slice(0, 3).join(', ');
++        return `${shown}, ${this.$t('mass-editor-more', { n: this.sortedBotNames.length - 3 })}`;
+       },
+-      savingText() {
+-        return this.$t('mass-editor-check-saving', { current: this.savingCount, all: this.selectedBots.length });
+-      },
+-      sortedBots() {
+-        return sortBy(this.selectedBots, [bot => bot.name]);
++      propertyRows() {
++        return this.selectedProperties.map(field => ({
++          param: field.param,
++          ...this.formatValue(field),
++        }));
+       },
+     },
+     methods: {
+-      async onSave() {
+-        if (this.saving) return;
+-        this.saving = true;
+-
+-        // eslint-disable-next-line no-restricted-syntax
+-        for (const bot of this.selectedBots) {
+-          this.savingCount += 1;
+-          await this.saveConfigForBot(this.config, bot);
+-        }
+-
+-        if (this.savedConfig) this.$success(this.$t('mass-editor-check-saved', { n: this.selectedBots.length }));
+-        else this.$info(this.$t('mass-editor-check-not-saved', { n: this.selectedProperties.length, m: this.selectedBots.length }));
+-
+-        this.saving = false;
+-        this.savingCount = 0;
+-        this.savedConfig = false;
++      rawValue(field) {
++        if (typeof this.config[field.paramName] !== 'undefined') return this.config[field.paramName];
++        return this.config[field.param];
+       },
+-      async saveConfigForBot(config, bot) {
+-        try {
+-          // fetch current bot config
+-          const { [bot.name]: { BotConfig: oldConfig } } = await this.$http.get(`bot/${bot.name}`);
+-
+-          // we do not want to save identical config
+-          if (isSameConfig(config, oldConfig)) return;
+-
+-          // overwrite current bot config with new one
+-          const botConfig = { ...oldConfig, ...config };
++      isSecret(field) {
++        return /password/i.test(field.param) || field.param === 'SteamParentalCode' || field.param === 'SteamTradeToken';
++      },
++      formatValue(field) {
++        const value = this.rawValue(field);
+ 
+-          await this.$http.post(`bot/${bot.name}`, { botConfig });
++        if (keepUnchangedFields.includes(field.param) && (value === '' || value === null || typeof value === 'undefined')) {
++          return { value: this.$t('keep-unchanged'), sub: null };
++        }
++        if (typeof value === 'undefined' || value === null || value === '') {
++          return { value: this.$t('none'), sub: null };
++        }
++        if (this.isSecret(field)) return { value: '••••••', sub: null };
+ 
+-          this.savedConfig = true;
+-        } catch (err) {
+-          this.$error(err.message);
++        switch (field.type) {
++          case 'boolean':
++            return { value: this.$t(value ? 'mass-editor-on' : 'mass-editor-off'), sub: null };
++          case 'enum': {
++            const name = Object.keys(field.values || {}).find(key => field.values[key] === value);
++            return { value: name || `${value}`, sub: null };
++          }
++          case 'flag': {
++            const names = Object.keys(field.values || {})
++              // eslint-disable-next-line no-bitwise
++              .filter(key => field.values[key] !== 0 && (value & field.values[key]) === field.values[key]);
++            if (!names.length) return { value: this.$t('none'), sub: null };
++            return {
++              value: names.slice(0, 2).join(', '),
++              sub: (names.length > 2) ? this.$t('mass-editor-more', { n: names.length - 2 }) : null,
++            };
++          }
++          case 'hashSet':
++          case 'list': {
++            const items = Array.isArray(value) ? value : [];
++            if (!items.length) return { value: this.$t('none'), sub: null };
++            const sub = (field.param === 'GamesPlayedWhileIdle')
++              ? this.$t('mass-editor-games-count', { n: items.length })
++              : this.$t('mass-editor-items-count', { n: items.length });
++            return { value: items.slice(0, 4).join(', '), sub };
++          }
++          case 'dictionary': {
++            const entries = Object.entries(value);
++            if (!entries.length) return { value: this.$t('none'), sub: null };
++            return {
++              value: entries.slice(0, 2).map(([key, entryValue]) => `${key}: ${entryValue}`).join(', '),
++              sub: this.$t('mass-editor-items-count', { n: entries.length }),
++            };
++          }
++          default:
++            return { value: `${value}`, sub: null };
+         }
+       },
+     },
+   };
+ </script>
+-
+-<style lang="scss" scoped>
+-  p:first-of-type {
+-    margin-top: 0;
+-  }
+-</style>
+diff --git a/src/components/MassEditor/Select.vue b/src/components/MassEditor/Select.vue
+index 9ef3828..73a074f 100644
+--- a/src/components/MassEditor/Select.vue
++++ b/src/components/MassEditor/Select.vue
+@@ -1,43 +1,35 @@
+ <template>
+-  <div class="mass-editor">
+-    <div class="mass-editor__title">
+-      {{ $t('mass-editor-properties') }}
++  <section class="mass-card" :aria-label="$t('mass-editor-step-properties')">
++    <h2 class="mass-card__title">2 · {{ $t('mass-editor-step-properties') }}</h2>
++    <p class="mass-card__desc">{{ $t('mass-editor-properties-desc') }}</p>
+ 
+-      <div class="mass-editor__navigation pull-right">
+-        <button class="button" @click="$emit('back')">
+-          {{ $t('back') }}
+-        </button>
++    <Multiselect
++      ref="multiselect"
++      v-model="selection"
++      v-bind="multiselectConfig"
++      @select="selectOption"
++      @remove="removeOption"
++      @input="updateModel"
++      @open="openSelection"
++      @close="closeSelection"
++    >
++      <span slot="noResult">
++        {{ $t('mass-editor-search-not-found') }}
++      </span>
++    </Multiselect>
+ 
+-        <div v-tooltip.left="nextTitle">
+-          <!-- https://stackoverflow.com/questions/53748739/v-tooltip-stops-working-when-element-is-disabled -->
+-          <button class="button" :disabled="isNextDisabled" @click="$emit('next')">
+-            {{ $t('next') }}
+-          </button>
+-        </div>
+-      </div>
+-    </div>
+-
+-    <div class="mass-editor__content">
+-      <Multiselect
+-        v-model="selection"
+-        v-bind="multiselectConfig"
+-        @select="selectOption"
+-        @remove="removeOption"
+-        @input="updateModel"
+-        @open="openSelection"
+-        @close="closeSelection"
+-      >
+-        <span slot="noResult">
+-          {{ $t('mass-editor-search-not-found') }}
+-        </span>
+-      </Multiselect>
+-    </div>
+-  </div>
++    <button type="button" class="mass-properties__add" @click="addProperty">
++      {{ $t('mass-editor-add-property') }}
++    </button>
++  </section>
+ </template>
+ 
+ <script>
+   import Multiselect from 'vue-multiselect';
+ 
++  // Properties card: the same searchable multiselect as before,
++  // restyled so chosen properties read as black chips; the
++  // "+ Add property" pill just opens/focuses the search.
+   export default {
+     name: 'MassEditorSelect',
+     components: {
+@@ -65,12 +57,12 @@
+         },
+       };
+     },
+-    computed: {
+-      nextTitle() {
+-        return (this.selectedProperties.length === 0) ? this.$t('mass-editor-properties-disabled') : null;
++    watch: {
++      options(options) {
++        this.multiselectConfig.options = options;
+       },
+-      isNextDisabled() {
+-        return this.selectedProperties.length === 0;
++      loading(loading) {
++        this.multiselectConfig.loading = loading;
+       },
+     },
+     methods: {
+@@ -89,6 +81,13 @@
+       closeSelection() {
+         this.multiselectConfig.placeholder = '';
+       },
++      addProperty() {
++        const { multiselect } = this.$refs;
++        if (!multiselect) return;
++        if (typeof multiselect.activate === 'function') multiselect.activate();
++        const input = multiselect.$el.querySelector('input');
++        if (input) input.focus();
++      },
+     },
+   };
+ </script>
+diff --git a/src/components/MassEditor/Steps.vue b/src/components/MassEditor/Steps.vue
+index 8dab892..e8ad6e5 100644
+--- a/src/components/MassEditor/Steps.vue
++++ b/src/components/MassEditor/Steps.vue
+@@ -1,116 +1,74 @@
+ <template>
+-  <ul class="wizard">
+-    <li v-for="(step, i) in steps" :key="step" :class="{ active: currentStep === step }" class="wizard__step">
+-      <div v-tooltip.bottom="getDisabledTitle(step)" class="wizard__step-wrapper" :class="{ disabled: isStepDisabled(step) }" @click="setStep(step)">
+-        <div class="wizard__step-number">{{ i+1 }}</div>
+-        <span class="wizard__step-name">{{ step }}</span>
+-      </div>
+-      <div v-if="i !== 0" class="wizard__step-line"></div>
+-    </li>
+-  </ul>
++  <nav class="mass-steps" :aria-label="$t('mass-editor')">
++    <template v-for="(step, i) in steps">
++      <button
++        :key="step.id"
++        type="button"
++        class="mass-steps__step"
++        :class="{ 'mass-steps__step--done': step.done, 'mass-steps__step--on': step.id === currentStep }"
++        @click="$emit('go', step.id)"
++      >
++        <span class="mass-steps__n">{{ step.done ? '✓' : i + 1 }}</span>
++        {{ step.label }}
++        <span v-if="step.count" class="mass-steps__count">{{ step.count }}</span>
++      </button>
++      <span v-if="i !== steps.length - 1" :key="`${step.id}-link`" class="mass-steps__link"></span>
++    </template>
++  </nav>
+ </template>
+ 
+ <script>
++  // Stepper pill (Mass Editor "Modern cards" redesign, approved
++  // preview 2026-12-12): the four wizard steps became four stacked
++  // cards on one scrolling page, so the stepper is a progress /
++  // anchor indicator - done steps get a green check, the step the
++  // user still has to complete is the black pill, and clicking a
++  // step scrolls its card into view.
+   export default {
+     name: 'MassEditorSteps',
+     props: {
+-      steps: { type: Array, required: true },
+-      currentStep: { type: String, required: true },
+-      isDisabled: { type: Function, required: true },
+-      getTitle: { type: Function, required: true },
++      selectedBots: { type: Array, required: true },
++      totalBots: { type: Number, required: true },
++      selectedProperties: { type: Array, required: true },
+     },
+-    methods: {
+-      setStep(step) {
+-        if (!this.isStepDisabled(step)) this.$emit('setStep', step);
++    computed: {
++      steps() {
++        return [
++          {
++            id: 'mass-editor-bots',
++            label: this.$t('mass-editor-step-bots'),
++            done: this.selectedBots.length > 0,
++            count: (this.selectedBots.length)
++              ? this.$t('mass-editor-selected-count', { n: this.selectedBots.length, m: this.totalBots })
++              : null,
++          },
++          {
++            id: 'mass-editor-properties',
++            label: this.$t('mass-editor-step-properties'),
++            done: this.selectedProperties.length > 0,
++            count: (this.selectedProperties.length)
++              ? this.$t('mass-editor-chosen-count', { n: this.selectedProperties.length })
++              : null,
++          },
++          {
++            id: 'mass-editor-values',
++            label: this.$t('mass-editor-step-values'),
++            done: false,
++            count: null,
++          },
++          {
++            id: 'mass-editor-check',
++            label: this.$t('mass-editor-step-check'),
++            done: false,
++            count: null,
++          },
++        ];
+       },
+-      isStepDisabled(step) {
+-        return this.isDisabled(step);
+-      },
+-      getDisabledTitle(step) {
+-        return this.getTitle(step);
++      currentStep() {
++        if (this.selectedBots.length === 0) return 'mass-editor-bots';
++        if (this.selectedProperties.length === 0) return 'mass-editor-properties';
++        return 'mass-editor-values';
+       },
+     },
+   };
+ </script>
+-
+-<style lang="scss">
+-  .wizard {
+-    display: flex;
+-    padding: 0;
+-    margin: 1em;
+-    margin-top: 0.5em;
+-
+-    @media screen and (max-width: 460px) {
+-      margin: 0.5em 0 1em 0;
+-    }
+-  }
+-
+-  .wizard__step {
+-    flex: 1;
+-    list-style: none;
+-    position: relative;
+-    text-align: center;
+-    z-index: 10;
+-
+-    &.active {
+-      color: var(--color-theme);
+-    }
+-  }
+-
+-  .wizard__step-wrapper {
+-    width: 50%;
+-    margin: 0 auto;
+-    align-items: center;
+-    display: flex;
+-    justify-content: center;
+-    flex-direction: column;
+-    cursor: pointer;
+-
+-    &.disabled {
+-      cursor: not-allowed !important;
+-    }
+-
+-    &:hover {
+-      color: var(--color-theme);
+-    }
+-  }
+-
+-  .wizard__step-number {
+-    background: var(--color-background-modal);
+-    border-radius: 50%;
+-    width: 32px;
+-    height: 32px;
+-    line-height: 32px;
+-    border: 2px solid var(--color-background-modal);
+-    display: block;
+-    text-align: center;
+-    margin: 0 auto 0.75em auto;
+-    font-size: 18px;
+-
+-    @media screen and (max-width: 460px) {
+-      width: 24px;
+-      height: 24px;
+-      line-height: 24px;
+-      font-size: 16px;
+-    }
+-  }
+-
+-  .wizard__step-name {
+-    text-transform: uppercase;
+-  }
+-
+-  .wizard__step-line {
+-    width: 100%;
+-    height: 2px;
+-    content: "";
+-    position: absolute;
+-    background-color: var(--color-background-modal);
+-    top: 18px;
+-    left: -45%;
+-    z-index: -1;
+-
+-    @media screen and (max-width: 460px) {
+-      top: 14px;
+-    }
+-  }
+-</style>
+diff --git a/src/components/MassEditor/Value.vue b/src/components/MassEditor/Value.vue
+index 1210f24..ee15c61 100644
+--- a/src/components/MassEditor/Value.vue
++++ b/src/components/MassEditor/Value.vue
+@@ -1,36 +1,32 @@
+ <template>
+-  <div class="mass-editor">
+-    <div class="mass-editor__title">
+-      {{ title }}
++  <section class="mass-card" :aria-label="$t('mass-editor-step-values')">
++    <h2 class="mass-card__title">3 · {{ $t('mass-editor-step-values') }}</h2>
++    <p class="mass-card__desc">{{ description }}</p>
+ 
+-      <div class="mass-editor__navigation pull-right">
+-        <button class="button" @click="$emit('back')">
+-          {{ $t('back') }}
+-        </button>
+-
+-        <button class="button" @click="$emit('next')">
+-          {{ $t('next') }}
+-        </button>
+-      </div>
+-    </div>
+-
+-    <div class="mass-editor__content">
+-      <ConfigEditor
+-        :fields="selectedProperties"
+-        :categories="displayCategories ? categories : null"
+-        :model="config"
+-        :deleteDefaultValues="false"
+-      ></ConfigEditor>
+-    </div>
+-  </div>
++    <ConfigEditor
++      v-if="selectedProperties.length"
++      ref="editor"
++      :fields="selectedProperties"
++      :categories="displayCategories ? categories : null"
++      :model="config"
++      :deleteDefaultValues="false"
++      idPrefix="mass-editor-values"
++      bare
++    ></ConfigEditor>
++    <p v-else class="mass-card__empty">{{ $t('mass-editor-values-empty') }}</p>
++  </section>
+ </template>
+ 
+ <script>
+   import { mapGetters } from 'vuex';
+   import ConfigEditor from '../Config/Editor.vue';
+ 
++  // Values card: the shared config editor restricted to the chosen
++  // properties, running bare inside this card (its category groups
++  // become plain subsections). Same model, same schema defaults,
++  // same validation as the old wizard step.
+   export default {
+-    name: 'MassEditorSelect',
++    name: 'MassEditorValue',
+     components: {
+       ConfigEditor,
+     },
+@@ -38,13 +34,21 @@
+       config: { type: Object, required: true },
+       categories: { type: Array, required: true },
+       selectedProperties: { type: Array, required: true },
++      selectedBots: { type: Array, required: true },
+     },
+     computed: {
+       ...mapGetters({
+         displayCategories: 'settings/displayCategories',
+       }),
+-      title() {
+-        return this.$t('mass-editor-values', { n: this.selectedProperties.length });
++      description() {
++        return this.$t('mass-editor-values-desc', { n: this.selectedBots.length });
++      },
++    },
++    methods: {
++      // Read at save time, not cached: the editor only exists
++      // once properties are chosen.
++      validate() {
++        return !this.$refs.editor || this.$refs.editor.isValid;
+       },
+     },
+   };
+diff --git a/src/components/MassEditor/partials/BotsView.vue b/src/components/MassEditor/partials/BotsView.vue
+deleted file mode 100644
+index c712757..0000000
+--- a/src/components/MassEditor/partials/BotsView.vue
++++ /dev/null
+@@ -1,102 +0,0 @@
+-<template>
+-  <div class="bots" :class="{ selectable }">
+-    <div v-for="bot in bots" :key="bot.name" class="bot" :class="[`status--${bot.status}`, { selected: botIsSelected(bot) }]" @click="select(bot)">
+-      <img v-tooltip="bot.name" class="bot__avatar" :src="bot.avatarURL">
+-
+-      <div class="bot__status">
+-        <span v-tooltip="bot.name" class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
+-        <span class="bot__status-property bot__status-property--text">{{ bot.statusText }}</span>
+-      </div>
+-    </div>
+-  </div>
+-</template>
+-
+-<script>
+-  export default {
+-    name: 'BotsView',
+-    props: {
+-      selectedBotNames: { type: Array },
+-      selectable: { type: Boolean, default: true },
+-      bots: { type: Array },
+-    },
+-    methods: {
+-      select(bot) {
+-        if (this.selectable) this.$emit('update', bot);
+-      },
+-      botIsSelected(bot) {
+-        if (this.selectable) return this.selectedBotNames.includes(bot.name);
+-        return false;
+-      },
+-    },
+-  };
+-</script>
+-
+-<style lang="scss" scoped>
+-  .bots {
+-    display: grid;
+-    grid-gap: 1em;
+-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+-    min-height: 0;
+-
+-    @media screen and (max-width: 400px) {
+-      grid-template-columns: 1fr;
+-    }
+-  }
+-
+-  .bot {
+-    background: var(--color-background-light);
+-    border-radius: 0 0 4px 4px;
+-    border: 2px solid var(--color-background-light);
+-    border-top: 3px solid var(--color-status);
+-    display: grid;
+-    grid-template-areas: 'avatar meta buttons';
+-    grid-template-columns: min-content 1fr auto;
+-    padding: 0.5em;
+-    transition: border .3s ease;
+-  }
+-
+-  .selected {
+-    color: var(--color-theme);
+-    border: 2px solid var(--color-theme);
+-    border-top: 3px solid var(--color-status);
+-  }
+-
+-  .selectable {
+-    > .bot {
+-      cursor: pointer;
+-    }
+-
+-    > .bot__status {
+-      cursor: pointer;
+-    }
+-  }
+-
+-  .bot__avatar {
+-    display: block;
+-    height: 2.25em;
+-    padding-right: 0.5em;
+-    width: 2.25em;
+-  }
+-
+-  .bot__status {
+-    display: flex;
+-    flex-direction: column;
+-    overflow: hidden;
+-  }
+-
+-  .bot__status-property {
+-    display: inline-block;
+-    overflow: hidden;
+-    text-overflow: ellipsis;
+-    white-space: nowrap;
+-  }
+-
+-  .bot__status-property--name {
+-    font-weight: 600;
+-  }
+-
+-  .bot__status-property--text {
+-    font-size: 0.8em;
+-    font-style: italic;
+-  }
+-</style>
 diff --git a/src/components/Navigation/Bots.vue b/src/components/Navigation/Bots.vue
 deleted file mode 100644
 index d8d3ad4..0000000
@@ -6155,7 +6998,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..4cae0cc 100644
+index d25fe57..3ea4216 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -6305,26 +7148,69 @@ index d25fe57..4cae0cc 100644
    "log-previous-done": "Full log loaded",
    "log-timestamp": "Timestamp format",
    "log-timestamp-description": "Select how the timestamp should be formatted",
-@@ -164,7 +156,7 @@
+@@ -164,27 +156,58 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
 -  "logout-title": "Log out of ASF-ui",
 +  "logout-title": "Logout",
    "mass-editor": "Mass Editor",
++  "mass-editor-add-property": "+ Add property",
    "mass-editor-bots": "Select bots you want to edit config properties for",
++  "mass-editor-bots-desc": "Select the bots you want to edit config properties for. The list scrolls inside this card, however many bots you have.",
    "mass-editor-bots-deselect": "Deselect all bots",
-@@ -183,8 +175,7 @@
++  "mass-editor-bots-deselect-short": "Deselect all",
+   "mass-editor-bots-disabled": "Select at least one bot to continue",
+   "mass-editor-bots-select": "Select all bots",
++  "mass-editor-bots-select-short": "Select all",
++  "mass-editor-bots-summary": "{n} of {m} bots",
+   "mass-editor-check": "Check selected {PLURAL:n|bot|bots} and config {PLURAL:m|property|properties}",
+   "mass-editor-check-bots": "Selected {PLURAL:n|bot|bots}:",
++  "mass-editor-check-desc": "Check {PLURAL:n|bot|bots} and {PLURAL:m|config property|config properties} before saving.",
+   "mass-editor-check-not-saved": "Config {PLURAL:n|property is|properties are} already of the same {PLURAL:n|value|values} for selected {PLURAL:m|bot|bots}!",
++  "mass-editor-check-note": "Bots whose config already matches these values are skipped automatically. Saving runs bot by bot, progress shows on the save button.",
+   "mass-editor-check-saved": "{PLURAL:n|Config|Configs} for selected {PLURAL:n|bot has|bots have} been saved!",
+   "mass-editor-check-saving": "Saving {current}/{all}...",
+   "mass-editor-check-values": "The following config {PLURAL:n|property|properties} will be saved:",
++  "mass-editor-chosen-count": "{n} chosen",
+   "mass-editor-create-bot": "Do you want to create a new bot?",
++  "mass-editor-everything-else": "Everything else",
++  "mass-editor-games-count": "{n} {PLURAL:n|game|games}",
++  "mass-editor-items-count": "{n} {PLURAL:n|item|items}",
++  "mass-editor-more": "+{n} more",
+   "mass-editor-no-bots": "No bots found",
++  "mass-editor-no-bots-match": "No bots match your search.",
++  "mass-editor-off": "Off",
++  "mass-editor-on": "On",
+   "mass-editor-properties": "Select config properties you want to edit",
++  "mass-editor-properties-desc": "Select config properties you want to edit. Only these will be overwritten, everything else stays as each bot has it.",
+   "mass-editor-properties-disabled": "Select at least one config property to continue",
++  "mass-editor-save-to": "Save to {n} {PLURAL:n|bot|bots}",
    "mass-editor-search": "Type to search...",
++  "mass-editor-search-bots": "Search {n} bots…",
    "mass-editor-search-not-found": "No config property found, consider changing the search query",
++  "mass-editor-selected": "Selected:",
++  "mass-editor-selected-count": "{n} of {m} selected",
++  "mass-editor-show-all": "Show all",
++  "mass-editor-show-less": "Show less",
++  "mass-editor-showing": "Scroll inside · showing {n} of {m}",
++  "mass-editor-step-bots": "Bots",
++  "mass-editor-step-check": "Check",
++  "mass-editor-step-properties": "Properties",
++  "mass-editor-step-values": "Values",
++  "mass-editor-subtitle": "Apply the same config changes to several bots at once.",
++  "mass-editor-unchanged": "Unchanged",
++  "mass-editor-unchanged-per-bot": "per bot",
    "mass-editor-values": "Edit the selected config {PLURAL:n|property|properties}",
 -  "multiple-games": "Multiple games",
 -  "name-description": "<code>string</code> type with no default value. This property is required and defines bot name - it's used for identification purpose inside ASF only. Must be unique for each bot.",
++  "mass-editor-values-desc": "Edit the selected config properties. These values will be written to all {n} selected {PLURAL:n|bot|bots}.",
++  "mass-editor-values-empty": "Choose at least one property above to edit its value here.",
 +  "name-description": "A name for this bot, used only inside XRFarm to tell bots apart. It must be different for every bot and is not shown on Steam.",
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -195,27 +186,14 @@
+@@ -195,27 +218,14 @@
    "notification-position-left-top": "Left top",
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
@@ -6352,7 +7238,7 @@ index d25fe57..4cae0cc 100644
    "remote-access": "Remote access",
    "reset": "Reset",
    "restart": "Restart",
-@@ -229,34 +207,25 @@
+@@ -229,34 +239,25 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -6393,7 +7279,7 @@ index d25fe57..4cae0cc 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -270,17 +239,18 @@
+@@ -270,17 +271,18 @@
    "tooltip-instant": "Instant",
    "trade": "Trade",
    "ui-config": "UI Config",
@@ -16028,10 +16914,10 @@ index 79ec151..45f746e 100644
    currencyCodes: state => state.currencyCodes,
 diff --git a/src/style/_config-cards.scss b/src/style/_config-cards.scss
 new file mode 100644
-index 0000000..9989f17
+index 0000000..e5f535c
 --- /dev/null
 +++ b/src/style/_config-cards.scss
-@@ -0,0 +1,684 @@
+@@ -0,0 +1,686 @@
 +/* "Modern cards" config redesign (user choice 2026-12-12, direction B
 +   preview): category pill-tabs, soft cards grouping fields by
 +   meaning, two-column field grid with labels above filled inputs,
@@ -16041,6 +16927,7 @@ index 0000000..9989f17
 +
 +.config-page,
 +.main-container--bot-config,
++.mass-editor-page,
 +.config-editor {
 +	--cfg-card: #ffffff;
 +	--cfg-field: #f7f4ec;
@@ -16052,6 +16939,7 @@ index 0000000..9989f17
 +
 +.app--dark-mode .config-page,
 +.app--dark-mode .main-container--bot-config,
++.app--dark-mode .mass-editor-page,
 +.app--dark-mode .config-editor {
 +	--cfg-card: #2e2e2e;
 +	--cfg-field: #383838;
@@ -17150,6 +18038,754 @@ index 0807289..0fa050f 100644
 +		margin: 0;
 +	}
 +}
+diff --git a/src/style/_mass-editor.scss b/src/style/_mass-editor.scss
+new file mode 100644
+index 0000000..6893c9d
+--- /dev/null
++++ b/src/style/_mass-editor.scss
+@@ -0,0 +1,742 @@
++/* Mass Editor "Modern cards" redesign (user-approved preview
++   2026-12-12): one scrolling page, stepper pill on top, four
++   stacked cards (Bots / Properties / Values / Check) in the same
++   language as the Config redesign. The --cfg-* variables come
++   from _config-cards.scss, whose scopes include .mass-editor-page. */
++
++.mass-editor-page {
++	--mass-ink: #1d1a16;
++	--mass-on-ink: #f4f1ea;
++	--mass-line: #efe9da;
++	margin: 0 auto;
++	max-width: 980px;
++	padding-bottom: 6.5rem;
++	width: 100%;
++}
++
++.app--dark-mode .mass-editor-page {
++	--mass-ink: #f4efe6;
++	--mass-on-ink: #1d1a16;
++	--mass-line: #454545;
++}
++
++/* ---- Stepper pill ---- */
++/* Sticky below the fixed header, same px offsets as .config-tabs:
++   the header height is px-based while the root font size scales. */
++.mass-steps {
++	align-items: center;
++	display: flex;
++	margin-bottom: 1.4rem;
++	overflow-x: auto;
++	padding: 0.25rem 0.1rem;
++	position: sticky;
++	scrollbar-width: none;
++	top: 18px;
++	z-index: 120;
++
++	@media screen and (max-width: 1100px) {
++		top: 30px;
++	}
++
++	@media screen and (max-width: 1100px) and (min-width: 1001px) {
++		top: 14px;
++	}
++
++	@media screen and (max-width: 700px) {
++		top: 20px;
++	}
++
++	&::-webkit-scrollbar {
++		display: none;
++	}
++}
++
++.mass-steps__step {
++	align-items: center;
++	background: var(--cfg-card);
++	border: 0;
++	border-radius: 999px;
++	box-shadow: 0 1px 4px rgba(29, 26, 22, 0.08);
++	color: var(--color-text-secondary);
++	cursor: pointer;
++	display: inline-flex;
++	flex: none;
++	font: inherit;
++	font-size: 0.85rem;
++	font-weight: 600;
++	gap: 0.55rem;
++	padding: 0.45rem 1.1rem 0.45rem 0.5rem;
++	white-space: nowrap;
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++.mass-steps__n {
++	align-items: center;
++	background: var(--cfg-tab-bg);
++	border-radius: 50%;
++	color: var(--cfg-muted);
++	display: inline-flex;
++	flex: none;
++	font-size: 0.78rem;
++	font-weight: 700;
++	height: 26px;
++	justify-content: center;
++	width: 26px;
++}
++
++.mass-steps__step--done {
++	color: var(--color-text-dark);
++
++	.mass-steps__n {
++		background: var(--color-status-online);
++		color: #ffffff;
++	}
++}
++
++.mass-steps__step--on {
++	background: var(--mass-ink);
++	color: var(--mass-on-ink);
++
++	.mass-steps__n {
++		background: var(--cfg-accent);
++		color: #ffffff;
++	}
++
++	.mass-steps__count {
++		color: var(--mass-on-ink);
++		opacity: 0.75;
++	}
++}
++
++.mass-steps__count {
++	color: var(--cfg-muted);
++	font-size: 0.78rem;
++	font-weight: 550;
++}
++
++.mass-steps__link {
++	background: var(--mass-line);
++	border-radius: 2px;
++	flex: 1;
++	height: 2px;
++	margin: 0 0.6rem;
++	min-width: 1.1rem;
++}
++
++/* ---- Cards ---- */
++.mass-card {
++	background: var(--cfg-card);
++	border-radius: 20px;
++	box-shadow: var(--cfg-shadow);
++	margin-bottom: 1.25rem;
++	padding: 1.9rem 2.1rem 2.1rem;
++	/* Clicked steps land below the sticky stepper + header */
++	scroll-margin-top: 92px;
++
++	@media screen and (max-width: 1100px) {
++		scroll-margin-top: 104px;
++	}
++
++	@media screen and (max-width: 700px) {
++		padding: 1.4rem 1.15rem 1.6rem;
++		scroll-margin-top: 92px;
++	}
++}
++
++.mass-card__head {
++	align-items: flex-start;
++	display: flex;
++	gap: 1.25rem;
++	justify-content: space-between;
++}
++
++.mass-card__title {
++	font-size: 1.05rem;
++	font-weight: 650;
++	letter-spacing: -0.01em;
++	margin: 0;
++}
++
++.mass-card__desc {
++	color: var(--cfg-muted);
++	font-size: 0.85rem;
++	line-height: 1.5;
++	margin: 0.25rem 0 1.4rem;
++}
++
++.mass-card__empty {
++	color: var(--cfg-muted);
++	font-size: 0.9rem;
++	margin: 0;
++}
++
++/* ---- Bots card ---- */
++.mass-bots__tools {
++	align-items: center;
++	display: flex;
++	flex-wrap: wrap;
++	gap: 0.6rem;
++	margin-bottom: 1.1rem;
++}
++
++.mass-bots__search {
++	background: var(--cfg-field);
++	border: 1.5px solid transparent;
++	border-radius: 12px;
++	box-sizing: border-box;
++	color: inherit;
++	flex: 1;
++	font: inherit;
++	font-size: 0.90625rem;
++	min-width: 12rem;
++	padding: 0.72rem 0.95rem;
++	transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
++
++	&:focus {
++		background: var(--cfg-card);
++		border-color: var(--cfg-accent);
++		box-shadow: 0 0 0 4px rgba(232, 106, 44, 0.14);
++		outline: none;
++	}
++}
++
++.mass-bots__ghost {
++	background: var(--cfg-field);
++	border: 0;
++	border-radius: 999px;
++	color: var(--color-text-secondary);
++	cursor: pointer;
++	font: inherit;
++	font-size: 0.82rem;
++	font-weight: 600;
++	padding: 0.62rem 1.05rem;
++	white-space: nowrap;
++
++	&:hover {
++		color: var(--color-text-dark);
++	}
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++.mass-bots__count {
++	background: var(--mass-ink);
++	border-radius: 999px;
++	color: var(--mass-on-ink);
++	font-size: 0.82rem;
++	font-weight: 650;
++	padding: 0.62rem 1.05rem;
++	white-space: nowrap;
++}
++
++/* Bounded grid: however many bots exist, the list scrolls inside
++   this card and the page stays the same length. */
++.mass-bots__scrollwrap {
++	position: relative;
++}
++
++.mass-bots__scroll {
++	max-height: 30.5rem;
++	overflow-y: auto;
++	overscroll-behavior: contain;
++	padding: 0.15rem;
++	scrollbar-color: var(--mass-line) transparent;
++	scrollbar-width: thin;
++}
++
++.mass-bots__fade {
++	background: linear-gradient(transparent, var(--cfg-card));
++	bottom: 0;
++	height: 3.2rem;
++	left: 0;
++	pointer-events: none;
++	position: absolute;
++	right: 0;
++}
++
++.mass-bots__hint {
++	background: var(--cfg-card);
++	border-radius: 999px;
++	bottom: 0.7rem;
++	box-shadow: 0 1px 4px rgba(29, 26, 22, 0.14);
++	color: var(--cfg-muted);
++	font-size: 0.75rem;
++	font-weight: 600;
++	left: 50%;
++	padding: 0.3rem 0.8rem;
++	pointer-events: none;
++	position: absolute;
++	transform: translateX(-50%);
++	white-space: nowrap;
++}
++
++.mass-bots__grid {
++	display: grid;
++	gap: 0.9rem;
++	grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
++
++	@media screen and (max-width: 460px) {
++		grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
++	}
++}
++
++.mass-bot {
++	background: var(--cfg-card);
++	border: 2px solid var(--mass-line);
++	border-radius: 16px;
++	color: inherit;
++	cursor: pointer;
++	font: inherit;
++	padding: 1rem 0.9rem;
++	position: relative;
++	text-align: center;
++	transition: border-color 0.15s, box-shadow 0.15s, opacity 0.15s;
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++.mass-bot--selected {
++	border-color: var(--mass-ink);
++	box-shadow: 0 4px 16px rgba(29, 26, 22, 0.1);
++}
++
++.mass-bot--dim {
++	opacity: 0.55;
++}
++
++.mass-bot__check {
++	align-items: center;
++	background: var(--cfg-card);
++	border: 2px solid var(--mass-line);
++	border-radius: 50%;
++	color: transparent;
++	display: flex;
++	font-size: 0.68rem;
++	height: 20px;
++	justify-content: center;
++	position: absolute;
++	right: 9px;
++	top: 9px;
++	width: 20px;
++}
++
++.mass-bot--selected .mass-bot__check {
++	background: var(--mass-ink);
++	border-color: var(--mass-ink);
++	color: var(--mass-on-ink);
++}
++
++.mass-bot__avatar {
++	border-radius: 50%;
++	display: block;
++	height: 46px;
++	margin: 0.1rem auto 0.6rem;
++	object-fit: cover;
++	width: 46px;
++}
++
++.mass-bot__name {
++	display: block;
++	font-size: 0.9rem;
++	font-weight: 650;
++	overflow: hidden;
++	text-overflow: ellipsis;
++	white-space: nowrap;
++}
++
++.mass-bot__status {
++	align-items: center;
++	color: var(--cfg-muted);
++	display: flex;
++	font-size: 0.75rem;
++	gap: 0.32rem;
++	justify-content: center;
++	margin-top: 0.2rem;
++	overflow: hidden;
++	text-overflow: ellipsis;
++	white-space: nowrap;
++}
++
++.mass-bot__dot {
++	background: var(--color-status-offline);
++	border-radius: 50%;
++	flex: none;
++	height: 7px;
++	width: 7px;
++}
++
++.mass-bot__dot--online {
++	background: var(--color-status-online);
++}
++
++.mass-bot__dot--farming {
++	background: var(--color-status-farming);
++}
++
++.mass-bot__dot--disabled {
++	background: var(--color-status-disabled);
++}
++
++/* Selected summary chips under the grid */
++.mass-bots__selected {
++	align-items: center;
++	display: flex;
++	flex-wrap: wrap;
++	gap: 0.5rem;
++	margin-top: 1.1rem;
++}
++
++.mass-bots__selected-label {
++	color: var(--cfg-muted);
++	font-size: 0.82rem;
++	font-weight: 600;
++}
++
++.mass-chip {
++	align-items: center;
++	background: var(--cfg-field);
++	border-radius: 999px;
++	display: inline-flex;
++	font-size: 0.8rem;
++	font-weight: 600;
++	gap: 0.45rem;
++	padding: 0.32rem 0.4rem 0.32rem 0.8rem;
++}
++
++.mass-chip__x {
++	align-items: center;
++	background: var(--cfg-card);
++	border: 0;
++	border-radius: 50%;
++	color: var(--cfg-muted);
++	cursor: pointer;
++	display: inline-flex;
++	font-size: 0.65rem;
++	height: 19px;
++	justify-content: center;
++	padding: 0;
++	width: 19px;
++
++	&:hover {
++		background: var(--color-button-cancel);
++		color: #ffffff;
++	}
++}
++
++.mass-chip--more {
++	background: transparent;
++	border: 1.5px dashed var(--mass-line);
++	color: var(--cfg-muted);
++	cursor: pointer;
++	font: inherit;
++	font-size: 0.8rem;
++	font-weight: 600;
++	padding: 0.32rem 0.8rem;
++
++	&:hover {
++		color: var(--color-text-dark);
++	}
++}
++
++/* ---- Properties card ---- */
++/* vue-multiselect restyled into the card language: the tags area
++   is the search box, chosen properties are black chips. */
++.mass-editor-page .multiselect {
++	background: transparent;
++	border: 0;
++	border-radius: 12px;
++	width: 100%;
++}
++
++.mass-editor-page .multiselect__tags {
++	background: var(--cfg-field);
++	border: 1.5px solid transparent;
++	border-radius: 12px;
++	min-height: 2.9rem;
++	padding: 0.5rem 2.6rem 0.5rem 0.95rem;
++	transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
++}
++
++.mass-editor-page .multiselect--active .multiselect__tags {
++	background: var(--cfg-card);
++	border-color: var(--cfg-accent);
++	box-shadow: 0 0 0 4px rgba(232, 106, 44, 0.14);
++}
++
++.mass-editor-page .multiselect__input,
++.mass-editor-page .multiselect__single,
++.mass-editor-page .multiselect__placeholder {
++	background: transparent;
++	font-size: 0.90625rem;
++}
++
++.mass-editor-page .multiselect__tag {
++	background: var(--mass-ink);
++	border-radius: 999px;
++	color: var(--mass-on-ink);
++	font-size: 0.82rem;
++	font-weight: 600;
++	margin: 0.15rem 0.45rem 0.15rem 0;
++	padding: 0.42rem 1.9rem 0.42rem 0.95rem;
++}
++
++.mass-editor-page .multiselect__tag-icon {
++	border-radius: 50%;
++	height: 19px;
++	line-height: 19px;
++	margin: auto 0.35rem auto 0;
++	top: 50%;
++	transform: translateY(-50%);
++	width: 19px;
++
++	&:after {
++		color: var(--mass-on-ink);
++		font-size: 0.8rem;
++		opacity: 0.75;
++	}
++
++	&:hover {
++		background: var(--color-button-cancel);
++
++		&:after {
++			color: #ffffff;
++			opacity: 1;
++		}
++	}
++}
++
++.mass-editor-page .multiselect__content-wrapper {
++	background: var(--cfg-card);
++	border-radius: 16px;
++}
++
++.mass-editor-page .multiselect__option {
++	border-radius: 10px;
++}
++
++.mass-editor-page .multiselect__option--highlight,
++.mass-editor-page .multiselect__option--highlight:after,
++.mass-editor-page .multiselect__option--selected.multiselect__option--highlight,
++.mass-editor-page .multiselect__option--selected.multiselect__option--highlight:after {
++	background: var(--cfg-field);
++	color: var(--color-text-dark);
++}
++
++.mass-properties__add {
++	background: var(--cfg-field);
++	border: 0;
++	border-radius: 999px;
++	color: var(--cfg-muted);
++	cursor: pointer;
++	font: inherit;
++	font-size: 0.82rem;
++	font-weight: 600;
++	margin-top: 1rem;
++	padding: 0.55rem 1.05rem;
++
++	&:hover {
++		color: var(--color-text-dark);
++	}
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++/* ---- Values card ---- */
++/* The shared editor runs bare inside this card; restore the
++   two-column grid the bare mode normally collapses. */
++.mass-editor-page .config-editor--bare .config-card {
++	margin-bottom: 1.6rem;
++
++	&:last-child {
++		margin-bottom: 0;
++	}
++}
++
++.mass-editor-page .config-editor--bare .config-card__grid {
++	grid-template-columns: 1fr 1fr;
++
++	@media screen and (max-width: 760px) {
++		grid-template-columns: 1fr;
++	}
++}
++
++.mass-editor-page .config-editor--bare .config-card__head {
++	margin-bottom: 1.1rem;
++}
++
++.mass-editor-page .config-editor--bare .config-card__title {
++	font-size: 0.95rem;
++}
++
++/* ---- Check card ---- */
++.mass-check__summary {
++	display: grid;
++	gap: 0 2.5rem;
++	grid-template-columns: 1fr 1fr;
++
++	@media screen and (max-width: 760px) {
++		grid-template-columns: 1fr;
++	}
++}
++
++.mass-check__row {
++	align-items: center;
++	border-bottom: 1px solid var(--mass-line);
++	display: flex;
++	font-size: 0.875rem;
++	gap: 1rem;
++	justify-content: space-between;
++	padding: 0.7rem 0;
++}
++
++.mass-check__key {
++	color: var(--color-text-secondary);
++	font-weight: 600;
++	min-width: 0;
++	overflow: hidden;
++	text-overflow: ellipsis;
++	white-space: nowrap;
++}
++
++.mass-check__value {
++	font-weight: 600;
++	min-width: 0;
++	text-align: right;
++	word-break: break-word;
++}
++
++.mass-check__sub {
++	color: var(--cfg-muted);
++	display: block;
++	font-size: 0.75rem;
++	font-weight: 500;
++	margin-top: 1px;
++}
++
++.mass-check__showall {
++	background: none;
++	border: 0;
++	color: var(--cfg-accent);
++	cursor: pointer;
++	font: inherit;
++	font-size: inherit;
++	font-weight: 650;
++	padding: 0;
++
++	&:hover {
++		text-decoration: underline;
++	}
++}
++
++.mass-check__note {
++	background: #fdf6ec;
++	border: 1.5px dashed #f0d9b8;
++	border-radius: 14px;
++	color: #8a6d3b;
++	display: flex;
++	font-size: 0.85rem;
++	gap: 0.75rem;
++	line-height: 1.5;
++	margin-top: 1.25rem;
++	padding: 1rem 1.25rem;
++}
++
++.app--dark-mode .mass-check__note {
++	background: rgba(232, 106, 44, 0.08);
++	border-color: rgba(232, 106, 44, 0.4);
++	color: #d9b98a;
++}
++
++/* ---- Floating Back + Save pills ---- */
++.mass-editor__applybar {
++	align-items: center;
++	bottom: 1.2rem;
++	display: flex;
++	gap: 0.75rem;
++	left: 50%;
++	position: fixed;
++	transform: translateX(-50%);
++	z-index: 200;
++
++	@media screen and (max-width: 700px) {
++		bottom: 8.6rem;
++	}
++}
++
++.mass-editor__back {
++	background: var(--cfg-card);
++	border: 0;
++	border-radius: 999px;
++	box-shadow: 0 8px 24px rgba(29, 26, 22, 0.16);
++	color: var(--color-text-secondary);
++	cursor: pointer;
++	font: inherit;
++	font-size: 0.875rem;
++	font-weight: 600;
++	padding: 0.9rem 1.7rem;
++	white-space: nowrap;
++
++	&:hover {
++		color: var(--color-text-dark);
++	}
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++.mass-editor__save {
++	align-items: center;
++	background: var(--mass-ink);
++	border: 0;
++	border-radius: 999px;
++	box-shadow: 0 12px 30px rgba(29, 26, 22, 0.3);
++	color: var(--mass-on-ink);
++	cursor: pointer;
++	display: inline-flex;
++	font: inherit;
++	font-size: 0.90625rem;
++	font-weight: 600;
++	gap: 0.6rem;
++	padding: 0.95rem 2.4rem;
++	white-space: nowrap;
++
++	&:disabled {
++		cursor: not-allowed;
++		opacity: 0.45;
++	}
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++/* Empty state (no bots at all) */
++.mass-editor__empty {
++	text-align: center;
++}
++
++.mass-editor__empty-link {
++	color: var(--cfg-accent);
++	cursor: pointer;
++	font-weight: 600;
++
++	&:hover {
++		text-decoration: underline;
++	}
++}
 diff --git a/src/style/_terminal.scss b/src/style/_terminal.scss
 index eb4686c..5d846be 100644
 --- a/src/style/_terminal.scss
@@ -17202,14 +18838,15 @@ index ad66b12..267790c 100644
  		content: '';
  		left: 50%;
 diff --git a/src/style/components.scss b/src/style/components.scss
-index 5d4c7f5..6a330c4 100644
+index 5d4c7f5..84eeadc 100644
 --- a/src/style/components.scss
 +++ b/src/style/components.scss
-@@ -7,3 +7,4 @@
+@@ -7,3 +7,5 @@
  @import 'notification';
  @import 'utility';
  @import 'tooltip';
 +@import 'config-cards';
++@import 'mass-editor';
 diff --git a/src/style/partials/_multiselect.scss b/src/style/partials/_multiselect.scss
 index ce9513a..4863440 100644
 --- a/src/style/partials/_multiselect.scss
@@ -18584,10 +20221,155 @@ index a6e3a40..67fbe8a 100644
    export default {
      name: 'Log',
 diff --git a/src/views/MassEditor.vue b/src/views/MassEditor.vue
-index d7afd61..a8ddd9e 100644
+index d7afd61..e380c56 100644
 --- a/src/views/MassEditor.vue
 +++ b/src/views/MassEditor.vue
-@@ -111,7 +111,7 @@
+@@ -1,74 +1,87 @@
+ <template>
+   <main class="main-container main-container--fullheight">
+-    <div class="container">
++    <div class="mass-editor-page">
+       <template v-if="loading || noBotsFound">
+-        <h3 v-if="loading" class="subtitle">
++        <h1 class="config-page__title">{{ $t('mass-editor') }}</h1>
++        <p class="config-page__subtitle">{{ $t('mass-editor-subtitle') }}</p>
++
++        <section v-if="loading" class="mass-card mass-editor__empty">
+           <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
+-        </h3>
+-
+-        <template v-if="noBotsFound">
+-          <h3 class="subtitle">
+-            {{ $t('mass-editor-no-bots') }}
+-          </h3>
+-          <div class="mass-editor__info">
+-            <a @click="$router.push({ name: 'bot-create' })">{{ $t('mass-editor-create-bot') }}</a>
+-          </div>
+-        </template>
++        </section>
++
++        <section v-if="noBotsFound" class="mass-card mass-editor__empty">
++          <h2 class="mass-card__title">{{ $t('mass-editor-no-bots') }}</h2>
++          <p class="mass-card__desc">
++            <a class="mass-editor__empty-link" @click="$router.push({ name: 'bot-create' })">{{ $t('mass-editor-create-bot') }}</a>
++          </p>
++        </section>
+       </template>
+ 
+       <template v-else>
++        <h1 class="config-page__title">{{ $t('mass-editor') }}</h1>
++        <p class="config-page__subtitle">{{ $t('mass-editor-subtitle') }}</p>
++
+         <MassEditorSteps
+-          :steps="steps"
+-          :currentStep="status"
+-          :isDisabled="isStepDisabled"
+-          :getTitle="getDisabledTitle"
+-          @setStep="setStatus"
++          :selectedBots="selectedBots"
++          :totalBots="bots.length"
++          :selectedProperties="selectedProperties"
++          @go="scrollToCard"
+         ></MassEditorSteps>
+ 
+         <MassEditorBots
+-          v-if="status === 'bots'"
++          id="mass-editor-bots"
+           :bots="sortedBots"
+           :selectedBots="selectedBots"
+-          @toggle="toggleSelectedBots"
+           @update="updateSelectedBots"
+-          @next="setStatus('properties')"
++          @select-all="selectAllBots"
++          @deselect-all="deselectAllBots"
+         ></MassEditorBots>
+ 
+         <MassEditorSelect
+-          v-if="status === 'properties'"
++          id="mass-editor-properties"
+           :loading="loading"
+-          :status="status"
+           :selectedProperties="selectedProperties"
+           :options="fields"
+           @select="selectProperty"
+           @remove="removeProperty"
+           @update="updateModel"
+-          @next="setStatus('values')"
+-          @back="setStatus('bots')"
+         ></MassEditorSelect>
+ 
+         <MassEditorValue
+-          v-if="status === 'values'"
++          id="mass-editor-values"
++          ref="values"
+           :selectedProperties="selectedProperties"
++          :selectedBots="selectedBots"
+           :categories="categories"
+           :config="config"
+-          @next="setStatus('check')"
+-          @back="setStatus('properties')"
+         ></MassEditorValue>
+ 
+         <MassEditorCheck
+-          v-if="status === 'check'"
++          id="mass-editor-check"
+           :config="config"
+           :selectedBots="selectedBots"
+           :selectedProperties="selectedProperties"
+-          @back="setStatus('values')"
++          :totalBots="bots.length"
+         ></MassEditorCheck>
+       </template>
+     </div>
++
++    <div v-if="!loading && !noBotsFound" class="mass-editor__applybar">
++      <button type="button" class="mass-editor__back" @click="scrollToCard('mass-editor-bots')">
++        {{ $t('back') }}
++      </button>
++      <div v-tooltip.top="saveTitle">
++        <button type="button" class="mass-editor__save" :disabled="isSaveDisabled" @click="onSave">
++          <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
++          <span>{{ saving ? savingText : saveText }}</span>
++        </button>
++      </div>
++    </div>
+   </main>
+ </template>
+ 
+ <script>
++  import Vue from 'vue';
+   import { mapGetters } from 'vuex';
+   import MassEditorSteps from '../components/MassEditor/Steps.vue';
+   import MassEditorBots from '../components/MassEditor/Bots.vue';
+@@ -77,9 +90,15 @@
+   import MassEditorSelect from '../components/MassEditor/Select.vue';
+   import fetchConfigSchema from '../utils/fetchConfigSchema';
+   import loadParameterDescriptions from '../utils/loadParameterDescriptions';
++  import isSameConfig from '../utils/isSameConfig';
+   import { botCategories } from '../utils/configCategories';
+   import { BotStatus } from '../models/Bot';
+ 
++  // One scrolling page (approved preview 2026-12-12): the four
++  // wizard steps are stacked cards and everything stays mounted,
++  // so selection, schema-default initial values, keep-unchanged
++  // placeholders, validation, and the bot-by-bot save with
++  // identical-config skipping behave exactly as the wizard did.
+   export default {
+     name: 'MassEditor',
+     metaInfo() {
+@@ -102,25 +121,40 @@
+         descriptions: {},
+         categories: botCategories,
+         config: {},
+-        status: 'bots',
+         selectedBots: [],
+         selectedProperties: [],
+         noBotsFound: false,
+-        steps: ['bots', 'properties', 'values', 'check'],
++        saving: false,
++        savingCount: 0,
++        savedConfig: false,
+       };
      },
      computed: {
        ...mapGetters({
@@ -18596,7 +20378,47 @@ index d7afd61..a8ddd9e 100644
          bots: 'bots/bots',
          orderDisabledBotsLast: 'settings/orderDisabledBotsLast',
          orderBotsNumeric: 'settings/orderBotsNumeric',
-@@ -168,8 +168,8 @@
+       }),
+       sortedBots() {
+-        const bots = this.bots.sort(this.sortDefault());
++        const bots = [...this.bots].sort(this.sortDefault());
+         if (this.orderDisabledBotsLast) return bots.sort(this.sortByStatus());
+         return bots;
+       },
++      isSaveDisabled() {
++        return this.saving || this.selectedBots.length === 0 || this.selectedProperties.length === 0;
++      },
++      saveTitle() {
++        if (this.selectedBots.length === 0) return this.$t('mass-editor-bots-disabled');
++        if (this.selectedProperties.length === 0) return this.$t('mass-editor-properties-disabled');
++        return null;
++      },
++      saveText() {
++        return this.$t('mass-editor-save-to', { n: this.selectedBots.length });
++      },
++      savingText() {
++        return this.$t('mass-editor-check-saving', { current: this.savingCount, all: this.selectedBots.length });
++      },
+     },
+     watch: {
+       async bots() {
+@@ -134,11 +168,15 @@
+           await this.loadBotConfig();
+         }
+       },
++      selectedBots() {
++        this.syncGamesPickerBot();
++      },
+     },
+     methods: {
+       sortDefault() {
+         if (!this.orderBotsNumeric) return undefined;
+ 
++        // eslint-disable-next-line func-names
+         return function(a, b) {
+           return a.name - b.name;
+         };
+@@ -168,8 +206,8 @@
            { body: fields },
            descriptions,
          ] = await Promise.all([
@@ -18607,6 +20429,170 @@ index d7afd61..a8ddd9e 100644
            loadParameterDescriptions(this.version, this.$i18n.locale),
          ]);
  
+@@ -193,9 +231,20 @@
+           return { description, ...fields[key], ...(extendedFields[key] || []) };
+         });
+ 
++        this.syncGamesPickerBot();
+         this.noBotsFound = false;
+         this.loading = false;
+       },
++      // The idle-games picker searches through one bot (playable
++      // rule, max 10): the first selected bot, else the first bot
++      // the schema came from. Without a botName the editor falls
++      // back to a plain tag input, as the old wizard did.
++      syncGamesPickerBot() {
++        const field = this.fields.find(field => field.param === 'GamesPlayedWhileIdle');
++        if (!field) return;
++        const bot = this.selectedBots[0] || this.bots[Object.keys(this.bots)[0]];
++        if (bot) Vue.set(field, 'botName', bot.name);
++      },
+       updateSelectedBots(bot) {
+         const selectedBotNames = this.selectedBots.map(bot => bot.name);
+         if (selectedBotNames.includes(bot.name)) {
+@@ -204,6 +253,12 @@
+           this.selectedBots.push(bot);
+         }
+       },
++      selectAllBots() {
++        this.selectedBots = [...this.bots];
++      },
++      deselectAllBots() {
++        this.selectedBots = [];
++      },
+       selectProperty(property) {
+         // initialize config property with default value
+         this.config[property.param] = property.defaultValue;
+@@ -214,66 +269,74 @@
+       updateModel(model) {
+         this.selectedProperties = model;
+       },
+-      setStatus(status) {
+-        this.status = status;
+-      },
+-      toggleSelectedBots() {
+-        if (this.selectedBots.length === this.bots.length) this.selectedBots = [];
+-        else this.selectedBots = this.bots;
++      scrollToCard(id) {
++        const el = document.getElementById(id);
++        if (!el) return;
++
++        // Scroll ONLY the inner container, never scrollIntoView:
++        // that scrolls every scrollable ancestor and drags the
++        // scrollport up under the fixed header (see Config/Tabs).
++        const margin = parseFloat(window.getComputedStyle(el).scrollMarginTop) || 0;
++        let scroller = el.parentElement;
++        while (scroller && scroller !== document.body) {
++          const style = window.getComputedStyle(scroller);
++          if (/(auto|scroll)/.test(style.overflowY) && scroller.scrollHeight > scroller.clientHeight) break;
++          scroller = scroller.parentElement;
++        }
++
++        if (!scroller || scroller === document.body) {
++          const y = el.getBoundingClientRect().top + window.scrollY - margin;
++          window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
++          return;
++        }
++
++        const top = scroller.scrollTop
++          + (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top)
++          - margin;
++        scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+       },
+-      isStepDisabled(step) {
+-        switch (step) {
+-          case 'properties':
+-            return this.selectedBots.length === 0;
+-          case 'values':
+-            return this.selectedBots.length === 0 || this.selectedProperties.length === 0;
+-          case 'check':
+-            return this.selectedBots.length === 0 || this.selectedProperties.length === 0;
+-          default:
+-            return false;
++      async onSave() {
++        if (this.isSaveDisabled) return;
++
++        if (this.$refs.values && !this.$refs.values.validate()) {
++          this.$error(this.$t('config-invalid-values'));
++          this.scrollToCard('mass-editor-values');
++          return;
+         }
++
++        this.saving = true;
++
++        // eslint-disable-next-line no-restricted-syntax
++        for (const bot of this.selectedBots) {
++          this.savingCount += 1;
++          await this.saveConfigForBot(this.config, bot);
++        }
++
++        if (this.savedConfig) this.$success(this.$t('mass-editor-check-saved', { n: this.selectedBots.length }));
++        else this.$info(this.$t('mass-editor-check-not-saved', { n: this.selectedProperties.length, m: this.selectedBots.length }));
++
++        this.saving = false;
++        this.savingCount = 0;
++        this.savedConfig = false;
+       },
+-      getDisabledTitle(step) {
+-        switch (step) {
+-          case 'properties':
+-            return (this.selectedBots.length === 0) ? this.$t('mass-editor-bots-disabled') : null;
+-          case 'values':
+-          case 'check':
+-            if (this.selectedBots.length === 0) return this.$t('mass-editor-bots-disabled');
+-            return (this.selectedProperties.length === 0) ? this.$t('mass-editor-properties-disabled') : null;
+-          default:
+-            return null;
++      async saveConfigForBot(config, bot) {
++        try {
++          // fetch current bot config
++          const { [bot.name]: { BotConfig: oldConfig } } = await this.$http.get(`bot/${encodeURIComponent(bot.name)}`);
++
++          // we do not want to save identical config
++          if (isSameConfig(config, oldConfig)) return;
++
++          // overwrite current bot config with new one
++          const botConfig = { ...oldConfig, ...config };
++
++          await this.$http.post(`bot/${encodeURIComponent(bot.name)}`, { botConfig });
++
++          this.savedConfig = true;
++        } catch (err) {
++          this.$error(err.message);
+         }
+       },
+     },
+   };
+ </script>
+-
+-<style lang="scss">
+-  .mass-editor__title {
+-    background: var(--color-background);
+-    color: var(--color-text-dark);
+-    padding: 1em;
+-    display: flex;
+-    align-items: center;
+-    border-bottom: 1px solid var(--color-text-dark);
+-  }
+-
+-  .mass-editor__navigation {
+-    display: flex;
+-    padding-left: 0.7em;
+-    gap: 0.5em;
+-  }
+-
+-  .mass-editor__content {
+-    padding: 1em;
+-    background: var(--color-background-modal);
+-    display: block;
+-  }
+-
+-  .mass-editor__info {
+-    cursor: pointer;
+-    color: var(--color-theme);
+-    text-align: center;
+-  }
+-</style>
 diff --git a/src/views/Plugins.vue b/src/views/Plugins.vue
 deleted file mode 100644
 index afec399..0000000
