@@ -3441,15 +3441,26 @@ index 1c0965e..170773a 100644
          if (this.value === '') this.value = this.defaultValue;
 diff --git a/src/components/Config/Tabs.vue b/src/components/Config/Tabs.vue
 new file mode 100644
-index 0000000..bb3928c
+index 0000000..c77927f
 --- /dev/null
 +++ b/src/components/Config/Tabs.vue
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,180 @@
 +<template>
-+  <nav v-if="tabs.length > 1" class="config-tabs" :aria-label="label">
++  <nav
++    v-if="tabs.length > 1"
++    ref="bar"
++    class="config-tabs"
++    :class="{
++      'config-tabs--fade-left': canScrollLeft,
++      'config-tabs--fade-right': canScrollRight,
++    }"
++    :aria-label="label"
++    @scroll="updateFade"
++  >
 +    <button
 +      v-for="tab in tabs"
 +      :key="tab.id"
++      ref="tabButtons"
 +      type="button"
 +      class="config-tabs__tab"
 +      :class="{ 'config-tabs__tab--active': tab.id === activeId }"
@@ -3467,6 +3478,13 @@ index 0000000..bb3928c
 +  // field remains mounted, so save/validation semantics are exactly
 +  // as before - and a tab simply scrolls its card into view. The
 +  // active pill follows the scroll position.
++  //
++  // Scrollspy is position-based, not IntersectionObserver-based:
++  // the active tab is the last section whose top has passed under
++  // the sticky tab bar. The old observer band (-25%/-65%) lit the
++  // wrong tab for short sections (IP Bans is one small card, so
++  // the UI Config section below it entered the band first) and on
++  // first load before the editors finished laying out.
 +  export default {
 +    name: 'ConfigTabs',
 +    props: {
@@ -3477,41 +3495,132 @@ index 0000000..bb3928c
 +    data() {
 +      return {
 +        activeId: this.tabs.length ? this.tabs[0].id : null,
-+        observer: null,
++        canScrollLeft: false,
++        canScrollRight: false,
++        // After a tab click the smooth scroll passes intermediate
++        // sections; the spy stays locked to the clicked tab until
++        // the scroll settles or the user scrolls manually.
++        spyLockedUntil: 0,
++        spyFrame: null,
++        settleTimer: null,
 +      };
 +    },
 +    watch: {
 +      tabs() {
-+        this.$nextTick(this.observe);
++        this.$nextTick(() => {
++          this.updateFade();
++          this.spy();
++        });
++      },
++      activeId() {
++        this.$nextTick(this.ensureActiveVisible);
 +      },
 +    },
 +    mounted() {
-+      this.observe();
++      document.addEventListener('scroll', this.onScroll, true);
++      window.addEventListener('resize', this.onResize);
++      window.addEventListener('wheel', this.unlockSpy, { passive: true });
++      window.addEventListener('touchmove', this.unlockSpy, { passive: true });
++      this.$nextTick(() => {
++        this.updateFade();
++        this.spy();
++      });
++      // Editors load their fields asynchronously and the sections
++      // grow; re-check once layout has settled so the initial
++      // highlight matches what is actually on screen.
++      this.settleTimer = setTimeout(() => {
++        this.updateFade();
++        this.spy();
++      }, 400);
 +    },
 +    beforeDestroy() {
-+      if (this.observer) this.observer.disconnect();
++      document.removeEventListener('scroll', this.onScroll, true);
++      window.removeEventListener('resize', this.onResize);
++      window.removeEventListener('wheel', this.unlockSpy);
++      window.removeEventListener('touchmove', this.unlockSpy);
++      if (this.spyFrame) cancelAnimationFrame(this.spyFrame);
++      if (this.settleTimer) clearTimeout(this.settleTimer);
 +    },
 +    methods: {
 +      go(id) {
 +        const el = document.getElementById(id);
 +        if (!el) return;
 +        this.activeId = id;
++        this.spyLockedUntil = Date.now() + 1500;
 +        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 +      },
-+      observe() {
-+        if (this.observer) this.observer.disconnect();
-+        if (typeof IntersectionObserver === 'undefined') return;
++      unlockSpy() {
++        this.spyLockedUntil = 0;
++      },
++      onResize() {
++        this.updateFade();
++        this.onScroll();
++      },
++      onScroll() {
++        if (this.spyFrame) return;
++        this.spyFrame = requestAnimationFrame(() => {
++          this.spyFrame = null;
++          this.spy();
++        });
++      },
++      spy() {
++        if (Date.now() < this.spyLockedUntil) return;
++        if (!this.tabs.length) return;
 +
-+        this.observer = new IntersectionObserver(entries => {
-+          entries.forEach(entry => {
-+            if (entry.isIntersecting) this.activeId = entry.target.id;
-+          });
-+        }, { rootMargin: '-25% 0px -65% 0px' });
++        const bar = this.$refs.bar;
++        const threshold = (bar ? bar.getBoundingClientRect().bottom : 0) + 24;
 +
++        // At the very bottom of the scroll container the last
++        // section is in view even if its top never reaches the
++        // threshold (short final section, floating-save padding).
++        const scroller = this.scrollContainer();
++        if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2
++          && scroller.scrollTop > 0) {
++          this.activeId = this.tabs[this.tabs.length - 1].id;
++          return;
++        }
++
++        let active = this.tabs[0].id;
 +        this.tabs.forEach(tab => {
 +          const el = document.getElementById(tab.id);
-+          if (el) this.observer.observe(el);
++          if (el && el.getBoundingClientRect().top <= threshold) active = tab.id;
 +        });
++        this.activeId = active;
++      },
++      scrollContainer() {
++        let el = this.$refs.bar ? this.$refs.bar.parentElement : null;
++        while (el && el !== document.body) {
++          const style = window.getComputedStyle(el);
++          if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight) return el;
++          el = el.parentElement;
++        }
++        return document.scrollingElement;
++      },
++      // Horizontal overflow affordance: fade the edge(s) that have
++      // more tabs behind them instead of hard-clipping a tab
++      // mid-word against the bar edge.
++      updateFade() {
++        const bar = this.$refs.bar;
++        if (!bar) return;
++        this.canScrollLeft = bar.scrollLeft > 4;
++        this.canScrollRight = bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 4;
++      },
++      ensureActiveVisible() {
++        const bar = this.$refs.bar;
++        const buttons = this.$refs.tabButtons || [];
++        const index = this.tabs.findIndex(tab => tab.id === this.activeId);
++        const button = buttons[index];
++        if (!bar || !button) return;
++
++        const pad = 12;
++        const left = button.offsetLeft;
++        const right = left + button.offsetWidth;
++        if (left < bar.scrollLeft + pad) {
++          bar.scrollTo({ left: Math.max(0, left - pad), behavior: 'smooth' });
++        } else if (right > bar.scrollLeft + bar.clientWidth - pad) {
++          bar.scrollTo({ left: right - bar.clientWidth + pad, behavior: 'smooth' });
++        }
++        this.updateFade();
 +      },
 +    },
 +  };
@@ -15135,7 +15244,7 @@ index a23a71d..11f03e1 100644
    return Object.keys(codes).find(value => codes[value] === currency);
  }
 diff --git a/src/plugins/http.js b/src/plugins/http.js
-index 7f1840e..5172d7a 100644
+index 7f1840e..8fc9d4c 100644
 --- a/src/plugins/http.js
 +++ b/src/plugins/http.js
 @@ -1,6 +1,5 @@
@@ -15145,7 +15254,46 @@ index 7f1840e..5172d7a 100644
  
  export class NotificationError extends Error {
    constructor(message, result) {
-@@ -21,13 +20,10 @@ http.interceptors.request.use(config => {
+@@ -13,21 +12,49 @@ export class NotificationError extends Error {
+   }
+ }
+ 
++// uint64 config fields (SteamOwnerID, SteamMasterClanID) exceed
++// the JS safe-integer range: JSON.parse rounds 76561198437801718
++// to ...710, and the editor binds the ASF string twin
++// (s_SteamOwnerID) so the exact value displays and round-trips.
++// The server serializes only the numeric field, so derive the
++// twin from the raw response text before parsing - the digits in
++// the text are still exact. Editors delete the numeric twin when
++// the s_ copy exists and post the string back, which the server
++// parses exactly, so a save can never corrupt the ID.
++const UINT64_TWIN_FIELDS = ['SteamOwnerID', 'SteamMasterClanID'];
++
++function injectUint64Twins(text) {
++  let out = text;
++  UINT64_TWIN_FIELDS.forEach(field => {
++    if (out.includes(`"s_${field}"`)) return;
++    out = out.replace(
++      new RegExp(`("${field}"\\s*:\\s*)(\\d+)`),
++      `$1$2, "s_${field}": "$2"`,
++    );
++  });
++  return out;
++}
++
+ const http = axios.create({
+   baseURL: (window.__BASE_PATH__) ? `${window.__BASE_PATH__}api` : '/api',
++  transformResponse: [data => {
++    if (typeof data !== 'string' || !data) return data;
++    try {
++      return JSON.parse(injectUint64Twins(data));
++    } catch (err) {
++      return data;
++    }
++  }],
+ });
+ 
+ http.interceptors.request.use(config => {
    // Check what language the user is using and prepare "Accept-Language" header accordingly
    const acceptedLanguages = [];
  
@@ -15160,7 +15308,7 @@ index 7f1840e..5172d7a 100644
      if (acceptedLanguages.includes(language)) continue;
      acceptedLanguages.push(language);
    }
-@@ -78,8 +74,12 @@ function catchError(err) {
+@@ -78,8 +105,12 @@ function catchError(err) {
  }
  
  export function authenticate(password) {
@@ -15174,7 +15322,7 @@ index 7f1840e..5172d7a 100644
  }
  
  export function get(endpoint, params = {}, options = {}) {
-@@ -99,7 +99,7 @@ export function command(...args) {
+@@ -99,7 +130,7 @@ export function command(...args) {
  }
  
  export function botAction(bots, action, params) {
@@ -15843,10 +15991,10 @@ index 79ec151..45f746e 100644
    currencyCodes: state => state.currencyCodes,
 diff --git a/src/style/_config-cards.scss b/src/style/_config-cards.scss
 new file mode 100644
-index 0000000..82701b0
+index 0000000..2191414
 --- /dev/null
 +++ b/src/style/_config-cards.scss
-@@ -0,0 +1,634 @@
+@@ -0,0 +1,682 @@
 +/* "Modern cards" config redesign (user choice 2026-12-12, direction B
 +   preview): category pill-tabs, soft cards grouping fields by
 +   meaning, two-column field grid with labels above filled inputs,
@@ -15895,8 +16043,19 @@ index 0000000..82701b0
 +	margin: 0.35rem 0 1.6rem;
 +}
 +
++/* Clicked sections land below the sticky tab bar (which itself
++   sits below the fixed header); offsets in px because the header
++   height is px-based while the root font size scales down. */
 +.config-page__section {
-+	scroll-margin-top: 5.2rem;
++	scroll-margin-top: 76px;
++
++	@media screen and (max-width: 1100px) {
++		scroll-margin-top: 88px;
++	}
++
++	@media screen and (max-width: 700px) {
++		scroll-margin-top: 76px;
++	}
 +}
 +
 +/* Embedded editors fill the page column; the old half-width rule is
@@ -15909,9 +16068,16 @@ index 0000000..82701b0
 +}
 +
 +/* ---- Category pill-tabs ---- */
++/* Sticky offset clears the fixed header pill: the scrollport top
++   sits at the content padding-top (4.5rem / 8rem / 4.8rem), and
++   the header is taller than that at narrow widths where the root
++   font size scales to 12px, so the bar used to slide underneath
++   it. px offsets, one per header layout. The bar stays below the
++   header (z-index 1002) and above the cards/edge-blur. */
 +.config-tabs {
 +	background: var(--cfg-tab-bg);
 +	border-radius: 999px;
++	box-shadow: 0 6px 20px rgba(29, 26, 22, 0.12), 0 1px 4px rgba(29, 26, 22, 0.08);
 +	display: inline-flex;
 +	gap: 2px;
 +	margin-bottom: 1.4rem;
@@ -15920,12 +16086,41 @@ index 0000000..82701b0
 +	padding: 4px;
 +	position: sticky;
 +	scrollbar-width: none;
-+	top: 0.6rem;
++	top: 18px;
 +	z-index: 120;
++
++	@media screen and (max-width: 1100px) {
++		top: 30px;
++	}
++
++	@media screen and (max-width: 1100px) and (min-width: 1001px) {
++		top: 14px;
++	}
++
++	@media screen and (max-width: 700px) {
++		top: 20px;
++	}
 +
 +	&::-webkit-scrollbar {
 +		display: none;
 +	}
++}
++
++/* Overflow affordance (narrow widths): fade whichever edge has
++   more tabs behind it instead of hard-clipping one mid-word. */
++.config-tabs--fade-right {
++	-webkit-mask-image: linear-gradient(to right, black calc(100% - 2.5rem), transparent);
++	mask-image: linear-gradient(to right, black calc(100% - 2.5rem), transparent);
++}
++
++.config-tabs--fade-left {
++	-webkit-mask-image: linear-gradient(to right, transparent, black 2.5rem);
++	mask-image: linear-gradient(to right, transparent, black 2.5rem);
++}
++
++.config-tabs--fade-left.config-tabs--fade-right {
++	-webkit-mask-image: linear-gradient(to right, transparent, black 2.5rem, black calc(100% - 2.5rem), transparent);
++	mask-image: linear-gradient(to right, transparent, black 2.5rem, black calc(100% - 2.5rem), transparent);
 +}
 +
 +.config-tabs__tab {
@@ -15965,7 +16160,8 @@ index 0000000..82701b0
 +	box-shadow: var(--cfg-shadow);
 +	margin: 0 0 1.25rem;
 +	padding: 1.9rem 2.1rem 2.1rem;
-+	scroll-margin-top: 5.2rem;
++	/* Bot-config modal: clicked cards land below the sticky tabs */
++	scroll-margin-top: 68px;
 +
 +	&:last-child {
 +		margin-bottom: 0;
@@ -19859,7 +20055,7 @@ index 6f74261..e514122 100644
            this.usedKeys = {};
          } finally {
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..0cf817a 100644
+index 35922a2..d371794 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
 @@ -1,30 +1,49 @@
@@ -20008,14 +20204,16 @@ index 35922a2..0cf817a 100644
            this.$parent.back();
          } catch (err) {
            this.$error(err.message);
-@@ -173,4 +213,9 @@
+@@ -173,4 +213,11 @@
    .main-container--bot-config {
      max-width: 1000px;
    }
 +
-+  /* Tabs stick to the modal scrollport top, above the cards */
++  /* Tabs stick to the modal scrollport top, above the cards, and
++     never run under the modal close button at the top right */
 +  .main-container--bot-config .config-tabs {
-+    top: 0.4rem;
++    max-width: calc(100% - 3.25rem);
++    top: 0.5rem;
 +  }
  </style>
 diff --git a/src/views/modals/BotCopy.vue b/src/views/modals/BotCopy.vue
