@@ -3441,10 +3441,10 @@ index 1c0965e..170773a 100644
          if (this.value === '') this.value = this.defaultValue;
 diff --git a/src/components/Config/Tabs.vue b/src/components/Config/Tabs.vue
 new file mode 100644
-index 0000000..c77927f
+index 0000000..bbbddf7
 --- /dev/null
 +++ b/src/components/Config/Tabs.vue
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,217 @@
 +<template>
 +  <nav
 +    v-if="tabs.length > 1"
@@ -3456,6 +3456,7 @@ index 0000000..c77927f
 +    }"
 +    :aria-label="label"
 +    @scroll="updateFade"
++    @scrollend="updateFade"
 +  >
 +    <button
 +      v-for="tab in tabs"
@@ -3503,6 +3504,7 @@ index 0000000..c77927f
 +        spyLockedUntil: 0,
 +        spyFrame: null,
 +        settleTimer: null,
++        fadeTimer: null,
 +      };
 +    },
 +    watch: {
@@ -3540,6 +3542,7 @@ index 0000000..c77927f
 +      window.removeEventListener('touchmove', this.unlockSpy);
 +      if (this.spyFrame) cancelAnimationFrame(this.spyFrame);
 +      if (this.settleTimer) clearTimeout(this.settleTimer);
++      if (this.fadeTimer) clearTimeout(this.fadeTimer);
 +    },
 +    methods: {
 +      go(id) {
@@ -3547,7 +3550,29 @@ index 0000000..c77927f
 +        if (!el) return;
 +        this.activeId = id;
 +        this.spyLockedUntil = Date.now() + 1500;
-+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
++
++        // Scroll ONLY the inner container, never scrollIntoView:
++        // that scrolls every scrollable ancestor, and on the
++        // Config page the document is scrollable too (.content is
++        // min-height 100vh plus padding/footer around the
++        // full-height main), so a tab click dragged the whole
++        // scrollport up under the fixed header and the sticky
++        // tab bar settled clipped beneath it. Manual wheel
++        // scrolling only moves the inner container, which is why
++        // it never reproduced by hand. The landing offset is the
++        // target scroll-margin-top from CSS, so the sticky bar
++        // geometry stays defined in one place.
++        const margin = parseFloat(window.getComputedStyle(el).scrollMarginTop) || 0;
++        const scroller = this.scrollContainer();
++        if (!scroller || scroller === document.scrollingElement) {
++          const y = el.getBoundingClientRect().top + window.scrollY - margin;
++          window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
++          return;
++        }
++        const top = scroller.scrollTop
++          + (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top)
++          - margin;
++        scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
 +      },
 +      unlockSpy() {
 +        this.spyLockedUntil = 0;
@@ -3612,15 +3637,27 @@ index 0000000..c77927f
 +        const button = buttons[index];
 +        if (!bar || !button) return;
 +
++        // Rect-based, not offsetLeft: offsetParent depends on
++        // which ancestor happens to be positioned, and a wrong
++        // base overshoots the bar to its end, which also kills
++        // the right-edge fade while tabs remain hidden.
 +        const pad = 12;
-+        const left = button.offsetLeft;
-+        const right = left + button.offsetWidth;
-+        if (left < bar.scrollLeft + pad) {
-+          bar.scrollTo({ left: Math.max(0, left - pad), behavior: 'smooth' });
-+        } else if (right > bar.scrollLeft + bar.clientWidth - pad) {
-+          bar.scrollTo({ left: right - bar.clientWidth + pad, behavior: 'smooth' });
++        const barRect = bar.getBoundingClientRect();
++        const buttonRect = button.getBoundingClientRect();
++        let delta = 0;
++        if (buttonRect.left < barRect.left + pad) {
++          delta = buttonRect.left - (barRect.left + pad);
++        } else if (buttonRect.right > barRect.right - pad) {
++          delta = buttonRect.right - (barRect.right - pad);
 +        }
++        if (delta) bar.scrollBy({ left: delta, behavior: 'smooth' });
++
++        // The fade must reflect the settled position, not the
++        // pre-scroll one: @scroll/@scrollend cover most cases,
++        // this timer covers browsers without scrollend.
 +        this.updateFade();
++        if (this.fadeTimer) clearTimeout(this.fadeTimer);
++        this.fadeTimer = setTimeout(() => this.updateFade(), 450);
 +      },
 +    },
 +  };
@@ -15991,10 +16028,10 @@ index 79ec151..45f746e 100644
    currencyCodes: state => state.currencyCodes,
 diff --git a/src/style/_config-cards.scss b/src/style/_config-cards.scss
 new file mode 100644
-index 0000000..2191414
+index 0000000..9989f17
 --- /dev/null
 +++ b/src/style/_config-cards.scss
-@@ -0,0 +1,682 @@
+@@ -0,0 +1,684 @@
 +/* "Modern cards" config redesign (user choice 2026-12-12, direction B
 +   preview): category pill-tabs, soft cards grouping fields by
 +   meaning, two-column field grid with labels above filled inputs,
@@ -16160,8 +16197,10 @@ index 0000000..2191414
 +	box-shadow: var(--cfg-shadow);
 +	margin: 0 0 1.25rem;
 +	padding: 1.9rem 2.1rem 2.1rem;
-+	/* Bot-config modal: clicked cards land below the sticky tabs */
-+	scroll-margin-top: 68px;
++	/* Bot-config modal: clicked cards land below the sticky tabs,
++	   which stick at top 3.4rem under the close button (bar bottom
++	   ~75px at 12px root, ~97px at 16px root) */
++	scroll-margin-top: 104px;
 +
 +	&:last-child {
 +		margin-bottom: 0;
@@ -16678,12 +16717,15 @@ index 0000000..2191414
 +	margin-top: 1.1rem;
 +}
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..91d0e3b 100644
+index 1ce4eb8..ce98196 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
-@@ -1,15 +1,16 @@
+@@ -1,15 +1,19 @@
  .main-container {
  	height: 100%;
++	/* Never chain scrolling to the document: the page scrollport
++	   must stay put under the fixed header */
++	overscroll-behavior: contain;
  	overflow: auto;
 -	padding: 1em;
 +	padding: 0.5em 1.5em 1.5em;
@@ -16704,7 +16746,7 @@ index 1ce4eb8..91d0e3b 100644
  }
  
  .main-container--center {
-@@ -20,12 +21,10 @@
+@@ -20,12 +24,10 @@
  
  .container {
  	background: var(--color-background-light);
@@ -16719,7 +16761,7 @@ index 1ce4eb8..91d0e3b 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +39,138 @@
+@@ -40,3 +42,138 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -20055,7 +20097,7 @@ index 6f74261..e514122 100644
            this.usedKeys = {};
          } finally {
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..d371794 100644
+index 35922a2..6238f05 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
 @@ -1,30 +1,49 @@
@@ -20204,16 +20246,20 @@ index 35922a2..d371794 100644
            this.$parent.back();
          } catch (err) {
            this.$error(err.message);
-@@ -173,4 +213,11 @@
+@@ -173,4 +213,15 @@
    .main-container--bot-config {
      max-width: 1000px;
    }
 +
-+  /* Tabs stick to the modal scrollport top, above the cards, and
-+     never run under the modal close button at the top right */
++  /* Tabs stick below the modal close button, never under it:
++     the close button sits at top 0.9em with a ~2em height, so
++     its bottom edge is ~2.9rem from the sheet top at any root
++     font size; 3.4rem clears it with a gap in every state
++     (initial, manual scroll, after a tab click settles). The
++     max-width clearance is kept as a second guard. */
 +  .main-container--bot-config .config-tabs {
 +    max-width: calc(100% - 3.25rem);
-+    top: 0.5rem;
++    top: 3.4rem;
 +  }
  </style>
 diff --git a/src/views/modals/BotCopy.vue b/src/views/modals/BotCopy.vue
