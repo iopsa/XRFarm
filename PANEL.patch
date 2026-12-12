@@ -14358,7 +14358,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..9d85dd6 100644
+index 1ce4eb8..8466b40 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -14394,7 +14394,7 @@ index 1ce4eb8..9d85dd6 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,162 @@
+@@ -40,3 +42,167 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -14515,11 +14515,16 @@ index 1ce4eb8..9d85dd6 100644
 +	padding-bottom: 7em;
 +}
 +
++/* Bot config: Save/Copy stick inside the card, so no big bottom gap */
++.main-container--bot-config:has(.config-editor) {
++	padding-bottom: 1.2em;
++}
++
 +/* Bot config modal: Save + Copy float INSIDE the card (sticky at the
 +   card's bottom edge while scrolling), not outside it
 +   (user request 2026-12-12) */
 +.main-container--bot-config .container:has(.config-editor) > .form-item {
-+	bottom: 0.4rem;
++	bottom: 1rem;
 +	position: sticky;
 +	z-index: 200;
 +}
