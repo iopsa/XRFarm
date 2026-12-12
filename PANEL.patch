@@ -18040,10 +18040,10 @@ index 0807289..0fa050f 100644
 +}
 diff --git a/src/style/_mass-editor.scss b/src/style/_mass-editor.scss
 new file mode 100644
-index 0000000..6893c9d
+index 0000000..a606cb5
 --- /dev/null
 +++ b/src/style/_mass-editor.scss
-@@ -0,0 +1,742 @@
+@@ -0,0 +1,784 @@
 +/* Mass Editor "Modern cards" redesign (user-approved preview
 +   2026-12-12): one scrolling page, stepper pill on top, four
 +   stacked cards (Bots / Properties / Values / Check) in the same
@@ -18068,13 +18068,19 @@ index 0000000..6893c9d
 +
 +/* ---- Stepper pill ---- */
 +/* Sticky below the fixed header, same px offsets as .config-tabs:
-+   the header height is px-based while the root font size scales. */
++   the header height is px-based while the root font size scales.
++   Solid page-coloured tray: the container used to be transparent,
++   so cards scrolling underneath showed through the gaps between
++   the step pills; now content passes cleanly behind the tray. */
 +.mass-steps {
 +	align-items: center;
++	background: var(--color-background);
++	border-radius: 999px;
++	box-shadow: var(--cfg-shadow);
 +	display: flex;
 +	margin-bottom: 1.4rem;
 +	overflow-x: auto;
-+	padding: 0.25rem 0.1rem;
++	padding: 0.35rem 0.45rem;
 +	position: sticky;
 +	scrollbar-width: none;
 +	top: 18px;
@@ -18566,6 +18572,21 @@ index 0000000..6893c9d
 +	border-radius: 16px;
 +}
 +
++/* Flip above the input near the viewport bottom (vue-multiselect
++   adds .multiselect--above itself, like EnumDropdown): the shared
++   top offset must be reset or it wins over the library bottom
++   offset and the menu stays below the fold. */
++.mass-editor-page .multiselect.multiselect--above .multiselect__content-wrapper {
++	border: 0;
++	border-radius: 16px;
++	bottom: calc(100% + 0.5rem);
++	top: auto;
++}
++
++.mass-editor-page .multiselect.multiselect--above.multiselect--active .multiselect__tags {
++	border-radius: 12px;
++}
++
 +.mass-editor-page .multiselect__option {
 +	border-radius: 10px;
 +}
@@ -18745,12 +18766,17 @@ index 0000000..6893c9d
 +	}
 +}
 +
++/* Enabled is the strong ink pill with a deep shadow; disabled is
++   a flat muted tray pill with no elevation, so the two states are
++   unmistakable in both modes (opacity alone was not, especially
++   in dark mode where the ink pill is near-white). Saving keeps
++   the ink look while the button is disabled mid-save. */
 +.mass-editor__save {
 +	align-items: center;
 +	background: var(--mass-ink);
 +	border: 0;
 +	border-radius: 999px;
-+	box-shadow: 0 12px 30px rgba(29, 26, 22, 0.3);
++	box-shadow: 0 12px 30px rgba(29, 26, 22, 0.35);
 +	color: var(--mass-on-ink);
 +	cursor: pointer;
 +	display: inline-flex;
@@ -18759,17 +18785,33 @@ index 0000000..6893c9d
 +	font-weight: 600;
 +	gap: 0.6rem;
 +	padding: 0.95rem 2.4rem;
++	transition: background 0.15s, box-shadow 0.15s, color 0.15s;
 +	white-space: nowrap;
 +
-+	&:disabled {
++	&:disabled:not(.mass-editor__save--saving) {
++		background: var(--cfg-tab-bg);
++		box-shadow: inset 0 0 0 1px var(--mass-line);
++		color: var(--cfg-muted);
 +		cursor: not-allowed;
-+		opacity: 0.45;
++	}
++
++	&.mass-editor__save--saving {
++		cursor: wait;
 +	}
 +
 +	&:focus-visible {
 +		outline: 2px solid var(--cfg-accent);
 +		outline-offset: 2px;
 +	}
++}
++
++.app--dark-mode .mass-editor__save:not(:disabled),
++.app--dark-mode .mass-editor__save--saving {
++	box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.12);
++}
++
++.app--dark-mode .mass-editor__back {
++	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
 +}
 +
 +/* Empty state (no bots at all) */
@@ -18848,7 +18890,7 @@ index 5d4c7f5..84eeadc 100644
 +@import 'config-cards';
 +@import 'mass-editor';
 diff --git a/src/style/partials/_multiselect.scss b/src/style/partials/_multiselect.scss
-index ce9513a..4863440 100644
+index ce9513a..db31088 100644
 --- a/src/style/partials/_multiselect.scss
 +++ b/src/style/partials/_multiselect.scss
 @@ -2,7 +2,7 @@
@@ -18894,7 +18936,7 @@ index ce9513a..4863440 100644
  }
  
  .multiselect__option--selected.multiselect__option--highlight:hover {
-@@ -132,3 +132,79 @@
+@@ -132,3 +132,91 @@
  .multiselect__option--selected.multiselect__option--highlight:after {
    color: #f44336;
  }
@@ -18973,6 +19015,18 @@ index ce9513a..4863440 100644
 +  color: var(--color-background-light);
 +  margin: 0.15em 0.35em 0.15em 0;
 +  padding: 0.35em 2em 0.35em 0.9em;
++}
++
++/* Flip above the field near the viewport bottom: vue-multiselect
++   adds .multiselect--above itself (same behaviour as
++   EnumDropdown), but the top offset above would win over the
++   library bottom offset, so reset it and restore the floating
++   rounded menu the library square-corner rules would undo. */
++.multiselect--above .multiselect__content-wrapper {
++  border: 0;
++  border-radius: 16px;
++  bottom: calc(100% + 0.5rem);
++  top: auto;
 +}
 diff --git a/src/style/settings.scss b/src/style/settings.scss
 index 119de36..582541c 100644
@@ -20221,10 +20275,10 @@ index a6e3a40..67fbe8a 100644
    export default {
      name: 'Log',
 diff --git a/src/views/MassEditor.vue b/src/views/MassEditor.vue
-index d7afd61..e380c56 100644
+index d7afd61..a6c4e3c 100644
 --- a/src/views/MassEditor.vue
 +++ b/src/views/MassEditor.vue
-@@ -1,74 +1,87 @@
+@@ -1,74 +1,96 @@
  <template>
    <main class="main-container main-container--fullheight">
 -    <div class="container">
@@ -20320,19 +20374,28 @@ index d7afd61..e380c56 100644
 +          :totalBots="bots.length"
          ></MassEditorCheck>
        </template>
-     </div>
 +
-+    <div v-if="!loading && !noBotsFound" class="mass-editor__applybar">
-+      <button type="button" class="mass-editor__back" @click="scrollToCard('mass-editor-bots')">
-+        {{ $t('back') }}
-+      </button>
-+      <div v-tooltip.top="saveTitle">
-+        <button type="button" class="mass-editor__save" :disabled="isSaveDisabled" @click="onSave">
-+          <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
-+          <span>{{ saving ? savingText : saveText }}</span>
++      <!-- Inside .mass-editor-page on purpose: the --mass-* and
++           --cfg-* variables are scoped to it, and the fixed pills
++           rendered transparent when this bar sat outside it. -->
++      <div v-if="!loading && !noBotsFound" class="mass-editor__applybar">
++        <button type="button" class="mass-editor__back" @click="scrollToCard('mass-editor-bots')">
++          {{ $t('back') }}
 +        </button>
++        <div v-tooltip.top="saveTitle">
++          <button
++            type="button"
++            class="mass-editor__save"
++            :class="{ 'mass-editor__save--saving': saving }"
++            :disabled="isSaveDisabled"
++            @click="onSave"
++          >
++            <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
++            <span>{{ saving ? savingText : saveText }}</span>
++          </button>
++        </div>
 +      </div>
-+    </div>
+     </div>
    </main>
  </template>
  
@@ -20341,7 +20404,7 @@ index d7afd61..e380c56 100644
    import { mapGetters } from 'vuex';
    import MassEditorSteps from '../components/MassEditor/Steps.vue';
    import MassEditorBots from '../components/MassEditor/Bots.vue';
-@@ -77,9 +90,15 @@
+@@ -77,9 +99,15 @@
    import MassEditorSelect from '../components/MassEditor/Select.vue';
    import fetchConfigSchema from '../utils/fetchConfigSchema';
    import loadParameterDescriptions from '../utils/loadParameterDescriptions';
@@ -20357,7 +20420,7 @@ index d7afd61..e380c56 100644
    export default {
      name: 'MassEditor',
      metaInfo() {
-@@ -102,25 +121,40 @@
+@@ -102,25 +130,40 @@
          descriptions: {},
          categories: botCategories,
          config: {},
@@ -20402,7 +20465,7 @@ index d7afd61..e380c56 100644
      },
      watch: {
        async bots() {
-@@ -134,11 +168,15 @@
+@@ -134,11 +177,15 @@
            await this.loadBotConfig();
          }
        },
@@ -20418,7 +20481,7 @@ index d7afd61..e380c56 100644
          return function(a, b) {
            return a.name - b.name;
          };
-@@ -168,8 +206,8 @@
+@@ -168,8 +215,8 @@
            { body: fields },
            descriptions,
          ] = await Promise.all([
@@ -20429,7 +20492,7 @@ index d7afd61..e380c56 100644
            loadParameterDescriptions(this.version, this.$i18n.locale),
          ]);
  
-@@ -193,9 +231,20 @@
+@@ -193,9 +240,20 @@
            return { description, ...fields[key], ...(extendedFields[key] || []) };
          });
  
@@ -20450,7 +20513,7 @@ index d7afd61..e380c56 100644
        updateSelectedBots(bot) {
          const selectedBotNames = this.selectedBots.map(bot => bot.name);
          if (selectedBotNames.includes(bot.name)) {
-@@ -204,6 +253,12 @@
+@@ -204,6 +262,12 @@
            this.selectedBots.push(bot);
          }
        },
@@ -20463,7 +20526,7 @@ index d7afd61..e380c56 100644
        selectProperty(property) {
          // initialize config property with default value
          this.config[property.param] = property.defaultValue;
-@@ -214,66 +269,74 @@
+@@ -214,66 +278,74 @@
        updateModel(model) {
          this.selectedProperties = model;
        },
@@ -20516,7 +20579,7 @@ index d7afd61..e380c56 100644
 +          this.$error(this.$t('config-invalid-values'));
 +          this.scrollToCard('mass-editor-values');
 +          return;
-         }
++        }
 +
 +        this.saving = true;
 +
@@ -20524,7 +20587,7 @@ index d7afd61..e380c56 100644
 +        for (const bot of this.selectedBots) {
 +          this.savingCount += 1;
 +          await this.saveConfigForBot(this.config, bot);
-+        }
+         }
 +
 +        if (this.savedConfig) this.$success(this.$t('mass-editor-check-saved', { n: this.selectedBots.length }));
 +        else this.$info(this.$t('mass-editor-check-not-saved', { n: this.selectedProperties.length, m: this.selectedBots.length }));
