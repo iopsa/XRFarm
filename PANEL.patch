@@ -1,14 +1,16 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..9a7bc80 100644
+index 0fd55f4..f00ae3f 100644
 --- a/src/App.vue
 +++ b/src/App.vue
-@@ -1,12 +1,12 @@
+@@ -1,12 +1,14 @@
  <template>
 -  <div class="app" :class="[{ 'app--not-authorized': !authenticated, 'app--small-navigation': smallNavigation, 'app--boxed-layout': boxedLayout, 'app--dark-mode': darkMode }, themeClass]">
 +  <div class="app" :class="{ 'app--not-authorized': !authenticated, 'app--dark-mode': darkMode }">
      <AppHeader></AppHeader>
 -    <AppNavigation></AppNavigation>
 -    <AppSideMenu></AppSideMenu>
++    <div class="dot-halo"></div>
++    <div class="dot-glow"></div>
 +    <div class="edge-blur edge-blur--top"></div>
 +    <div class="edge-blur edge-blur--bottom"></div>
  
@@ -19,7 +21,7 @@ index 0fd55f4..9a7bc80 100644
      </section>
  
      <AppModal></AppModal>
-@@ -15,44 +15,35 @@
+@@ -15,44 +17,74 @@
  </template>
  
  <script>
@@ -61,6 +63,45 @@ index 0fd55f4..9a7bc80 100644
 -      themeClass() {
 -        return `theme-${this.theme}`;
 -      },
++    },
++    mounted() {
++      // Spotlight dot grid (user-approved preview 2026-12-12): dots near
++      // the cursor glow orange. Large layouts with a fine pointer only;
++      // radius 140px (20% of the preview slider), strength 0.30 (lowest).
++      if (!window.matchMedia('(hover: hover) and (pointer: fine) and (min-width: 701px)').matches) return;
++      const root = this.$el;
++      let tx = window.innerWidth / 2;
++      let ty = window.innerHeight * 0.4;
++      let x = tx;
++      let y = ty;
++      let alpha = 0;
++      let target = 0;
++      let idle = null;
++      this._dotGlowMove = (e) => {
++        tx = e.clientX;
++        ty = e.clientY;
++        target = 1;
++        clearTimeout(idle);
++        idle = setTimeout(() => { target = 0; }, 2600);
++      };
++      this._dotGlowLeave = () => { target = 0; };
++      window.addEventListener('pointermove', this._dotGlowMove);
++      document.addEventListener('mouseleave', this._dotGlowLeave);
++      const loop = () => {
++        x += (tx - x) * 0.16;
++        y += (ty - y) * 0.16;
++        alpha += (target - alpha) * 0.06;
++        root.style.setProperty('--dot-x', `${x}px`);
++        root.style.setProperty('--dot-y', `${y}px`);
++        root.style.setProperty('--dot-alpha', alpha.toFixed(3));
++        this._dotGlowRaf = requestAnimationFrame(loop);
++      };
++      loop();
++    },
++    beforeDestroy() {
++      if (this._dotGlowMove) window.removeEventListener('pointermove', this._dotGlowMove);
++      if (this._dotGlowLeave) document.removeEventListener('mouseleave', this._dotGlowLeave);
++      if (this._dotGlowRaf) cancelAnimationFrame(this._dotGlowRaf);
      },
      watch: {
        darkMode: {
@@ -71,7 +112,7 @@ index 0fd55f4..9a7bc80 100644
          },
        },
        $route: {
-@@ -75,24 +66,6 @@
+@@ -75,24 +107,6 @@
          },
        },
      },
@@ -96,7 +137,7 @@ index 0fd55f4..9a7bc80 100644
    };
  </script>
  
-@@ -101,35 +74,34 @@
+@@ -101,35 +115,34 @@
    @import './style/components';
  
    :root {
@@ -148,7 +189,7 @@ index 0fd55f4..9a7bc80 100644
      font-size: 16px;
      height: 100%;
    }
-@@ -168,77 +140,31 @@
+@@ -168,77 +181,31 @@
    }
  
    .app {
@@ -244,7 +285,7 @@ index 0fd55f4..9a7bc80 100644
    }
  
    .content {
-@@ -247,8 +173,7 @@
+@@ -247,8 +214,7 @@
      grid-template-rows: 1fr auto;
      grid-template-areas: 'main' 'footer';
      min-height: 100vh;
@@ -254,7 +295,7 @@ index 0fd55f4..9a7bc80 100644
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +183,47 @@
+@@ -258,12 +224,83 @@
        min-width: 0;
  
        &.main-container--fullheight {
@@ -273,8 +314,8 @@ index 0fd55f4..9a7bc80 100644
 -      padding-left: $size-navigation-small;
 +      padding-bottom: 9rem;
 +      padding-top: 4.8rem;
-     }
-   }
++    }
++  }
 +
 +  /* Smooth blur fade where content passes under the floating header/bottom
 +     (user request 2026-12-11) */
@@ -303,6 +344,42 @@ index 0fd55f4..9a7bc80 100644
 +    mask-image: linear-gradient(to top, black 45%, transparent);
 +    -webkit-mask-image: linear-gradient(to top, black 45%, transparent);
 +  }
++  /* Spotlight dot grid: glowing dots around the cursor, large layouts
++     with a fine pointer only (user-approved preview 2026-12-12).
++     Radius 140px, strength 0.30 — the user's slider settings. */
++  .dot-glow, .dot-halo {
++    display: none;
++    inset: 0;
++    opacity: var(--dot-alpha, 0);
++    pointer-events: none;
++    position: fixed;
++    z-index: 0;
++  }
++
++  @media (hover: hover) and (pointer: fine) and (min-width: 701px) {
++    .dot-glow, .dot-halo {
++      display: block;
++    }
++
++    .dot-glow {
++      background-image: radial-gradient(circle, rgba(232, 106, 44, 0.30) 1.6px, transparent 2.2px);
++      background-size: 22px 22px;
++      mask-image: radial-gradient(circle 140px at var(--dot-x, 50%) var(--dot-y, 40%), black 0%, rgba(0, 0, 0, 0.55) 45%, transparent 72%);
++      -webkit-mask-image: radial-gradient(circle 140px at var(--dot-x, 50%) var(--dot-y, 40%), black 0%, rgba(0, 0, 0, 0.55) 45%, transparent 72%);
++    }
++
++    .dot-halo {
++      background: radial-gradient(circle 190px at var(--dot-x, 50%) var(--dot-y, 40%), rgba(232, 106, 44, 0.05), transparent 70%);
++    }
++
++    .app--dark-mode .dot-glow {
++      background-image: radial-gradient(circle, rgba(255, 150, 80, 0.30) 1.6px, transparent 2.2px);
++    }
++
++    .app--dark-mode .dot-halo {
++      background: radial-gradient(circle 190px at var(--dot-x, 50%) var(--dot-y, 40%), rgba(232, 106, 44, 0.07), transparent 70%);
+     }
+   }
  </style>
 diff --git a/src/components/ASF/Plugins.vue b/src/components/ASF/Plugins.vue
 deleted file mode 100644
