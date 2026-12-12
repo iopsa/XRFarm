@@ -14358,7 +14358,7 @@ index 79ec151..d51fff9 100644
        commit('updateStartTime', new Date(response.ProcessStartTime));
        commit('updateVersion', response.Version);
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..6509914 100644
+index 1ce4eb8..9d85dd6 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,11 +1,15 @@
@@ -14394,7 +14394,7 @@ index 1ce4eb8..6509914 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,153 @@
+@@ -40,3 +42,162 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -14515,6 +14515,30 @@ index 1ce4eb8..6509914 100644
 +	padding-bottom: 7em;
 +}
 +
++/* Bot config modal: Save + Copy float INSIDE the card (sticky at the
++   card's bottom edge while scrolling), not outside it
++   (user request 2026-12-12) */
++.main-container--bot-config .container:has(.config-editor) > .form-item {
++	bottom: 0.4rem;
++	position: sticky;
++	z-index: 200;
++}
++
++.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons {
++	display: flex;
++	gap: 0.8em;
++	justify-content: center;
++}
++
++.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child,
++.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:nth-child(2) {
++	bottom: auto;
++	left: auto;
++	padding: 0.95em 2.2em;
++	position: static;
++	transform: none;
++}
++
 +/* Bot config modal: hide the scrollbar (still scrollable), and Copy bot
 +   floats beside Save as a centered pair (user request 2026-12-11) */
 +.modal .main-container {
@@ -14525,26 +14549,11 @@ index 1ce4eb8..6509914 100644
 +	}
 +}
 +
-+.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child {
-+	left: calc(50% - 0.4em);
-+	transform: translateX(-100%);
-+}
-+
-+.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:nth-child(2) {
-+	bottom: 1.2rem;
-+	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
-+	left: calc(50% + 0.4em);
-+	padding: 0.95em 2.2em;
-+	position: fixed;
-+	z-index: 200;
-+}
-+
 +/* Mobile: floating Save/Copy sit above the bottom nav + RAM/version
 +   pills so none of them overlap on narrow screens */
 +@media screen and (max-width: 700px) {
 +	.container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child,
-+	.container:has(.config-editor) > .form-item > .button--confirm:first-child,
-+	.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:nth-child(2) {
++	.container:has(.config-editor) > .form-item > .button--confirm:first-child {
 +		bottom: 8.2rem;
 +	}
 +}
