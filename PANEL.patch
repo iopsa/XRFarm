@@ -2296,34 +2296,37 @@ index 873a459..12357f9 100644
    }
  </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..cb7dc38 100644
+index a5425fc..b14dc7e 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
 @@ -1,105 +1,29 @@
  <template>
 -  <div class="bot" :class="[`status--${bot.status}`]">
 -    <a v-if="bot.steamid !== '0'" target="_blank" rel="noreferrer noopener" :href="bot.profileURL">
-+  <router-link v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
-+    <div class="bot" :class="[`status--${bot.status}`]" @click="navigate">
-       <img v-tooltip="bot.name" class="bot__avatar" :src="bot.avatarURL" :alt="bot.name">
+-      <img v-tooltip="bot.name" class="bot__avatar" :src="bot.avatarURL" :alt="bot.name">
 -    </a>
 -    <router-link v-else v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
 -      <img v-tooltip="bot.name" class="bot__avatar" :src="bot.avatarURL" @click="navigate">
 -    </router-link>
- 
+-
 -    <router-link v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
 -      <div class="bot__status" @click="navigate">
+-        <span v-tooltip.bottom-start="bot.name" class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
++  <router-link v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
++    <div class="bot" :class="[`status--${bot.status}`]" @click="navigate">
++      <img class="bot__avatar" :src="bot.avatarURL" :alt="bot.name">
++
 +      <div class="bot__status">
-         <span v-tooltip.bottom-start="bot.name" class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
++        <span class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
          <span class="bot__status-property bot__status-property--text">{{ bot.statusText }}</span>
        </div>
 -    </router-link>
- 
+-
 -    <div class="bot__actions">
 -      <router-link v-for="button in selectedButtons" v-if="button.name !== 'pause'" :key="button.name" v-tooltip="$t(`bot-fav-buttons-${button.name}`)" :to="{ name: `bot-${button.name}`, params: { bot: bot.name } }">
 -        <span class="bot__action"><FontAwesomeIcon :icon="button.icon"></FontAwesomeIcon></span>
 -      </router-link>
--
+ 
 -      <span v-if="bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-resume', { bot: bot.name })" class="bot__action" @click="resume"><FontAwesomeIcon icon="play"></FontAwesomeIcon></span>
 -      <span v-if="!bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-pause', { bot: bot.name })" class="bot__action" @click="pause"><FontAwesomeIcon icon="pause"></FontAwesomeIcon></span>
 -
