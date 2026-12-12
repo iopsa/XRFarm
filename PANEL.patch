@@ -2356,19 +2356,113 @@ index 0000000..37f4926
 +    },
 +  },
 +};
+diff --git a/src/components/Config/Category.vue b/src/components/Config/Category.vue
+index 7815e1a..b810390 100644
+--- a/src/components/Config/Category.vue
++++ b/src/components/Config/Category.vue
+@@ -1,10 +1,13 @@
+ <template>
+-  <fieldset class="config-category form-group">
+-    <legend v-if="name" class="form-group__legend">
+-      {{ name }}
+-    </legend>
+-    <slot></slot>
+-  </fieldset>
++  <section :id="id" class="config-card" :aria-label="name">
++    <header v-if="name" class="config-card__head">
++      <h3 class="config-card__title">{{ name }}</h3>
++      <p v-if="description" class="config-card__desc">{{ description }}</p>
++    </header>
++    <div class="config-card__grid">
++      <slot></slot>
++    </div>
++  </section>
+ </template>
+ 
+ <script>
+@@ -12,6 +15,8 @@
+     name: 'ConfigCategory',
+     props: {
+       name: String,
++      description: String,
++      id: String,
+     },
+     computed: {
+       isValid() {
 diff --git a/src/components/Config/Editor.vue b/src/components/Config/Editor.vue
-index f0fd337..fff6088 100644
+index f0fd337..f04be3a 100644
 --- a/src/components/Config/Editor.vue
 +++ b/src/components/Config/Editor.vue
-@@ -32,6 +32,7 @@
+@@ -1,19 +1,31 @@
+ <template>
+-  <div class="config-editor">
++  <div class="config-editor" :class="{ 'config-editor--bare': bare }">
+     <template v-if="nonEmptyCategories">
+-      <ConfigCategory v-for="category in nonEmptyCategories" :key="category.name" :name="category.name">
+-        <component :is="componentFromField(field)" v-for="field in categoryFields(category.name)" :key="field.param" class="form-item--config" :schema="field" :currentValue="model[field.paramName]" @update="updateModel"></component>
++      <ConfigCategory
++        v-for="category in nonEmptyCategories"
++        :id="cardId(category.name)"
++        :key="category.name"
++        :name="category.name"
++        :description="category.description"
++      >
++        <component :is="componentFromField(field)" v-for="field in categoryFields(category.name)" :key="field.param" :class="fieldClass(field)" :schema="field" :currentValue="model[field.paramName]" @update="updateModel"></component>
+       </ConfigCategory>
+ 
+-      <ConfigCategory v-if="uncategorizedFields.length" key="Other" :name="$t('other')">
+-        <component :is="componentFromField(field)" v-for="field in uncategorizedFields" :key="field.param" class="form-item--config" :schema="field" :currentValue="model[field.paramName]" @update="updateModel"></component>
++      <ConfigCategory
++        v-if="uncategorizedFields.length"
++        :id="cardId($t('other'))"
++        key="Other"
++        :name="$t('other')"
++        description="Everything else this config carries."
++      >
++        <component :is="componentFromField(field)" v-for="field in uncategorizedFields" :key="field.param" :class="fieldClass(field)" :schema="field" :currentValue="model[field.paramName]" @update="updateModel"></component>
+       </ConfigCategory>
+     </template>
+ 
+     <template v-if="!nonEmptyCategories">
+-      <fieldset class="config-uncategorized">
+-        <component :is="componentFromField(field)" v-for="field in uncategorizedFields" :key="field.param" class="form-item--config" :schema="field" :currentValue="model[field.paramName]" @update="updateModel"></component>
+-      </fieldset>
++      <ConfigCategory :id="cardId('all')">
++        <component :is="componentFromField(field)" v-for="field in uncategorizedFields" :key="field.param" :class="fieldClass(field)" :schema="field" :currentValue="model[field.paramName]" @update="updateModel"></component>
++      </ConfigCategory>
+     </template>
+   </div>
+ </template>
+@@ -32,6 +44,8 @@
    import ConfigCategory from './Category.vue';
    import InputSelect from './Fields/InputSelect.vue';
    import InputGames from './Fields/InputGames.vue';
 +  import validator from '../../utils/validator';
++  import { categorySlug } from '../../utils/configCategories';
  
    export default {
      name: 'ConfigEditor',
-@@ -75,8 +76,25 @@
+@@ -53,6 +67,19 @@
+         required: false,
+         default: true,
+       },
++      // Prefix for card DOM ids, so pill-tabs can scroll to a card
++      // and ids stay unique when several editors share one page
++      // (merged Config page: xrf / ui).
++      idPrefix: {
++        type: String,
++        default: 'config',
++      },
++      // Bare: no card surface (password hash/encrypt modals, where
++      // the editor sits inside an already-carded narrow modal).
++      bare: {
++        type: Boolean,
++        default: false,
++      },
+     },
+     computed: {
+       nonEmptyCategories() {
+@@ -75,17 +102,27 @@
            return this.getFields(category.fields).sort((a, b) => category.fields.indexOf(a.paramName) - category.fields.indexOf(b.paramName));
          };
        },
@@ -2394,7 +2488,56 @@ index f0fd337..fff6088 100644
 +        return this.invalidFields.length === 0;
        },
      },
-     mounted() {
+-    mounted() {
+-      window.addEventListener('resize', this.computeLabelWidth);
+-      this.computeLabelWidth();
+-    },
+-    beforeDestroy() {
+-      window.removeEventListener('resize', this.computeLabelWidth);
+-    },
+     methods: {
+       componentFromField(field) {
+         switch (field.type) {
+@@ -162,29 +199,17 @@
+       getFields(names) {
+         return this.fields.filter(field => names.includes(field.param));
+       },
+-      computeLabelWidth() {
+-        this.$el.style.setProperty('--label-width', 'auto');
+-
+-        this.$nextTick(() => {
+-          const labelWidth = Math.max(...Array.from(this.$el.querySelectorAll('.form-item__label')).map(el => Math.ceil(parseFloat(getComputedStyle(el).width))));
+-          this.$el.style.setProperty('--label-width', `${labelWidth}px`);
+-        });
++      cardId(name) {
++        return `${this.idPrefix}-${categorySlug(name)}`;
++      },
++      // "Modern cards" grid placement: collection-style fields span
++      // both columns, booleans render as toggle rows.
++      fieldClass(field) {
++        const classes = ['form-item--config'];
++        if (field.type === 'boolean') classes.push('form-item--toggle');
++        if (['flag', 'hashSet', 'list', 'dictionary'].includes(field.type)) classes.push('form-item--wide');
++        return classes;
+       },
+     },
+   };
+ </script>
+-
+-<style lang="scss">
+-  .config-editor {
+-    margin-bottom: 1em;
+-
+-    &:last-child {
+-      margin-bottom: 0;
+-    }
+-  }
+-
+-  .config-uncategorized {
+-    border: 0 solid var(--color-border);
+-    padding: 0 1em 1em;
+-  }
+-</style>
 diff --git a/src/components/Config/Fields/EnumDropdown.vue b/src/components/Config/Fields/EnumDropdown.vue
 new file mode 100644
 index 0000000..0ca6fc0
@@ -2696,7 +2839,7 @@ index 0000000..0ca6fc0
 +  }
 +</style>
 diff --git a/src/components/Config/Fields/InputBoolean.vue b/src/components/Config/Fields/InputBoolean.vue
-index 9b1311a..ef98ddb 100644
+index 9b1311a..00362be 100644
 --- a/src/components/Config/Fields/InputBoolean.vue
 +++ b/src/components/Config/Fields/InputBoolean.vue
 @@ -3,14 +3,17 @@
@@ -2720,7 +2863,7 @@ index 9b1311a..ef98ddb 100644
 +        :aria-label="label"
 +        @click.prevent="value = !value"
 +      >
-+        <span class="toggle-slider__knob">{{ value ? '✔' : '✖' }}</span>
++        <span class="toggle-slider__knob"></span>
 +      </button>
      </div>
  
@@ -2908,10 +3051,27 @@ index f0d38dc..15cd791 100644
          return this.schema.values;
        },
 diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
-index 23e3071..785725a 100644
+index 23e3071..28f7387 100644
 --- a/src/components/Config/Fields/InputGames.vue
 +++ b/src/components/Config/Fields/InputGames.vue
-@@ -18,12 +18,11 @@
+@@ -3,6 +3,16 @@
+     <input-label :label="label" :hasDescription="hasDescription"></input-label>
+ 
+     <div class="form-item__value">
++      <div v-if="value.length" class="game-rows">
++        <button v-for="appid in value" :key="appid" type="button" class="game-row" :aria-label="`Remove ${gameNames[appid] || appid}`" @click.prevent="removeElement(appid)">
++          <span class="game-row__art">{{ gameInitials(appid) }}</span>
++          <span class="game-row__meta">
++            <span class="game-row__name">{{ gameNames[appid] || appid }}</span>
++            <span class="game-row__id">AppID {{ appid }}</span>
++          </span>
++          <span class="game-row__x">✕</span>
++        </button>
++      </div>
+       <Multiselect
+         v-bind="{
+           value: null,
+@@ -18,21 +28,14 @@
            selectLabel: '',
            selectedLabel: ''
          }"
@@ -2925,7 +3085,16 @@ index 23e3071..785725a 100644
        </Multiselect>
  
        <span v-if="unavailable" class="form-item__hint">{{ $t('input-games-unavailable') }}</span>
-@@ -42,8 +41,6 @@
+-
+-      <div class="input-option__items">
+-        <button v-for="appid in value" :key="appid" class="button input-option__item" @click.prevent="removeElement(appid)">
+-          {{ resolveOption({ appid, name: gameNames[appid] }) }}
+-        </button>
+-      </div>
+     </div>
+ 
+     <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
+@@ -42,8 +45,6 @@
  <script>
    import Multiselect from 'vue-multiselect';
    import Input from './Input.vue';
@@ -2934,7 +3103,7 @@ index 23e3071..785725a 100644
  
    export default {
      name: 'InputGames',
-@@ -54,73 +51,94 @@
+@@ -54,73 +55,105 @@
      data() {
        return {
          games: [],
@@ -3051,6 +3220,17 @@ index 23e3071..785725a 100644
 +          }
 +        }));
 +      },
++      gameInitials(appid) {
++        const name = this.gameNames[appid];
++        if (!name) return `${appid}`.slice(0, 4);
++        const initials = name.split(/[^A-Za-z0-9]+/)
++          .filter(Boolean)
++          .slice(0, 2)
++          .map(word => word[0])
++          .join('')
++          .toUpperCase();
++        return initials || '?';
++      },
        resolveOption({ appid, name }) {
          if (!name) return `${appid}`;
          return `${name} (${appid})`;
@@ -3067,10 +3247,22 @@ index 23e3071..785725a 100644
          this.value.push(appid);
        },
 diff --git a/src/components/Config/Fields/InputLabel.vue b/src/components/Config/Fields/InputLabel.vue
-index c18e604..916eb5e 100644
+index c18e604..f3a1b89 100644
 --- a/src/components/Config/Fields/InputLabel.vue
 +++ b/src/components/Config/Fields/InputLabel.vue
-@@ -15,7 +15,7 @@
+@@ -1,7 +1,9 @@
+ <template>
+   <label class="form-item__label">{{ label }}
+-    <FontAwesomeIcon v-if="hasDescription" class="form-item__description-icon" icon="question" @click="$parent.toggleDescription"></FontAwesomeIcon>
+-    <FontAwesomeIcon v-if="showKey" class="form-item__description-icon pull-right" icon="key" @click="onRoute(label)"></FontAwesomeIcon>
++    <button v-if="hasDescription" type="button" class="form-item__description-icon" :aria-label="`${label} help`" @click.prevent="$parent.toggleDescription">?</button>
++    <button v-if="showKey" type="button" class="form-item__description-icon form-item__key-icon" :aria-label="`${label} helper`" @click.prevent="onRoute(label)">
++      <FontAwesomeIcon icon="key"></FontAwesomeIcon>
++    </button>
+   </label>
+ </template>
+ 
+@@ -15,7 +17,7 @@
      },
      computed: {
        showKey() {
@@ -3247,6 +3439,83 @@ index 1c0965e..170773a 100644
      methods: {
        onBlur() {
          if (this.value === '') this.value = this.defaultValue;
+diff --git a/src/components/Config/Tabs.vue b/src/components/Config/Tabs.vue
+new file mode 100644
+index 0000000..bb3928c
+--- /dev/null
++++ b/src/components/Config/Tabs.vue
+@@ -0,0 +1,71 @@
++<template>
++  <nav v-if="tabs.length > 1" class="config-tabs" :aria-label="label">
++    <button
++      v-for="tab in tabs"
++      :key="tab.id"
++      type="button"
++      class="config-tabs__tab"
++      :class="{ 'config-tabs__tab--active': tab.id === activeId }"
++      :aria-current="tab.id === activeId ? 'true' : undefined"
++      @click="go(tab.id)"
++    >
++      {{ tab.label }}
++    </button>
++  </nav>
++</template>
++
++<script>
++  // Category pill-tabs ("Modern cards" redesign, user choice
++  // 2026-12-12). The page stays one long scroll - every card and
++  // field remains mounted, so save/validation semantics are exactly
++  // as before - and a tab simply scrolls its card into view. The
++  // active pill follows the scroll position.
++  export default {
++    name: 'ConfigTabs',
++    props: {
++      // [{ id, label }] - id is the DOM id of the target section/card
++      tabs: { type: Array, required: true },
++      label: { type: String, default: 'Sections' },
++    },
++    data() {
++      return {
++        activeId: this.tabs.length ? this.tabs[0].id : null,
++        observer: null,
++      };
++    },
++    watch: {
++      tabs() {
++        this.$nextTick(this.observe);
++      },
++    },
++    mounted() {
++      this.observe();
++    },
++    beforeDestroy() {
++      if (this.observer) this.observer.disconnect();
++    },
++    methods: {
++      go(id) {
++        const el = document.getElementById(id);
++        if (!el) return;
++        this.activeId = id;
++        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
++      },
++      observe() {
++        if (this.observer) this.observer.disconnect();
++        if (typeof IntersectionObserver === 'undefined') return;
++
++        this.observer = new IntersectionObserver(entries => {
++          entries.forEach(entry => {
++            if (entry.isIntersecting) this.activeId = entry.target.id;
++          });
++        }, { rootMargin: '-25% 0px -65% 0px' });
++
++        this.tabs.forEach(tab => {
++          const el = document.getElementById(tab.id);
++          if (el) this.observer.observe(el);
++        });
++      },
++    },
++  };
++</script>
 diff --git a/src/components/MassEditor/Check.vue b/src/components/MassEditor/Check.vue
 index 4b9d65d..7c88b7d 100644
 --- a/src/components/MassEditor/Check.vue
@@ -5740,7 +6009,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..232356d 100644
+index d25fe57..4cae0cc 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -5825,7 +6094,7 @@ index d25fe57..232356d 100644
    "bot-title-delete": "Delete {bot}",
    "bot-title-pause": "Pause {bot}",
    "bot-title-resume": "Resume {bot}",
-@@ -76,7 +72,6 @@
+@@ -76,12 +72,13 @@
    "bot-title-stop": "Stop {bot}",
    "bots": "Bots",
    "cancel": "Cancel",
@@ -5833,7 +6102,14 @@ index d25fe57..232356d 100644
    "check": "Check",
    "commands": "Commands",
    "commands-send": "Click here to send your command",
-@@ -90,14 +85,12 @@
+   "commands-default": "For a list of available commands type: commands\nFor a short description of a command type: help <command>",
+   "config": "Config",
++  "configuration": "Configuration",
++  "configuration-subtitle": "Global settings for the farm. Changes apply when you save.",
+   "config-invalid-license": "LicenseID is not valid!",
+   "config-no-changes": "You did not make any changes!",
+   "config-not-saved": "Config was not saved.",
+@@ -90,14 +87,12 @@
    "confirmation-title": "Are you absolutely sure?",
    "connection": "Connection",
    "continue": "Continue",
@@ -5849,7 +6125,7 @@ index d25fe57..232356d 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -113,9 +106,10 @@
+@@ -113,9 +108,10 @@
    "hash-success": "Hash successfully generated, remember to save your config.",
    "info": "Info",
    "input-all-selected": "All values selected",
@@ -5863,7 +6139,7 @@ index d25fe57..232356d 100644
    "input-info-login": "You have not set a login name for this account.",
    "input-info-password": "You have not set a password for this account.",
    "input-info-steamguard": "This account is currently using Steam Guard.",
-@@ -139,10 +133,6 @@
+@@ -139,10 +135,6 @@
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -5874,7 +6150,7 @@ index d25fe57..232356d 100644
    "last-visited-page": "Last visited page",
    "log": "Log",
    "log-download": "Download full log",
-@@ -154,7 +144,7 @@
+@@ -154,7 +146,7 @@
    "log-information-time": "Time",
    "log-previous": "Load {amount} previous lines",
    "log-previous-amount": "Amount of previous lines",
@@ -5883,7 +6159,7 @@ index d25fe57..232356d 100644
    "log-previous-done": "Full log loaded",
    "log-timestamp": "Timestamp format",
    "log-timestamp-description": "Select how the timestamp should be formatted",
-@@ -164,7 +154,7 @@
+@@ -164,7 +156,7 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -5892,7 +6168,7 @@ index d25fe57..232356d 100644
    "mass-editor": "Mass Editor",
    "mass-editor-bots": "Select bots you want to edit config properties for",
    "mass-editor-bots-deselect": "Deselect all bots",
-@@ -183,8 +173,7 @@
+@@ -183,8 +175,7 @@
    "mass-editor-search": "Type to search...",
    "mass-editor-search-not-found": "No config property found, consider changing the search query",
    "mass-editor-values": "Edit the selected config {PLURAL:n|property|properties}",
@@ -5902,7 +6178,7 @@ index d25fe57..232356d 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -195,27 +184,14 @@
+@@ -195,27 +186,14 @@
    "notification-position-left-top": "Left top",
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
@@ -5930,7 +6206,7 @@ index d25fe57..232356d 100644
    "remote-access": "Remote access",
    "reset": "Reset",
    "restart": "Restart",
-@@ -229,34 +205,25 @@
+@@ -229,34 +207,25 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -5971,7 +6247,7 @@ index d25fe57..232356d 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -270,17 +237,18 @@
+@@ -270,17 +239,18 @@
    "tooltip-instant": "Instant",
    "trade": "Trade",
    "ui-config": "UI Config",
@@ -15565,8 +15841,648 @@ index 79ec151..45f746e 100644
    service: state => state.service,
    isRunningHeadless: state => state.headless || state.service,
    currencyCodes: state => state.currencyCodes,
+diff --git a/src/style/_config-cards.scss b/src/style/_config-cards.scss
+new file mode 100644
+index 0000000..82701b0
+--- /dev/null
++++ b/src/style/_config-cards.scss
+@@ -0,0 +1,634 @@
++/* "Modern cards" config redesign (user choice 2026-12-12, direction B
++   preview): category pill-tabs, soft cards grouping fields by
++   meaning, two-column field grid with labels above filled inputs,
++   toggle rows, rust accent on focus. Applies to the merged Config
++   page and the Bot Config modal; the shared editor means bot
++   create/copy and the mass editor speak the same language. */
++
++.config-page,
++.main-container--bot-config,
++.config-editor {
++	--cfg-card: #ffffff;
++	--cfg-field: #f7f4ec;
++	--cfg-muted: #948b76;
++	--cfg-tab-bg: #e9e3d4;
++	--cfg-accent: #e86a2c;
++	--cfg-shadow: 0 4px 24px rgba(29, 26, 22, 0.07), 0 1px 3px rgba(29, 26, 22, 0.05);
++}
++
++.app--dark-mode .config-page,
++.app--dark-mode .main-container--bot-config,
++.app--dark-mode .config-editor {
++	--cfg-card: #2e2e2e;
++	--cfg-field: #383838;
++	--cfg-muted: #a8a29a;
++	--cfg-tab-bg: #383838;
++	--cfg-shadow: 0 4px 24px rgba(0, 0, 0, 0.35), 0 1px 3px rgba(0, 0, 0, 0.3);
++}
++
++/* ---- Page heading (merged Config page) ---- */
++.config-page {
++	margin: 0 auto;
++	max-width: 980px;
++	width: 100%;
++}
++
++.config-page__title {
++	font-size: 2.1rem;
++	font-weight: 700;
++	letter-spacing: -0.025em;
++	margin: 0.4rem 0 0;
++}
++
++.config-page__subtitle {
++	color: var(--color-text-secondary);
++	font-size: 0.95rem;
++	margin: 0.35rem 0 1.6rem;
++}
++
++.config-page__section {
++	scroll-margin-top: 5.2rem;
++}
++
++/* Embedded editors fill the page column; the old half-width rule is
++   gone with the redesign. */
++.config-page .container:has(.config-editor),
++.config-page .xrf-bans-card {
++	margin-left: 0;
++	margin-right: 0;
++	max-width: 100%;
++}
++
++/* ---- Category pill-tabs ---- */
++.config-tabs {
++	background: var(--cfg-tab-bg);
++	border-radius: 999px;
++	display: inline-flex;
++	gap: 2px;
++	margin-bottom: 1.4rem;
++	max-width: 100%;
++	overflow-x: auto;
++	padding: 4px;
++	position: sticky;
++	scrollbar-width: none;
++	top: 0.6rem;
++	z-index: 120;
++
++	&::-webkit-scrollbar {
++		display: none;
++	}
++}
++
++.config-tabs__tab {
++	background: transparent;
++	border: 0;
++	border-radius: 999px;
++	color: var(--color-text-secondary);
++	cursor: pointer;
++	flex: none;
++	font: inherit;
++	font-size: 0.875rem;
++	font-weight: 550;
++	padding: 0.55rem 1.35rem;
++	transition: background 0.2s, color 0.2s;
++	white-space: nowrap;
++
++	&:hover {
++		color: var(--color-text-dark);
++	}
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++.config-tabs__tab--active {
++	background: var(--cfg-card);
++	box-shadow: 0 2px 8px rgba(29, 26, 22, 0.12);
++	color: var(--color-text-dark);
++}
++
++/* ---- Cards ---- */
++.config-editor .config-card {
++	background: var(--cfg-card);
++	border-radius: 20px;
++	box-shadow: var(--cfg-shadow);
++	margin: 0 0 1.25rem;
++	padding: 1.9rem 2.1rem 2.1rem;
++	scroll-margin-top: 5.2rem;
++
++	&:last-child {
++		margin-bottom: 0;
++	}
++
++	@media screen and (max-width: 700px) {
++		padding: 1.4rem 1.15rem 1.6rem;
++	}
++}
++
++.config-editor--bare .config-card {
++	background: transparent;
++	box-shadow: none;
++	margin: 0;
++	padding: 0;
++}
++
++.config-card__head {
++	margin-bottom: 1.5rem;
++}
++
++.config-card__title {
++	font-size: 1.05rem;
++	font-weight: 650;
++	letter-spacing: -0.01em;
++	margin: 0;
++}
++
++.config-card__desc {
++	color: var(--cfg-muted);
++	font-size: 0.85rem;
++	margin: 0.25rem 0 0;
++}
++
++.config-card__grid {
++	display: grid;
++	gap: 1.35rem 1.75rem;
++	grid-template-columns: 1fr 1fr;
++
++	@media screen and (max-width: 760px) {
++		grid-template-columns: 1fr;
++	}
++}
++
++.config-editor--bare .config-card__grid {
++	grid-template-columns: 1fr;
++}
++
++/* ---- Fields: label above filled input ---- */
++.config-editor .form-item--config {
++	display: grid;
++	grid-template-areas: 'label' 'value' 'description';
++	grid-template-columns: minmax(0, 1fr);
++	grid-template-rows: auto auto auto;
++	margin-bottom: 0;
++	min-width: 0;
++}
++
++.config-editor .form-item--wide {
++	grid-column: 1 / -1;
++}
++
++.config-editor .form-item__label {
++	align-items: center;
++	display: flex;
++	font-size: 0.8125rem;
++	font-weight: 600;
++	gap: 0.4rem;
++	grid-area: label;
++	height: auto;
++	margin-bottom: 0.45rem;
++	padding-right: 0;
++}
++
++.config-editor .form-item__value {
++	grid-area: value;
++	min-width: 0;
++}
++
++.config-editor .form-item__input {
++	background: var(--cfg-field);
++	border: 1.5px solid transparent;
++	border-radius: 12px;
++	box-sizing: border-box;
++	color: inherit;
++	font-size: 0.90625rem;
++	height: auto;
++	padding: 0.75rem 0.95rem;
++	transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
++	width: 100%;
++
++	&:focus, &.form-item__input--focus {
++		background: var(--cfg-card);
++		border-color: var(--cfg-accent);
++		box-shadow: 0 0 0 4px rgba(232, 106, 44, 0.14);
++		outline: none;
++	}
++}
++
++.config-editor .form-item__input--tag-wrapper {
++	align-items: center;
++	display: flex;
++	flex-wrap: wrap;
++	gap: 0.4rem;
++	min-height: 2.9rem;
++	padding: 0.45rem 0.6rem;
++}
++
++.config-editor .form-item__input--tag {
++	background: transparent;
++	border: 0;
++	box-shadow: none;
++	flex-grow: 1;
++	min-width: 5em;
++	padding: 0.25rem;
++	width: auto;
++
++	&:focus {
++		background: transparent;
++		border-color: transparent;
++		box-shadow: none;
++	}
++}
++
++.config-editor .form-item__tag {
++	background: var(--cfg-card);
++	box-shadow: 0 1px 3px rgba(29, 26, 22, 0.1);
++	color: var(--color-text-dark);
++	margin: 0;
++}
++
++.config-editor .form-item__error {
++	color: var(--color-button-cancel);
++	display: block;
++	font-size: 0.8rem;
++	margin-top: 0.4rem;
++}
++
++/* "?" help affordance: small filled circle next to the label */
++.config-editor .form-item__description-icon {
++	align-items: center;
++	background: var(--cfg-field);
++	border: 0;
++	border-radius: 50%;
++	color: var(--cfg-muted);
++	cursor: pointer;
++	display: inline-flex;
++	flex: none;
++	font-size: 0.625rem;
++	font-weight: 700;
++	height: 16px;
++	justify-content: center;
++	margin-left: 0;
++	padding: 0;
++	width: 16px;
++
++	&:hover {
++		color: var(--color-text-dark);
++	}
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++.config-editor .form-item__description {
++	color: var(--cfg-muted);
++	font-size: 0.78rem;
++	grid-area: description;
++	line-height: 1.5;
++	margin-top: 0.4rem;
++	overflow: hidden;
++	padding: 0;
++}
++
++.config-editor .form-item__description-content {
++	margin: 0;
++}
++
++/* Key icon (hash/encrypt route) stays at the label row's right edge */
++.config-editor .form-item__label .form-item__key-icon {
++	background: transparent;
++	font-size: 0.8rem;
++	height: auto;
++	margin-left: auto;
++	width: auto;
++}
++
++/* ---- Toggle rows (booleans) ---- */
++.config-editor .form-item--toggle {
++	align-items: center;
++	background: var(--cfg-field);
++	border-radius: 12px;
++	display: flex;
++	flex-wrap: wrap;
++	justify-content: space-between;
++	padding: 0.8rem 0.95rem;
++}
++
++.config-editor .form-item--toggle .form-item__label {
++	flex: 1;
++	font-size: 0.875rem;
++	font-weight: 550;
++	margin-bottom: 0;
++	min-width: 0;
++}
++
++.config-editor .form-item--toggle .form-item__value {
++	flex: none;
++}
++
++.config-editor .form-item--toggle .form-item__description {
++	flex-basis: 100%;
++}
++
++.config-editor .toggle-slider {
++	background: #ddd5c3;
++	height: 28px;
++	padding: 3px;
++	width: 48px;
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++.app--dark-mode .config-editor .toggle-slider {
++	background: #4a4a4a;
++}
++
++.config-editor .toggle-slider__knob {
++	background: #ffffff;
++	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
++	height: 22px;
++	width: 22px;
++}
++
++.config-editor .toggle-slider--on {
++	background: #1d1a16;
++
++	.toggle-slider__knob {
++		transform: translateX(20px);
++	}
++}
++
++.app--dark-mode .config-editor .toggle-slider--on {
++	background: #f4efe6;
++
++	.toggle-slider__knob {
++		background: #242424;
++	}
++}
++
++/* ---- Dropdowns & multiselect in the card language ---- */
++.config-editor .enum-dropdown__button {
++	align-items: center;
++	display: flex;
++	justify-content: space-between;
++	text-align: left;
++}
++
++.config-editor .enum-dropdown__menu {
++	background: var(--cfg-card);
++	border-radius: 16px;
++}
++
++.config-editor .enum-dropdown__option {
++	border-radius: 10px;
++
++	&:hover, &:focus-visible {
++		background: var(--cfg-field);
++	}
++}
++
++.config-editor .enum-dropdown__option--highlighted {
++	background: var(--cfg-field);
++}
++
++.config-editor .multiselect {
++	background: transparent;
++	border: 0;
++	border-radius: 12px;
++	width: 100%;
++}
++
++.config-editor .multiselect__tags {
++	background: var(--cfg-field);
++	border: 1.5px solid transparent;
++	border-radius: 12px;
++	min-height: 2.9rem;
++	padding: 0.55rem 2.6rem 0.55rem 0.95rem;
++	transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
++}
++
++.config-editor .multiselect--active .multiselect__tags {
++	background: var(--cfg-card);
++	border-color: var(--cfg-accent);
++	box-shadow: 0 0 0 4px rgba(232, 106, 44, 0.14);
++}
++
++.config-editor .multiselect__input,
++.config-editor .multiselect__single,
++.config-editor .multiselect__placeholder {
++	background: transparent;
++	font-size: 0.90625rem;
++}
++
++.config-editor .multiselect__content-wrapper {
++	background: var(--cfg-card);
++	border-radius: 16px;
++}
++
++.config-editor .multiselect__option {
++	border-radius: 10px;
++}
++
++.config-editor .multiselect__option--highlight,
++.config-editor .multiselect__option--highlight:after,
++.config-editor .multiselect__option--selected.multiselect__option--highlight,
++.config-editor .multiselect__option--selected.multiselect__option--highlight:after {
++	background: var(--cfg-field);
++	color: var(--color-text-dark);
++}
++
++/* ---- Selected-value chips (flags, sets, lists, dictionaries) ---- */
++.config-editor .input-option__items {
++	display: flex;
++	flex-flow: row wrap;
++	gap: 0.45rem;
++	margin: 0.6rem 0 0;
++}
++
++.config-editor .button.input-option__item {
++	background: var(--cfg-field);
++	color: var(--color-text-dark);
++	margin: 0;
++	padding: 0.45rem 0.95rem;
++
++	&:hover {
++		background: var(--color-button-cancel);
++		color: #ffffff;
++	}
++}
++
++.config-editor .input-option__field {
++	align-items: stretch;
++	gap: 0.6rem;
++}
++
++/* ---- Idle-games rows (GamesPlayedWhileIdle) ---- */
++.config-editor .game-rows {
++	display: grid;
++	gap: 0.85rem;
++	grid-template-columns: 1fr 1fr;
++	margin: 0 0 0.85rem;
++
++	@media screen and (max-width: 760px) {
++		grid-template-columns: 1fr;
++	}
++}
++
++.config-editor .game-row {
++	align-items: center;
++	background: var(--cfg-field);
++	border: 0;
++	border-radius: 14px;
++	color: inherit;
++	cursor: pointer;
++	display: flex;
++	font: inherit;
++	gap: 0.85rem;
++	padding: 0.75rem 0.9rem;
++	text-align: left;
++	width: 100%;
++
++	&:hover .game-row__x {
++		background: var(--color-button-cancel);
++		color: #ffffff;
++	}
++
++	&:focus-visible {
++		outline: 2px solid var(--cfg-accent);
++		outline-offset: 2px;
++	}
++}
++
++.config-editor .game-row__art {
++	align-items: center;
++	background: linear-gradient(120deg, #2b3a4a, var(--cfg-accent));
++	border-radius: 8px;
++	color: #ffffff;
++	display: flex;
++	flex: none;
++	font-size: 0.625rem;
++	font-weight: 700;
++	height: 36px;
++	justify-content: center;
++	letter-spacing: 0.04em;
++	width: 74px;
++}
++
++.config-editor .game-row__meta {
++	min-width: 0;
++}
++
++.config-editor .game-row__name {
++	display: block;
++	font-size: 0.875rem;
++	font-weight: 600;
++	overflow: hidden;
++	text-overflow: ellipsis;
++	white-space: nowrap;
++}
++
++.config-editor .game-row__id {
++	color: var(--cfg-muted);
++	display: block;
++	font-size: 0.75rem;
++	margin-top: 1px;
++}
++
++.config-editor .game-row__x {
++	align-items: center;
++	background: var(--cfg-card);
++	border-radius: 50%;
++	color: var(--cfg-muted);
++	display: flex;
++	flex: none;
++	font-size: 0.6875rem;
++	height: 24px;
++	justify-content: center;
++	margin-left: auto;
++	transition: background 0.2s, color 0.2s;
++	width: 24px;
++}
++
++/* ---- Bot config modal head ---- */
++.bot-config-head {
++	align-items: center;
++	display: flex;
++	gap: 1.1rem;
++	margin: 0.2rem 0 1.6rem;
++}
++
++.bot-config-head__avatar {
++	border-radius: 22px;
++	box-shadow: 0 8px 20px rgba(22, 28, 38, 0.25);
++	flex: none;
++	height: 72px;
++	object-fit: cover;
++	width: 72px;
++}
++
++.bot-config-head__name {
++	font-size: 2rem;
++	font-weight: 700;
++	letter-spacing: -0.025em;
++	line-height: 1.1;
++	margin: 0;
++}
++
++.bot-config-head__status {
++	align-items: center;
++	color: var(--color-text-secondary);
++	display: flex;
++	font-size: 0.875rem;
++	font-weight: 550;
++	gap: 0.45rem;
++	margin: 0.3rem 0 0;
++}
++
++.bot-config-head__dot {
++	background: var(--color-status-offline);
++	border-radius: 50%;
++	flex: none;
++	height: 8px;
++	width: 8px;
++}
++
++.bot-config-head__dot--online,
++.bot-config-head__dot--farming {
++	background: var(--color-status-online);
++}
++
++/* Copy bot as the ghost pill beside Save (mockup savebar) */
++.main-container--bot-config .button--ghost {
++	background: var(--cfg-card);
++	box-shadow: 0 4px 16px rgba(29, 26, 22, 0.14);
++	color: var(--color-text-dark);
++
++	&:hover {
++		background: var(--cfg-field);
++	}
++}
++
++/* Download raw config: static muted link at the form bottom */
++.form-item--download-config .button--link {
++	color: var(--cfg-muted, var(--color-text-secondary));
++	font-size: 0.8125rem;
++	font-weight: 500;
++	text-decoration: none;
++
++	&:hover {
++		color: var(--color-text-dark);
++		text-decoration: underline;
++	}
++}
++
++/* Action rows below the cards */
++.container:has(.config-editor) > .form-item--download-config,
++.container:has(.config-editor) > .form-item--sticky-actions {
++	margin-top: 1.1rem;
++}
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..d029c51 100644
+index 1ce4eb8..91d0e3b 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,15 +1,16 @@
@@ -15607,106 +16523,23 @@ index 1ce4eb8..d029c51 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +39,221 @@
+@@ -40,3 +39,138 @@
  	box-sizing: border-box;
  	height: 100%;
  }
 +
-+/* Config editor: half width, centered (user request 2026-12-11).
-+   Each category is its own card; the outer container is transparent. */
++/* Config editor column ("Modern cards" redesign 2026-12-12): the
++   mockup's 980px measure, centered; each category is its own card
++   (style/_config-cards.scss) and the outer container is transparent. */
 +.container:has(.config-editor) {
 +	background: transparent;
 +	margin-left: auto;
 +	margin-right: auto;
-+	max-width: 50%;
++	max-width: min(980px, 100%);
 +	padding: 0;
-+
-+	@media screen and (max-width: 1100px) {
-+		max-width: 100%;
-+	}
 +}
 +
-+.config-editor .config-category, .config-editor .config-uncategorized {
-+	background: var(--color-background-light);
-+	border: 0;
-+	border-radius: 20px;
-+	display: flow-root;
-+	margin: 0 0 1em;
-+	padding: 2.2em 2.4em 2.6em;
-+
-+	&:last-child {
-+		margin-bottom: 0;
-+	}
-+}
-+
-+/* Bot config cards use the same surface color as the Config page cards (user request 2026-12-11) */
-+.modal .config-editor .config-category, .modal .config-editor .config-uncategorized {
-+	background: var(--color-background-light);
-+}
-+
-+.config-category .form-group__legend {
-+	float: left;
-+	font-size: 1.05em;
-+	font-weight: 600;
-+	letter-spacing: -0.02em;
-+	line-height: 1.2;
-+	margin: 0 0 1.5em;
-+	text-align: center;
-+	padding: 0;
-+	text-transform: none;
-+	width: 100%;
-+}
-+
-+.config-category .form-item:first-of-type {
-+	clear: both;
-+}
-+
-+/* Neat spacing inside config category cards */
-+.config-category .form-item, .config-uncategorized .form-item {
-+	margin-bottom: 1.4em;
-+
-+	&:last-child {
-+		margin-bottom: 0;
-+	}
-+}
-+
-+.config-category .form-item__description, .config-uncategorized .form-item__description {
-+	line-height: 1.55;
-+	margin-top: 0.55em;
-+	padding: 0 0.2em;
-+}
-+
-+.config-category .form-item__label, .config-uncategorized .form-item__label {
-+	padding-right: 0.5em;
-+}
-+
-+.container:has(.config-editor) > .form-item {
-+	margin: 1.2em 0 0;
-+}
-+
-+.config-category .form-item__label, .config-uncategorized .form-item__label {
-+	flex-wrap: wrap;
-+}
-+
-+.config-category .input-option__items, .config-uncategorized .input-option__items {
-+	margin-top: 0.45em;
-+}
-+
-+/* Bot config: always the mobile single-column layout (label above input),
-+   even on desktop (user request 2026-12-11) */
-+.main-container--bot-config .form-item--config {
-+	grid-column-gap: 0;
-+	grid-template-areas: 'label' 'value' 'description';
-+	grid-template-columns: 1fr;
-+	grid-template-rows: auto auto auto;
-+}
-+
-+.main-container--bot-config .form-item__label {
-+	height: auto;
-+	margin-bottom: 4px;
-+}
-+
-+/* Bot config only: full width, not the 50% page column */
++/* Bot config only: full modal width, not the page column */
 +.main-container--bot-config .container:has(.config-editor) {
 +	max-width: 100%;
 +}
@@ -16130,6 +16963,15 @@ index ad66b12..267790c 100644
  		bottom: -0.25em;
  		content: '';
  		left: 50%;
+diff --git a/src/style/components.scss b/src/style/components.scss
+index 5d4c7f5..6a330c4 100644
+--- a/src/style/components.scss
++++ b/src/style/components.scss
+@@ -7,3 +7,4 @@
+ @import 'notification';
+ @import 'utility';
+ @import 'tooltip';
++@import 'config-cards';
 diff --git a/src/style/partials/_multiselect.scss b/src/style/partials/_multiselect.scss
 index ce9513a..4863440 100644
 --- a/src/style/partials/_multiselect.scss
@@ -16389,18 +17231,23 @@ index 0caf3bd..0000000
 -  return 0;
 -}
 diff --git a/src/utils/configCategories.js b/src/utils/configCategories.js
-index 9ecd8e2..92c2c6f 100644
+index 9ecd8e2..9585e3a 100644
 --- a/src/utils/configCategories.js
 +++ b/src/utils/configCategories.js
-@@ -1,26 +1,26 @@
+@@ -1,43 +1,121 @@
  import Vue from 'vue';
  
-+// Only fields the panel actually shows (see hiddenFields in
-+// fetchConfigSchema.js): categories that held nothing but dead
-+// ASF-compat fields - performance, updates, plugins, advanced -
-+// are gone with them.
++// "Modern cards" redesign (user choice 2026-12-12): fields are grouped
++// by meaning into cards with a plain-English description, instead of
++// the old ASF category names. Every field that was rendered before is
++// still rendered; only the grouping and card titles changed. Fields
++// not listed here land in the editor's "Other" card, exactly as
++// before. Only fields the panel actually shows are listed (see
++// hiddenFields in fetchConfigSchema.js): categories that held nothing
++// but dead ASF-compat fields - performance, updates, plugins,
++// advanced - are gone with them.
  const asfCategories = [
-   { name: Vue.i18n.translate('basic'), fields: ['SteamOwnerID'] },
+-  { name: Vue.i18n.translate('basic'), fields: ['SteamOwnerID'] },
 -  { name: Vue.i18n.translate('trade'), fields: ['MaxTradeHoldDuration', 'FilterBadBots', 'LicenseID'] },
 -  { name: Vue.i18n.translate('customization'), fields: ['AutoRestart', 'Blacklist', 'CommandPrefix', 'CurrentCulture', 'SteamMessagePrefix'] },
 -  { name: Vue.i18n.translate('remote-access'), fields: ['Headless', 'IPC', 'IPCPassword', 'IPCPasswordFormat'] },
@@ -16410,37 +17257,128 @@ index 9ecd8e2..92c2c6f 100644
 -  { name: Vue.i18n.translate('updates'), fields: ['UpdateChannel', 'UpdatePeriod'] },
 -  { name: Vue.i18n.translate('plugins'), fields: ['PluginsUpdateMode', 'PluginsUpdateList'] },
 -  { name: Vue.i18n.translate('advanced'), fields: ['Debug', 'DefaultBot'] },
-+  { name: Vue.i18n.translate('trade'), fields: ['MaxTradeHoldDuration'] },
-+  { name: Vue.i18n.translate('customization'), fields: ['Blacklist'] },
-+  { name: Vue.i18n.translate('remote-access'), fields: ['IPCPassword', 'IPCPasswordFormat'] },
-+  { name: Vue.i18n.translate('connection'), fields: ['WebProxy', 'WebProxyPassword', 'WebProxyUsername'] },
-+  { name: Vue.i18n.translate('farming'), fields: ['FarmingDelay', 'MaxFarmingTime', 'MinFarmingDelayAfterBlock'] },
++  {
++    name: 'Owner & access',
++    description: 'Who commands the bots, and who may open this panel.',
++    fields: ['SteamOwnerID', 'IPCPassword', 'IPCPasswordFormat'],
++  },
++  {
++    name: 'Farming rhythm',
++    description: 'How often bots look for card drops, and how patiently they retry.',
++    fields: ['FarmingDelay', 'MaxFarmingTime', 'MinFarmingDelayAfterBlock'],
++  },
++  {
++    name: 'Trading',
++    description: 'Limits that apply to trade offers across the farm.',
++    fields: ['MaxTradeHoldDuration'],
++  },
++  {
++    name: 'Connection',
++    description: 'Optional web proxy for Steam web requests.',
++    fields: ['WebProxy', 'WebProxyUsername', 'WebProxyPassword'],
++  },
++  {
++    name: 'Customization',
++    description: 'Accounts the farm should keep at arm\u2019s length.',
++    fields: ['Blacklist'],
++  },
  ];
  
  const botCategories = [
-   { name: Vue.i18n.translate('basic'), fields: ['Name', 'SteamLogin', 'SteamPassword', 'Enabled', 'OnlineStatus', 'BotBehaviour'] },
+-  { name: Vue.i18n.translate('basic'), fields: ['Name', 'SteamLogin', 'SteamPassword', 'Enabled', 'OnlineStatus', 'BotBehaviour'] },
 -  { name: Vue.i18n.translate('security'), fields: ['PasswordFormat', 'UseLoginKeys'] },
-+  { name: Vue.i18n.translate('security'), fields: ['PasswordFormat'] },
-   { name: Vue.i18n.translate('access'), fields: ['SteamUserPermissions', 'SteamParentalCode'] },
-   { name: Vue.i18n.translate('connection'), fields: ['WebProxy', 'WebProxyUsername', 'WebProxyPassword'] },
-   { name: Vue.i18n.translate('trade'), fields: ['SteamTradeToken', 'AcceptGifts', 'TradeCheckPeriod', 'SendTradePeriod', 'CompleteTypesToSend', 'TradingPreferences', 'LootableTypes', 'TransferableTypes', 'MatchableTypes'] },
-   { name: Vue.i18n.translate('farming'), fields: ['FarmingPreferences', 'FarmingOrders'] },
+-  { name: Vue.i18n.translate('access'), fields: ['SteamUserPermissions', 'SteamParentalCode'] },
+-  { name: Vue.i18n.translate('connection'), fields: ['WebProxy', 'WebProxyUsername', 'WebProxyPassword'] },
+-  { name: Vue.i18n.translate('trade'), fields: ['SteamTradeToken', 'AcceptGifts', 'TradeCheckPeriod', 'SendTradePeriod', 'CompleteTypesToSend', 'TradingPreferences', 'LootableTypes', 'TransferableTypes', 'MatchableTypes'] },
+-  { name: Vue.i18n.translate('farming'), fields: ['FarmingPreferences', 'FarmingOrders'] },
 -  { name: Vue.i18n.translate('customization'), fields: ['RemoteCommunication', 'SteamMasterClanID', 'UserInterfaceMode', 'GamingDeviceType', 'MachineName', 'OnlinePreferences', 'OnlineFlags', 'RedeemingPreferences', 'GamesPlayedWhileIdle', 'CustomGamePlayedWhileFarming', 'CustomGamePlayedWhileIdle'] },
-+  { name: Vue.i18n.translate('customization'), fields: ['GamingDeviceType', 'MachineName', 'OnlineFlags', 'RedeemingPreferences', 'GamesPlayedWhileIdle'] },
-   { name: Vue.i18n.translate('performance'), fields: ['HoursUntilCardDrops'] },
+-  { name: Vue.i18n.translate('performance'), fields: ['HoursUntilCardDrops'] },
++  {
++    name: 'Account',
++    description: 'How this bot signs in, and how friends see it.',
++    fields: ['Name', 'SteamLogin', 'SteamPassword', 'PasswordFormat', 'Enabled', 'OnlineStatus', 'BotBehaviour'],
++  },
++  {
++    name: 'Idle games',
++    description: 'Played when no card drops remain. Any playable game may be added.',
++    fields: ['GamesPlayedWhileIdle'],
++  },
++  {
++    name: 'Farming',
++    description: 'How this bot hunts trading-card drops.',
++    fields: ['FarmingPreferences', 'FarmingOrders', 'HoursUntilCardDrops'],
++  },
++  {
++    name: 'Trading',
++    description: 'What may leave this inventory without asking you.',
++    fields: ['SteamTradeToken', 'AcceptGifts', 'TradingPreferences', 'TradeCheckPeriod', 'SendTradePeriod', 'CompleteTypesToSend', 'LootableTypes', 'TransferableTypes', 'MatchableTypes'],
++  },
++  {
++    name: 'Access & safety',
++    description: 'Who may command this bot, and Family View.',
++    fields: ['SteamUserPermissions', 'SteamParentalCode'],
++  },
++  {
++    name: 'Connection',
++    description: 'Optional web proxy for this bot\u2019s Steam web requests.',
++    fields: ['WebProxy', 'WebProxyUsername', 'WebProxyPassword'],
++  },
++  {
++    name: 'Customization',
++    description: 'How the login looks to Steam, and leftover preferences.',
++    fields: ['GamingDeviceType', 'MachineName', 'OnlineFlags', 'RedeemingPreferences'],
++  },
  ];
  
-@@ -29,8 +29,8 @@ const newBotCategories = [
+ const newBotCategories = [
+-  { name: Vue.i18n.translate('basic'), fields: ['Name', 'SteamLogin', 'SteamPassword'] },
++  {
++    name: 'Account',
++    description: 'How this bot signs in to Steam.',
++    fields: ['Name', 'SteamLogin', 'SteamPassword'],
++  },
  ];
  
  const uiCategories = [
 -  { name: Vue.i18n.translate('general'), fields: [Vue.i18n.translate('default-page'), Vue.i18n.translate('notification-position'), Vue.i18n.translate('notify-release'), Vue.i18n.translate('display-categories'), Vue.i18n.translate('tooltip-delay')] },
 -  { name: Vue.i18n.translate('bots'), fields: [Vue.i18n.translate('bot-nicknames'), Vue.i18n.translate('bot-game-name'), Vue.i18n.translate('bot-order-numeric'), Vue.i18n.translate('bot-order-disabled'), Vue.i18n.translate('bot-fav-buttons')] },
-+  { name: Vue.i18n.translate('general'), fields: [Vue.i18n.translate('default-page'), Vue.i18n.translate('notification-position'), Vue.i18n.translate('display-categories'), Vue.i18n.translate('tooltip-delay')] },
-+  { name: Vue.i18n.translate('bots'), fields: [Vue.i18n.translate('bot-nicknames'), Vue.i18n.translate('bot-game-name'), Vue.i18n.translate('bot-order-numeric'), Vue.i18n.translate('bot-order-disabled')] },
-   { name: Vue.i18n.translate('commands'), fields: [Vue.i18n.translate('timestamps')] },
-   { name: Vue.i18n.translate('log'), fields: [Vue.i18n.translate('log-previous-amount'), Vue.i18n.translate('log-information'), Vue.i18n.translate('log-timestamp')] },
+-  { name: Vue.i18n.translate('commands'), fields: [Vue.i18n.translate('timestamps')] },
+-  { name: Vue.i18n.translate('log'), fields: [Vue.i18n.translate('log-previous-amount'), Vue.i18n.translate('log-information'), Vue.i18n.translate('log-timestamp')] },
++  {
++    name: Vue.i18n.translate('general'),
++    description: 'Panel-wide behaviour and tooltips.',
++    fields: [Vue.i18n.translate('default-page'), Vue.i18n.translate('notification-position'), Vue.i18n.translate('display-categories'), Vue.i18n.translate('tooltip-delay')],
++  },
++  {
++    name: Vue.i18n.translate('bots'),
++    description: 'How bot cards are labelled and ordered.',
++    fields: [Vue.i18n.translate('bot-nicknames'), Vue.i18n.translate('bot-game-name'), Vue.i18n.translate('bot-order-numeric'), Vue.i18n.translate('bot-order-disabled')],
++  },
++  {
++    name: Vue.i18n.translate('commands'),
++    description: 'The console and its replies.',
++    fields: [Vue.i18n.translate('timestamps')],
++  },
++  {
++    name: Vue.i18n.translate('log'),
++    description: 'What the log page shows.',
++    fields: [Vue.i18n.translate('log-previous-amount'), Vue.i18n.translate('log-information'), Vue.i18n.translate('log-timestamp')],
++  },
  ];
+ 
++// Stable DOM id fragment for a card, shared by the editor (which
++// renders the card) and the pill-tabs (which scroll to it).
++function categorySlug(name) {
++  return String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
++}
++
+ export {
+   asfCategories,
+   botCategories,
+   newBotCategories,
+   uiCategories,
++  categorySlug,
+ };
 diff --git a/src/utils/createVirtualDOM.js b/src/utils/createVirtualDOM.js
 deleted file mode 100644
 index 35fbb98..0000000
@@ -17264,35 +18202,30 @@ index 45901f5..9912ad5 100644
  </script>
 diff --git a/src/views/Config.vue b/src/views/Config.vue
 new file mode 100644
-index 0000000..bca718b
+index 0000000..32f3946
 --- /dev/null
 +++ b/src/views/Config.vue
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,126 @@
 +<template>
 +  <main class="main-container main-container--fullheight config-merged">
-+    <div class="config-section-heading">
-+      <span class="config-section-heading__line"></span>
-+      <h2 class="config-section-heading__title">{{ $t('xrf-config') }}</h2>
-+      <span class="config-section-heading__line"></span>
++    <div class="config-page">
++      <h1 class="config-page__title">{{ $t('configuration') }}</h1>
++      <p class="config-page__subtitle">{{ $t('configuration-subtitle') }}</p>
++
++      <ConfigTabs :tabs="tabs"></ConfigTabs>
++
++      <section id="config-section-xrf" class="config-page__section" :aria-label="$t('xrf-config')">
++        <XRFConfig ref="xrf" embedded></XRFConfig>
++      </section>
++
++      <section id="config-section-bans" class="config-page__section" :aria-label="$t('xrf-bans')">
++        <XRFBans embedded></XRFBans>
++      </section>
++
++      <section id="config-section-ui" class="config-page__section" :aria-label="$t('ui-config')">
++        <UIConfig ref="ui" embedded></UIConfig>
++      </section>
 +    </div>
-+
-+    <XRFConfig ref="xrf" embedded></XRFConfig>
-+
-+    <div class="config-section-heading">
-+      <span class="config-section-heading__line"></span>
-+      <h2 class="config-section-heading__title">{{ $t('xrf-bans') }}</h2>
-+      <span class="config-section-heading__line"></span>
-+    </div>
-+
-+    <XRFBans embedded></XRFBans>
-+
-+    <div class="config-section-heading">
-+      <span class="config-section-heading__line"></span>
-+      <h2 class="config-section-heading__title">{{ $t('ui-config') }}</h2>
-+      <span class="config-section-heading__line"></span>
-+    </div>
-+
-+    <UIConfig ref="ui" embedded></UIConfig>
 +
 +    <button type="button" class="button button--confirm config-merged__save" :disabled="saving" @click="saveAll">
 +      <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
@@ -17305,6 +18238,7 @@ index 0000000..bca718b
 +  import XRFConfig from './XRFConfig.vue';
 +  import UIConfig from './UIConfig.vue';
 +  import XRFBans from './XRFBans.vue';
++  import ConfigTabs from '../components/Config/Tabs.vue';
 +
 +  export default {
 +    name: 'Config',
@@ -17313,11 +18247,22 @@ index 0000000..bca718b
 +        title: this.$t('config'),
 +      };
 +    },
-+    components: { XRFConfig, UIConfig, XRFBans },
++    components: {
++      XRFConfig, UIConfig, XRFBans, ConfigTabs,
++    },
 +    data() {
 +      return {
 +        saving: false,
 +      };
++    },
++    computed: {
++      tabs() {
++        return [
++          { id: 'config-section-xrf', label: this.$t('xrf-config') },
++          { id: 'config-section-bans', label: this.$t('xrf-bans') },
++          { id: 'config-section-ui', label: this.$t('ui-config') },
++        ];
++      },
 +    },
 +    methods: {
 +      async saveAll() {
@@ -17363,32 +18308,14 @@ index 0000000..bca718b
 +    padding-top: 0;
 +  }
 +
-+  .config-section-heading {
-+    align-items: center;
-+    display: flex;
-+    gap: 1.2rem;
-+    margin: 1.6rem auto 1.4rem;
-+    max-width: 50%;
++  /* Sections stack as cards with even rhythm; the pill-tabs above
++     scroll between them. */
++  .config-page__section {
++    margin-bottom: 1.25rem;
 +
-+    @media screen and (max-width: 1100px) {
-+      max-width: 100%;
++    &:last-of-type {
++      margin-bottom: 0;
 +    }
-+  }
-+
-+  .config-section-heading__line {
-+    background: color-mix(in srgb, var(--color-text-secondary) 35%, transparent);
-+    border-radius: 999px;
-+    flex: 1;
-+    height: 2px;
-+  }
-+
-+  .config-section-heading__title {
-+    color: var(--color-text-dark);
-+    font-size: 1.35rem;
-+    font-weight: 700;
-+    letter-spacing: -0.02em;
-+    margin: 0;
-+    white-space: nowrap;
 +  }
 +
 +  .config-merged__save {
@@ -17826,12 +18753,15 @@ index 7c76f5d..6f63408 100644
  </style>
 +
 diff --git a/src/views/UIConfig.vue b/src/views/UIConfig.vue
-index b28a355..cfcbcb6 100644
+index b28a355..000f28a 100644
 --- a/src/views/UIConfig.vue
 +++ b/src/views/UIConfig.vue
-@@ -3,7 +3,7 @@
+@@ -1,9 +1,9 @@
+ <template>
+   <main class="main-container main-container--fullheight">
      <div class="container">
-       <ConfigEditor :fields="fields" :categories="displayCategories ? categories : null" :model="model"></ConfigEditor>
+-      <ConfigEditor :fields="fields" :categories="displayCategories ? categories : null" :model="model"></ConfigEditor>
++      <ConfigEditor :fields="fields" :categories="displayCategories ? categories : null" :model="model" idPrefix="ui"></ConfigEditor>
  
 -      <div class="form-item">
 +      <div v-if="!embedded" class="form-item">
@@ -17950,15 +18880,18 @@ index b28a355..cfcbcb6 100644
  
 diff --git a/src/views/XRFBans.vue b/src/views/XRFBans.vue
 new file mode 100644
-index 0000000..2daee50
+index 0000000..8f6dd36
 --- /dev/null
 +++ b/src/views/XRFBans.vue
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,234 @@
 +<template>
 +  <main class="main-container" :class="{ 'main-container--fullheight': !embedded, 'xrf-bans-embedded': embedded }">
 +    <div class="container xrf-bans-card">
 +      <div class="xrf-bans-card__head">
-+        <p class="xrf-bans-card__hint">{{ $t('xrf-bans-hint') }}</p>
++        <div>
++          <h3 class="config-card__title">{{ $t('xrf-bans') }}</h3>
++          <p class="config-card__desc">{{ $t('xrf-bans-hint') }}</p>
++        </div>
 +        <div class="xrf-bans-card__actions">
 +          <button class="button button--small button--light" :disabled="loading" @click="refresh()">
 +            <FontAwesomeIcon v-if="loading" icon="spinner" spin></FontAwesomeIcon>
@@ -17975,7 +18908,10 @@ index 0000000..2daee50
 +        <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
 +      </h3>
 +
-+      <p v-else-if="!bannedIps.length" class="subtitle">{{ $t('xrf-bans-empty') }}</p>
++      <div v-else-if="!bannedIps.length" class="xrf-bans-empty">
++        <span class="xrf-bans-empty__icon">✓</span>
++        <span>{{ $t('xrf-bans-empty') }}</span>
++      </div>
 +
 +      <div v-else class="xrf-bans">
 +        <div v-for="bannedIp in bannedIps" :key="bannedIp" class="ban">
@@ -18063,8 +18999,9 @@ index 0000000..2daee50
 +</script>
 +
 +<style lang="scss">
-+  /* IP Bans section inside the merged Config page (user design 2026-12-11):
-+     same card surface/column as the config categories, pill rows. */
++  /* IP Bans card inside the merged Config page ("Modern cards"
++     redesign 2026-12-12): same card surface/shadow as the config
++     category cards, dashed empty state, pill rows for bans. */
 +  .xrf-bans-embedded {
 +    height: auto;
 +    min-height: 0;
@@ -18074,28 +19011,25 @@ index 0000000..2daee50
 +  }
 +
 +  .xrf-bans-card {
-+    background: var(--color-background-light);
++    background: var(--cfg-card, var(--color-background-light));
 +    border-radius: 20px;
-+    margin: 0 auto 1em;
-+    max-width: 50%;
-+    padding: 1.8em 2em 2em;
++    box-shadow: var(--cfg-shadow, none);
++    margin: 0 auto;
++    max-width: min(980px, 100%);
++    padding: 1.9rem 2.1rem 2.1rem;
 +
-+    @media screen and (max-width: 1100px) {
-+      max-width: 100%;
++    @media screen and (max-width: 700px) {
++      padding: 1.4rem 1.15rem 1.6rem;
 +    }
 +  }
 +
 +  .xrf-bans-card__head {
-+    align-items: center;
++    align-items: flex-start;
 +    display: flex;
 +    flex-wrap: wrap;
 +    gap: 1rem;
 +    justify-content: space-between;
-+  }
-+
-+  .xrf-bans-card__hint {
-+    color: var(--color-text-secondary);
-+    margin: 0;
++    margin-bottom: 1.5rem;
 +  }
 +
 +  .xrf-bans-card__actions {
@@ -18111,18 +19045,41 @@ index 0000000..2daee50
 +  }
 +
 +  .button--light {
-+    background: var(--color-input);
++    background: var(--cfg-field, var(--color-input));
 +    color: var(--color-text-dark);
++  }
++
++  .xrf-bans-empty {
++    align-items: center;
++    background: var(--cfg-field, var(--color-input));
++    border: 1.5px dashed var(--color-border);
++    border-radius: 14px;
++    color: var(--color-text-secondary);
++    display: flex;
++    font-size: 0.875rem;
++    gap: 0.9rem;
++    padding: 1.25rem 1.4rem;
++  }
++
++  .xrf-bans-empty__icon {
++    align-items: center;
++    background: var(--cfg-card, var(--color-background-light));
++    border-radius: 50%;
++    display: flex;
++    flex: none;
++    font-size: 1rem;
++    height: 38px;
++    justify-content: center;
++    width: 38px;
 +  }
 +
 +  .xrf-bans {
 +    display: grid;
 +    gap: 0.6rem;
-+    margin-top: 1.2rem;
 +
 +    .ban {
 +      align-items: center;
-+      background: var(--color-input);
++      background: var(--cfg-field, var(--color-input));
 +      border-radius: 999px;
 +      display: flex;
 +      justify-content: space-between;
@@ -18140,7 +19097,7 @@ index 0000000..2daee50
 +
 +      &__button {
 +        align-items: center;
-+        background: var(--color-background-light);
++        background: var(--cfg-card, var(--color-background-light));
 +        border: 0;
 +        border-radius: 50%;
 +        color: inherit;
@@ -18162,13 +19119,13 @@ index 0000000..2daee50
 +  }
 +</style>
 diff --git a/src/views/ASFConfig.vue b/src/views/XRFConfig.vue
-similarity index 69%
+similarity index 68%
 rename from src/views/ASFConfig.vue
 rename to src/views/XRFConfig.vue
-index 621304f..e2f60df 100644
+index 621304f..79c4ca1 100644
 --- a/src/views/ASFConfig.vue
 +++ b/src/views/XRFConfig.vue
-@@ -8,6 +8,7 @@
+@@ -8,16 +8,18 @@
        </template>
        <template v-else>
          <ConfigEditor
@@ -18176,16 +19133,20 @@ index 621304f..e2f60df 100644
            :fields="fields"
            :model="model"
            :categories="displayCategories ? categories : null"
-@@ -17,7 +18,7 @@
+           :descriptions="descriptions"
+           :deleteDefaultValues="false"
++          idPrefix="xrf"
+         ></ConfigEditor>
  
-         <div class="form-item">
+-        <div class="form-item">
++        <div class="form-item form-item--download-config">
            <div class="form-item__buttons">
 -            <button class="button button--confirm" @click="onSave">
 +            <button v-if="!embedded" class="button button--confirm" @click="onSave">
                <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
                <span v-else>{{ $t('save') }}</span>
              </button>
-@@ -42,13 +43,20 @@
+@@ -42,13 +44,20 @@
    import isSameConfig from '../utils/isSameConfig';
  
    export default {
@@ -18208,7 +19169,7 @@ index 621304f..e2f60df 100644
      data() {
        return {
          loading: false,
-@@ -61,7 +69,7 @@
+@@ -61,7 +70,7 @@
      },
      computed: {
        ...mapGetters({
@@ -18217,7 +19178,7 @@ index 621304f..e2f60df 100644
          displayCategories: 'settings/displayCategories',
        }),
      },
-@@ -69,7 +77,7 @@
+@@ -69,7 +78,7 @@
        $route: {
          immediate: true,
          async handler() {
@@ -18226,7 +19187,7 @@ index 621304f..e2f60df 100644
            await this.loadConfig();
          },
        },
-@@ -86,8 +94,8 @@
+@@ -86,8 +95,8 @@
              { body: fields },
              descriptions,
            ] = await Promise.all([
@@ -18237,7 +19198,7 @@ index 621304f..e2f60df 100644
              loadParameterDescriptions(this.version, this.$i18n.locale),
            ]);
  
-@@ -97,7 +105,7 @@
+@@ -97,7 +106,7 @@
  
            this.model = model;
  
@@ -18246,7 +19207,7 @@ index 621304f..e2f60df 100644
            // came from PasswordHash.vue and want to set ipc data from params
            if (Object.keys(this.$route.params).length !== 0) {
              // only set the values if they exist in the params
-@@ -130,44 +138,67 @@
+@@ -130,44 +139,67 @@
            this.loading = false;
          }
        },
@@ -18898,18 +19859,38 @@ index 6f74261..e514122 100644
            this.usedKeys = {};
          } finally {
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..30027b6 100644
+index 35922a2..0cf817a 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
-@@ -8,13 +8,14 @@
+@@ -1,30 +1,49 @@
+ <template>
+   <main v-if="bot" class="main-container main-container--bot-config">
+-    <h2 v-tooltip="bot.name" class="title">{{ bot.viewableName }}</h2>
++    <div class="bot-config-head">
++      <img class="bot-config-head__avatar" :src="bot.avatarURL" :alt="bot.name">
++      <div>
++        <h2 v-tooltip="bot.name" class="bot-config-head__name">{{ bot.viewableName }}</h2>
++        <p class="bot-config-head__status">
++          <span class="bot-config-head__dot" :class="`bot-config-head__dot--${bot.status}`"></span>
++          {{ bot.statusText }}
++        </p>
++      </div>
++    </div>
+ 
+     <h3 v-if="loading" class="subtitle">
+       <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
+     </h3>
  
      <div v-else class="container">
++      <ConfigTabs v-if="displayCategories" :tabs="tabs"></ConfigTabs>
++
        <ConfigEditor
 +        ref="editor"
          :fields="fields"
          :model="model"
          :categories="displayCategories ? categories : null"
          :deleteDefaultValues="false"
++        idPrefix="bot"
        ></ConfigEditor>
  
 -      <div class="form-item">
@@ -18917,9 +19898,11 @@ index 35922a2..30027b6 100644
          <div class="form-item__buttons">
            <button class="button button--confirm" @click="onSave">
              <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
-@@ -23,8 +24,14 @@
+             <span v-else>{{ $t('save') }}</span>
+           </button>
            <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-copy', params: { bot: bot.name } }">
-             <button class="button button--confirm" @click="navigate">{{ $t('bot-copy') }}</button>
+-            <button class="button button--confirm" @click="navigate">{{ $t('bot-copy') }}</button>
++            <button class="button button--ghost" @click="navigate">{{ $t('bot-copy') }}</button>
            </router-link>
 +        </div>
 +      </div>
@@ -18933,7 +19916,26 @@ index 35922a2..30027b6 100644
              {{ $t('download-raw-config') }}
            </button>
          </div>
-@@ -56,7 +63,7 @@
+@@ -36,15 +55,16 @@
+ <script>
+   import { mapGetters } from 'vuex';
+   import ConfigEditor from '../../components/Config/Editor.vue';
++  import ConfigTabs from '../../components/Config/Tabs.vue';
+   import fetchConfigSchema from '../../utils/fetchConfigSchema';
+   import loadParameterDescriptions from '../../utils/loadParameterDescriptions';
+   import { downloadConfig } from '../../utils/download';
+-  import { botCategories } from '../../utils/configCategories';
++  import { botCategories, categorySlug } from '../../utils/configCategories';
+   import isSameConfig from '../../utils/isSameConfig';
+ 
+   export default {
+     name: 'BotConfig',
+-    components: { ConfigEditor },
++    components: { ConfigEditor, ConfigTabs },
+     data() {
+       return {
+         loading: false,
+@@ -56,13 +76,28 @@
      },
      computed: {
        ...mapGetters({
@@ -18942,7 +19944,28 @@ index 35922a2..30027b6 100644
          displayCategories: 'settings/displayCategories',
          bots: 'bots/bots',
        }),
-@@ -88,8 +95,8 @@
+       bot() {
+         return this.$store.getters['bots/bot'](this.$route.params.bot);
+       },
++      // Pill-tabs for the cards the editor actually renders (same
++      // non-empty rule as the editor), scrolling to each card.
++      tabs() {
++        const present = new Set(this.fields.map(field => field.param));
++        const tabs = this.categories
++          .filter(category => category.fields.some(field => present.has(field)))
++          .map(category => ({ id: `bot-${categorySlug(category.name)}`, label: category.name }));
++
++        const categorized = new Set(this.categories.reduce((all, category) => [...all, ...category.fields], []));
++        if (this.fields.some(field => !categorized.has(field.param))) {
++          tabs.push({ id: `bot-${categorySlug(this.$t('other'))}`, label: this.$t('other') });
++        }
++
++        return tabs;
++      },
+     },
+     watch: {
+       $route: {
+@@ -88,8 +123,8 @@
              { [this.bot.name]: { BotConfig: model } },
              descriptions,
            ] = await Promise.all([
@@ -18953,7 +19976,7 @@ index 35922a2..30027b6 100644
              loadParameterDescriptions(this.version, this.$i18n.locale),
            ]);
  
-@@ -137,7 +144,12 @@
+@@ -137,7 +172,12 @@
        async onSave() {
          if (this.saving) return;
  
@@ -18967,7 +19990,7 @@ index 35922a2..30027b6 100644
            this.$error(this.$t('bot-create-name-asf'));
            return;
          }
-@@ -146,7 +158,7 @@
+@@ -146,7 +186,7 @@
  
          try {
            // fetch current bot config
@@ -18976,7 +19999,7 @@ index 35922a2..30027b6 100644
  
            // we do not want to save identical config
            if (isSameConfig(this.model, oldConfig)) {
-@@ -154,7 +166,7 @@
+@@ -154,7 +194,7 @@
              return;
            }
  
@@ -18985,6 +20008,16 @@ index 35922a2..30027b6 100644
            this.$parent.back();
          } catch (err) {
            this.$error(err.message);
+@@ -173,4 +213,9 @@
+   .main-container--bot-config {
+     max-width: 1000px;
+   }
++
++  /* Tabs stick to the modal scrollport top, above the cards */
++  .main-container--bot-config .config-tabs {
++    top: 0.4rem;
++  }
+ </style>
 diff --git a/src/views/modals/BotCopy.vue b/src/views/modals/BotCopy.vue
 index 45d2298..66c6b2e 100644
 --- a/src/views/modals/BotCopy.vue
@@ -19684,10 +20717,18 @@ index e9997da..5ab7658 100644
            await this.$store.dispatch('bots/updateBot', { name: this.bot.name, active: true });
  
 diff --git a/src/views/modals/PasswordEncrypt.vue b/src/views/modals/PasswordEncrypt.vue
-index e313c2f..3630fb9 100644
+index e313c2f..21493eb 100644
 --- a/src/views/modals/PasswordEncrypt.vue
 +++ b/src/views/modals/PasswordEncrypt.vue
-@@ -66,7 +66,7 @@
+@@ -13,6 +13,7 @@
+           :fields="fields"
+           :model="config"
+           :deleteDefaultValues="false"
++          bare
+         ></ConfigEditor>
+ 
+         <div class="form-item__code">
+@@ -66,7 +67,7 @@
      },
      computed: {
        ...mapGetters({
@@ -19696,7 +20737,7 @@ index e313c2f..3630fb9 100644
        }),
        label() {
          return this.$route.params.label;
-@@ -90,8 +90,8 @@
+@@ -90,8 +91,8 @@
          { [this.bot.name]: { BotConfig: model } },
          descriptions,
        ] = await Promise.all([
@@ -19707,7 +20748,7 @@ index e313c2f..3630fb9 100644
          loadParameterDescriptions(this.version, this.$i18n.locale),
        ]);
  
-@@ -121,7 +121,7 @@
+@@ -121,7 +122,7 @@
          this.saving = true;
  
          try {
@@ -19717,10 +20758,18 @@ index e313c2f..3630fb9 100644
              StringToEncrypt: this.password,
            });
 diff --git a/src/views/modals/PasswordHash.vue b/src/views/modals/PasswordHash.vue
-index 39fc55d..9697b53 100644
+index 39fc55d..5b9766b 100644
 --- a/src/views/modals/PasswordHash.vue
 +++ b/src/views/modals/PasswordHash.vue
-@@ -66,7 +66,7 @@
+@@ -13,6 +13,7 @@
+           :fields="fields"
+           :model="config"
+           :deleteDefaultValues="false"
++          bare
+         ></ConfigEditor>
+ 
+         <div class="form-item__code">
+@@ -66,7 +67,7 @@
      },
      computed: {
        ...mapGetters({
@@ -19729,7 +20778,7 @@ index 39fc55d..9697b53 100644
        }),
        label() {
          return this.$route.params.label;
-@@ -79,15 +79,15 @@
+@@ -79,15 +80,15 @@
        },
      },
      async created() {
@@ -19748,7 +20797,7 @@ index 39fc55d..9697b53 100644
          loadParameterDescriptions(this.version, this.$i18n.locale),
        ]);
  
-@@ -113,7 +113,7 @@
+@@ -113,7 +114,7 @@
          this.saving = true;
  
          try {
@@ -19757,7 +20806,7 @@ index 39fc55d..9697b53 100644
              HashingMethod: this.config[this.key],
              StringToHash: this.hash,
            });
-@@ -121,7 +121,7 @@
+@@ -121,7 +122,7 @@
            const params = { ipcPassword, ipcPasswordFormat: this.config[this.key] };
  
            this.$info(this.$t('hash-success'));
