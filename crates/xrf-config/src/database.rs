@@ -103,13 +103,14 @@ macro_rules! db_impl {
                 let text = self.to_json().map_err(|e| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, e)
                 })?;
-                // Atomic (temp file + rename): a crash mid-save must
-                // not leave a torn database behind — a torn bot db
+                // Atomic (unique temp file + rename, see
+                // crate::atomic_write): a crash mid-save must not
+                // leave a torn database behind — a torn bot db
                 // silently loses both the refresh token and the
-                // stopped-by-user marker on the next load.
-                let tmp = path.with_extension("tmp");
-                std::fs::write(&tmp, text)?;
-                std::fs::rename(&tmp, path)
+                // stopped-by-user marker on the next load, and two
+                // writers sharing one fixed temp path could tear
+                // each other even without a crash.
+                crate::atomic_write(path, &text)
             }
 
             /// ASF's `SaveToJsonStorage`: plugin key/value storage.

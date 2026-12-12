@@ -224,6 +224,12 @@ impl<C: SteamClient> Bot<C> {
         self.client.set_refresh_token(token);
     }
 
+    /// True when the last logon presented a stored refresh token
+    /// and Steam rejected it: the app layer clears it from disk.
+    pub fn refresh_token_rejected(&self) -> bool {
+        self.client.refresh_token_rejected()
+    }
+
     /// Tokens from the last successful auth session, for persistence.
     pub fn session_tokens(&self) -> Option<SessionTokens> {
         self.client.session_tokens()
@@ -638,6 +644,27 @@ impl<C: SteamClient> Bot<C> {
     /// (HTTP 429, retries exhausted) puts the bot in the idle
     /// posture instead.
     pub fn refresh_farming(&mut self) -> bool {
+        // Defense in depth: a panic anywhere in discovery (a parser
+        // slicing surprise on a changed Steam page, say) must fail
+        // this discovery, never kill the farming loop thread that
+        // called it — a dead loop silently stops reconnects, trades
+        // and every later discovery for the process lifetime.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.refresh_farming_inner()
+        })) {
+            Ok(done) => done,
+            Err(_) => {
+                eprintln!(
+                    "badge discovery for {} panicked; treating it as a failed discovery",
+                    self.name
+                );
+                self.note_badge_failure(BadgeFailureKind::Other, "discovery panicked");
+                false
+            }
+        }
+    }
+
+    fn refresh_farming_inner(&mut self) -> bool {
         // One badge scrape at a time, process-wide: the bots share
         // one public IP, and phase-aligned periodic cycles used to
         // scrape steamcommunity.com from several bots in the same
@@ -765,8 +792,20 @@ impl<C: SteamClient> Bot<C> {
     }
 
     pub fn start(&mut self) -> Result<(), BotError> {
-        if self.state == BotState::Disabled {
+        if !self.config.enabled {
+            // A disabled bot never starts, whatever state a stale
+            // session left behind.
+            if !matches!(self.state, BotState::Online | BotState::Farming) {
+                self.state = BotState::Disabled;
+            }
             return Err(BotError::Disabled);
+        }
+        if self.state == BotState::Disabled {
+            // Enabled in place after being created disabled: the
+            // core used to stay Disabled forever, so every start
+            // (manual included) was rejected until a handle
+            // replacement. Enabling is a transition to Stopped.
+            self.state = BotState::Stopped;
         }
         // Starting an already-live bot is a no-op (ASF semantics): a
         // second logon attempt against the live session is rejected by
@@ -790,6 +829,30 @@ impl<C: SteamClient> Bot<C> {
         let password = self.config.steam_password.clone().unwrap_or_default();
         let logged = match self.client.log_on(&login, &password) {
             Ok(logged) => logged,
+            Err(LogOnError::TokenRejected) => {
+                // The stored refresh token is revoked/expired. It
+                // used to brick the bot: every start presented the
+                // same dead token, the rejection latched the
+                // InvalidPassword terminal state, and correcting
+                // the password in the panel changed nothing. Clear
+                // the token and fall back to ONE credentials logon;
+                // only a rejection of the credentials themselves
+                // may latch the terminal state. The app layer
+                // clears the token from disk via
+                // refresh_token_rejected().
+                eprintln!(
+                    "bot {}: stored refresh token rejected; falling back to credentials logon",
+                    self.name
+                );
+                self.client.set_refresh_token(None);
+                match self.client.log_on(&login, &password) {
+                    Ok(logged) => logged,
+                    Err(e) => {
+                        self.state = BotState::Stopped;
+                        return Err(BotError::LogOn(e));
+                    }
+                }
+            }
             Err(e) => {
                 // A failed logon must not leave the bot stuck "Connecting"
                 // forever (seen after the InvalidPassword rejection).
@@ -926,6 +989,16 @@ impl<C: SteamClient> Bot<C> {
     /// take effect immediately instead of forcing a relogon.
     pub fn apply_config(&mut self, config: BotConfig) {
         self.config = config;
+        // Enabled toggles are state transitions, not just a flag:
+        // enabling a Disabled bot makes it startable (Stopped),
+        // disabling a settled bot parks it in Disabled. A live
+        // session is left for the caller to stop (the app layer
+        // stops it in place on a disable save).
+        if self.config.enabled && self.state == BotState::Disabled {
+            self.state = BotState::Stopped;
+        } else if !self.config.enabled && self.state == BotState::Stopped {
+            self.state = BotState::Disabled;
+        }
         if matches!(self.state, BotState::Online | BotState::Farming) {
             self.client.set_persona(self.config.online_status, self.config.online_flags);
             self.apply_play_selection();
@@ -995,9 +1068,11 @@ impl<C: SteamClient> Bot<C> {
         self.played_games.clear();
         self.client.set_games_played(&[]);
         self.client.log_off();
-        if self.state != BotState::Disabled {
-            self.state = BotState::Stopped;
-        }
+        self.state = if self.config.enabled {
+            BotState::Stopped
+        } else {
+            BotState::Disabled
+        };
     }
 }
 
@@ -1286,6 +1361,70 @@ mod tests {
     fn disabled_bot_refuses_to_start() {
         let mut bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
         assert!(matches!(bot.start(), Err(BotError::Disabled)));
+    }
+
+    #[test]
+    fn enabling_a_disabled_bot_in_place_makes_it_startable() {
+        // Created disabled, enabled by an in-place config apply:
+        // the core must leave Disabled or every start is rejected.
+        let mut bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
+        assert_eq!(bot.state, BotState::Disabled);
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        bot.apply_config(cfg);
+        assert_eq!(bot.state, BotState::Stopped);
+        bot.start().unwrap();
+        assert!(matches!(bot.state, BotState::Online | BotState::Farming));
+        // Symmetric disable: apply while live, stop settles Disabled,
+        // start refuses, re-enable makes it startable again.
+        let mut cfg = bot.config.clone();
+        cfg.enabled = false;
+        bot.apply_config(cfg);
+        bot.stop();
+        assert_eq!(bot.state, BotState::Disabled);
+        assert!(matches!(bot.start(), Err(BotError::Disabled)));
+        let mut cfg = bot.config.clone();
+        cfg.enabled = true;
+        bot.apply_config(cfg);
+        assert_eq!(bot.state, BotState::Stopped);
+        bot.start().unwrap();
+        bot.stop();
+        assert_eq!(bot.state, BotState::Stopped);
+    }
+
+    #[test]
+    fn rejected_refresh_token_falls_back_to_credentials_once() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        let mut client = FakeSteamClient::default();
+        client.set_reject_refresh_token(true);
+        let mut bot = Bot::new("b", cfg, client);
+        bot.set_refresh_token(Some("dead-token".into()));
+        bot.start().unwrap();
+        assert!(matches!(bot.state, BotState::Online | BotState::Farming));
+        // Exactly two attempts: the dead token, then credentials.
+        assert_eq!(bot.client.logon_attempts(), 2);
+        assert!(bot.refresh_token_rejected());
+        bot.stop();
+    }
+
+    #[test]
+    fn rejected_token_then_rejected_credentials_reports_invalid_password() {
+        // Empty login = credentials Steam rejects. The terminal
+        // error must be the credentials rejection, not the token's,
+        // and the fallback must not loop.
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        let mut client = FakeSteamClient::default();
+        client.set_reject_refresh_token(true);
+        let mut bot = Bot::new("b", cfg, client);
+        bot.set_refresh_token(Some("dead-token".into()));
+        let err = bot.start().unwrap_err();
+        assert!(matches!(err, BotError::LogOn(LogOnError::InvalidPassword)), "{err:?}");
+        assert_eq!(bot.client.logon_attempts(), 2);
+        assert_eq!(bot.state, BotState::Stopped);
     }
 
     #[test]

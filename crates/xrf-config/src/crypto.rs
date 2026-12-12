@@ -145,13 +145,17 @@ pub fn hash(method: EHashingMethod, text: &str) -> String {
                 .expect("scrypt");
             BASE64.encode(out)
         }
-        _ => text.to_owned(),
+        // Unknown method: never fall back to plaintext. The empty
+        // string cannot match a stored password hash, and config
+        // loading rejects the format outright (see GlobalConfig).
+        _ => String::new(),
     }
 }
 
-/// ASF's `ArchiCryptoHelper.VerifyHash`.
+/// ASF's `ArchiCryptoHelper.VerifyHash`. An unknown method never
+/// verifies (fail closed instead of comparing plaintext).
 pub fn verify_hash(method: EHashingMethod, text: &str, expected: &str) -> bool {
-    hash(method, text) == expected
+    method <= e_hashing_method::PBKDF2 && hash(method, text) == expected
 }
 
 /// ASF's `ArchiCryptoHelper.Hash(byte[], salt, length, method)`: the raw
@@ -247,6 +251,9 @@ mod tests {
         );
         assert_eq!(hash(e_hashing_method::PLAIN_TEXT, TEST_PASSWORD), TEST_PASSWORD);
         assert!(verify_hash(e_hashing_method::PBKDF2, TEST_PASSWORD, "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A="));
+        // Unknown methods fail closed, never plaintext-compare.
+        assert_eq!(hash(3, TEST_PASSWORD), "");
+        assert!(!verify_hash(3, TEST_PASSWORD, TEST_PASSWORD));
     }
 
     #[test]

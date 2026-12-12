@@ -594,7 +594,14 @@ fn badge_page_count(body: &str) -> u32 {
     let mut max_page = 1u32;
     let mut rest = body;
     while let Some(pos) = rest.find("pagelink") {
-        let window = &rest[pos..(pos + 200).min(rest.len())];
+        // Boundary-safe window: a multi-byte character straddling
+        // the fixed 200-byte cut used to panic the slice, and the
+        // panic killed the farming loop thread for good.
+        let mut end = (pos + 200).min(rest.len());
+        while end > pos && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let window = &rest[pos..end];
         if let Some(p) = window.find("p=") {
             let digits: String = window[p + 2..].chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(n) = digits.parse::<u32>() {
@@ -1014,5 +1021,33 @@ mod free_package_tests {
         );
         assert_eq!(pick_free_package(&value, 844890), None);
         assert_eq!(pick_free_package(&serde_json::json!({}), 844890), None);
+    }
+}
+
+#[cfg(test)]
+mod badge_page_count_tests {
+    use super::badge_page_count;
+
+    #[test]
+    fn reads_the_highest_pagelink() {
+        let body = r#"<a class="pagelink" href="?p=2">2</a> <a class="pagelink" href="?p=7">7</a>"#;
+        assert_eq!(badge_page_count(body), 7);
+        assert_eq!(badge_page_count("<html>no links</html>"), 1);
+    }
+
+    #[test]
+    fn multibyte_char_straddling_the_window_does_not_panic() {
+        // Place a 3-byte character so it straddles the fixed
+        // 200-byte window cut after "pagelink": the old slice
+        // panicked on the non-char-boundary index.
+        let mut body = String::from("pagelink");
+        body.push_str(&"a".repeat(191));
+        body.push('\u{20ac}'); // 3 bytes: occupies 199..202 from pos 0
+        body.push_str(" href=\"?p=3\"");
+        assert_eq!(badge_page_count(&body), 1);
+        // And a page number inside the window still parses when a
+        // multi-byte character follows it.
+        let body2 = format!("pagelink href=\"?p=4\" {}", "\u{20ac}".repeat(100));
+        assert_eq!(badge_page_count(&body2), 4);
     }
 }

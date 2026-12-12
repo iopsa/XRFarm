@@ -46,9 +46,17 @@ use crate::{LogOnError, LoggedOn, SessionTokens, SteamClient};
 /// bot as connection-lost on a healthy session, and the 60-second
 /// farming loop then stop/started it forever (the ~62 s reconnect
 /// cycle: 60 s tick plus ~2 s of stop/start work).
-fn note_disconnect(flag: &AtomicBool, user_initiated: bool) {
-    if !user_initiated {
+fn note_disconnect(flag: &AtomicBool, connected_flag: &AtomicBool, user_initiated: bool) {
+    // Generation gate without a generation in the callback: a
+    // genuine disconnect only counts while a connection is up. A
+    // stale disconnect queued by a previous session is delivered by
+    // the next logon pump BEFORE that session ConnectedCallback
+    // (callback queue order), when connected_flag is still false —
+    // counting it marked the fresh session lost. A disconnect of
+    // the live session always finds connected_flag true.
+    if !user_initiated && connected_flag.load(Ordering::SeqCst) {
         flag.store(true, Ordering::SeqCst);
+        connected_flag.store(false, Ordering::SeqCst);
     }
 }
 
@@ -262,6 +270,9 @@ pub struct SteamKitClient {
     auth_code: Option<String>,
     two_factor_code: Option<String>,
     refresh_token: Option<String>,
+    /// The last presented stored refresh token was rejected by
+    /// Steam (see LogOnError::TokenRejected).
+    token_rejected: bool,
     tokens: Arc<Mutex<Option<SessionTokens>>>,
     licenses: Arc<Mutex<Vec<u32>>>,
     /// Set by the LicenseList callback: distinguishes "the license
@@ -334,6 +345,7 @@ impl SteamKitClient {
             auth_code: None,
             two_factor_code: None,
             refresh_token: None,
+            token_rejected: false,
             tokens: Arc::new(Mutex::new(None)),
             licenses: Arc::new(Mutex::new(Vec::new())),
             licenses_received: Arc::new(AtomicBool::new(false)),
@@ -421,7 +433,10 @@ impl SteamKitClient {
 
     fn map_auth_error(error: SteamError) -> LogOnError {
         let text = error.to_string();
-        if text.contains("InvalidPassword") {
+        if text.contains("InvalidPassword") || text.contains("AccessDenied") {
+            // Credentials-path rejection (this mapper only runs for
+            // the credentials auth session, never for a stored
+            // token): terminal for automatic retries.
             LogOnError::InvalidPassword
         } else if text.contains("no e-mail code available")
             || text.contains("no device (2FA) code available")
@@ -752,6 +767,10 @@ impl SteamClient for SteamKitClient {
         self.refresh_token = token;
     }
 
+    fn refresh_token_rejected(&self) -> bool {
+        self.token_rejected
+    }
+
     fn session_tokens(&self) -> Option<SessionTokens> {
         self.tokens.lock().ok().and_then(|t| t.clone())
     }
@@ -775,9 +794,10 @@ impl SteamClient for SteamKitClient {
             flag.store(true, Ordering::SeqCst);
         }));
         let dflag = Arc::clone(&self.disconnected_flag);
+        let cflag = Arc::clone(&self.connected_flag);
         self.client.subscribe::<steamkit::steam::steam_client::callbacks::DisconnectedCallback>(
             Box::new(move |cb| {
-                note_disconnect(&dflag, cb.user_initiated());
+                note_disconnect(&dflag, &cflag, cb.user_initiated());
             }),
         );
         let licenses = Arc::clone(&self.licenses);
@@ -933,6 +953,14 @@ impl SteamClient for SteamKitClient {
         let pump_slot = Arc::clone(&self.pump);
 
         self.disconnected_flag.store(false, Ordering::SeqCst);
+        if self.refresh_token.is_some() {
+            // Presenting a stored token starts a fresh verdict; the
+            // credentials fallback that follows a rejection (no
+            // token presented) must not clear it before the app
+            // layer has cleared the token from disk.
+            self.token_rejected = false;
+        }
+        let used_stored_token = self.refresh_token.is_some();
         let mut out: Option<Result<LoggedOn, LogOnError>> = None;
         let out_ref = &mut out;
         self.block_on_fresh_thread(move |runtime| {
@@ -1210,6 +1238,18 @@ impl SteamClient for SteamKitClient {
                                 steam_id: steam_id.unwrap_or_default(),
                                 account_name,
                             }),
+                            EResult::InvalidPassword | EResult::AccessDenied
+                                if used_stored_token =>
+                            {
+                                // The stored refresh token is
+                                // revoked/expired; the credentials
+                                // were never presented. Distinct
+                                // error so the caller clears the
+                                // token and falls back to a
+                                // credentials logon instead of
+                                // latching InvalidPassword forever.
+                                Err(LogOnError::TokenRejected)
+                            }
                             EResult::InvalidPassword | EResult::AccessDenied => {
                                 Err(LogOnError::InvalidPassword)
                             }
@@ -1249,12 +1289,38 @@ impl SteamClient for SteamKitClient {
         // to consume the submitted code. A bot with a .maFile is not
         // stranded by this: its code is regenerated and re-armed by
         // BotHandle::start_inner before every start.)
-        if let Ok(mut slot) = self.manual_code.lock() {
-            *slot = None;
+        // Exception: a rejected stored token falls back to one
+        // credentials logon immediately (Bot::start), and that
+        // fallback still needs the armed maFile/Guard code — the
+        // token attempt never consumed it. Keep the presets for
+        // exactly that next attempt; it clears them when it ends.
+        if result != Err(LogOnError::TokenRejected) {
+            if let Ok(mut slot) = self.manual_code.lock() {
+                *slot = None;
+            }
+            self.auth_code = None;
+            self.two_factor_code = None;
         }
-        self.auth_code = None;
-        self.two_factor_code = None;
-        let logged = result?;
+        let logged = match result {
+            Ok(logged) => logged,
+            Err(e) => {
+                // A failed logon leaves no connection behind,
+                // whatever a previous session left in the flags:
+                // is_connected/connection_lost must agree with the
+                // bot state the caller settles into.
+                self.connected = false;
+                self.connected_flag.store(false, Ordering::SeqCst);
+                self.disconnected_flag.store(false, Ordering::SeqCst);
+                if e == LogOnError::TokenRejected {
+                    self.token_rejected = true;
+                    self.refresh_token = None;
+                    if let Ok(mut slot) = self.tokens.lock() {
+                        *slot = None;
+                    }
+                }
+                return Err(e);
+            }
+        };
         self.connected = true;
         // ASF sets the persona state right after logon (BotConfig
         // OnlineStatus/OnlineFlags via ResetPersonaState; default
@@ -1278,6 +1344,7 @@ impl SteamClient for SteamKitClient {
         });
         self.connected = false;
         self.connected_flag.store(false, Ordering::SeqCst);
+        self.disconnected_flag.store(false, Ordering::SeqCst);
     }
 
     fn is_connected(&self) -> bool {
@@ -1645,9 +1712,22 @@ mod guard_authenticator_tests {
     #[test]
     fn user_initiated_disconnect_does_not_mark_connection_lost() {
         let flag = AtomicBool::new(false);
-        note_disconnect(&flag, true);
+        let connected = AtomicBool::new(true);
+        note_disconnect(&flag, &connected, true);
         assert!(!flag.load(Ordering::SeqCst));
-        note_disconnect(&flag, false);
+        note_disconnect(&flag, &connected, false);
         assert!(flag.load(Ordering::SeqCst));
+        assert!(!connected.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stale_disconnect_before_connect_does_not_mark_connection_lost() {
+        // A previous session disconnect delivered by the next
+        // logon pump before its ConnectedCallback: connected_flag
+        // is still false, so it must not poison the fresh session.
+        let flag = AtomicBool::new(false);
+        let connected = AtomicBool::new(false);
+        note_disconnect(&flag, &connected, false);
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

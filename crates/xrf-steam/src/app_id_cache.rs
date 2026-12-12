@@ -225,9 +225,16 @@ impl AppIdCache {
         let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(object)) else {
             return;
         };
-        let tmp = path.with_extension("tmp");
+        // Unique temp name per writer: a fixed AppID.tmp let two
+        // concurrent saves tear each other.
+        static COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
             self.dirty = false;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 

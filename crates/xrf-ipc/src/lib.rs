@@ -327,12 +327,17 @@ pub struct AppState {
     /// ApiAuthenticationMiddleware: 5 failures = banned, counters
     /// cleared hourly).
     pub failed_auth: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (u8, std::time::Instant)>>>,
+    /// Serializes a global-config save with the live-password
+    /// hot-swap that follows it, so concurrent saves cannot leave
+    /// the file, the handler cache and the live password from
+    /// different saves.
+    pub global_config_update_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl AppState {
     pub fn new(handler: Arc<dyn BotApi>) -> Self {
         let bot_names = handler.bot_names();
-        Self { bot_names, handler, ipc_password: Arc::new(RwLock::new(IpcPassword::default())), version: env!("CARGO_PKG_VERSION").to_owned(), storage: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), failed_auth: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())) }
+        Self { bot_names, handler, ipc_password: Arc::new(RwLock::new(IpcPassword::default())), version: env!("CARGO_PKG_VERSION").to_owned(), storage: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), failed_auth: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())) , global_config_update_lock: std::sync::Arc::new(std::sync::Mutex::new(())) }
     }
 
     pub fn with_ipc_password(self, password: Option<String>) -> Self {
@@ -1139,6 +1144,12 @@ async fn xrf_post(
         .get("GlobalConfig")
         .or_else(|| body.get("globalConfig"))
         .cloned();
+    // Hold across save + stored-password read + live swap (no
+    // await inside): concurrent saves serialize as whole units.
+    let _update_guard = state
+        .global_config_update_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     match config {
         Some(config) => match state.handler.update_global_config(config) {
             Ok(done) => {

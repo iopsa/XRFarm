@@ -118,6 +118,7 @@ fn discovery_offset_secs(name: &str, window_minutes: u8) -> u64 {
 /// that started seconds apart do not stay phase-aligned; later
 /// cycles wait exactly the interval the last discovery outcome
 /// dictates, preserving the phase the offset established.
+#[derive(Clone, Copy)]
 struct DiscoverySchedule {
     offset_secs: u64,
     next_in_secs: u64,
@@ -152,6 +153,17 @@ impl DiscoverySchedule {
         self.next_in_secs = interval_minutes * 60;
         interval_minutes
     }
+
+    /// Restart the countdown from a fresh logon discovery: the
+    /// logon just scraped, so the next periodic scrape waits the
+    /// full interval the outcome dictates (the block delay after a
+    /// 429) plus the phase offset. Without this, a manual
+    /// Stop/Start left a nearly-due schedule in place and the
+    /// periodic scrape fired minutes after the logon scrape,
+    /// bypassing the block delay.
+    fn reset(&mut self, interval_minutes: u64) {
+        self.next_in_secs = interval_minutes.max(1) * 60 + self.offset_secs;
+    }
 }
 
 struct BotHandle {
@@ -170,7 +182,32 @@ struct BotHandle {
     config_dir: PathBuf,
     global_blacklist: Mutex<std::collections::BTreeSet<u32>>,
     farming_loop_started: std::sync::atomic::AtomicBool,
-    self_ref: Mutex<Option<Arc<BotHandle>>>,
+    /// Weak self-reference for spawning threads that need the
+    /// handle (farming loop, timed pause). A strong self-reference
+    /// here was a reference cycle: every handle ever created leaked
+    /// for the process lifetime, peer pruning never fired, and a
+    /// replaced handle could still win the SteamID peer lookup.
+    weak_self: std::sync::Weak<BotHandle>,
+    /// Serializes start/stop operations on this handle: a stop
+    /// waits for an in-flight start (and vice versa) instead of
+    /// racing it on the bot mutex alone, and quiescing a handle
+    /// before rename/replacement is acquiring this lock after
+    /// retiring it.
+    op_lock: Mutex<()>,
+    /// Bumped by every explicit user Stop (and by retire): a
+    /// background start spawned before the bump must not override
+    /// the stop when its thread finally runs.
+    start_epoch: std::sync::atomic::AtomicU64,
+    /// Set when a stop (or an aborted/failed start) has fully
+    /// settled: a recreated bot under the same name waits for its
+    /// retired predecessor to reach this state before logging on,
+    /// so delete-then-recreate can never run two logons.
+    op_stopped: std::sync::atomic::AtomicBool,
+    /// Periodic badge-discovery schedule, owned by the handle (not
+    /// the loop thread) so a manual Stop/Start can reset it.
+    discovery_schedule: Mutex<Option<DiscoverySchedule>>,
+    /// A corrupt bot database is logged once, not on every load.
+    db_corrupt_logged: std::sync::atomic::AtomicBool,
     /// ASF's `Trading.HandledTradeOfferIDs`: offers already decided
     /// in this process run (retryable outcomes remove themselves).
     handled_trades: Mutex<std::collections::BTreeSet<u64>>,
@@ -229,11 +266,35 @@ fn register_peer(handle: &Arc<BotHandle>) {
 }
 
 fn peer_handle(steam_id: u64) -> Option<Arc<BotHandle>> {
-    let peers = PEER_HANDLES.lock().unwrap();
-    peers
-        .iter()
-        .filter_map(|w| w.upgrade())
+    // Prune dead entries, skip retired (replaced/renamed/deleted)
+    // handles, and search newest-first so the CURRENT handle for an
+    // account wins over any predecessor still finishing its stop.
+    let candidates: Vec<Arc<BotHandle>> = {
+        let mut peers = PEER_HANDLES.lock().unwrap();
+        peers.retain(|w| w.strong_count() > 0);
+        peers
+            .iter()
+            .rev()
+            .filter_map(|w| w.upgrade())
+            .filter(|h| !h.is_retired())
+            .collect()
+    };
+    candidates
+        .into_iter()
         .find(|h| h.steam_id() == Some(steam_id))
+}
+
+/// Retired handles (replaced, renamed away, deleted, rolled back)
+/// whose stop may still be in flight. A new handle under the same
+/// name waits for its predecessor here before logging on.
+static RETIRED_HANDLES: Mutex<Vec<std::sync::Weak<BotHandle>>> = Mutex::new(Vec::new());
+
+fn register_retired(handle: &Arc<BotHandle>) {
+    let mut retired = RETIRED_HANDLES.lock().unwrap();
+    retired.retain(|w| w.strong_count() > 0);
+    if !retired.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(handle))) {
+        retired.push(Arc::downgrade(handle));
+    }
 }
 
 /// The trade token an offer to `steam_id` must carry: the recipient's
@@ -251,12 +312,8 @@ fn peer_trade_token(steam_id: u64) -> Option<String> {
 }
 
 impl BotHandle {
-    fn fake(name: String, config: xrf_config::BotConfig, ma: Option<MaData>) -> Arc<Self> {
-        Self::fake_in(name, config, ma, PathBuf::from("config"))
-    }
-
     fn fake_in(name: String, config: xrf_config::BotConfig, ma: Option<MaData>, config_dir: PathBuf) -> Arc<Self> {
-        let handle = Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             name: name.clone(),
             inner: Inner::Fake(Mutex::new(Bot::new(name, config, FakeSteamClient::default()))),
             paused: Mutex::new(false),
@@ -277,12 +334,15 @@ impl BotHandle {
             auth_terminal: std::sync::atomic::AtomicBool::new(false),
             db_lock: Mutex::new(()),
             loop_alive: std::sync::atomic::AtomicBool::new(true),
-            self_ref: Mutex::new(None),
+            weak_self: weak.clone(),
+            op_lock: Mutex::new(()),
+            start_epoch: std::sync::atomic::AtomicU64::new(0),
+            op_stopped: std::sync::atomic::AtomicBool::new(true),
+            discovery_schedule: Mutex::new(None),
+            db_corrupt_logged: std::sync::atomic::AtomicBool::new(false),
             handled_trades: Mutex::new(std::collections::BTreeSet::new()),
             handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
-        });
-        *handle.self_ref.lock().unwrap() = Some(handle.clone());
-        handle
+        })
     }
 
     #[cfg(feature = "steamkit")]
@@ -293,7 +353,7 @@ impl BotHandle {
         let guard_rejections_probe = client.guard_rejections_probe();
         let config_dir = tokens_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("config"));
         xrf_steam::init_app_id_cache(config_dir.join("AppID.json"));
-        let handle = Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             name: name.clone(),
             inner: Inner::Live(Mutex::new(Bot::new(name, config, client))),
             paused: Mutex::new(false),
@@ -314,12 +374,15 @@ impl BotHandle {
             auth_terminal: std::sync::atomic::AtomicBool::new(false),
             db_lock: Mutex::new(()),
             loop_alive: std::sync::atomic::AtomicBool::new(true),
-            self_ref: Mutex::new(None),
+            weak_self: weak.clone(),
+            op_lock: Mutex::new(()),
+            start_epoch: std::sync::atomic::AtomicU64::new(0),
+            op_stopped: std::sync::atomic::AtomicBool::new(true),
+            discovery_schedule: Mutex::new(None),
+            db_corrupt_logged: std::sync::atomic::AtomicBool::new(false),
             handled_trades: Mutex::new(std::collections::BTreeSet::new()),
             handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
-        });
-        *handle.self_ref.lock().unwrap() = Some(handle.clone());
-        handle
+        })
     }
 
     /// Load the bot's farming state sources (execution-plan items 2+10):
@@ -369,7 +432,15 @@ impl BotHandle {
     }
 
     fn mark_queued(&self) {
-        self.set_lifecycle(LifecycleState::Queued);
+        // Queued is only the wait before a start begins: marking a
+        // bot that is already Starting/Running/Stopping as queued
+        // overwrote the truthful state (and bumped the generation,
+        // so the real operation could no longer settle it).
+        let mut lifecycle = self.lifecycle.lock().unwrap();
+        if matches!(lifecycle.0, LifecycleState::Stopped | LifecycleState::Queued) {
+            lifecycle.0 = LifecycleState::Queued;
+            lifecycle.1 += 1;
+        }
     }
 
     /// The lifecycle the panel should render. Stored transitional
@@ -637,7 +708,18 @@ impl BotHandle {
         // exactly like ASF's GlobalDatabase.CardCountsPerGame.
         let _gdb_guard = GLOBAL_DB_LOCK.lock().unwrap();
         let gdb_path = self.config_dir.join("XRF.db");
-        let mut gdb = xrf_config::database::GlobalDatabase::load(&gdb_path).unwrap_or_default();
+        let mut gdb = match xrf_config::database::GlobalDatabase::load(&gdb_path) {
+            Ok(gdb) => gdb,
+            Err(e) => {
+                // Never overwrite a corrupt global database with a
+                // defaulted one.
+                elog(&format!(
+                    "Global database {} is corrupt or unreadable ({e}); completed-sets round skipped.",
+                    gdb_path.display()
+                ));
+                return;
+            }
+        };
         let mut counts = gdb.card_counts_per_game.clone();
         let relevant: std::collections::BTreeSet<u32> = assets
             .iter()
@@ -933,6 +1015,56 @@ impl BotHandle {
         }
     }
 
+    /// The handle-owned discovery schedule, created on first use
+    /// with the interval the logon-time discovery outcome dictates.
+    /// Returns (offset_secs, next_in_secs) for logging.
+    fn ensure_discovery_schedule(&self) -> (u64, u64) {
+        let delay = self.farming_delay_minutes();
+        let interval = self.next_discovery_delay_minutes();
+        let mut schedule = self.discovery_schedule.lock().unwrap();
+        let schedule = schedule.get_or_insert_with(|| {
+            DiscoverySchedule::new(&self.name, delay, interval)
+        });
+        (schedule.offset_secs, schedule.next_in_secs)
+    }
+
+    /// Reset the discovery countdown after a fresh logon discovery
+    /// (manual Stop/Start included): the next periodic scrape waits
+    /// the full outcome interval plus the phase offset instead of
+    /// firing on a nearly-due pre-stop schedule.
+    fn reset_discovery_schedule(&self) {
+        let delay = self.farming_delay_minutes();
+        let interval = self.next_discovery_delay_minutes();
+        let mut schedule = self.discovery_schedule.lock().unwrap();
+        match schedule.as_mut() {
+            Some(schedule) => schedule.reset(interval),
+            None => {
+                *schedule = Some(DiscoverySchedule::new(&self.name, delay, interval));
+            }
+        }
+    }
+
+    fn discovery_due(&self, elapsed_secs: u64) -> bool {
+        self.ensure_discovery_schedule();
+        self.discovery_schedule
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|schedule| schedule.tick(elapsed_secs))
+            .unwrap_or(false)
+    }
+
+    fn discovery_note_result(&self) -> u64 {
+        let interval = self.next_discovery_delay_minutes();
+        self.ensure_discovery_schedule();
+        self.discovery_schedule
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|schedule| schedule.note_result(interval))
+            .unwrap_or(interval)
+    }
+
     /// The background farming engine: every minute the bot accrues played
     /// time (solo/batch re-evaluation, MaxFarmingTime), and every
     /// FarmingDelay minutes the badge data is re-scraped (ASF's farming
@@ -945,8 +1077,41 @@ impl BotHandle {
         if self.farming_loop_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(handle) = self.self_ref.lock().unwrap().clone() else { return };
+        let Some(handle) = self.weak_self.upgrade() else { return };
         std::thread::spawn(move || {
+            // Defense in depth: a panic in any loop work (discovery
+            // parsing, trading, invites) restarts the loop instead
+            // of killing it for the process lifetime. The discovery
+            // schedule lives on the handle, so it survives.
+            loop {
+                let run_handle = handle.clone();
+                let outcome = std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(move || {
+                        run_farming_loop(&run_handle);
+                    }),
+                );
+                if outcome.is_ok()
+                    || !handle.loop_alive.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+                elog(&format!(
+                    "Bot {}: farming loop panicked; restarting it in 60 seconds.",
+                    handle.name
+                ));
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                if !handle.loop_alive.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// One farming-loop lifetime for a handle (see ensure_farming_loop).
+fn run_farming_loop(handle: &Arc<BotHandle>) {
+    let handle = handle.clone();
+    {
             let mut minutes: u32 = 0;
             let mut reconnect_failures: u32 = 0;
             let mut next_reconnect_at: u32 = 0;
@@ -956,17 +1121,13 @@ impl BotHandle {
             // DiscoverySchedule): the first wait already honors the
             // block delay when the logon-time discovery was
             // rate-limited, plus this bot offset in the window.
-            let mut discovery = DiscoverySchedule::new(
-                &handle.name,
-                handle.farming_delay_minutes(),
-                handle.next_discovery_delay_minutes(),
-            );
+            let (discovery_offset, discovery_next) = handle.ensure_discovery_schedule();
             elog(&format!(
                 "Bot {}: badge discovery offset {}s within the {}m window; next discovery in {}s.",
                 handle.name,
-                discovery.offset_secs,
+                discovery_offset,
                 handle.farming_delay_minutes().max(1),
-                discovery.next_in_secs
+                discovery_next
             ));
             if handle.badge_rate_limited() {
                 elog(&format!(
@@ -1025,8 +1186,7 @@ impl BotHandle {
                             // The reconnect logon already ran a
                             // discovery: schedule the next one from
                             // its outcome (block delay if it 429ed).
-                            let interval = discovery
-                                .note_result(handle.next_discovery_delay_minutes());
+                            let interval = handle.discovery_note_result();
                             if handle.badge_rate_limited() {
                                 elog(&format!(
                                     "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {interval} minutes (MinFarmingDelayAfterBlock).",
@@ -1074,10 +1234,9 @@ impl BotHandle {
                     handle.send_loot_scheduled();
                 }
                 handle.accept_guest_passes();
-                if discovery.tick(elapsed_secs) {
+                if handle.discovery_due(elapsed_secs) {
                     handle.refresh_farming();
-                    let interval =
-                        discovery.note_result(handle.next_discovery_delay_minutes());
+                    let interval = handle.discovery_note_result();
                     if handle.badge_rate_limited() {
                         elog(&format!(
                             "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {interval} minutes (MinFarmingDelayAfterBlock).",
@@ -1086,9 +1245,10 @@ impl BotHandle {
                     }
                 }
             }
-        });
     }
+}
 
+impl BotHandle {
     /// ASF's full `Bot` object for the IPC (ASF-ui's dashboard data).
     fn details(&self) -> serde_json::Value {
         // A logon holds the bot mutex for its whole duration — minutes
@@ -1367,9 +1527,15 @@ impl BotHandle {
 
     fn state_text(&self) -> String {
         let base = match &self.inner {
-            Inner::Fake(bot) => format!("{:?}", bot.lock().unwrap().state),
+            Inner::Fake(bot) => format!(
+                "{:?}",
+                bot.lock().unwrap_or_else(|p| p.into_inner()).state
+            ),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => format!("{:?}", bot.lock().unwrap().state),
+            Inner::Live(bot) => format!(
+                "{:?}",
+                bot.lock().unwrap_or_else(|p| p.into_inner()).state
+            ),
         };
         if *self.paused.lock().unwrap() && base == "Farming" {
             format!("{base} (paused)")
@@ -1408,9 +1574,9 @@ impl BotHandle {
 
     fn config_snapshot(&self) -> xrf_config::BotConfig {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().config.clone(),
+            Inner::Fake(bot) => bot.lock().unwrap_or_else(|p| p.into_inner()).config.clone(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().config.clone(),
+            Inner::Live(bot) => bot.lock().unwrap_or_else(|p| p.into_inner()).config.clone(),
         }
     }
 
@@ -1418,12 +1584,14 @@ impl BotHandle {
     /// Bot::apply_config): used by config saves that changed nothing
     /// the logon depends on.
     fn apply_config(&self, cfg: xrf_config::BotConfig) {
-        // A config save is one of the two ways out of the
+        // Only a credential-relevant change is a way out of the
         // InvalidPassword terminal state (the other is a manual
-        // Start): the saved config may carry fixed credentials, so
-        // automatic retries may resume. If the password is still
-        // wrong, the next failure latches the terminal state again.
-        self.clear_auth_terminal();
+        // Start): an unrelated in-place save (idle games, persona)
+        // used to clear the latch and resume automatic retries
+        // against the same rejected password.
+        if credential_config_changed(&self.config_snapshot(), &cfg) {
+            self.clear_auth_terminal();
+        }
         match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap().apply_config(cfg),
             #[cfg(feature = "steamkit")]
@@ -1442,14 +1610,50 @@ impl BotHandle {
     }
 
     fn load_db(&self) -> xrf_config::database::BotDatabase {
-        xrf_config::database::BotDatabase::load(
-            &self.config_dir.join(format!("{}.db", self.name)),
-        )
-        .unwrap_or_default()
+        let path = self.config_dir.join(format!("{}.db", self.name));
+        match xrf_config::database::BotDatabase::load(&path) {
+            Ok(db) => db,
+            Err(e) => {
+                // Fail closed, loudly, once: the in-memory default
+                // is only a read fallback — save_db refuses to
+                // overwrite the corrupt file, so the stored token
+                // and stopped-by-user marker survive for manual
+                // repair instead of being silently discarded.
+                if !self
+                    .db_corrupt_logged
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    elog(&format!(
+                        "Bot {}: database {} is corrupt or unreadable ({e}); it will not be overwritten. Fix or remove the file manually.",
+                        self.name,
+                        path.display()
+                    ));
+                }
+                xrf_config::database::BotDatabase::default()
+            }
+        }
     }
 
     fn save_db(&self, db: &xrf_config::database::BotDatabase) -> Result<(), String> {
-        db.save(&self.config_dir.join(format!("{}.db", self.name)))
+        if self.is_retired() {
+            // A replaced/renamed/deleted handle must never recreate
+            // or overwrite files under its old name: after a
+            // delete-then-recreate those files belong to the new bot.
+            return Err(format!(
+                "Bot {} was replaced or deleted; refusing to save its database.",
+                self.name
+            ));
+        }
+        let path = self.config_dir.join(format!("{}.db", self.name));
+        if path.exists() {
+            if let Err(e) = xrf_config::database::BotDatabase::load(&path) {
+                return Err(format!(
+                    "Bot {} database is corrupt or unreadable ({e}); refusing to overwrite it.",
+                    self.name
+                ));
+            }
+        }
+        db.save(&path)
             .map_err(|e| format!("Couldn't save the bot database: {e}"))
     }
 
@@ -1623,9 +1827,13 @@ impl BotHandle {
     fn import_authenticator(&self, value: &serde_json::Value) -> Result<bool, String> {
         let ma = ma_data_from_json(value)
             .ok_or_else(|| "Invalid mobile authenticator (missing shared_secret).".to_string())?;
+        if self.is_retired() {
+            return Err(format!("Bot {} was replaced or deleted.", self.name));
+        }
         let path = self.config_dir.join(format!("{}.maFile", self.name));
         let text = serde_json::to_string_pretty(&ma.raw).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| format!("Couldn't save the authenticator: {e}"))?;
+        xrf_config::atomic_write(&path, &text)
+            .map_err(|e| format!("Couldn't save the authenticator: {e}"))?;
         *self.ma.lock().unwrap() = Some(ma);
         self.arm_mafile_code();
         Ok(true)
@@ -1733,8 +1941,173 @@ impl BotHandle {
         }
     }
 
+    fn refresh_token_rejected(&self) -> bool {
+        match &self.inner {
+            Inner::Fake(bot) => bot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .refresh_token_rejected(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .refresh_token_rejected(),
+        }
+    }
+
+    /// Clear a rejected refresh token from persistent storage (bot
+    /// database + tokens file) so no later start presents the dead
+    /// token again. Skipped when retired: after a
+    /// delete-then-recreate the files under this name belong to the
+    /// new bot, not to this handle.
+    fn clear_stored_refresh_token(&self) {
+        let _db_guard = self.db_guard();
+        if self.is_retired() {
+            return;
+        }
+        let mut db = self.load_db();
+        if db.refresh_token.is_some() || db.access_token.is_some() {
+            db.refresh_token = None;
+            db.access_token = None;
+            if let Err(e) = self.save_db(&db) {
+                elog(&format!(
+                    "Bot {}: couldn't clear the rejected refresh token: {e}",
+                    self.name
+                ));
+            }
+        }
+        if let Some(path) = &self.tokens_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Wait for a retired predecessor under the same name (deleted
+    /// or rolled back while its start/stop was still in flight) to
+    /// fully settle before this handle logs on: delete-then-recreate
+    /// must never run two logons for one account. Aborts promptly
+    /// if this handle is itself retired or superseded meanwhile.
+    fn wait_for_retired_peers(&self, expected_epoch: Option<u64>) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20 * 60);
+        loop {
+            let blockers: Vec<Arc<BotHandle>> = {
+                let mut retired = RETIRED_HANDLES.lock().unwrap();
+                retired.retain(|w| w.strong_count() > 0);
+                retired
+                    .iter()
+                    .filter_map(|w| w.upgrade())
+                    .filter(|h| {
+                        !std::ptr::eq(h.as_ref(), self)
+                            && h.name.eq_ignore_ascii_case(&self.name)
+                            && !h.op_stopped.load(std::sync::atomic::Ordering::SeqCst)
+                    })
+                    .collect()
+            };
+            if blockers.is_empty() {
+                return Ok(());
+            }
+            if self.is_retired() {
+                return Err(format!(
+                    "Bot {} was replaced or deleted before it started.",
+                    self.name
+                ));
+            }
+            if expected_epoch.is_some_and(|epoch| {
+                epoch != self.start_epoch.load(std::sync::atomic::Ordering::SeqCst)
+            }) {
+                return Err(format!(
+                    "Bot {} background start superseded by an explicit Stop.",
+                    self.name
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "Bot {} start timed out waiting for its predecessor to stop.",
+                    self.name
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     fn start_inner(&self) -> Result<String, String> {
+        self.start_inner_checked(None)
+    }
+
+    /// Spawn a background start bound to the current start epoch:
+    /// an explicit Stop after the spawn bumps the epoch (and sets
+    /// the persistent marker), so the spawned thread rechecks both
+    /// inside the start and cannot override the stop.
+    fn spawn_background_start(self: &Arc<Self>) {
+        let epoch = self.start_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        self.spawn_background_start_with_epoch(epoch);
+    }
+
+    fn spawn_background_start_with_epoch(self: &Arc<Self>, epoch: u64) {
+        let handle = self.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = handle.start_inner_checked(Some(epoch)) {
+                elog(&format!("Bot {}: background start did not run: {e}", handle.name));
+            }
+        });
+    }
+
+    fn start_inner_checked(&self, expected_epoch: Option<u64>) -> Result<String, String> {
+        use std::sync::atomic::Ordering;
+        if let Err(e) = self.wait_for_retired_peers(expected_epoch) {
+            self.set_lifecycle(LifecycleState::Stopped);
+            self.op_stopped.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
+        // Serialize against stops and other starts on this handle.
+        // A pending start that loses the race rechecks every
+        // validity condition below once it holds the lock.
+        let _op_guard = self
+            .op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let abort = |handle: &Self, reason: String| -> Result<String, String> {
+            handle.set_lifecycle(LifecycleState::Stopped);
+            handle.op_stopped.store(true, Ordering::SeqCst);
+            Err(reason)
+        };
+        if self.is_retired() {
+            return abort(
+                self,
+                format!("Bot {} was replaced or deleted before it started.", self.name),
+            );
+        }
+        if expected_epoch
+            .is_some_and(|epoch| epoch != self.start_epoch.load(Ordering::SeqCst))
+        {
+            return abort(
+                self,
+                format!(
+                    "Bot {} background start superseded by an explicit Stop.",
+                    self.name
+                ),
+            );
+        }
+        if self.is_stopped_by_user() {
+            return abort(
+                self,
+                format!(
+                    "Bot {} was stopped by the user and stays stopped until Start.",
+                    self.name
+                ),
+            );
+        }
+        if self.auth_terminal() {
+            return abort(
+                self,
+                format!(
+                    "Bot {} automatic start is latched off after an InvalidPassword rejection; fix the credentials or start it manually.",
+                    self.name
+                ),
+            );
+        }
+        let was_running = self.is_running();
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Starting);
+        self.op_stopped.store(false, Ordering::SeqCst);
         // Re-arm the maFile code for THIS start: log_on clears the
         // stored presets when it ends (audit #3 finding 4), so a bot
         // with a mobile authenticator regenerates its own code here
@@ -1762,10 +2135,26 @@ impl BotHandle {
                 }
             }
         }
-        let result = match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().start().map_err(|e| format!("{e:?}")),
-            #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().start().map_err(|e| format!("{e:?}")),
+        // A panic in the logon path must settle the lifecycle, not
+        // leave the panel showing Starting forever.
+        let start_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match &self.inner {
+                Inner::Fake(bot) => bot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .start()
+                    .map_err(|e| format!("{e:?}")),
+                #[cfg(feature = "steamkit")]
+                Inner::Live(bot) => bot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .start()
+                    .map_err(|e| format!("{e:?}")),
+            }
+        }));
+        let result: Result<(), String> = match start_outcome {
+            Ok(result) => result,
+            Err(_) => Err("the start attempt panicked".to_owned()),
         };
         match &result {
             Ok(()) => self.clear_auth_terminal(),
@@ -1773,11 +2162,12 @@ impl BotHandle {
                 // Terminal for automatic retries: Steam rejected the
                 // credentials themselves, so the farming loop must
                 // not keep presenting them every backoff cycle.
-                // Logged once, on the transition into the state.
-                if !self
-                    .auth_terminal
-                    .swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
+                // Logged once, on the transition into the state. A
+                // rejected refresh token never reaches here as
+                // InvalidPassword: the core falls back to one
+                // credentials logon first, and only that rejection
+                // latches.
+                if !self.auth_terminal.swap(true, Ordering::SeqCst) {
                     elog(&format!(
                         "Bot {}: Steam rejected the password (InvalidPassword); automatic reconnect retries are stopped until the config is fixed or the bot is started manually.",
                         self.name
@@ -1785,6 +2175,15 @@ impl BotHandle {
                 }
             }
             Err(_) => {}
+        }
+        if self.refresh_token_rejected() {
+            // The stored token was dead: clear it from disk before
+            // persisting any fresh tokens from the fallback logon.
+            elog(&format!(
+                "Bot {}: clearing the rejected refresh token from storage.",
+                self.name
+            ));
+            self.clear_stored_refresh_token();
         }
         if result.is_ok() && !self.is_retired() {
             #[cfg(feature = "steamkit")]
@@ -1801,22 +2200,30 @@ impl BotHandle {
                     // files, so a start that finishes after its bot
                     // was rolled back persists nothing.
                     let _db_guard = self.db_guard();
-                    if self.is_retired() {
-                        self.finish_lifecycle(lifecycle_generation, LifecycleState::Stopped);
-                        return result.map(|()| format!("Bot {} started, state: {}", self.name, self.state_text()));
+                    if !self.is_retired() {
+                        let _ = xrf_config::atomic_write(path, &json.to_string());
+                        // ASF's canonical store is the bot database.
+                        let mut db = self.load_db();
+                        db.refresh_token = Some(tokens.refresh_token.clone());
+                        db.access_token = Some(tokens.access_token.clone());
+                        let _ = self.save_db(&db);
                     }
-                    let _ = std::fs::write(path, json.to_string());
-                    // ASF's canonical store is the bot database.
-                    let mut db = self.load_db();
-                    db.refresh_token = Some(tokens.refresh_token.clone());
-                    db.access_token = Some(tokens.access_token.clone());
-                    let _ = self.save_db(&db);
                 }
             }
         }
+        if result.is_ok() && !was_running && !self.is_retired() {
+            // The logon just ran badge discovery: restart the
+            // periodic countdown from its outcome (block delay
+            // after a 429) instead of keeping a pre-stop schedule.
+            self.reset_discovery_schedule();
+        }
         if result.is_ok() && !self.is_retired() {
             self.ensure_farming_loop();
-        } else if !self.is_retired() && self.config_snapshot().enabled && !self.is_stopped_by_user() {
+        } else if result.is_err()
+            && !self.is_retired()
+            && self.config_snapshot().enabled
+            && !self.is_stopped_by_user()
+        {
             // A failed start (Steam unreachable at boot, a transient
             // logon error) still arms the loop: its reconnect branch
             // retries with backoff instead of leaving the bot dead
@@ -1829,19 +2236,52 @@ impl BotHandle {
         } else {
             LifecycleState::Stopped
         };
+        if result.is_err() {
+            self.op_stopped.store(true, Ordering::SeqCst);
+        }
         self.finish_lifecycle(lifecycle_generation, settled);
         result.map(|()| format!("Bot {} started, state: {}", self.name, self.state_text()))
     }
 
     fn stop_inner(&self) -> Result<String, String> {
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
-        match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().stop(),
-            #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().stop(),
-        }
+        let _op_guard = self
+            .op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match &self.inner {
+                Inner::Fake(bot) => bot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .stop(),
+                #[cfg(feature = "steamkit")]
+                Inner::Live(bot) => bot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .stop(),
+            }
+        }));
+        self.op_stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.finish_lifecycle(lifecycle_generation, LifecycleState::Stopped);
-        Ok(format!("Bot {} stopped.", self.name))
+        match outcome {
+            Ok(()) => Ok(format!("Bot {} stopped.", self.name)),
+            Err(_) => Err(format!("Bot {} stop panicked.", self.name)),
+        }
+    }
+
+    /// Quiesce this handle before rename/replacement: retire it
+    /// first (a pending start then aborts instead of logging on),
+    /// then wait for any in-flight start/stop to conclude. The
+    /// caller stops the bot afterwards; no new logon for the old
+    /// identity can begin once this returns.
+    fn retire_and_quiesce(&self) {
+        self.retire();
+        let _op_guard = self
+            .op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 
     /// The persistent "stopped by user" marker (user decision,
@@ -1897,7 +2337,29 @@ impl BotHandle {
     /// a start may still be in flight). Checked by the start path
     /// before it persists session files or arms the farming loop.
     fn retire(&self) {
-        self.retired.store(true, std::sync::atomic::Ordering::SeqCst);
+        if !self
+            .retired
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // Invalidate any background start already spawned for
+            // this handle, and register for the same-name
+            // predecessor wait in start_inner_checked.
+            self.start_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.weak_self.upgrade() {
+                register_retired(&handle);
+            }
+        }
+    }
+
+    /// Undo a retire when the operation that required it failed
+    /// before changing anything (a rename whose file move failed):
+    /// the handle is current again and startable.
+    fn unretire(&self) {
+        self.retired
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.start_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn is_retired(&self) -> bool {
@@ -1923,8 +2385,11 @@ impl BotHandle {
     fn start_by_user(&self) -> Result<String, String> {
         self.set_stopped_by_user(false);
         // A manual Start is an explicit retry request: it also
-        // clears the InvalidPassword terminal latch.
+        // clears the InvalidPassword terminal latch. Bumping the
+        // epoch supersedes any background start still pending.
         self.clear_auth_terminal();
+        self.start_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.start_inner()
     }
 
@@ -1932,11 +2397,15 @@ impl BotHandle {
     /// stops the bot, then records the marker so the bot stays down
     /// across process restarts until it is started again.
     fn stop_by_user(&self) -> Result<String, String> {
-        let result = self.stop_inner();
-        if result.is_ok() {
-            self.set_stopped_by_user(true);
-        }
-        result
+        // Record the intent FIRST (marker + epoch bump): a
+        // background start spawned just before this Stop rechecks
+        // both inside the start and must not override it, and the
+        // farming loop must not reconnect while the stop waits for
+        // an in-flight Guard-parked logon to conclude.
+        self.start_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.set_stopped_by_user(true);
+        self.stop_inner()
     }
 
     /// Automatic/background start (process startup, the post-upsert
@@ -2425,9 +2894,24 @@ impl BotHandle {
                     xrf_config::crypto::encrypt(cfg.password_format, &plain);
             }
         }
+        if self.is_retired() {
+            return Err(format!("Bot {} was replaced or deleted.", self.name));
+        }
         let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-        std::fs::write(self.config_dir.join(format!("{}.json", self.name)), text)
-            .map_err(|e| format!("Couldn't save the config: {e}"))?;
+        xrf_config::atomic_write(
+            &self.config_dir.join(format!("{}.json", self.name)),
+            &text,
+        )
+        .map_err(|e| format!("Couldn't save the config: {e}"))?;
+        if matches!(
+            property.to_ascii_lowercase().as_str(),
+            "steamlogin" | "steampassword"
+        ) {
+            // A credential correction through INPUT is a way out of
+            // the InvalidPassword latch, like a credential-changing
+            // config save.
+            self.clear_auth_terminal();
+        }
         Ok(format!("Property {property} has been updated."))
     }
 }
@@ -2560,7 +3044,7 @@ impl CmdBotApi for BotHandle {
         // turning the pending timer into a no-op.
         let gen = self.pause_gen.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(secs) = resume_secs.filter(|s| *s > 0) {
-            if let Some(handle) = self.self_ref.lock().unwrap().clone() {
+            if let Some(handle) = self.weak_self.upgrade() {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(secs));
                     if *handle.paused.lock().unwrap()
@@ -3129,6 +3613,27 @@ fn request_process_action(action: u8) {
     PROCESS_ACTION.store(action, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Per-bot-name registry locks: config upsert, rename, delete and
+/// creation rollback for the SAME bot serialize against each other
+/// (file writes, handle swap, quiesce), while other bots and the
+/// global handles list stay unblocked. Weak values prune names
+/// that are no longer in use.
+static BOT_NAME_LOCKS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn bot_name_lock(name: &str) -> Arc<Mutex<()>> {
+    let key = name.to_ascii_lowercase();
+    let mut locks = BOT_NAME_LOCKS.lock().unwrap();
+    locks.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(|weak| weak.upgrade()) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 /// ASF's release version, for the IPC version field (crate version).
 struct IpcBots {
     handles: Arc<Mutex<Vec<Arc<BotHandle>>>>,
@@ -3136,6 +3641,11 @@ struct IpcBots {
     live: bool,
     guard_code: Option<String>,
     global_config: Mutex<serde_json::Value>,
+    /// Serializes global-config saves across file, cache and the
+    /// live-password hot-swap source: concurrent saves used to
+    /// interleave so the file, the cache and the live password
+    /// could each end up from a different save.
+    global_config_lock: Mutex<()>,
     process_start_time: String,
     global_blacklist: std::collections::BTreeSet<u32>,
     max_farming_time: u8,
@@ -3209,6 +3719,10 @@ fn rollback_new_bot(
     name: &str,
     handle: &BotHandle,
 ) {
+    // Serialize against a recreate/upsert/delete of the same name
+    // so file removal cannot race the new bot files.
+    let name_lock = bot_name_lock(name);
+    let _name_guard = name_lock.lock().unwrap();
     // Retire first: a start still in flight for this bot must not
     // persist session files or arm its loop once it finishes (the
     // start path checks the flag, under the db lock taken below).
@@ -3217,7 +3731,7 @@ fn rollback_new_bot(
     // logon can take minutes, and neither the rollback nor the error
     // response it feeds may wait for that.
     {
-        if let Some(stop_handle) = handle.self_ref.lock().unwrap().clone() {
+        if let Some(stop_handle) = handle.weak_self.upgrade() {
             std::thread::spawn(move || {
                 let _ = stop_handle.stop_inner();
                 stop_handle.kill_loop();
@@ -3254,6 +3768,14 @@ fn rollback_new_bot(
 /// through a fresh logon, so a config save that touches one keeps
 /// ASF's full bot restart; every other field applies live instead
 /// (Bot::apply_config).
+/// The credential fields themselves: only a change to one of these
+/// (or a manual Start) may clear the InvalidPassword latch.
+fn credential_config_changed(old: &xrf_config::BotConfig, new: &xrf_config::BotConfig) -> bool {
+    old.steam_login != new.steam_login
+        || old.steam_password != new.steam_password
+        || old.password_format != new.password_format
+}
+
 fn session_config_changed(old: &xrf_config::BotConfig, new: &xrf_config::BotConfig) -> bool {
     old.steam_login != new.steam_login
         || old.steam_password != new.steam_password
@@ -3382,31 +3904,45 @@ impl IpcBotApi for IpcBots {
         } else {
             text.clone()
         };
-        std::fs::write(self.config_dir.join(format!("{name}.json")), &save_text)
+        // Serialize same-name registry work (file write, in-place
+        // apply, replacement quiesce + swap) under the per-name
+        // lock, never under the global handles lock: stopping a
+        // Guard-parked bot during a replacement used to block every
+        // other bot operation behind the handles lock. The creation
+        // gate and background start run after the lock is released,
+        // so delete/rename/cancel during the gate still work.
+        enum UpsertOutcome {
+            Done,
+            Gate(Arc<BotHandle>),
+            Background(Arc<BotHandle>, u64),
+        }
+        let outcome = {
+            let name_lock = bot_name_lock(name);
+            let _name_guard = name_lock.lock().unwrap();
+            xrf_config::atomic_write(
+                &self.config_dir.join(format!("{name}.json")),
+                &save_text,
+            )
             .map_err(|e| format!("Couldn't save the config for {name}: {e}"))?;
-        // A brand-new bot (no handle registered under this name) is
-        // gated on its first logon, per the user's request: the create
-        // call must not report success for a bot that never connects.
-        let is_new = !self
-            .handles
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|h| h.name.eq_ignore_ascii_case(name));
-        if !is_new {
-            // XinuRustyFarm deviation from ASF (user request, 2026-12-08):
-            // ASF restarts a bot on EVERY config save, so a light edit
-            // (GamesPlayedWhileIdle above all) tore the session down and
-            // the bot vanished from the panel for minutes while it logged
-            // on again and rescanned its library. When nothing the logon
-            // itself depends on changed, apply the new config to the live
-            // bot in place instead: session, farming loop and pause state
-            // all carry on untouched.
-            if let Some(existing) = self.find(name) {
+            // A brand-new bot (no handle registered under this name) is
+            // gated on its first logon, per the user's request: the create
+            // call must not report success for a bot that never connects.
+            let existing = self.find(name);
+            let is_new = existing.is_none();
+            let mut in_place_outcome: Option<UpsertOutcome> = None;
+            if let Some(existing) = &existing {
+                // XinuRustyFarm deviation from ASF (user request, 2026-12-08):
+                // ASF restarts a bot on EVERY config save, so a light edit
+                // (GamesPlayedWhileIdle above all) tore the session down and
+                // the bot vanished from the panel for minutes while it logged
+                // on again and rescanned its library. When nothing the logon
+                // itself depends on changed, apply the new config to the live
+                // bot in place instead: session, farming loop and pause state
+                // all carry on untouched.
                 let old_cfg = existing.config_snapshot();
                 if !session_config_changed(&old_cfg, &cfg) {
                     let was_enabled = old_cfg.enabled;
-                    existing.apply_config(decrypt_posted_config(cfg));
+                    existing.apply_config(decrypt_posted_config(cfg.clone()));
                     if was_enabled && !enabled {
                         // Enabled switched off: an internal stop (not the
                         // persistent user stop); the bot stays registered.
@@ -3414,52 +3950,100 @@ impl IpcBotApi for IpcBots {
                         elog(&format!(
                             "Bot {name} config saved; disabled in place and stopped (no session restart)."
                         ));
+                        in_place_outcome = Some(UpsertOutcome::Done);
                     } else if !was_enabled && enabled && !existing.is_stopped_by_user() {
                         existing.mark_queued();
-                        let starter = existing.clone();
-                        std::thread::spawn(move || {
-                            let _ = starter.start_inner();
-                        });
+                        let epoch = existing
+                            .start_epoch
+                            .load(std::sync::atomic::Ordering::SeqCst);
                         elog(&format!(
                             "Bot {name} config saved; enabled in place and started."
                         ));
+                        in_place_outcome =
+                            Some(UpsertOutcome::Background(existing.clone(), epoch));
                     } else {
                         elog(&format!(
                             "Bot {name} config saved; applied in place, session kept (no restart)."
                         ));
+                        in_place_outcome = Some(UpsertOutcome::Done);
                     }
-                    return Ok(true);
                 }
             }
-        }
-        let handle = self.make_handle(name, cfg);
-        if enabled && !handle.is_stopped_by_user() {
-            // Visible as queued/starting from the moment it registers,
-            // covering the gap before its start thread runs (creation
-            // gate, config-save restart and background start alike).
-            handle.mark_queued();
-        }
-        let mut carry_pause = false;
-        {
-            let mut handles = self.handles.lock().unwrap();
-            if let Some(pos) = handles.iter().position(|h| h.name.eq_ignore_ascii_case(name)) {
-                let old = handles.remove(pos);
-                let _ = old.stop_inner();
-                old.kill_loop();
-                if *old.paused.lock().unwrap() {
-                    carry_pause = true;
+            if let Some(outcome) = in_place_outcome {
+                outcome
+            } else {
+                // Replacement (or creation): quiesce the old handle
+                // BEFORE the new one can log on, outside the global
+                // handles lock. Retiring first makes a pending old
+                // start abort; quiescing waits an in-flight one out.
+                let mut carry_pause = false;
+                let mut carry_auth_terminal = false;
+                if let Some(old) = &existing {
+                    carry_pause = *old.paused.lock().unwrap();
+                    // The InvalidPassword latch carries over unless
+                    // the credentials themselves changed: a proxy or
+                    // presentation edit must not resume automatic
+                    // retries against the same rejected password.
+                    carry_auth_terminal = old.auth_terminal()
+                        && !credential_config_changed(&old.config_snapshot(), &cfg);
+                    old.retire_and_quiesce();
+                    let _ = old.stop_inner();
+                    old.kill_loop();
+                }
+                let handle = self.make_handle(name, cfg);
+                if carry_auth_terminal {
+                    handle
+                        .auth_terminal
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if enabled && !handle.is_stopped_by_user() {
+                    // Visible as queued/starting from the moment it registers,
+                    // covering the gap before its start thread runs (creation
+                    // gate, config-save restart and background start alike).
+                    handle.mark_queued();
+                }
+                {
+                    let mut handles = self.handles.lock().unwrap();
+                    // Identity-checked swap: replace the exact old
+                    // handle we quiesced, not whatever a racing
+                    // operation may have registered since.
+                    let pos = existing.as_ref().and_then(|old| {
+                        handles
+                            .iter()
+                            .position(|h| std::ptr::eq(h.as_ref(), old.as_ref()))
+                    });
+                    match pos {
+                        Some(pos) => handles[pos] = handle.clone(),
+                        None => handles.push(handle.clone()),
+                    }
+                }
+                if carry_pause {
+                    // A config save replaces the handle; ASF keeps a paused
+                    // bot paused, so the pause carries over to the new handle
+                    // instead of silently resuming the bot.
+                    let _ = CmdBotApi::pause(handle.as_ref(), false);
+                }
+                elog(&format!("Bot {name} config saved (created or updated)."));
+                if enabled && is_new && !handle.is_stopped_by_user() {
+                    UpsertOutcome::Gate(handle)
+                } else if enabled && !handle.is_stopped_by_user() {
+                    let epoch = handle
+                        .start_epoch
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    UpsertOutcome::Background(handle, epoch)
+                } else {
+                    if enabled {
+                        elog(&format!(
+                            "Bot {name} config saved; not started: it was stopped by the user and stays stopped until Start."
+                        ));
+                    }
+                    UpsertOutcome::Done
                 }
             }
-            handles.push(handle.clone());
-        }
-        if carry_pause {
-            // A config save replaces the handle; ASF keeps a paused
-            // bot paused, so the pause carries over to the new handle
-            // instead of silently resuming the bot.
-            let _ = CmdBotApi::pause(handle.as_ref(), false);
-        }
-        elog(&format!("Bot {name} config saved (created or updated)."));
-        if enabled && is_new {
+        };
+        match outcome {
+            UpsertOutcome::Gate(handle) => {
+
             // Wait for the first logon outcome (the ASF-ui create dialog
             // shows its spinner for exactly this wait). On failure or
             // timeout the creation is rolled back: a bot that could not
@@ -3591,29 +4175,22 @@ impl IpcBotApi for IpcBots {
                     Err(reason)
                 }
             }
-        } else if enabled {
-            // ASF connects a freshly saved bot in the background; the logon
-            // (with a possible Steam Guard round-trip) must not block the
-            // IPC response. XinuRustyFarm deviation: this background start
-            // honors the persistent stopped-by-user marker — a bot the
-            // user stopped stays stopped after a config edit too, until
-            // an explicit Start.
-            if handle.is_stopped_by_user() {
-                elog(&format!(
-                    "Bot {name} config saved; not started: it was stopped by the user and stays stopped until Start."
-                ));
-                Ok(true)
-            } else {
-                std::thread::spawn(move || {
-                    let _ = handle.start_inner();
-                });
+            }
+            UpsertOutcome::Background(handle, epoch) => {
+                // ASF connects a freshly saved bot in the background; the
+                // logon (with a possible Steam Guard round-trip) must not
+                // block the IPC response. The spawned start rechecks the
+                // stopped-by-user marker, the auth latch and the start
+                // epoch inside, so an immediate user Stop wins.
+                handle.spawn_background_start_with_epoch(epoch);
                 Ok(true)
             }
-        } else {
-            Ok(true)
+            UpsertOutcome::Done => Ok(true),
         }
     }
     fn delete_bot(&self, name: &str) -> Result<bool, String> {
+        let name_lock = bot_name_lock(name);
+        let _name_guard = name_lock.lock().unwrap();
         let removed = {
             let mut handles = self.handles.lock().unwrap();
             handles.iter().position(|h| h.name.eq_ignore_ascii_case(name))
@@ -3630,9 +4207,14 @@ impl IpcBotApi for IpcBots {
         {
             let _db_guard = handle.db_guard();
             for suffix in ["json", "tokens.json", "db", "maFile"] {
-                let _ = std::fs::remove_file(self.config_dir.join(format!("{name}.{suffix}")));
+                let _ = std::fs::remove_file(
+                    self.config_dir.join(format!("{}.{suffix}", handle.name)),
+                );
             }
         }
+        // A recreate under the same name waits for this retired
+        // handle to settle (wait_for_retired_peers) before logging
+        // on, so the detached stop cannot race a second logon.
         std::thread::spawn(move || {
             let _ = handle.stop_inner();
             handle.kill_loop();
@@ -3693,6 +4275,13 @@ impl IpcBotApi for IpcBots {
         Some(self.process_start_time.clone())
     }
     fn update_global_config(&self, config: serde_json::Value) -> Result<bool, String> {
+        // Serialize the whole save (file + cache + owner id): the
+        // IPC layer reads stored_ipc_password() right after, and
+        // concurrent saves must not interleave into a file/cache/
+        // live-password mismatch. An invalid IPCPasswordFormat is
+        // rejected by GlobalConfig::from_json before anything is
+        // written.
+        let _save_guard = self.global_config_lock.lock().unwrap();
         let text = serde_json::to_string(&config).map_err(|e| e.to_string())?;
         let mut parsed = xrf_config::GlobalConfig::from_json(&text)
             .map_err(|e| format!("Invalid global config: {e}"))?;
@@ -3822,6 +4411,21 @@ impl IpcBotApi for IpcBots {
         {
             return Err(format!("Invalid bot name: {new_name}"));
         }
+        // Serialize against upsert/delete/rollback of both names,
+        // acquiring in a stable order to avoid deadlock.
+        let (first, second) = if name.to_ascii_lowercase() <= new_name.to_ascii_lowercase() {
+            (name, new_name)
+        } else {
+            (new_name, name)
+        };
+        let first_lock = bot_name_lock(first);
+        let _first_guard = first_lock.lock().unwrap();
+        let second_lock = bot_name_lock(second);
+        let _second_guard = if first.eq_ignore_ascii_case(second) {
+            None
+        } else {
+            Some(second_lock.lock().unwrap())
+        };
         if self.find(new_name).is_some() {
             return Err(format!("A bot named {new_name} already exists."));
         }
@@ -3837,13 +4441,29 @@ impl IpcBotApi for IpcBots {
         if new_path.exists() {
             return Err(format!("A bot config named {new_name} already exists."));
         }
-        let was_running = old.is_running();
-        if was_running {
-            let _ = old.stop_inner();
+        // Pre-load the config before quiescing anything: a load
+        // failure must leave the running bot untouched.
+        let cfg = xrf_config::BotConfig::load(&old_path)
+            .map_err(|e| format!("Couldn't load the bot config for {canonical}: {e}"))?
+            .ok_or_else(|| format!("Couldn't load the bot config for {canonical}."))?;
+        let enabled = cfg.enabled;
+        let was_paused = *old.paused.lock().unwrap();
+        // The InvalidPassword latch travels with the bot: renaming
+        // must not resume automatic retries against a rejected
+        // password.
+        let carry_auth_terminal = old.auth_terminal();
+        // Quiesce before any file moves: retire aborts a pending
+        // start, quiescing waits an in-flight start out, and the
+        // stop ends its session. Only then can the renamed handle
+        // log on — never two logons for one account, and the old
+        // start cannot recreate old-name files afterwards (retired
+        // handles persist nothing).
+        old.retire_and_quiesce();
+        let _ = old.stop_inner();
+        if let Err(e) = std::fs::rename(&old_path, &new_path) {
+            old.unretire();
+            return Err(format!("Couldn't rename the bot config: {e}"));
         }
-        old.kill_loop();
-        std::fs::rename(&old_path, &new_path)
-            .map_err(|e| format!("Couldn't rename the bot config: {e}"))?;
         for suffix in ["tokens.json", "db", "maFile"] {
             let from = self.config_dir.join(format!("{canonical}.{suffix}"));
             if from.exists() {
@@ -3851,20 +4471,21 @@ impl IpcBotApi for IpcBots {
                 let _ = std::fs::rename(from, to);
             }
         }
-        let cfg = xrf_config::BotConfig::load(&new_path)
-            .map_err(|e| format!("Couldn't load the renamed bot config: {e}"))?
-            .ok_or_else(|| "Couldn't load the renamed bot config.".to_string())?;
-        let enabled = cfg.enabled;
+        old.kill_loop();
         let handle = self.make_handle(new_name, cfg);
+        if carry_auth_terminal {
+            handle
+                .auth_terminal
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if enabled && !handle.is_stopped_by_user() {
             handle.mark_queued();
         }
-        let was_paused = *old.paused.lock().unwrap();
         {
             let mut handles = self.handles.lock().unwrap();
             if let Some(pos) = handles
                 .iter()
-                .position(|h| h.name.eq_ignore_ascii_case(&canonical))
+                .position(|h| std::ptr::eq(h.as_ref(), old.as_ref()))
             {
                 handles[pos] = handle.clone();
             } else {
@@ -3880,10 +4501,9 @@ impl IpcBotApi for IpcBots {
         elog(&format!("Bot {canonical} renamed to {new_name}."));
         if enabled && !handle.is_stopped_by_user() {
             // Background start: honors the persistent stopped-by-user
-            // marker (it travels with the renamed bot database).
-            std::thread::spawn(move || {
-                let _ = handle.start_inner();
-            });
+            // marker (it travels with the renamed bot database) and
+            // rechecks it plus the epoch inside the start.
+            handle.spawn_background_start();
         }
         Ok(true)
     }
@@ -4004,28 +4624,53 @@ fn ensure_config_dir(config_dir: &Path) -> std::io::Result<()> {
 
 fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
     let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(config_dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
-            if name.is_empty()
-                || name == "XRF"
-                || name.eq_ignore_ascii_case("AppID")
-                || name.ends_with(".tokens")
-                || name.ends_with(".db")
-            {
-                // "AppID" is the shared app-name cache (AppID.json),
-                // not a bot: BotConfig is all-defaults serde, so the
-                // cache would otherwise load as a phantom disabled bot.
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                if let Ok(cfg) = xrf_config::BotConfig::from_json(&text) {
-                    out.push((name, cfg));
-                }
+    let entries = match std::fs::read_dir(config_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            elog(&format!(
+                "Couldn't read the config dir {}: {e}; no bots loaded.",
+                config_dir.display()
+            ));
+            return out;
+        }
+    };
+    let mut seen_names = std::collections::BTreeSet::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("XRF")
+            || name.eq_ignore_ascii_case("AppID")
+            || name.ends_with(".tokens")
+            || name.ends_with(".db")
+        {
+            // "AppID" is the shared app-name cache (AppID.json),
+            // not a bot: BotConfig is all-defaults serde, so the
+            // cache would otherwise load as a phantom disabled bot.
+            continue;
+        }
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            elog(&format!(
+                "Bot config {} duplicates an earlier bot name (case-insensitive); skipped.",
+                p.display()
+            ));
+            continue;
+        }
+        // One corrupt bot config fails that bot closed, loudly, and
+        // leaves its file untouched for manual repair — it must
+        // never silently become a default config with its
+        // credentials lost, and it must not take healthy bots down.
+        match xrf_config::BotConfig::load(&p) {
+            Ok(Some(cfg)) => out.push((name, cfg)),
+            Ok(None) => {}
+            Err(err) => {
+                elog(&format!(
+                    "Bot {name}: config {} is corrupt or unreadable ({err}); this bot will not start. Fix or remove the file manually; other bots are unaffected.",
+                    p.display()
+                ));
             }
         }
     }
@@ -4047,12 +4692,37 @@ async fn main() {
 
     let _ = PROCESS_START.set(std::time::Instant::now());
     if let Err(e) = ensure_config_dir(&config_dir) {
-        eprintln!("Couldn't create the config dir {}: {e}", config_dir.display());
+        // Fatal: configs and databases must be read and written in
+        // this directory. Continuing used to start an open IPC
+        // panel that could persist nothing.
+        eprintln!(
+            "FATAL: couldn't create the config dir {}: {e}. Refusing to start.",
+            config_dir.display()
+        );
+        std::process::exit(1);
     }
     elog(&format!("XinuRustyFarm {VERSION} — config dir: {}", config_dir.display()));
 
-    let global = xrf_config::GlobalConfig::load(&config_dir.join("XRF.json"))
-        .ok().flatten().unwrap_or_default();
+    // Fail closed on a corrupt/unreadable EXISTING global config:
+    // falling back to defaults silently discarded the IPC password
+    // and then bound the panel on 0.0.0.0:1242 wide open. Only a
+    // genuinely absent XRF.json (first run) boots into setup with
+    // defaults. An invalid IPCPasswordFormat is rejected by the
+    // loader the same way.
+    let global = match xrf_config::GlobalConfig::load(&config_dir.join("XRF.json")) {
+        Ok(Some(global)) => global,
+        Ok(None) => {
+            elog("No XRF.json found; first run, using default global config for setup.");
+            xrf_config::GlobalConfig::default()
+        }
+        Err(e) => {
+            eprintln!(
+                "FATAL: global config {} is corrupt or unreadable ({e}). Refusing to start: falling back to defaults would discard the IPC password and expose the panel. Fix or remove the file manually.",
+                config_dir.join("XRF.json").display()
+            );
+            std::process::exit(1);
+        }
+    };
     println!("Global config: headless={}", global.headless);
     // Self-update is fully disabled (user decision, 2026-12-06):
     // GlobalConfig.UpdatePeriod is still parsed for ASF config
@@ -4065,8 +4735,20 @@ async fn main() {
     {
         let _gdb_guard = GLOBAL_DB_LOCK.lock().unwrap();
         let db_path = config_dir.join("XRF.db");
-        let mut gdb = xrf_config::database::GlobalDatabase::load(&db_path)
-            .unwrap_or_default();
+        let mut gdb = match xrf_config::database::GlobalDatabase::load(&db_path) {
+            Ok(gdb) => gdb,
+            Err(e) => {
+                // Never overwrite a corrupt global database with a
+                // defaulted one; the file stays for manual repair.
+                eprintln!(
+                    "Global database {} is corrupt or unreadable ({e}); leaving it untouched.",
+                    db_path.display()
+                );
+                xrf_config::database::GlobalDatabase::default()
+            }
+        };
+        let gdb_corrupt = db_path.exists()
+            && xrf_config::database::GlobalDatabase::load(&db_path).is_err();
         if gdb.identifier.is_none() {
             let mut raw = [0u8; 16];
             if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -4079,9 +4761,13 @@ async fn main() {
                 &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]
             ));
         }
-        match gdb.save(&db_path) {
-            Ok(()) => elog(&format!("Global database ready ({}).", db_path.display())),
-            Err(e) => eprintln!("Couldn't save XRF.db: {e}"),
+        if gdb_corrupt {
+            eprintln!("Global database not saved: the existing file is corrupt.");
+        } else {
+            match gdb.save(&db_path) {
+                Ok(()) => elog(&format!("Global database ready ({}).", db_path.display())),
+                Err(e) => eprintln!("Couldn't save XRF.db: {e}"),
+            }
         }
     }
 
@@ -4103,6 +4789,7 @@ async fn main() {
             live,
             guard_code: guard_code.clone(),
             global_config: Mutex::new(serde_json::to_value(&global).unwrap_or(serde_json::Value::Null)),
+            global_config_lock: Mutex::new(()),
             process_start_time: rfc3339_utc(start_secs),
             global_blacklist: global.blacklist.clone(),
             max_farming_time: global.max_farming_time,
@@ -4141,11 +4828,15 @@ async fn main() {
             #[cfg(not(feature = "steamkit"))]
             {
                 println!("--live needs the `steamkit` cargo feature; bot {name} uses the fake client.");
-                BotHandle::fake(name.clone(), cfg.clone(), ma)
+                BotHandle::fake_in(name.clone(), cfg.clone(), ma, config_dir.clone())
             }
         } else {
-            BotHandle::fake(name.clone(), cfg.clone(), ma)
+            BotHandle::fake_in(name.clone(), cfg.clone(), ma, config_dir.clone())
         };
+        // Boot handles are peers too: loot/trade-token lookup must
+        // find bots that were loaded at startup, not only bots
+        // created or saved through the panel afterwards.
+        register_peer(&handle);
         handle.configure_farming(&global.blacklist, global.max_farming_time, global.farming_delay, global.min_farming_delay_after_block);
         handle.set_guard_code(guard_code.clone());
         handle.arm_mafile_code();
@@ -4216,7 +4907,11 @@ async fn main() {
         server.abort();
     }
 
-    for h in handles.lock().unwrap().iter() {
+    // Snapshot first: stopping a Guard-parked bot waits for its
+    // logon to conclude, and that wait must not hold the global
+    // handles lock.
+    let shutdown_handles = handles.lock().unwrap().clone();
+    for h in &shutdown_handles {
         let _ = h.stop_inner();
     }
     if process_action == 2 {
@@ -4563,8 +5258,15 @@ mod tests {
         assert!(handle.start_inner().is_err());
         assert!(handle.auth_terminal());
         assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
-        // A config save clears the latch (fixed credentials may be
-        // in the saved config); automatic retries may resume.
+        // An unrelated in-place save does NOT clear the latch.
+        let mut unrelated = xrf_config::BotConfig::default();
+        unrelated.enabled = true;
+        unrelated.games_played_while_idle = vec![730];
+        handle.apply_config(unrelated);
+        assert!(handle.auth_terminal());
+        // A credential-changing config save clears the latch (fixed
+        // credentials may be in the saved config); automatic
+        // retries may resume.
         let mut fixed = xrf_config::BotConfig::default();
         fixed.enabled = true;
         fixed.steam_login = Some("test".to_owned());
@@ -4592,6 +5294,303 @@ mod tests {
         assert!(!handle.auth_terminal());
         let _ = handle.stop_inner();
         handle.kill_loop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_drop_does_not_leak_through_a_self_cycle() {
+        let (handle, dir) = temp_handle("NoCycle");
+        let weak = Arc::downgrade(&handle);
+        drop(handle);
+        assert!(weak.upgrade().is_none(), "handle leaked through a self-reference cycle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_lookup_returns_current_handle_not_retired_predecessor() {
+        let (old, dir1) = temp_handle("PeerOld");
+        old.start_by_user().unwrap();
+        let steam_id = old.steam_id().unwrap();
+        crate::register_peer(&old);
+        let (new, dir2) = temp_handle("PeerNew");
+        new.start_by_user().unwrap();
+        crate::register_peer(&new);
+        old.retire();
+        let found = crate::peer_handle(steam_id).expect("a current peer must be found");
+        assert!(Arc::ptr_eq(&found, &new), "peer lookup returned the retired predecessor");
+        let _ = old.stop_inner();
+        old.kill_loop();
+        let _ = new.stop_inner();
+        new.kill_loop();
+        new.retire();
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn mark_queued_does_not_overwrite_starting_or_running() {
+        let (handle, dir) = temp_handle("QueuedGuard");
+        handle.begin_lifecycle(LifecycleState::Starting);
+        handle.mark_queued();
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Starting);
+        handle.start_by_user().unwrap();
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Running);
+        handle.mark_queued();
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Running);
+        handle.stop_by_user().unwrap();
+        handle.mark_queued();
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Queued);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_start_does_not_override_immediate_user_stop() {
+        let (handle, dir) = temp_handle("BgStopRace");
+        // Hold the op lock so the spawned background start is still
+        // pending when the user Stop lands.
+        let op_guard = handle.op_lock.lock().unwrap();
+        handle.spawn_background_start();
+        let stopper = handle.clone();
+        let stop_thread = std::thread::spawn(move || stopper.stop_by_user());
+        // Let the stop record its intent (marker + epoch) while it
+        // waits for the op lock, then release both racers.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(op_guard);
+        stop_thread.join().unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!handle.is_running(), "background start overrode the user Stop");
+        assert!(handle.is_stopped_by_user());
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_bot_enabled_in_place_starts() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-enable-in-place-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = xrf_config::BotConfig::default();
+        cfg.steam_login = Some("test".to_owned());
+        let handle = BotHandle::fake_in("EnableInPlace".to_owned(), cfg, None, dir.clone());
+        assert!(handle.start_inner().is_err(), "disabled bot must not start");
+        let mut enabled = handle.config_snapshot();
+        enabled.enabled = true;
+        handle.apply_config(enabled);
+        handle.start_inner().unwrap();
+        assert!(handle.is_running());
+        let _ = handle.stop_inner();
+        handle.kill_loop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_bot_config_is_skipped_healthy_bots_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-load-bots-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Good.json"), r#"{ "Enabled": true, "SteamLogin": "good" }"#).unwrap();
+        std::fs::write(dir.join("Broken.json"), "{ not json").unwrap();
+        std::fs::write(dir.join("XRF.json"), r#"{ "IPCPassword": "placeholder" }"#).unwrap();
+        let bots = crate::load_bots(&dir);
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].0, "Good");
+        // The corrupt file is left untouched for manual repair.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Broken.json")).unwrap(),
+            "{ not json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_bot_database_is_never_overwritten() {
+        let (handle, dir) = temp_handle("CorruptDb");
+        std::fs::write(dir.join("CorruptDb.db"), "{ not json").unwrap();
+        let db = handle.load_db();
+        assert!(handle.save_db(&db).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("CorruptDb.db")).unwrap(),
+            "{ not json"
+        );
+        // A retired handle refuses database saves outright, so it
+        // cannot recreate files after delete-then-recreate.
+        std::fs::remove_file(dir.join("CorruptDb.db")).unwrap();
+        handle.retire();
+        assert!(handle.save_db(&db).is_err());
+        assert!(!dir.join("CorruptDb.db").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_schedule_resets_after_manual_restart() {
+        let (handle, dir) = temp_handle("DiscoveryReset");
+        handle.start_by_user().unwrap();
+        // Simulate a nearly-due schedule left over from before a
+        // stop, then a manual restart resetting it.
+        {
+            let mut schedule = handle.discovery_schedule.lock().unwrap();
+            let schedule = schedule.as_mut().expect("schedule armed at start");
+            schedule.next_in_secs = 30;
+        }
+        handle.stop_by_user().unwrap();
+        handle.start_by_user().unwrap();
+        let next = handle
+            .discovery_schedule
+            .lock()
+            .unwrap()
+            .map(|schedule| schedule.next_in_secs)
+            .unwrap();
+        assert!(
+            next >= 15 * 60,
+            "periodic discovery must wait the full interval after a restart, got {next}s"
+        );
+        handle.stop_by_user().unwrap();
+        handle.kill_loop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ipc_bots(dir: PathBuf, handles: Vec<Arc<BotHandle>>) -> crate::IpcBots {
+        crate::IpcBots {
+            handles: Arc::new(std::sync::Mutex::new(handles)),
+            config_dir: dir,
+            live: false,
+            guard_code: None,
+            global_config: std::sync::Mutex::new(serde_json::json!({})),
+            global_config_lock: std::sync::Mutex::new(()),
+            process_start_time: String::new(),
+            global_blacklist: std::collections::BTreeSet::new(),
+            max_farming_time: 10,
+            farming_delay: 15,
+            min_farming_delay_after_block: 60,
+        }
+    }
+
+    #[test]
+    fn rename_carries_auth_terminal_latch() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("RenameLatch");
+        std::fs::write(
+            dir.join("RenameLatch.json"),
+            r#"{ "Enabled": false, "SteamLogin": "test" }"#,
+        )
+        .unwrap();
+        handle
+            .auth_terminal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let ipc = ipc_bots(dir.clone(), vec![handle.clone()]);
+        ipc.rename_bot("RenameLatch", "RenamedLatch").unwrap();
+        let renamed = ipc.find("RenamedLatch").expect("renamed bot registered");
+        assert!(renamed.auth_terminal(), "rename cleared the InvalidPassword latch");
+        assert!(handle.is_retired());
+        assert!(dir.join("RenamedLatch.json").exists());
+        assert!(!dir.join("RenameLatch.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacement_save_carries_latch_without_credential_change() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("ReplaceLatch");
+        handle
+            .auth_terminal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let ipc = ipc_bots(dir.clone(), vec![handle.clone()]);
+        // Session-field change (proxy) with the same credentials:
+        // the handle is replaced, the latch must carry over.
+        ipc.upsert_bot(
+            "ReplaceLatch",
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "test",
+                "SteamPassword": "test",
+                "WebProxy": "http://127.0.0.1:8080"
+            }),
+        )
+        .unwrap();
+        let replaced = ipc.find("ReplaceLatch").expect("bot still registered");
+        assert!(!Arc::ptr_eq(&replaced, &handle), "handle should have been replaced");
+        assert!(replaced.auth_terminal(), "replacement cleared the latch");
+        assert!(handle.is_retired());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_quiesces_an_in_flight_start() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("RenameQuiesce");
+        std::fs::write(
+            dir.join("RenameQuiesce.json"),
+            r#"{ "Enabled": false, "SteamLogin": "test" }"#,
+        )
+        .unwrap();
+        let ipc = std::sync::Arc::new(ipc_bots(dir.clone(), vec![handle.clone()]));
+        // Simulate an in-flight start holding the op lock: the
+        // rename must wait for it instead of moving files under it.
+        let op_guard = handle.op_lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rename_ipc = ipc.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(rename_ipc.rename_bot("RenameQuiesce", "RenamedQuiesce"));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "rename completed while a start was still in flight"
+        );
+        drop(op_guard);
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(handle.is_retired());
+        assert!(ipc.find("RenamedQuiesce").is_some());
+        assert!(dir.join("RenamedQuiesce.json").exists());
+        assert!(!dir.join("RenameQuiesce.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recreated_bot_waits_for_retired_predecessor_to_settle() {
+        let (old, dir1) = temp_handle("RecreateWait");
+        old.retire();
+        // Simulate the predecessor stop still being in flight.
+        old.op_stopped
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (new, dir2) = temp_handle("RecreateWait");
+        let starter = new.clone();
+        let start_thread = std::thread::spawn(move || starter.start_inner());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!new.is_running(), "recreated bot logged on before predecessor settled");
+        old.op_stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        start_thread.join().unwrap().unwrap();
+        assert!(new.is_running());
+        let _ = new.stop_inner();
+        new.kill_loop();
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn global_config_save_rejects_invalid_password_format() {
+        use xrf_ipc::BotApi as _;
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-global-format-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipc = ipc_bots(dir.clone(), Vec::new());
+        let result = ipc.update_global_config(serde_json::json!({
+            "IPCPassword": "placeholder",
+            "IPCPasswordFormat": 3
+        }));
+        assert!(result.is_err());
+        assert!(!dir.join("XRF.json").exists(), "invalid save must write nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -12,6 +12,11 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogOnError {
     InvalidPassword,
+    /// The stored refresh token was rejected (revoked/expired): the
+    /// credentials were never presented, so this must not latch the
+    /// InvalidPassword terminal state. The caller clears the stored
+    /// token and falls back to one credentials logon.
+    TokenRejected,
     SteamGuardRequired,
     Network(String),
     Other(String),
@@ -104,6 +109,15 @@ pub trait SteamClient {
     /// password + Guard flow entirely. Default: unsupported (fake client).
     fn set_refresh_token(&mut self, _token: Option<String>) {}
 
+    /// True when the most recent logon attempt presented a stored
+    /// refresh token and Steam rejected it (see
+    /// [`LogOnError::TokenRejected`]): the app layer uses this to
+    /// clear the token from persistent storage so the next start
+    /// does not present the same dead token again. Default: never
+    /// (fake client overrides it for tests).
+    fn refresh_token_rejected(&self) -> bool {
+        false
+    }
     /// Tokens produced by the last successful auth session, for persistence.
     fn session_tokens(&self) -> Option<SessionTokens> {
         None
@@ -291,9 +305,22 @@ pub struct FakeSteamClient {
     declined_group_invites: Vec<u64>,
     guest_passes: Vec<u64>,
     redeemed_guest_passes: Vec<u64>,
+    refresh_token: Option<String>,
+    reject_refresh_token: bool,
+    token_rejected: bool,
+    logon_attempts: u32,
 }
 
 impl FakeSteamClient {
+    /// Make the next stored-token logon fail as a revoked/expired
+    /// refresh token would (tests for the credentials fallback).
+    pub fn set_reject_refresh_token(&mut self, reject: bool) {
+        self.reject_refresh_token = reject;
+    }
+    /// How many log_on calls this client has seen (tests).
+    pub fn logon_attempts(&self) -> u32 {
+        self.logon_attempts
+    }
     /// Inject pending invites as if Steam had reported them (tests).
     pub fn set_invites(&mut self, friends: Vec<u64>, groups: Vec<u64>) {
         self.friend_invites = friends;
@@ -341,8 +368,30 @@ impl FakeSteamClient {
 }
 
 impl SteamClient for FakeSteamClient {
+    fn set_refresh_token(&mut self, token: Option<String>) {
+        self.refresh_token = token;
+    }
+    fn refresh_token_rejected(&self) -> bool {
+        self.token_rejected
+    }
     fn log_on(&mut self, login: &str, _password: &str) -> Result<LoggedOn, LogOnError> {
+        self.logon_attempts += 1;
+        if self.refresh_token.is_some() {
+            // Presenting a token starts a fresh verdict; a
+            // credentials fallback (no token) must not clear the
+            // rejection the app layer still has to act on.
+            self.token_rejected = false;
+        }
+        if self.refresh_token.is_some() && self.reject_refresh_token {
+            // A revoked/expired stored token: rejected before the
+            // credentials are ever presented.
+            self.refresh_token = None;
+            self.token_rejected = true;
+            self.connected = false;
+            return Err(LogOnError::TokenRejected);
+        }
         if login.is_empty() {
+            self.connected = false;
             return Err(LogOnError::InvalidPassword);
         }
         self.connected = true;

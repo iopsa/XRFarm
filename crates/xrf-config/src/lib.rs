@@ -38,6 +38,69 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type ExtraFields = BTreeMap<String, serde_json::Value>;
 
+/// Atomically replace `path` with `contents`: write a uniquely named
+/// temp file in the same directory, fsync it, rename over the target,
+/// then fsync the directory. A crash or power loss therefore leaves
+/// either the whole old file or the whole new one — never a torn
+/// config/database that the next load would have to discard (which,
+/// for XRF.json, would silently drop the IPC password). The temp
+/// name is unique per writer (pid + process counter + timestamp), so
+/// concurrent saves of the same file cannot tear each other either;
+/// the last rename wins with a complete document.
+pub fn atomic_write(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_owned());
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}.{nanos}", std::process::id());
+    let tmp = match dir {
+        Some(dir) => dir.join(&tmp_name),
+        None => std::path::PathBuf::from(&tmp_name),
+    };
+    let result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // New config/database files hold secrets: private by
+            // default instead of umask-default world-readable.
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        // Preserve an existing target permissions across the rename
+        // (a deliberately chmodded config keeps its mode).
+        #[cfg(unix)]
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let _ = file.set_permissions(metadata.permissions());
+        }
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        // Persist the rename itself (best effort on non-Unix).
+        #[cfg(unix)]
+        if let Some(dir) = dir {
+            if let Ok(dir_file) = std::fs::File::open(dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 // ---------------------------------------------------------------------------
 // Enum value tables (ASF serializes enums as numbers).
 // ASF's own enums are copied from its source; the SteamKit2 ones
@@ -405,6 +468,16 @@ impl Default for GlobalConfig {
 impl GlobalConfig {
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
         let mut config: Self = serde_json::from_str(text)?;
+        // Fail closed on an unknown IPCPasswordFormat: the hashing
+        // helper used to fall back to plaintext for values above
+        // PBKDF2, so a corrupt or mistyped format silently turned
+        // the stored IPC password into a plaintext comparison.
+        if config.ipc_password_format > e_hashing_method::PBKDF2 {
+            return Err(serde::de::Error::custom(format!(
+                "invalid IPCPasswordFormat {}: expected 0 (PlainText), 1 (SCrypt) or 2 (PBKDF2)",
+                config.ipc_password_format
+            )));
+        }
         // ASF's `s_SteamOwnerID` setter assigns SteamOwnerID when present.
         if let Some(text) = config.s_steam_owner_id.take() {
             if let Ok(value) = text.parse::<u64>() {
@@ -434,7 +507,7 @@ impl GlobalConfig {
         let text = self
             .to_json()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, text)
+        atomic_write(path, &text)
     }
 }
 
@@ -604,7 +677,7 @@ impl BotConfig {
         let text = self
             .to_json()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, text)
+        atomic_write(path, &text)
     }
 }
 
@@ -826,6 +899,77 @@ mod tests {
 
         let loaded = BotConfig::load(&path).unwrap().unwrap();
         assert_eq!(loaded, cfg);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_ipc_password_format_is_rejected() {
+        // Format > 2 used to fall back to a plaintext comparison.
+        assert!(GlobalConfig::from_json(r#"{ "IPCPasswordFormat": 3 }"#).is_err());
+        assert!(GlobalConfig::from_json(r#"{ "IPCPasswordFormat": 255 }"#).is_err());
+        for ok in [0, 1, 2] {
+            assert!(GlobalConfig::from_json(&format!(r#"{{ "IPCPasswordFormat": {ok} }}"#)).is_ok());
+        }
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrf-config-atomic-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("XRF.json");
+        atomic_write(&path, "{\"v\":1}").unwrap();
+        atomic_write(&path, "{\"v\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"v\":2}");
+        // Concurrent writers of the same file: unique temp names mean
+        // every rename lands a complete document, never a torn mix.
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        atomic_write(&path, &format!("writer-{i}")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            (0..8).any(|i| final_text == format!("writer-{i}")),
+            "torn final document: {final_text:?}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_existing_config_load_is_an_error_not_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrf-config-corrupt-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Genuinely absent: Ok(None), the first-run setup path.
+        assert!(GlobalConfig::load(&dir.join("XRF.json")).unwrap().is_none());
+        assert!(BotConfig::load(&dir.join("bot.json")).unwrap().is_none());
+        // Present but corrupt: an error the caller must fail closed
+        // on, never silently-defaulted credentials/password.
+        std::fs::write(dir.join("XRF.json"), "{ not json").unwrap();
+        assert!(GlobalConfig::load(&dir.join("XRF.json")).is_err());
+        std::fs::write(dir.join("bot.json"), "{ not json").unwrap();
+        assert!(BotConfig::load(&dir.join("bot.json")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
