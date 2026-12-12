@@ -1227,7 +1227,7 @@ index 4f27b44..faa9c8b 100644
    }
  </style>
 diff --git a/src/components/App/Modal.vue b/src/components/App/Modal.vue
-index 6036a5d..e27aac4 100644
+index 6036a5d..22180d8 100644
 --- a/src/components/App/Modal.vue
 +++ b/src/components/App/Modal.vue
 @@ -3,9 +3,9 @@
@@ -1288,9 +1288,25 @@ index 6036a5d..e27aac4 100644
      position: relative;
      z-index: 21;
  
-@@ -124,12 +134,17 @@
+@@ -123,13 +133,33 @@
+     }
    }
  
++  /* Bot profile/delete/password modals: size the modal to the
++     profile content (430px + 1.5em padding each side) instead of the
++     wide 720px config width, which left the content in a narrow
++     left column with dead space on the right and the delete button
++     stranded mid-modal (user report 2026-12-12). */
++  .modal__main:has(.main-container--bot-profile) {
++    width: min(92vw, 478px);
++  }
++
++  @media screen and (min-width: 701px) {
++    .modal__body:has(.main-container--bot-profile) .modal__close {
++      right: 1.5em;
++    }
++  }
++
    .modal__close {
 -    color: var(--color-text-disabled);
 +    background: var(--color-button-default);
@@ -1310,7 +1326,7 @@ index 6036a5d..e27aac4 100644
    }
  
    .modal-enter, .modal-leave-to {
-@@ -144,7 +159,9 @@
+@@ -144,7 +174,9 @@
    }
  
    .modal__arrow {
@@ -15550,10 +15566,10 @@ index 79ec151..45f746e 100644
    isRunningHeadless: state => state.headless || state.service,
    currencyCodes: state => state.currencyCodes,
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..4118277 100644
+index 1ce4eb8..d029c51 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
-@@ -1,11 +1,15 @@
+@@ -1,15 +1,16 @@
  .main-container {
  	height: 100%;
  	overflow: auto;
@@ -15567,11 +15583,16 @@ index 1ce4eb8..4118277 100644
  
  .main-container--bot-profile {
 -  width: 400px;
-+  width: 430px;
+-
+-  @media screen and (max-width: 530px) {
+-    width: auto;
+-  }
++  box-sizing: border-box;
++  width: 100%;
+ }
  
-   @media screen and (max-width: 530px) {
-     width: auto;
-@@ -20,12 +24,10 @@
+ .main-container--center {
+@@ -20,12 +21,10 @@
  
  .container {
  	background: var(--color-background-light);
@@ -15586,7 +15607,7 @@ index 1ce4eb8..4118277 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,217 @@
+@@ -40,3 +39,221 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -15714,11 +15735,20 @@ index 1ce4eb8..4118277 100644
 +
 +/* Bot config modal: Save + Copy float INSIDE the card (sticky at the
 +   card's bottom edge while scrolling), not outside it
-+   (user request 2026-12-12) */
-+.main-container--bot-config .container:has(.config-editor) > .form-item {
++   (user request 2026-12-12). Only the Save/Copy row sticks; the
++   Download raw config file row below it is static in normal flow. */
++.main-container--bot-config .container:has(.config-editor) > .form-item--sticky-actions {
 +	bottom: 1rem;
 +	position: sticky;
 +	z-index: 200;
++}
++
++.main-container--bot-config .container:has(.config-editor) > .form-item--download-config {
++	position: static;
++}
++
++.main-container--bot-config .container:has(.config-editor) > .form-item.form-item--download-config .form-item__buttons {
++	justify-content: flex-end;
 +}
 +
 +.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons {
@@ -15727,11 +15757,6 @@ index 1ce4eb8..4118277 100644
 +	gap: 0.8em;
 +	justify-content: center;
 +	position: relative;
-+}
-+
-+.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--link {
-+	position: absolute;
-+	right: 0;
 +}
 +
 +.main-container--bot-config .container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child,
@@ -18303,7 +18328,7 @@ index 621304f..e2f60df 100644
      },
    };
 diff --git a/src/views/modals/Bot.vue b/src/views/modals/Bot.vue
-index 15878f1..2135eda 100644
+index 15878f1..d79aec4 100644
 --- a/src/views/modals/Bot.vue
 +++ b/src/views/modals/Bot.vue
 @@ -18,19 +18,20 @@
@@ -18329,8 +18354,9 @@ index 15878f1..2135eda 100644
 +        <BotAction v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="rocket" @click="start"></BotAction>
 +        <BotAction v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="hand" @click="stop"></BotAction>
  
-         <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="pull-right"></BotLink>
+-        <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="pull-right"></BotLink>
 -      </div>
++        <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="bot-profile__delete"></BotLink>
      </div>
  
      <div class="bot-farming-info">
@@ -18449,7 +18475,7 @@ index 15878f1..2135eda 100644
    }
  
    .bot-profile__name,
-@@ -174,26 +190,18 @@
+@@ -174,26 +190,31 @@
      width: 100%;
    }
  
@@ -18460,28 +18486,41 @@ index 15878f1..2135eda 100644
    .bot-profile__actions {
      align-items: center;
 -    grid-area: actions;
++    box-sizing: border-box;
      display: flex;
-+    gap: 0.5em;
-+    margin-top: 1em;
-   }
- 
-   .bot-farming-info {
+-  }
+-
+-  .bot-farming-info {
 -    display: grid;
 -    grid-gap: 0.7em;
 -    grid-template-columns: repeat(3, 1fr);
 -    margin: 1em 0 0;
--    width: 100%;
--
++    gap: 0.5em;
++    margin-top: 1em;
+     width: 100%;
+ 
 -    @media screen and (max-width: 530px) {
 -      grid-gap: 0.5em;
 -      grid-template-columns: 1fr;
--    }
++    > * {
++      flex: 0 0 auto;
+     }
+   }
++
++  /* Delete stays by itself, flush with the right edge of the modal
++     content (aligned with the game tiles row), while the other
++     actions stay grouped left. */
++  .bot-profile__delete {
++    margin-left: auto;
++  }
++
++  .bot-farming-info {
 +    display: flex;
 +    flex-wrap: wrap;
 +    gap: 0.4em;
 +    justify-content: flex-start;
 +    margin: 0.85em 0 0;
-   }
++  }
  </style>
 diff --git a/src/views/modals/Bot2FA.vue b/src/views/modals/Bot2FA.vue
 deleted file mode 100644
@@ -18859,10 +18898,10 @@ index 6f74261..e514122 100644
            this.usedKeys = {};
          } finally {
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..e38e88b 100644
+index 35922a2..30027b6 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
-@@ -8,6 +8,7 @@
+@@ -8,13 +8,14 @@
  
      <div v-else class="container">
        <ConfigEditor
@@ -18870,7 +18909,31 @@ index 35922a2..e38e88b 100644
          :fields="fields"
          :model="model"
          :categories="displayCategories ? categories : null"
-@@ -56,7 +57,7 @@
+         :deleteDefaultValues="false"
+       ></ConfigEditor>
+ 
+-      <div class="form-item">
++      <div class="form-item form-item--sticky-actions">
+         <div class="form-item__buttons">
+           <button class="button button--confirm" @click="onSave">
+             <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
+@@ -23,8 +24,14 @@
+           <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-copy', params: { bot: bot.name } }">
+             <button class="button button--confirm" @click="navigate">{{ $t('bot-copy') }}</button>
+           </router-link>
++        </div>
++      </div>
+ 
+-          <button class="button button--link pull-right" @click="onDownload">
++      <!-- Static, in normal flow at the end of the form: only Save and
++           Copy bot float/stick (user request 2026-12-12) -->
++      <div class="form-item form-item--download-config">
++        <div class="form-item__buttons">
++          <button class="button button--link" @click="onDownload">
+             {{ $t('download-raw-config') }}
+           </button>
+         </div>
+@@ -56,7 +63,7 @@
      },
      computed: {
        ...mapGetters({
@@ -18879,7 +18942,7 @@ index 35922a2..e38e88b 100644
          displayCategories: 'settings/displayCategories',
          bots: 'bots/bots',
        }),
-@@ -88,8 +89,8 @@
+@@ -88,8 +95,8 @@
              { [this.bot.name]: { BotConfig: model } },
              descriptions,
            ] = await Promise.all([
@@ -18890,7 +18953,7 @@ index 35922a2..e38e88b 100644
              loadParameterDescriptions(this.version, this.$i18n.locale),
            ]);
  
-@@ -137,7 +138,12 @@
+@@ -137,7 +144,12 @@
        async onSave() {
          if (this.saving) return;
  
@@ -18904,7 +18967,7 @@ index 35922a2..e38e88b 100644
            this.$error(this.$t('bot-create-name-asf'));
            return;
          }
-@@ -146,7 +152,7 @@
+@@ -146,7 +158,7 @@
  
          try {
            // fetch current bot config
@@ -18913,7 +18976,7 @@ index 35922a2..e38e88b 100644
  
            // we do not want to save identical config
            if (isSameConfig(this.model, oldConfig)) {
-@@ -154,7 +160,7 @@
+@@ -154,7 +166,7 @@
              return;
            }
  
