@@ -1,5 +1,5 @@
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..f00ae3f 100644
+index 0fd55f4..afd9240 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -1,12 +1,14 @@
@@ -21,7 +21,7 @@ index 0fd55f4..f00ae3f 100644
      </section>
  
      <AppModal></AppModal>
-@@ -15,44 +17,74 @@
+@@ -15,44 +17,78 @@
  </template>
  
  <script>
@@ -90,10 +90,14 @@ index 0fd55f4..f00ae3f 100644
 +      const loop = () => {
 +        x += (tx - x) * 0.16;
 +        y += (ty - y) * 0.16;
-+        alpha += (target - alpha) * 0.06;
++        // Fade in briskly, fade out slowly and shrink the radius as it
++        // dies, so the glow dissolves instead of switching off
++        // (user request 2026-12-12).
++        alpha += (target - alpha) * (target ? 0.08 : 0.022);
 +        root.style.setProperty('--dot-x', `${x}px`);
 +        root.style.setProperty('--dot-y', `${y}px`);
 +        root.style.setProperty('--dot-alpha', alpha.toFixed(3));
++        root.style.setProperty('--dot-scale', (0.55 + 0.45 * alpha).toFixed(3));
 +        this._dotGlowRaf = requestAnimationFrame(loop);
 +      };
 +      loop();
@@ -112,7 +116,7 @@ index 0fd55f4..f00ae3f 100644
          },
        },
        $route: {
-@@ -75,24 +107,6 @@
+@@ -75,24 +111,6 @@
          },
        },
      },
@@ -137,7 +141,7 @@ index 0fd55f4..f00ae3f 100644
    };
  </script>
  
-@@ -101,35 +115,34 @@
+@@ -101,35 +119,34 @@
    @import './style/components';
  
    :root {
@@ -189,7 +193,7 @@ index 0fd55f4..f00ae3f 100644
      font-size: 16px;
      height: 100%;
    }
-@@ -168,77 +181,31 @@
+@@ -168,77 +185,31 @@
    }
  
    .app {
@@ -285,7 +289,7 @@ index 0fd55f4..f00ae3f 100644
    }
  
    .content {
-@@ -247,8 +214,7 @@
+@@ -247,8 +218,7 @@
      grid-template-rows: 1fr auto;
      grid-template-areas: 'main' 'footer';
      min-height: 100vh;
@@ -295,7 +299,7 @@ index 0fd55f4..f00ae3f 100644
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +224,83 @@
+@@ -258,12 +228,83 @@
        min-width: 0;
  
        &.main-container--fullheight {
@@ -364,12 +368,12 @@ index 0fd55f4..f00ae3f 100644
 +    .dot-glow {
 +      background-image: radial-gradient(circle, rgba(232, 106, 44, 0.30) 1.6px, transparent 2.2px);
 +      background-size: 22px 22px;
-+      mask-image: radial-gradient(circle 140px at var(--dot-x, 50%) var(--dot-y, 40%), black 0%, rgba(0, 0, 0, 0.55) 45%, transparent 72%);
-+      -webkit-mask-image: radial-gradient(circle 140px at var(--dot-x, 50%) var(--dot-y, 40%), black 0%, rgba(0, 0, 0, 0.55) 45%, transparent 72%);
++      mask-image: radial-gradient(circle calc(140px * var(--dot-scale, 1)) at var(--dot-x, 50%) var(--dot-y, 40%), black 0%, rgba(0, 0, 0, 0.55) 45%, transparent 72%);
++      -webkit-mask-image: radial-gradient(circle calc(140px * var(--dot-scale, 1)) at var(--dot-x, 50%) var(--dot-y, 40%), black 0%, rgba(0, 0, 0, 0.55) 45%, transparent 72%);
 +    }
 +
 +    .dot-halo {
-+      background: radial-gradient(circle 190px at var(--dot-x, 50%) var(--dot-y, 40%), rgba(232, 106, 44, 0.05), transparent 70%);
++      background: radial-gradient(circle calc(190px * var(--dot-scale, 1)) at var(--dot-x, 50%) var(--dot-y, 40%), rgba(232, 106, 44, 0.05), transparent 70%);
 +    }
 +
 +    .app--dark-mode .dot-glow {
@@ -377,7 +381,7 @@ index 0fd55f4..f00ae3f 100644
 +    }
 +
 +    .app--dark-mode .dot-halo {
-+      background: radial-gradient(circle 190px at var(--dot-x, 50%) var(--dot-y, 40%), rgba(232, 106, 44, 0.07), transparent 70%);
++      background: radial-gradient(circle calc(190px * var(--dot-scale, 1)) at var(--dot-x, 50%) var(--dot-y, 40%), rgba(232, 106, 44, 0.07), transparent 70%);
      }
    }
  </style>
