@@ -2107,7 +2107,7 @@ index c2e28bd..0000000
 -  }
 -</style>
 diff --git a/src/components/App/partials/SideMenuSwitch.vue b/src/components/App/partials/SideMenuSwitch.vue
-index 4304594..25a7e1a 100644
+index 4304594..2ef8580 100644
 --- a/src/components/App/partials/SideMenuSwitch.vue
 +++ b/src/components/App/partials/SideMenuSwitch.vue
 @@ -1,27 +1,18 @@
@@ -2116,7 +2116,7 @@ index 4304594..25a7e1a 100644
 -    <span class="side-menu__switch-left-side">
 -      <FontAwesomeIcon :icon="icon" fixedWidth></FontAwesomeIcon>
 -      <span>{{ name }}</span>
-+  <button v-tooltip="$t('sidebar-dark-mode')" type="button" class="side-menu__switch" role="switch" :aria-checked="checked ? 'true' : 'false'" :aria-label="$t('sidebar-dark-mode')" @click="$emit('click')">
++  <button type="button" class="side-menu__switch" role="switch" :aria-checked="checked ? 'true' : 'false'" :aria-label="$t('sidebar-dark-mode')" @click="$emit('click')">
 +    <span class="switch-track" :class="{ 'switch-track--on': checked }">
 +      <FontAwesomeIcon icon="sun" class="switch-track__icon switch-track__icon--left"></FontAwesomeIcon>
 +      <FontAwesomeIcon icon="moon" class="switch-track__icon switch-track__icon--right"></FontAwesomeIcon>
