@@ -99,6 +99,15 @@ pub fn discovery_delay_minutes(
     }
 }
 
+/// Anti-flap cooldown after Steam reports the playing session
+/// free again (the user closed the game on their PC) before the
+/// bot resumes farming/idling: closing one game to open another
+/// must not make the bot grab the session in between and fight
+/// the PC for it. Deliberately separate from
+/// `MinFarmingDelayAfterBlock`, which XRFarm repurposed as the
+/// badge-scrape 429 delay in minutes.
+const PLAYING_UNBLOCK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// Total attempts allowed for one stuck item (guest pass, invite)
 /// before it is left alone until it disappears from Steam's list:
 /// a permanently refused item must not be retried hourly forever.
@@ -185,6 +194,23 @@ pub struct Bot<C: SteamClient> {
     account_name: Option<String>,
     played_games: Vec<u32>,
     paused: bool,
+    /// Another client on the account (the user playing on their
+    /// PC) holds the account's one playing session, per Steam's
+    /// ClientPlayingSessionState callback (ASF's
+    /// `Bot.PlayingBlocked`). While true — including the short
+    /// anti-flap cooldown after Steam reports the session free —
+    /// the bot sends no games-played at all: Steam revoked its
+    /// playing session, and sending ClientGamesPlayed while
+    /// blocked logs the bot off with LoggedInElsewhere. Independent
+    /// of the manual `paused` gate: neither overrides the other.
+    playing_blocked: bool,
+    /// The app being played on the other client, when blocked
+    /// (0 = unknown / non-Steam shortcut).
+    playing_blocked_app_id: u32,
+    /// When the post-unblock cooldown ends and play may resume.
+    /// `Some` only between Steam reporting the session free and
+    /// the resume being applied.
+    playing_resume_at: Option<std::time::Instant>,
     manual_games: Option<Vec<u32>>,
     farming_priority: std::collections::BTreeSet<u32>,
     idling_blacklist: std::collections::BTreeSet<u32>,
@@ -228,6 +254,9 @@ impl<C: SteamClient> Bot<C> {
             account_name: None,
             played_games: Vec::new(),
             paused: false,
+            playing_blocked: false,
+            playing_blocked_app_id: 0,
+            playing_resume_at: None,
             manual_games: None,
             farming_priority: std::collections::BTreeSet::new(),
             idling_blacklist: std::collections::BTreeSet::new(),
@@ -849,8 +878,28 @@ impl<C: SteamClient> Bot<C> {
     /// Periodic farming engine tick (called by the app's farming loop):
     /// accrues played time onto the current games, enforces
     /// MaxFarmingTime, and re-evaluates the solo/batch selection.
+    /// Observe occupation transitions outside play decisions: log
+    /// the block when the user starts playing on their PC, and
+    /// once Steam reports the session free and the anti-flap
+    /// cooldown has elapsed, resume the play selection. A manually
+    /// paused bot resumes to its idle games only —
+    /// apply_play_selection keeps the pause gate, so unblocking
+    /// never unpauses. Driven by the farming tick (headless
+    /// cadence) and by panel details polls (prompt status).
+    pub fn refresh_playing_blocked(&mut self) {
+        if self.sync_playing_blocked()
+            && matches!(self.state, BotState::Online | BotState::Farming)
+        {
+            self.apply_play_selection();
+        }
+    }
+
     pub fn farming_tick(&mut self, elapsed: std::time::Duration) {
-        if self.state != BotState::Farming || self.paused {
+        // Occupation transitions are observed here even when the
+        // bot is merely idling online (the common case when the
+        // user starts playing on their PC).
+        self.refresh_playing_blocked();
+        if self.state != BotState::Farming || self.paused || self.playing_blocked {
             return;
         }
         self.farming.farmed_total += elapsed;
@@ -904,6 +953,13 @@ impl<C: SteamClient> Bot<C> {
         // the parental resolution belongs to the old session's
         // settings and must be re-resolved from this logon's.
         self.reset_parental_cache();
+        // Same for the playing-blocked verdict (ASF resets it on
+        // logoff): if the user is still playing when this logon
+        // lands, Steam reports it again on the new session and
+        // the gate re-engages before any games-played send.
+        self.playing_blocked = false;
+        self.playing_blocked_app_id = 0;
+        self.playing_resume_at = None;
         self.state = BotState::Connecting;
         // Persona + logon presentation come from the config (ASF applies
         // them on every logon): OnlineStatus/OnlineFlags (A1),
@@ -973,6 +1029,21 @@ impl<C: SteamClient> Bot<C> {
     /// one with nothing to farm) idles `GamesPlayedWhileIdle`; otherwise the
     /// CardsFarmer queue is played and the bot is Farming.
     fn apply_play_selection(&mut self) {
+        // Occupied gate (ASF's IsPlayingPossible): while the user
+        // plays on another client, send nothing at all — Steam
+        // revoked this bot's playing session and any
+        // ClientGamesPlayed now logs it off with
+        // LoggedInElsewhere. Manual games, farming queue and idle
+        // selection all wait; the farming tick resumes them once
+        // the session is free and the cooldown has elapsed.
+        self.sync_playing_blocked();
+        if self.playing_blocked {
+            self.played_games.clear();
+            if self.state == BotState::Farming {
+                self.state = BotState::Online;
+            }
+            return;
+        }
         if let Some(manual) = self.manual_games.clone() {
             self.play_games(manual);
             if matches!(self.state, BotState::Online | BotState::Farming) {
@@ -1046,6 +1117,19 @@ impl<C: SteamClient> Bot<C> {
     }
 
     fn play_games(&mut self, apps: Vec<u32>) {
+        // Last-line occupied gate for direct callers that bypass
+        // apply_play_selection (manual PLAY, MaxFarmingTime idle):
+        // a non-empty games-played send while the user plays on
+        // another client logs the bot off with LoggedInElsewhere.
+        // The selection is remembered by the caller (manual games,
+        // farming queue, idle config) and applied on resume.
+        if !apps.is_empty() {
+            self.sync_playing_blocked();
+            if self.playing_blocked {
+                self.played_games.clear();
+                return;
+            }
+        }
         self.client.set_games_played(&apps);
         self.played_games = apps;
     }
@@ -1067,6 +1151,100 @@ impl<C: SteamClient> Bot<C> {
 
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// True while another client on the account holds the playing
+    /// session (the user playing on their PC), including the
+    /// anti-flap cooldown after Steam reports it free. The bot
+    /// stays online and connected; it just does not play anything.
+    pub fn playing_blocked(&self) -> bool {
+        self.playing_blocked
+    }
+
+    /// The app being played on the other client while blocked
+    /// (0 = unknown).
+    pub fn playing_blocked_app_id(&self) -> u32 {
+        self.playing_blocked_app_id
+    }
+
+    /// Fold Steam's latest playing-session verdict into the bot
+    /// state (ASF's `OnPlayingSessionState` +
+    /// `CheckOccupationStatus`). Called at every play decision and
+    /// on the farming tick, so no send path can act on a stale
+    /// verdict. Returns true exactly once, on the call where the
+    /// post-unblock cooldown has elapsed and play may resume; the
+    /// caller then re-applies the play selection. Unchanged
+    /// verdicts are deduped (no repeated logs, no state churn).
+    fn sync_playing_blocked(&mut self) -> bool {
+        match self.client.playing_session_state() {
+            None => {
+                // No verdict this session (fresh logon, or the
+                // connection carrying the old verdict died): the
+                // occupied state belonged to that session and must
+                // not gate this one. No resume send here — a fresh
+                // logon applies its play selection itself, and a
+                // dead connection is healed by reconnect.
+                self.playing_blocked = false;
+                self.playing_blocked_app_id = 0;
+                self.playing_resume_at = None;
+                false
+            }
+            Some((true, app_id)) => {
+                if !self.playing_blocked {
+                    if app_id != 0 {
+                        eprintln!(
+                            "bot {}: account occupied, playing app {app_id} on another device; pausing play until it is free",
+                            self.name
+                        );
+                    } else {
+                        eprintln!(
+                            "bot {}: account occupied, playing on another device; pausing play until it is free",
+                            self.name
+                        );
+                    }
+                }
+                self.playing_blocked = true;
+                self.playing_blocked_app_id = app_id;
+                // A fresh block cancels any pending resume: the
+                // user closed one game and opened another inside
+                // the cooldown.
+                self.playing_resume_at = None;
+                // Steam revoked this bot's playing session; the
+                // panel must not keep showing it in-game. Nothing
+                // is sent: any ClientGamesPlayed while blocked
+                // logs the bot off with LoggedInElsewhere.
+                self.played_games.clear();
+                if self.state == BotState::Farming {
+                    self.state = BotState::Online;
+                }
+                false
+            }
+            Some((false, _)) => {
+                if !self.playing_blocked {
+                    return false;
+                }
+                let now = std::time::Instant::now();
+                match self.playing_resume_at {
+                    None => {
+                        eprintln!(
+                            "bot {}: account free again; resuming play in {}s",
+                            self.name,
+                            PLAYING_UNBLOCK_COOLDOWN.as_secs()
+                        );
+                        self.playing_resume_at = Some(now + PLAYING_UNBLOCK_COOLDOWN);
+                        false
+                    }
+                    Some(resume_at) if now >= resume_at => {
+                        self.playing_blocked = false;
+                        self.playing_blocked_app_id = 0;
+                        self.playing_resume_at = None;
+                        eprintln!("bot {}: resuming play after occupation", self.name);
+                        true
+                    }
+                    Some(_) => false,
+                }
+            }
+        }
     }
 
     /// Replace this bot's config without touching its session
@@ -1154,6 +1332,9 @@ impl<C: SteamClient> Bot<C> {
 
     pub fn stop(&mut self) {
         self.reset_parental_cache();
+        self.playing_blocked = false;
+        self.playing_blocked_app_id = 0;
+        self.playing_resume_at = None;
         self.played_games.clear();
         self.client.set_games_played(&[]);
         self.client.log_off();
@@ -2008,5 +2189,230 @@ mod tests {
         assert!(should_accept_trade(3, 0, true));
         assert!(should_accept_trade(2, 2, false));
         assert!(!should_accept_trade(3, 2, false));
+    }
+
+    /// A started bot idling its GamesPlayedWhileIdle (paused, so
+    /// the fallback queue from the failed start-time discovery
+    /// does not farm): the posture Main is in when the user starts
+    /// playing on their PC.
+    fn occupied_test_bot() -> Bot<FakeSteamClient> {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("placeholder".into());
+        cfg.games_played_while_idle = vec![440];
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.start().unwrap();
+        bot.set_paused(true);
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        bot
+    }
+
+    fn assert_no_nonempty_send_since(bot: &Bot<FakeSteamClient>, mark: usize) {
+        for sent in &bot.client.games_played_history()[mark..] {
+            assert!(
+                sent.is_empty(),
+                "non-empty games-played sent while occupied: {sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn playing_blocked_gates_every_play_path() {
+        let mut bot = occupied_test_bot();
+        // The user starts playing app 570 on their PC.
+        bot.client.set_playing_session(Some((true, 570)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(bot.playing_blocked());
+        assert_eq!(bot.playing_blocked_app_id(), 570);
+        assert_eq!(bot.state, BotState::Online);
+        assert!(bot.played_games().is_empty());
+        let mark = bot.client.games_played_history().len();
+        // Every path that could send games-played, exercised while
+        // occupied: none may send a non-empty selection (that
+        // would log the bot off with LoggedInElsewhere).
+        bot.apply_play_selection();
+        bot.set_paused(false);
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        let _ = bot.refresh_farming();
+        bot.reset_farming();
+        bot.play_custom(vec![730]);
+        let mut new_cfg = bot.config.clone();
+        new_cfg.games_played_while_idle = vec![730];
+        bot.apply_config(new_cfg);
+        bot.set_paused(true);
+        bot.set_paused(false);
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert_no_nonempty_send_since(&bot, mark);
+        assert!(bot.playing_blocked());
+        assert!(bot.played_games().is_empty());
+        assert_eq!(bot.state, BotState::Online);
+        bot.stop();
+    }
+
+    #[test]
+    fn resume_after_unblock_waits_for_the_cooldown() {
+        let mut bot = occupied_test_bot();
+        bot.client.set_playing_session(Some((true, 570)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(bot.playing_blocked());
+        // Game closed on the PC: Steam reports the session free,
+        // but the anti-flap cooldown keeps the gate shut.
+        bot.client.set_playing_session(Some((false, 0)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(bot.playing_blocked());
+        assert!(bot.played_games().is_empty());
+        // Re-blocking inside the cooldown (user opened another
+        // game) cancels the pending resume and updates the app.
+        bot.client.set_playing_session(Some((true, 730)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(bot.playing_blocked());
+        assert_eq!(bot.playing_blocked_app_id(), 730);
+        assert!(bot.playing_resume_at.is_none());
+        // Free again; once the cooldown has elapsed the tick
+        // resumes the idle selection on its own.
+        bot.client.set_playing_session(Some((false, 0)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(bot.playing_blocked());
+        bot.playing_resume_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(!bot.playing_blocked());
+        assert_eq!(bot.playing_blocked_app_id(), 0);
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        bot.stop();
+    }
+
+    #[test]
+    fn manual_pause_is_not_overridden_by_unblocking() {
+        let mut bot = occupied_test_bot();
+        // Give the bot real badge data so unpausing would farm.
+        bot.farming.set_badge_games(vec![FarmGame {
+            app_id: 570,
+            name: "Dota 2".into(),
+            hours_played: 0.0,
+            cards_remaining: 3,
+            badge_level: 1,
+        }]);
+        bot.set_paused(false);
+        assert_eq!(bot.state, BotState::Farming);
+        assert_eq!(bot.played_games(), &vec![570]);
+        // Occupied mid-farming: state drops to Online, nothing sent.
+        bot.client.set_playing_session(Some((true, 730)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(bot.playing_blocked());
+        assert_eq!(bot.state, BotState::Online);
+        assert!(bot.played_games().is_empty());
+        // The user pauses manually while occupied; unblocking must
+        // resume to the idle games, never back into farming.
+        bot.set_paused(true);
+        bot.client.set_playing_session(Some((false, 0)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        bot.playing_resume_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(!bot.playing_blocked());
+        assert!(bot.is_paused());
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        bot.stop();
+    }
+
+    #[test]
+    fn unpausing_while_occupied_waits_for_resume() {
+        let mut bot = occupied_test_bot();
+        bot.farming.set_badge_games(vec![FarmGame {
+            app_id: 570,
+            name: "Dota 2".into(),
+            hours_played: 0.0,
+            cards_remaining: 3,
+            badge_level: 1,
+        }]);
+        bot.client.set_playing_session(Some((true, 730)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        // Unpause while occupied: farming must not start until the
+        // session is free and the cooldown has elapsed.
+        bot.set_paused(false);
+        assert!(bot.played_games().is_empty());
+        bot.client.set_playing_session(Some((false, 0)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(bot.played_games().is_empty());
+        bot.playing_resume_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert_eq!(bot.state, BotState::Farming);
+        assert_eq!(bot.played_games(), &vec![570]);
+        bot.stop();
+    }
+
+    #[test]
+    fn playing_blocked_resets_on_stop_and_start() {
+        let mut bot = occupied_test_bot();
+        bot.client.set_playing_session(Some((true, 570)));
+        bot.farming_tick(std::time::Duration::from_secs(60));
+        assert!(bot.playing_blocked());
+        bot.stop();
+        assert!(!bot.playing_blocked());
+        assert_eq!(bot.playing_blocked_app_id(), 0);
+        // A fresh logon starts with no verdict (ASF resets on
+        // logoff): play selection proceeds normally.
+        bot.start().unwrap();
+        assert!(!bot.playing_blocked());
+        assert!(!bot.played_games().is_empty());
+        bot.stop();
+    }
+
+    /// A client that always reports the account occupied, as if
+    /// Steam sent the blocked verdict during logon itself.
+    struct OccupiedClient {
+        inner: FakeSteamClient,
+    }
+
+    impl SteamClient for OccupiedClient {
+        fn log_on(
+            &mut self,
+            login: &str,
+            password: &str,
+        ) -> Result<xrf_steam::LoggedOn, LogOnError> {
+            self.inner.log_on(login, password)
+        }
+        fn log_off(&mut self) {
+            self.inner.log_off()
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+        fn owned_app_ids(&self) -> Vec<u32> {
+            self.inner.owned_app_ids()
+        }
+        fn set_games_played(&mut self, app_ids: &[u32]) {
+            self.inner.set_games_played(app_ids)
+        }
+        fn playing_session_state(&self) -> Option<(bool, u32)> {
+            Some((true, 570))
+        }
+    }
+
+    #[test]
+    fn occupied_at_logon_gates_the_start_selection() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("placeholder".into());
+        cfg.games_played_while_idle = vec![440];
+        let client = OccupiedClient { inner: FakeSteamClient::default() };
+        let mut bot = Bot::new("b", cfg, client);
+        bot.start().unwrap();
+        // Online and connected, but playing nothing and never
+        // having sent a non-empty selection.
+        assert!(bot.playing_blocked());
+        assert_eq!(bot.state, BotState::Online);
+        assert!(bot.played_games().is_empty());
+        for sent in bot.client.inner.games_played_history() {
+            assert!(sent.is_empty(), "sent while occupied at logon: {sent:?}");
+        }
+        bot.stop();
     }
 }

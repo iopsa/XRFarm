@@ -423,6 +423,12 @@ pub struct SteamKitClient {
     guard_rejections: Arc<AtomicU64>,
     web_access: Arc<Mutex<Option<String>>>,
     wallet: Arc<Mutex<Option<(i64, i32)>>>,
+    /// Playing-session state from Steam's ClientPlayingSessionState
+    /// callback (ASF's `Bot.PlayingBlocked`): `Some((true, app_id))`
+    /// while another client on the account holds the playing
+    /// session, `Some((false, _))` once free, `None` until Steam
+    /// reports anything this session.
+    playing_session: Arc<Mutex<Option<(bool, u32)>>>,
     /// Parental settings from the latest logon response (ASF's
     /// `LoggedOnCallback.ParentalSettings`).
     parental: Arc<Mutex<Option<crate::ParentalSettings>>>,
@@ -493,6 +499,7 @@ impl SteamKitClient {
             guard_rejections: Arc::new(AtomicU64::new(0)),
             web_access: Arc::new(Mutex::new(None)),
             wallet: Arc::new(Mutex::new(None)),
+            playing_session: Arc::new(Mutex::new(None)),
             parental: Arc::new(Mutex::new(None)),
             friend_invites: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             group_invites: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
@@ -541,6 +548,11 @@ impl SteamKitClient {
         }
         if let Ok(mut w) = self.wallet.lock() {
             *w = None;
+        }
+        // ASF resets PlayingBlocked on logoff: a verdict from the
+        // previous session must not gate (or un-gate) this one.
+        if let Ok(mut p) = self.playing_session.lock() {
+            *p = None;
         }
         if let Ok(mut p) = self.parental.lock() {
             *p = None;
@@ -1018,6 +1030,20 @@ impl SteamClient for SteamKitClient {
                 }
             }),
         );
+        // Playing-session state (ASF's OnPlayingSessionState): Steam
+        // reports when another client on the account — the user
+        // playing on their PC — takes or releases the account's one
+        // playing session. While blocked, sending ClientGamesPlayed
+        // logs the bot off with LoggedInElsewhere, so the core
+        // gates every games-played send on this state.
+        let playing_session = Arc::clone(&self.playing_session);
+        self.client.subscribe::<
+            steamkit::steam::handlers::steam_user::callbacks::PlayingSessionStateCallback,
+        >(Box::new(move |cb| {
+            if let Ok(mut p) = playing_session.lock() {
+                *p = Some((cb.playing_blocked(), cb.playing_app_id()));
+            }
+        }));
         let personas = Arc::clone(&self.personas);
         let personas_order = Arc::clone(&self.personas_order);
         self.client.subscribe::<steamkit::steam::handlers::steam_friends::callbacks::PersonaStateCallback>(
@@ -1879,6 +1905,16 @@ impl SteamClient for SteamKitClient {
         self.wallet.lock().ok().and_then(|w| *w)
     }
 
+    fn playing_session_state(&self) -> Option<(bool, u32)> {
+        // A lost connection ends the session the verdict belonged
+        // to: report unknown rather than a stale blocked/free, so
+        // the core resets instead of gating on a dead session.
+        if self.connection_lost() {
+            return None;
+        }
+        self.playing_session.lock().ok().and_then(|p| *p)
+    }
+
     fn request_free_license(&mut self, app_ids: &[u32]) -> Vec<u32> {
         if !self.connected || app_ids.is_empty() {
             return Vec::new();
@@ -1908,6 +1944,23 @@ impl SteamClient for SteamKitClient {
     }
 
     fn set_games_played(&mut self, app_ids: &[u32]) {
+        // Defense in depth at the send itself: the core gates on
+        // the same state, but the callback can land between its
+        // check and this send, and a non-empty ClientGamesPlayed
+        // while another client holds the playing session logs the
+        // bot off with LoggedInElsewhere. Refuse here too; the
+        // core re-applies the selection once the session is free.
+        if !app_ids.is_empty()
+            && matches!(
+                self.playing_session.lock().ok().and_then(|p| *p),
+                Some((true, _))
+            )
+        {
+            eprintln!(
+                "games-played send suppressed: account occupied on another device"
+            );
+            return;
+        }
         self.send_games_played(app_ids);
     }
 }

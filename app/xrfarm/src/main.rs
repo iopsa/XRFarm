@@ -1374,6 +1374,9 @@ impl BotHandle {
             "HasMobileAuthenticator": self.ma.lock().unwrap().is_some(),
             "IsConnectedAndLoggedOn": online,
             "IsPlayingPossible": true,
+            "PlayingBlocked": false,
+            "PlayingBlockedAppID": 0,
+            "PlayingBlockedGameName": "",
             "PublicIP": null,
             "s_SteamID": steam_id.map(|id| id.to_string()),
             "AccountFlags": 0,
@@ -1397,17 +1400,25 @@ impl BotHandle {
         let _game = |g: &xrf_core::FarmGame| serde_json::json!({
             "AppID": g.app_id, "GameName": g.name, "CardsRemaining": g.cards_remaining, "HoursPlayed": g.hours_played
         });
-        let (state, steam_id, played, games, paused, config_json, avatar_hash, required_input) = match &self.inner {
+        let (state, steam_id, played, games, paused, config_json, avatar_hash, required_input, playing_blocked, playing_blocked_app_id) = match &self.inner {
             Inner::Fake(bot) => {
-                let b = bot.lock().unwrap();
+                let mut b = bot.lock().unwrap();
+                // Panel polls drive occupation transitions promptly
+                // (the farming tick is the headless cadence): the
+                // card flips to Occupied within one poll of the
+                // user starting a game on their PC.
+                b.refresh_playing_blocked();
                 (b.state, b.steam_id(), b.played_games().to_vec(), b.farming_games(), b.is_paused(),
-                 serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input())
+                 serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input(),
+                 b.playing_blocked(), b.playing_blocked_app_id())
             }
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => {
-                let b = bot.lock().unwrap();
+                let mut b = bot.lock().unwrap();
+                b.refresh_playing_blocked();
                 (b.state, b.steam_id(), b.played_games().to_vec(), b.farming_games(), b.is_paused(),
-                 serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input())
+                 serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input(),
+                 b.playing_blocked(), b.playing_blocked_app_id())
             }
         };
         // Games the bot is playing right now (its idle/manual
@@ -1546,6 +1557,21 @@ impl BotHandle {
         };
         let farming = state == xrf_core::BotState::Farming;
         let online = matches!(state, xrf_core::BotState::Online | xrf_core::BotState::Farming);
+        // Name of the game the user is playing on another device
+        // while this bot is occupied, from the AppID cache when it
+        // knows the app; empty otherwise (panel falls back to the
+        // AppID). No network fetch here: a details poll must stay
+        // cheap, and the cache learns the name through ordinary
+        // picker/owns traffic.
+        let playing_blocked_game_name = if playing_blocked && playing_blocked_app_id != 0 {
+            xrf_steam::app_id_cache::shared()
+                .lock()
+                .ok()
+                .and_then(|c| c.fresh(playing_blocked_app_id, now).map(|e| e.name.clone()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         if let Ok(mut lk) = self.last_known.lock() {
             *lk = (online, steam_id, avatar_hash.clone());
         }
@@ -1578,7 +1604,12 @@ impl BotHandle {
             "GamesToRedeemInBackgroundCount": self.load_db().games_to_redeem_in_background.len(),
             "HasMobileAuthenticator": self.ma.lock().unwrap().is_some(),
             "IsConnectedAndLoggedOn": online,
-            "IsPlayingPossible": true,
+            // ASF's IsPlayingPossible: false while the user plays
+            // on another client and this bot is occupied.
+            "IsPlayingPossible": !playing_blocked,
+            "PlayingBlocked": playing_blocked,
+            "PlayingBlockedAppID": playing_blocked_app_id,
+            "PlayingBlockedGameName": playing_blocked_game_name,
             "PublicIP": null,
             "s_SteamID": steam_id.map(|id| id.to_string()),
             "AccountFlags": 0,

@@ -242,6 +242,19 @@ pub trait SteamClient {
     fn wallet(&self) -> Option<(i64, i32)> {
         None
     }
+    /// Playing-session state as last reported by Steam (SteamKit2's
+    /// `PlayingSessionStateCallback`, ASF's `Bot.PlayingBlocked`):
+    /// `Some((true, app_id))` while another client on the same
+    /// account — the user playing on their PC — holds the account's
+    /// one playing session, `Some((false, _))` once Steam reports
+    /// it free again, `None` until Steam has reported anything this
+    /// session. While blocked, sending `ClientGamesPlayed` logs the
+    /// bot off with `LoggedInElsewhere`, so the core gates every
+    /// games-played send on this. Default: never reported (fake
+    /// client overrides it for tests).
+    fn playing_session_state(&self) -> Option<(bool, u32)> {
+        None
+    }
     /// Request free licenses (ASF's ADDLICENSE via SteamApps
     /// RequestFreeLicense); returns the granted appIDs.
     fn request_free_license(&mut self, _app_ids: &[u32]) -> Vec<u32> {
@@ -315,6 +328,8 @@ fn push_bounded(list: &mut Vec<u64>, value: u64) {
 pub struct FakeSteamClient {
     connected: bool,
     games_played: Vec<u32>,
+    games_played_history: Vec<Vec<u32>>,
+    playing_session: Option<(bool, u32)>,
     persona: Option<(i32, i32)>,
     logon_presentation: Option<(i32, Option<String>)>,
     parental: Option<ParentalSettings>,
@@ -387,6 +402,21 @@ impl FakeSteamClient {
     pub fn logon_presentation(&self) -> Option<&(i32, Option<String>)> {
         self.logon_presentation.as_ref()
     }
+
+    /// Report a playing-session state as if Steam had sent the
+    /// callback (tests): `Some((true, app_id))` = the user is
+    /// playing `app_id` on another client, `Some((false, 0))` =
+    /// free again, `None` = nothing reported this session.
+    pub fn set_playing_session(&mut self, state: Option<(bool, u32)>) {
+        self.playing_session = state;
+    }
+
+    /// Every `set_games_played` call so far, in order (test
+    /// observability for the playing-blocked gate: while blocked,
+    /// no non-empty entry may appear).
+    pub fn games_played_history(&self) -> &[Vec<u32>] {
+        &self.games_played_history
+    }
 }
 
 impl SteamClient for FakeSteamClient {
@@ -416,6 +446,9 @@ impl SteamClient for FakeSteamClient {
             self.connected = false;
             return Err(LogOnError::InvalidPassword);
         }
+        // A fresh session has no playing-session verdict yet, like
+        // the live client (ASF resets PlayingBlocked on logoff).
+        self.playing_session = None;
         self.connected = true;
         Ok(LoggedOn { steam_id: 76_561_197_960_265_728, account_name: login.to_owned() })
     }
@@ -431,13 +464,23 @@ impl SteamClient for FakeSteamClient {
         self.guest_passes.clear();
         self.guest_pass_list_received = false;
         self.parental = None;
+        self.playing_session = None;
     }
     fn is_connected(&self) -> bool { self.connected }
     fn owned_app_ids(&self) -> Vec<u32> { vec![730, 570] }
     fn owned_games(&self) -> Vec<(u32, String)> {
         vec![(730, "Counter-Strike 2".to_owned()), (570, "Dota 2".to_owned())]
     }
-    fn set_games_played(&mut self, app_ids: &[u32]) { self.games_played = app_ids.to_vec(); }
+    fn set_games_played(&mut self, app_ids: &[u32]) {
+        self.games_played = app_ids.to_vec();
+        if self.games_played_history.len() >= 1024 {
+            self.games_played_history.drain(..512);
+        }
+        self.games_played_history.push(app_ids.to_vec());
+    }
+    fn playing_session_state(&self) -> Option<(bool, u32)> {
+        self.playing_session
+    }
     fn set_persona(&mut self, status: i32, flags: i32) { self.persona = Some((status, flags)); }
     fn set_logon_presentation(&mut self, gaming_device_type: i32, machine_name: Option<String>) {
         self.logon_presentation = Some((gaming_device_type, machine_name));

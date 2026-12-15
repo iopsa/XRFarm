@@ -17209,10 +17209,10 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..11f03e1 100644
+index a23a71d..df34438 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
-@@ -20,20 +20,39 @@ export class Bot {
+@@ -20,20 +20,46 @@ export class Bot {
      this.walletBalance = data.WalletBalance;
      this.walletBalanceDelayed = data.WalletBalanceDelayed;
      this.walletCurrency = data.WalletCurrency;
@@ -17227,6 +17227,13 @@ index a23a71d..11f03e1 100644
 +    // Server-driven lifecycle for the Start/Stop button. Older
 +    // servers without the field fall back to connected-or-not.
 +    this.lifecycleState = data.LifecycleState || (this.isConnected ? 'running' : 'stopped');
++
++    // Occupied: the user is playing on another client (their PC)
++    // on this bot's account, so the bot has stepped aside. Older
++    // servers without the fields read as not occupied.
++    this.playingBlocked = data.PlayingBlocked || false;
++    this.playingBlockedAppID = data.PlayingBlockedAppID || 0;
++    this.playingBlockedGameName = data.PlayingBlockedGameName || '';
  
      this.paused = data.CardsFarmer.Paused;
      this.gamesToFarm = data.CardsFarmer.GamesToFarm;
@@ -17253,11 +17260,19 @@ index a23a71d..11f03e1 100644
      if (!this.active) return BotStatus.DISABLED;
      if (!this.isConnected) return BotStatus.OFFLINE;
      if (this.paused || this.timeRemaining === '00:00:00') return BotStatus.ONLINE;
-@@ -42,10 +61,18 @@ export class Bot {
+@@ -42,10 +68,26 @@ export class Bot {
    }
  
    get statusText() {
 +    if (this.lifecycleTransitional) return Vue.i18n.translate(`bot-status-${this.lifecycleState}`);
++
++    // Occupied by the user playing on another device: the bot is
++    // online but deliberately playing nothing until the account
++    // is free again.
++    if (this.playingBlocked && this.isConnected) {
++      const game = this.playingBlockedGameName || this.playingBlockedAppID;
++      return game ? `Occupied — playing ${game}` : 'Occupied';
++    }
 +
      const statusText = Vue.i18n.translate(`bot-status-${this.status}`);
  
@@ -17274,7 +17289,7 @@ index a23a71d..11f03e1 100644
      if (this.status === 'disabled' && this.requiredInput !== 0) return Vue.i18n.translate('bot-status-input');
  
      return statusText;
-@@ -128,6 +155,6 @@ export class Bot {
+@@ -128,6 +170,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
