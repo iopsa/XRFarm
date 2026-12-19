@@ -228,6 +228,11 @@ struct BotHandle {
     auth_terminal: std::sync::atomic::AtomicBool,
     /// Serializes load-modify-save sequences against `<bot>.db`.
     db_lock: Mutex<()>,
+    /// A background-redeemer pass is in flight for this handle:
+    /// logon, the periodic loop tick and a panel queue save can all
+    /// trigger one, and two passes must never redeem the same key
+    /// twice.
+    bgr_processing: std::sync::atomic::AtomicBool,
     /// Cleared when this handle is replaced or deleted: its farming
     /// loop thread holds the handle alive and must stop acting.
     loop_alive: std::sync::atomic::AtomicBool,
@@ -333,6 +338,7 @@ impl BotHandle {
             guest_pass_backoff: Mutex::new(xrf_core::ItemRetryBackoff::new()),
             auth_terminal: std::sync::atomic::AtomicBool::new(false),
             db_lock: Mutex::new(()),
+            bgr_processing: std::sync::atomic::AtomicBool::new(false),
             loop_alive: std::sync::atomic::AtomicBool::new(true),
             weak_self: weak.clone(),
             op_lock: Mutex::new(()),
@@ -371,6 +377,7 @@ impl BotHandle {
             guest_pass_backoff: Mutex::new(xrf_core::ItemRetryBackoff::new()),
             auth_terminal: std::sync::atomic::AtomicBool::new(false),
             db_lock: Mutex::new(()),
+            bgr_processing: std::sync::atomic::AtomicBool::new(false),
             loop_alive: std::sync::atomic::AtomicBool::new(true),
             weak_self: weak.clone(),
             op_lock: Mutex::new(()),
@@ -1163,6 +1170,7 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
             let mut next_reconnect_at: u32 = 0;
             let mut trade_acc_secs: u64 = 0;
             let mut send_acc_secs: u64 = 0;
+            let mut bgr_acc_secs: u64 = 0;
             // Periodic badge discovery on a per-bot phase (see
             // DiscoverySchedule): the first wait already honors the
             // block delay when the logon-time discovery was
@@ -1280,6 +1288,14 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
                     handle.send_loot_scheduled();
                 }
                 handle.accept_guest_passes();
+                // Background redeemer retry cadence: a pass that
+                // stopped on a rate limit/transport failure retries
+                // every 15 minutes while the bot stays logged on.
+                bgr_acc_secs += elapsed_secs;
+                if bgr_acc_secs >= 15 * 60 {
+                    bgr_acc_secs = 0;
+                    handle.process_background_redeemer();
+                }
                 if handle.discovery_due(elapsed_secs) {
                     handle.refresh_farming();
                     let interval = handle.discovery_note_result();
@@ -2341,6 +2357,9 @@ impl BotHandle {
         }
         if result.is_ok() && !self.is_retired() {
             self.ensure_farming_loop();
+            // ASF runs the background redeemer on logon: keys queued
+            // while offline redeem now that the bot is connected.
+            self.spawn_background_redeemer();
         } else if result.is_err()
             && !self.is_retired()
             && self.config_snapshot().enabled
@@ -2705,8 +2724,8 @@ fn peer_name_alive(name: &str) -> bool {
 /// directly; `forward`/`distribute` describe ASF's multi-bot
 /// orchestration (our dispatcher fans a redeem out to every targeted
 /// bot with all keys, which is the forwarding outcome; ASF's key
-/// splitting is not replicated), and `keep_missing` awaits a background
-/// redeemer processor (the BGR is storage-only in this build). The
+/// splitting is not replicated), and `keep_missing` is not consumed
+/// (the background redeemer processes the queue as stored). The
 /// switches are computed faithfully regardless, so the config is read
 /// exactly like ASF reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2786,6 +2805,107 @@ fn redeem_wallet_key(session: &xrf_steam::web::WebSession, key: &str) -> String 
     outcome.unwrap_or_else(|e| format!("wallet attempt failed: {e}"))
 }
 
+/// Redeem one product key through the store's ajaxregisterkey
+/// endpoint. Returns Steam's purchase_result_details (None on a
+/// transport/HTTP failure) and the human-readable outcome. ASF: a
+/// code the client cannot redeem (50), or a bad activation code
+/// (14) when the wallet-key assumption is in effect, is retried as
+/// a wallet code and the wallet result becomes primary.
+fn redeem_one_key(
+    session: &xrf_steam::web::WebSession,
+    key: &str,
+    assume_wallet: bool,
+) -> (Option<i64>, String) {
+    let params = vec![
+        ("product_key".to_owned(), key.to_owned()),
+        ("sessionid".to_owned(), session.session_id().to_owned()),
+    ];
+    let outcome = session
+        .post_form("https://store.steampowered.com/account/ajaxregisterkey/", &params)
+        .and_then(|(status, body)| {
+            if status != 200 {
+                return Err(format!("HTTP {status}"));
+            }
+            let value: serde_json::Value =
+                serde_json::from_str(&body).map_err(|e| format!("Invalid response: {e}"))?;
+            let details = value
+                .get("purchase_result_details")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            let text = match details {
+                0 => {
+                    let names: Vec<String> = value
+                        .get("purchase_receipt_info")
+                        .and_then(|r| r.get("line_items"))
+                        .and_then(|l| l.as_array())
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|i| {
+                                    i.get("line_item_description")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if names.is_empty() {
+                        "activated".to_owned()
+                    } else {
+                        format!("activated: {}", names.join(", "))
+                    }
+                }
+                9 => "already owned".to_owned(),
+                13 => "restricted country".to_owned(),
+                15 => "duplicate key".to_owned(),
+                14 => "invalid key".to_owned(),
+                53 => "rate limited, try again later".to_owned(),
+                other => format!("failed (result {other})"),
+            };
+            Ok((details, text))
+        });
+    match outcome {
+        Ok((details, text)) => {
+            if details == 50 || (details == 14 && assume_wallet) {
+                (Some(details), redeem_wallet_key(session, key))
+            } else {
+                (Some(details), text)
+            }
+        }
+        Err(e) => (None, format!("failed: {e}")),
+    }
+}
+
+/// What the background redeemer does with a queued key after an
+/// attempt: terminal outcomes leave the queue for good; anything
+/// else (rate limit, transport failure, an unrecognized result)
+/// keeps the key queued and stops the batch, so a throttled or
+/// unreachable Steam is not hammered key after key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BgrOutcome {
+    Remove,
+    KeepAndStop,
+}
+
+fn bgr_outcome(details: Option<i64>) -> BgrOutcome {
+    match details {
+        // Activated, already owned, restricted country, duplicate
+        // key, invalid key: retrying can never change the answer.
+        Some(0 | 9 | 13 | 14 | 15) => BgrOutcome::Remove,
+        _ => BgrOutcome::KeepAndStop,
+    }
+}
+
+/// Remove one occurrence of each redeemed key from the queue,
+/// preserving order and any keys queued meanwhile.
+fn bgr_remove_redeemed(queue: &mut Vec<(String, String)>, redeemed: &[String]) {
+    for key in redeemed {
+        if let Some(pos) = queue.iter().position(|(k, _)| k == key) {
+            queue.remove(pos);
+        }
+    }
+}
+
 impl BotHandle {
     /// ASF's REDEEM: activate product keys through the store's
     /// ajaxregisterkey endpoint. Offline bots queue keys into the
@@ -2838,70 +2958,88 @@ impl BotHandle {
             .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
         let mut lines = Vec::new();
         for key in keys {
-            let params = vec![
-                ("product_key".to_owned(), key.clone()),
-                ("sessionid".to_owned(), session.session_id().to_owned()),
-            ];
-            let outcome = session
-                .post_form("https://store.steampowered.com/account/ajaxregisterkey/", &params)
-                .and_then(|(status, body)| {
-                    if status != 200 {
-                        return Err(format!("HTTP {status}"));
-                    }
-                    let value: serde_json::Value = serde_json::from_str(&body)
-                        .map_err(|e| format!("Invalid response: {e}"))?;
-                    let details = value
-                        .get("purchase_result_details")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(-1);
-                    let text = match details {
-                        0 => {
-                            let names: Vec<String> = value
-                                .get("purchase_receipt_info")
-                                .and_then(|r| r.get("line_items"))
-                                .and_then(|l| l.as_array())
-                                .map(|items| {
-                                    items
-                                        .iter()
-                                        .filter_map(|i| {
-                                            i.get("line_item_description")
-                                                .and_then(|v| v.as_str())
-                                                .map(str::to_owned)
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if names.is_empty() {
-                                "activated".to_owned()
-                            } else {
-                                format!("activated: {}", names.join(", "))
-                            }
-                        }
-                        9 => "already owned".to_owned(),
-                        13 => "restricted country".to_owned(),
-                        15 => "duplicate key".to_owned(),
-                        14 => "invalid key".to_owned(),
-                        53 => "rate limited, try again later".to_owned(),
-                        other => format!("failed (result {other})"),
-                    };
-                    Ok((details, text))
-                });
-            match outcome {
-                Ok((details, text)) => {
-                    // ASF: a code the client cannot redeem (50), or a
-                    // bad activation code (14) when the wallet-key
-                    // assumption is in effect, is retried as a wallet
-                    // code and the wallet result becomes primary.
-                    if details == 50 || (details == 14 && switches.assume_wallet) {
-                        lines.push(format!("{key} | {}", redeem_wallet_key(&session, key)));
-                    } else {
-                        lines.push(format!("{key} | {text}"));
-                    }
-                }
-                Err(e) => lines.push(format!("{key} | failed: {e}")),
-            }
+            let (_, text) = redeem_one_key(&session, key, switches.assume_wallet);
+            lines.push(format!("{key} | {text}"));
         }
         Ok(lines.join("\n"))
+    }
+
+    /// ASF's BackgroundGamesRedeemer pass: redeem the queued keys
+    /// (GamesToRedeemInBackground) while the bot is logged on.
+    /// Terminal outcomes leave the queue; a rate limit, transport
+    /// failure or unrecognized result keeps the key and stops the
+    /// batch for a later pass. Triggered after logon, periodically
+    /// from the farming loop, and when the panel saves the queue —
+    /// the queue used to be storage-only and never processed.
+    fn process_background_redeemer(&self) {
+        use std::sync::atomic::Ordering;
+        if self.is_retired() || !self.is_running() {
+            return;
+        }
+        if self.bgr_processing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Always release the gate, even on an early return below.
+        struct Gate<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Gate<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _gate = Gate(&self.bgr_processing);
+        let queue = self.load_db().games_to_redeem_in_background;
+        if queue.is_empty() {
+            return;
+        }
+        let Some(session) = self.web_session() else {
+            return;
+        };
+        let assume_wallet =
+            redeem_switches(&[], self.config_snapshot().redeeming_preferences).assume_wallet;
+        elog(&format!(
+            "Bot {}: background redeemer processing {} queued key(s).",
+            self.name,
+            queue.len()
+        ));
+        let mut redeemed: Vec<String> = Vec::new();
+        for (key, _game_name) in &queue {
+            if self.is_retired() || !self.is_running() {
+                break;
+            }
+            let (details, text) = redeem_one_key(&session, key, assume_wallet);
+            // Never log the key itself.
+            elog(&format!("Bot {}: background redeem: {text}", self.name));
+            match bgr_outcome(details) {
+                BgrOutcome::Remove => redeemed.push(key.clone()),
+                BgrOutcome::KeepAndStop => break,
+            }
+        }
+        if redeemed.is_empty() {
+            return;
+        }
+        let _db_guard = self.db_guard();
+        if self.is_retired() {
+            return;
+        }
+        // Reload under the lock so keys queued (or cleared) during
+        // the pass are preserved; only the redeemed ones leave.
+        let mut db = self.load_db();
+        bgr_remove_redeemed(&mut db.games_to_redeem_in_background, &redeemed);
+        if let Err(e) = self.save_db(&db) {
+            elog(&format!(
+                "Bot {}: couldn't save the background redeemer queue: {e}",
+                self.name
+            ));
+        }
+    }
+
+    /// Run a background-redeemer pass on a detached thread (the
+    /// triggers — logon completion, panel queue save — must not
+    /// wait on store requests).
+    fn spawn_background_redeemer(&self) {
+        if let Some(handle) = self.weak_self.upgrade() {
+            std::thread::spawn(move || handle.process_background_redeemer());
+        }
     }
 
     /// Send this bot's items (filtered by asset type, ASF's
@@ -5119,10 +5257,15 @@ impl IpcBotApi for IpcBots {
         let h = self
             .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        let _db_guard = h.db_guard();
-        let mut db = h.load_db();
-        db.games_to_redeem_in_background = games;
-        h.save_db(&db)?;
+        {
+            let _db_guard = h.db_guard();
+            let mut db = h.load_db();
+            db.games_to_redeem_in_background = games;
+            h.save_db(&db)?;
+        }
+        // Keys saved while the bot is online redeem promptly, not
+        // only at the next logon/periodic pass.
+        h.spawn_background_redeemer();
         Ok(true)
     }
     fn clear_games_to_redeem(&self, name: &str) -> Result<bool, String> {
@@ -6324,6 +6467,29 @@ mod tests {
         let reply = crate::run_command(&handles, "hash SHA256 abc").unwrap();
         assert!(reply.contains("Unknown hashing method"), "{reply}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[test]
+    fn background_redeemer_outcomes_and_queue_removal() {
+        for details in [0, 9, 13, 14, 15] {
+            assert_eq!(crate::bgr_outcome(Some(details)), crate::BgrOutcome::Remove, "{details}");
+        }
+        // Rate limit, unknown results and transport failures keep
+        // the key queued and stop the batch.
+        for details in [Some(53), Some(50), Some(-1), None] {
+            assert_eq!(crate::bgr_outcome(details), crate::BgrOutcome::KeepAndStop, "{details:?}");
+        }
+        let mut queue = vec![
+            ("KEY1".to_owned(), "A".to_owned()),
+            ("KEY2".to_owned(), "B".to_owned()),
+            ("KEY1".to_owned(), "A again".to_owned()),
+        ];
+        crate::bgr_remove_redeemed(&mut queue, &["KEY1".to_owned()]);
+        // One occurrence removed; the duplicate and other keys stay.
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].0, "KEY2");
+        assert_eq!(queue[1].0, "KEY1");
     }
 
     #[test]
