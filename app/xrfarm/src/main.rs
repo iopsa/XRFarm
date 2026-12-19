@@ -1707,6 +1707,14 @@ impl BotHandle {
         }
     }
 
+    fn account_name(&self) -> Option<String> {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock().unwrap().account_name(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock().unwrap().account_name(),
+        }
+    }
+
     fn config_snapshot(&self) -> xrf_config::BotConfig {
         match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap_or_else(|p| p.into_inner()).config.clone(),
@@ -2107,6 +2115,7 @@ impl BotHandle {
         if db.refresh_token.is_some() || db.access_token.is_some() {
             db.refresh_token = None;
             db.access_token = None;
+            db.refresh_token_account = None;
             if let Err(e) = self.save_db(&db) {
                 elog(&format!(
                     "Bot {}: couldn't clear the rejected refresh token: {e}",
@@ -2254,20 +2263,46 @@ impl BotHandle {
         // a later reconnect anyway). No-op without a .maFile.
         self.arm_mafile_code();
         // Reuse a stored refresh token when one exists (ASF behaviour: no
-        // password prompt, no new Steam Guard e-mail on later runs).
+        // password prompt, no new Steam Guard e-mail on later runs) —
+        // but only when it is bound to the account the config still
+        // names. Editing SteamLogin used to leave the old account
+        // token in place, and the bot kept farming as the old
+        // account; a mismatched token is discarded and the logon
+        // falls back to the configured credentials. Tokens stored
+        // before the binding existed carry no account: they are
+        // presented once and bound on success (see the persist step
+        // below).
         #[cfg(feature = "steamkit")]
         if let Inner::Live(bot) = &self.inner {
             // ASF stores session tokens in the bot database
             // (BackingRefreshToken); the .tokens.json file is our
             // fallback for databases written before this wiring.
+            let login = self.config_snapshot().steam_login;
             let db = self.load_db();
             if let Some(token) = db.refresh_token.clone() {
-                bot.lock().unwrap().set_refresh_token(Some(token));
+                if refresh_token_bound_to(db.refresh_token_account.as_deref(), login.as_deref()) {
+                    bot.lock().unwrap().set_refresh_token(Some(token));
+                } else {
+                    elog(&format!(
+                        "Bot {}: stored refresh token belongs to a different account than the configured SteamLogin; discarding it.",
+                        self.name
+                    ));
+                    self.clear_stored_refresh_token();
+                }
             } else if let Some(path) = &self.tokens_path {
                 if let Ok(text) = std::fs::read_to_string(path) {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                         if let Some(token) = v.get("refresh_token").and_then(|x| x.as_str()) {
-                            bot.lock().unwrap().set_refresh_token(Some(token.to_owned()));
+                            let bound = v.get("account").and_then(|x| x.as_str());
+                            if refresh_token_bound_to(bound, login.as_deref()) {
+                                bot.lock().unwrap().set_refresh_token(Some(token.to_owned()));
+                            } else {
+                                elog(&format!(
+                                    "Bot {}: stored refresh token belongs to a different account than the configured SteamLogin; discarding it.",
+                                    self.name
+                                ));
+                                self.clear_stored_refresh_token();
+                            }
                         }
                     }
                 }
@@ -2325,27 +2360,43 @@ impl BotHandle {
         }
         if result.is_ok() && !self.is_retired() {
             #[cfg(feature = "steamkit")]
-            if let (Inner::Live(bot), Some(path)) = (&self.inner, &self.tokens_path) {
-                if let Some(tokens) = bot.lock().unwrap().session_tokens() {
-                    let json = serde_json::json!({
-                        "refresh_token": tokens.refresh_token,
-                        "access_token": tokens.access_token,
-                        "new_guard_data": tokens.new_guard_data,
-                    });
-                    // Hold the db lock across both session writes
-                    // and re-check retirement inside it: rollback and
-                    // deletion take the same lock while removing the
-                    // files, so a start that finishes after its bot
-                    // was rolled back persists nothing.
-                    let _db_guard = self.db_guard();
-                    if !self.is_retired() {
-                        let _ = xrf_config::atomic_write(path, &json.to_string());
+            if let Inner::Live(bot) = &self.inner {
+                let (tokens, account) = {
+                    let bot = bot.lock().unwrap();
+                    (bot.session_tokens(), bot.account_name())
+                };
+                // Hold the db lock across both session writes and
+                // re-check retirement inside it: rollback and
+                // deletion take the same lock while removing the
+                // files, so a start that finishes after its bot
+                // was rolled back persists nothing.
+                let _db_guard = self.db_guard();
+                if !self.is_retired() {
+                    let mut db = self.load_db();
+                    if let Some(tokens) = &tokens {
+                        if let Some(path) = &self.tokens_path {
+                            let json = serde_json::json!({
+                                "refresh_token": tokens.refresh_token,
+                                "access_token": tokens.access_token,
+                                "new_guard_data": tokens.new_guard_data,
+                                "account": account,
+                            });
+                            let _ = xrf_config::atomic_write(path, &json.to_string());
+                        }
                         // ASF's canonical store is the bot database.
-                        let mut db = self.load_db();
                         db.refresh_token = Some(tokens.refresh_token.clone());
                         db.access_token = Some(tokens.access_token.clone());
-                        let _ = self.save_db(&db);
                     }
+                    // Bind the stored token to the account Steam
+                    // just confirmed — including a legacy unbound
+                    // token presented for this logon, which produced
+                    // no fresh tokens to persist above.
+                    if db.refresh_token.is_some() {
+                        if let Some(account) = &account {
+                            db.refresh_token_account = Some(account.clone());
+                        }
+                    }
+                    let _ = self.save_db(&db);
                 }
             }
         }
@@ -4292,6 +4343,19 @@ fn rfc3339_utc(secs: u64) -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
+/// Whether a stored refresh token may be presented for `login`:
+/// a token bound to an account only ever logs that account on; an
+/// unbound token (stored before the binding existed) is presented
+/// once and bound on success.
+fn refresh_token_bound_to(bound_account: Option<&str>, login: Option<&str>) -> bool {
+    match bound_account {
+        None => true,
+        Some(bound) => login
+            .map(|login| login.eq_ignore_ascii_case(bound))
+            .unwrap_or(false),
+    }
+}
+
 /// Undo a gated bot creation that never connected: stop the bot,
 /// unregister it and delete its config/token/database files, so the
 /// bot list and the config directory look like it was never added.
@@ -4694,6 +4758,10 @@ impl IpcBotApi for IpcBots {
             let mut gate_outcome: Option<Result<String, String>> = None;
             let mut gate_removed = false;
             let mut gate_replaced = false;
+            // The gate passed at a Guard-code wait, not at a
+            // completed logon: the start thread is still running
+            // and a watcher (below) owns its outcome.
+            let mut gate_via_guard_wait = false;
             while gate_outcome.is_none() {
                 match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                     Ok(result) => gate_outcome = Some(result),
@@ -4744,6 +4812,7 @@ impl IpcBotApi for IpcBots {
                             elog(&format!(
                                 "Bot {name} is waiting for Steam Guard input: credentials accepted, creation approved."
                             ));
+                            gate_via_guard_wait = true;
                             gate_outcome = Some(Ok(String::new()));
                         } else if probe == 6 {
                             // Waiting for the user to approve the logon
@@ -4781,7 +4850,80 @@ impl IpcBotApi for IpcBots {
                 ));
             }
             match gate_outcome.unwrap() {
-                Ok(_) => Ok(true),
+                Ok(_) => {
+                    if gate_via_guard_wait {
+                        // The user rule is failure = no bot, no
+                        // file — and that includes a logon that
+                        // fails AFTER the Guard wait let creation
+                        // through (wrong code, Steam refusal,
+                        // abandonment). A watcher owns the start
+                        // thread outcome: success ends it; failure
+                        // rolls the creation back exactly like a
+                        // gate failure. A deliberate user Stop or a
+                        // delete/replace meanwhile is the user
+                        // taking over, never a rollback trigger.
+                        let handles = self.handles.clone();
+                        let config_dir = self.config_dir.clone();
+                        let name = name.to_owned();
+                        let handle = handle.clone();
+                        std::thread::spawn(move || {
+                            let deadline = std::time::Instant::now()
+                                + std::time::Duration::from_secs(7200);
+                            loop {
+                                match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                                    Ok(Ok(_)) => return,
+                                    Ok(Err(reason)) => {
+                                        if handle.is_retired()
+                                            || handle.is_stopped_by_user()
+                                        {
+                                            return;
+                                        }
+                                        elog(&format!(
+                                            "Bot {name} first logon failed after the Steam Guard wait ({reason}); rolling the creation back."
+                                        ));
+                                        rollback_new_bot(&handles, &config_dir, &name, &handle);
+                                        return;
+                                    }
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                        if !handle.is_retired()
+                                            && !handle.is_stopped_by_user()
+                                            && !handle.is_running()
+                                        {
+                                            rollback_new_bot(
+                                                &handles,
+                                                &config_dir,
+                                                &name,
+                                                &handle,
+                                            );
+                                        }
+                                        return;
+                                    }
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                        if handle.is_retired()
+                                            || handle.is_stopped_by_user()
+                                            || handle.is_running()
+                                        {
+                                            return;
+                                        }
+                                        if std::time::Instant::now() >= deadline {
+                                            elog(&format!(
+                                                "Bot {name} Steam Guard wait abandoned; rolling the creation back."
+                                            ));
+                                            rollback_new_bot(
+                                                &handles,
+                                                &config_dir,
+                                                &name,
+                                                &handle,
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Ok(true)
+                }
                 Err(reason) if reason == "timeout" => {
                     rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
                     Err(format!(
@@ -6470,6 +6612,16 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn refresh_token_only_presented_for_its_account() {
+        // Bound token: only its own account (case-insensitive).
+        assert!(crate::refresh_token_bound_to(Some("pemboy004"), Some("Pemboy004")));
+        assert!(!crate::refresh_token_bound_to(Some("pemboy004"), Some("other")));
+        assert!(!crate::refresh_token_bound_to(Some("pemboy004"), None));
+        // Legacy unbound token: presented once, bound on success.
+        assert!(crate::refresh_token_bound_to(None, Some("anyone")));
+    }
+
     #[test]
     fn background_redeemer_outcomes_and_queue_removal() {
         for details in [0, 9, 13, 14, 15] {

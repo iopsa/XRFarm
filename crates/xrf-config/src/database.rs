@@ -215,6 +215,19 @@ pub struct BotDatabase {
     /// Session secret — placeholder values only, never log.
     #[serde(rename = "BackingSteamGuardData", skip_serializing_if = "Option::is_none")]
     pub steam_guard_data: Option<String>,
+    /// XinuRustyFarm extension (not an ASF field): the account name
+    /// the stored refresh token was issued to. A token is only
+    /// presented when the bot config still names this account —
+    /// without the binding, editing SteamLogin left the old
+    /// account's token in place and the bot kept farming as the old
+    /// account. Absent on databases written before the binding
+    /// existed; those tokens bind on their next successful logon.
+    #[serde(
+        rename = "RefreshTokenAccount",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refresh_token_account: Option<String>,
     /// XinuRustyFarm extension (not an ASF field; ASF ignores the
     /// unknown property when loading): set when the user stops this
     /// bot explicitly. A marked bot must not auto-start — not on

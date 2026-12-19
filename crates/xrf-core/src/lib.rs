@@ -1316,6 +1316,12 @@ impl<C: SteamClient> Bot<C> {
         self.steam_id
     }
 
+    /// The account name Steam confirmed at logon (canonical casing),
+    /// for binding stored session tokens to their account.
+    pub fn account_name(&self) -> Option<String> {
+        self.account_name.clone()
+    }
+
     /// AppIDs Steam currently sees this bot playing.
     pub fn played_games(&self) -> &[u32] {
         &self.played_games
