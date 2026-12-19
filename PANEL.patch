@@ -4006,29 +4006,43 @@ index 0172bf2..950c1b5 100644
          const availableEnumValues = [];
  
 diff --git a/src/components/Config/Fields/InputString.vue b/src/components/Config/Fields/InputString.vue
-index 1c0965e..170773a 100644
+index 1c0965e..254c827 100644
 --- a/src/components/Config/Fields/InputString.vue
 +++ b/src/components/Config/Fields/InputString.vue
-@@ -3,7 +3,7 @@
+@@ -2,8 +2,11 @@
+   <div class="form-item">
      <input-label :label="label" :hasDescription="hasDescription"></input-label>
  
-     <div class="form-item__value">
+-    <div class="form-item__value">
 -      <input :id="field" v-model="value" class="form-item__input" type="text" :name="field" :placeholder="placeholder" @blur="onBlur" @keypress="onKeyPress">
++    <div class="form-item__value" :class="{ 'form-item__value--secret': isSecret }">
 +      <input :id="field" v-model="value" class="form-item__input" :type="inputType" :name="field" :placeholder="placeholder" @blur="onBlur" @keypress="onKeyPress">
++      <button v-if="isSecret" type="button" class="form-item__eye" :aria-label="passwordVisible ? 'Hide value' : 'Show value'" @click="passwordVisible = !passwordVisible">
++        <FontAwesomeIcon :icon="passwordVisible ? 'eye-slash' : 'eye'"></FontAwesomeIcon>
++      </button>
        <span v-if="hasErrors" class="form-item__error">{{ errorText }}</span>
      </div>
  
-@@ -17,6 +17,15 @@
+@@ -17,6 +20,24 @@
    export default {
      name: 'InputString',
      mixins: [Input],
++    data() {
++      return {
++        passwordVisible: false,
++      };
++    },
 +    computed: {
 +      // Mask stored secrets (SteamPassword, IPCPassword, SteamParentalCode,
 +      // SteamTradeToken, ...) instead of
 +      // showing them in clear text. Only the rendering changes; the bound
-+      // value is untouched, so saving works exactly as before.
++      // value is untouched, so saving works exactly as before. The eye
++      // toggle reveals the value on demand (slim create form preview).
++      isSecret() {
++        return /password|parentalcode|tradetoken/i.test(this.field);
++      },
 +      inputType() {
-+        return /password|parentalcode|tradetoken/i.test(this.field) ? 'password' : 'text';
++        return (this.isSecret && !this.passwordVisible) ? 'password' : 'text';
 +      },
 +    },
      methods: {
@@ -8102,7 +8116,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..a9f3bca 100644
+index d25fe57..579f66e 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -8149,7 +8163,7 @@ index d25fe57..a9f3bca 100644
    "back": "Back",
    "basic": "Basic",
    "bgr-background-queue": "There {PLURAL:n|is {n} game|are {n} games} remaining in the background queue.",
-@@ -43,15 +28,22 @@
+@@ -43,15 +28,27 @@
    "bgr-used-keys-count": "{PLURAL:n|{n} used|{n} used}",
    "bot-copy": "Copy bot",
    "bot-create-name": "You have to enter a name",
@@ -8166,6 +8180,11 @@ index d25fe57..a9f3bca 100644
 +  "bot-create-code-incorrect": "That code was incorrect — Steam rejected it. Enter the current code and try again.",
 +  "bot-create-failed": "The bot could not be created:",
 +  "bot-create-close": "Close",
++  "bot-create-subtitle": "Just the essentials to get connected. Everything else can be set later in the bot config.",
++  "bot-create-note": "The bot is created enabled and connects right away. Idle games, farming, trading and all other settings live in bot config after creation.",
++  "bot-create-button": "Create bot",
++  "bot-create-login": "You have to enter a Steam login",
++  "bot-create-password": "You have to enter a Steam password",
    "bot-delete-warning": "This action <strong>cannot</strong> be undone. The bot <strong>{name}</strong> will permanently be deleted together with all it's files.",
    "bot-fav-buttons": "Quick action button",
 -  "bot-fav-buttons-2fa": "2FA",
@@ -8176,7 +8195,7 @@ index d25fe57..a9f3bca 100644
    "bot-filter-info": "Showing {n}/{total} bots,",
    "bot-filter-reset": "reset filters",
    "bot-game-name": "Game names only",
-@@ -69,6 +61,10 @@
+@@ -69,6 +66,10 @@
    "bot-status-input": "Requires input",
    "bot-status-offline": "Offline",
    "bot-status-online": "Online",
@@ -8187,7 +8206,7 @@ index d25fe57..a9f3bca 100644
    "bot-title-delete": "Delete {bot}",
    "bot-title-pause": "Pause {bot}",
    "bot-title-resume": "Resume {bot}",
-@@ -76,12 +72,13 @@
+@@ -76,12 +77,13 @@
    "bot-title-stop": "Stop {bot}",
    "bots": "Bots",
    "cancel": "Cancel",
@@ -8202,7 +8221,7 @@ index d25fe57..a9f3bca 100644
    "config-invalid-license": "LicenseID is not valid!",
    "config-no-changes": "You did not make any changes!",
    "config-not-saved": "Config was not saved.",
-@@ -90,14 +87,12 @@
+@@ -90,14 +92,12 @@
    "confirmation-title": "Are you absolutely sure?",
    "connection": "Connection",
    "continue": "Continue",
@@ -8218,7 +8237,7 @@ index d25fe57..a9f3bca 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -113,9 +108,10 @@
+@@ -113,9 +113,10 @@
    "hash-success": "Hash successfully generated, remember to save your config.",
    "info": "Info",
    "input-all-selected": "All values selected",
@@ -8232,7 +8251,7 @@ index d25fe57..a9f3bca 100644
    "input-info-login": "You have not set a login name for this account.",
    "input-info-password": "You have not set a password for this account.",
    "input-info-steamguard": "This account is currently using Steam Guard.",
-@@ -139,10 +135,6 @@
+@@ -139,10 +140,6 @@
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -8243,7 +8262,7 @@ index d25fe57..a9f3bca 100644
    "last-visited-page": "Last visited page",
    "log": "Log",
    "log-download": "Download full log",
-@@ -154,7 +146,7 @@
+@@ -154,7 +151,7 @@
    "log-information-time": "Time",
    "log-previous": "Load {amount} previous lines",
    "log-previous-amount": "Amount of previous lines",
@@ -8252,7 +8271,7 @@ index d25fe57..a9f3bca 100644
    "log-previous-done": "Full log loaded",
    "log-timestamp": "Timestamp format",
    "log-timestamp-description": "Select how the timestamp should be formatted",
-@@ -164,27 +156,58 @@
+@@ -164,27 +161,58 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -8314,7 +8333,7 @@ index d25fe57..a9f3bca 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -195,31 +218,20 @@
+@@ -195,31 +223,20 @@
    "notification-position-left-top": "Left top",
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
@@ -8348,7 +8367,7 @@ index d25fe57..a9f3bca 100644
    "restart-failure": "Restart not detected within timeout",
    "restart-initiated": "Restarting...",
    "save": "Save",
-@@ -229,34 +241,27 @@
+@@ -229,34 +246,27 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -8391,7 +8410,7 @@ index d25fe57..a9f3bca 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -270,17 +275,22 @@
+@@ -270,17 +280,22 @@
    "tooltip-instant": "Instant",
    "trade": "Trade",
    "ui-config": "UI Config",
@@ -18068,10 +18087,10 @@ index 79ec151..45f746e 100644
    currencyCodes: state => state.currencyCodes,
 diff --git a/src/style/_config-cards.scss b/src/style/_config-cards.scss
 new file mode 100644
-index 0000000..93fab67
+index 0000000..3d514aa
 --- /dev/null
 +++ b/src/style/_config-cards.scss
-@@ -0,0 +1,686 @@
+@@ -0,0 +1,713 @@
 +/* "Modern cards" config redesign (user choice 2026-12-12, direction B
 +   preview): category pill-tabs, soft cards grouping fields by
 +   meaning, two-column field grid with labels above filled inputs,
@@ -18757,6 +18776,33 @@ index 0000000..93fab67
 +.container:has(.config-editor) > .form-item--download-config,
 +.container:has(.config-editor) > .form-item--sticky-actions {
 +	margin-top: 1.1rem;
++}
++
++/* Secret field eye toggle (slim create form preview): masked
++   password fields reveal on demand, eye pinned inside the input. */
++.config-editor .form-item__value--secret {
++	position: relative;
++}
++
++.config-editor .form-item__value--secret .form-item__input {
++	padding-right: 2.6rem;
++}
++
++.config-editor .form-item__eye {
++	background: none;
++	border: 0;
++	color: var(--cfg-muted);
++	cursor: pointer;
++	font-size: 0.95rem;
++	padding: 0.4rem;
++	position: absolute;
++	right: 0.55rem;
++	top: 50%;
++	transform: translateY(-50%);
++
++	&:hover, &:focus-visible {
++		color: inherit;
++	}
 +}
 diff --git a/src/style/_container.scss b/src/style/_container.scss
 index 1ce4eb8..ce98196 100644
@@ -23834,20 +23880,23 @@ index 45d2298..66c6b2e 100644
 +
  </style>
 diff --git a/src/views/modals/BotCreate.vue b/src/views/modals/BotCreate.vue
-index 2e00f9c..5bc69c9 100644
+index 2e00f9c..7c3d4a3 100644
 --- a/src/views/modals/BotCreate.vue
 +++ b/src/views/modals/BotCreate.vue
-@@ -6,16 +6,52 @@
-       <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
-     </h3>
+@@ -2,23 +2,59 @@
+   <main class="main-container main-container--bot-create">
+     <h2 class="title">{{ $t('bot-new') }}</h2>
  
--    <div v-else class="container">
--      <ConfigEditor :fields="fields" :model="model" :categories="displayCategories ? categories : null"></ConfigEditor>
-+    <div v-else-if="creating" class="container bot-create-progress">
+-    <h3 v-if="loading" class="subtitle">
+-      <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
+-    </h3>
++    <div v-if="creating" class="container bot-create-progress">
 +      <div class="bot-create-progress__spinner">
 +        <FontAwesomeIcon icon="spinner" size="3x" spin></FontAwesomeIcon>
 +      </div>
-+
+ 
+-    <div v-else class="container">
+-      <ConfigEditor :fields="fields" :model="model" :categories="displayCategories ? categories : null"></ConfigEditor>
 +      <p class="bot-create-progress__status">{{ statusText }}</p>
 +
 +      <div class="form-item">
@@ -23865,6 +23914,9 @@ index 2e00f9c..5bc69c9 100644
 +            <span v-else>{{ $t('bot-create-code-submit') }}</span>
            </button>
  
+-          <button class="button button--link pull-right" @click="onDownload">
+-            {{ $t('download-raw-config') }}
+-          </button>
 +          <button class="button button--cancel pull-right" @click="cancelCreate">{{ $t('cancel') }}</button>
 +        </div>
 +      </div>
@@ -23886,27 +23938,71 @@ index 2e00f9c..5bc69c9 100644
 +    </div>
 +
 +    <div v-else class="container">
-+      <ConfigEditor ref="editor" :fields="fields" :model="model" :categories="displayCategories ? categories : null"></ConfigEditor>
++      <p class="bot-create-subtitle">{{ $t('bot-create-subtitle') }}</p>
++
++      <ConfigEditor ref="editor" bare :fields="fields" :model="model"></ConfigEditor>
++
++      <p class="bot-create-note">
++        <span class="bot-create-note__dot"></span>
++        <span>{{ $t('bot-create-note') }}</span>
++      </p>
 +
 +      <div class="form-item">
-+        <div class="form-item__buttons">
-+          <button class="button button--confirm" @click="onCreate">{{ $t('create') }}</button>
-+
-           <button class="button button--link pull-right" @click="onDownload">
-             {{ $t('download-raw-config') }}
-           </button>
-@@ -31,7 +67,6 @@
-   import fetchConfigSchema from '../../utils/fetchConfigSchema';
-   import loadParameterDescriptions from '../../utils/loadParameterDescriptions';
-   import { downloadConfig } from '../../utils/download';
++        <div class="form-item__buttons bot-create-actions">
++          <button class="button button--confirm" @click="onCreate">{{ $t('bot-create-button') }}</button>
++          <button class="button button--cancel" @click="$parent.close()">{{ $t('cancel') }}</button>
+         </div>
+       </div>
+     </div>
+@@ -28,62 +64,94 @@
+ <script>
+   import { mapGetters } from 'vuex';
+   import ConfigEditor from '../../components/Config/Editor.vue';
+-  import fetchConfigSchema from '../../utils/fetchConfigSchema';
+-  import loadParameterDescriptions from '../../utils/loadParameterDescriptions';
+-  import { downloadConfig } from '../../utils/download';
 -  import delay from '../../utils/delay';
    import botExists from '../../utils/botExists';
-   import { botCategories } from '../../utils/configCategories';
+-  import { botCategories } from '../../utils/configCategories';
++  import parameterDescriptions from '../../utils/parameterDescriptions';
  
-@@ -42,16 +77,46 @@
+   export default {
+     name: 'BotCreate',
+     components: { ConfigEditor },
+     data() {
++      // Slim create form (user request 2026-12-19): only what is
++      // needed to connect. Everything else takes schema defaults
++      // and is set afterwards in the bot config, same field set
++      // BotCopy already used.
++      const fields = [
++        {
++          defaultValue: '',
++          label: 'Bot name',
++          param: 'Name',
++          paramName: 'Name',
++          type: 'string',
++          description: this.$t('name-description'),
++        },
++        {
++          defaultValue: '',
++          param: 'SteamLogin',
++          paramName: 'SteamLogin',
++          type: 'string',
++          description: parameterDescriptions.SteamLogin,
++        },
++        {
++          defaultValue: '',
++          param: 'SteamPassword',
++          paramName: 'SteamPassword',
++          type: 'string',
++          description: parameterDescriptions.SteamPassword,
++        },
++      ];
++
        return {
-         loading: true,
+-        loading: true,
          creating: false,
+-        fields: [],
 +        createError: '',
 +        pendingName: '',
 +        guardCode: '',
@@ -23918,9 +24014,9 @@ index 2e00f9c..5bc69c9 100644
 +        finished: false,
 +        postResolvedAt: null,
 +        pollTimer: null,
-         fields: [],
++        fields,
          model: {},
-         categories: botCategories,
+-        categories: botCategories,
        };
      },
 -    computed: mapGetters({
@@ -23928,10 +24024,10 @@ index 2e00f9c..5bc69c9 100644
 -      displayCategories: 'settings/displayCategories',
 -      bots: 'bots/bots',
 -    }),
+-    async created() {
+-      await this.loadConfig();
 +    computed: {
 +      ...mapGetters({
-+        version: 'xrf/version',
-+        displayCategories: 'settings/displayCategories',
 +        bots: 'bots/bots',
 +      }),
 +      pendingBot() {
@@ -23952,19 +24048,34 @@ index 2e00f9c..5bc69c9 100644
 +      this.stopPolling();
 +      this.abandonCreate();
 +    },
-     async created() {
-       await this.loadConfig();
++    mounted() {
        const botNameField = document.getElementById('Name');
-@@ -60,7 +125,7 @@
+       if (botNameField) botNameField.focus();
+     },
      methods: {
-       async loadConfig() {
-         const [{ body: fields }, descriptions] = await Promise.all([
+-      async loadConfig() {
+-        const [{ body: fields }, descriptions] = await Promise.all([
 -          fetchConfigSchema('ArchiSteamFarm.Steam.Storage.BotConfig'),
-+          fetchConfigSchema('XRF.Steam.Storage.BotConfig'),
-           loadParameterDescriptions(this.version, this.$i18n.locale),
-         ]);
- 
-@@ -84,6 +149,11 @@
+-          loadParameterDescriptions(this.version, this.$i18n.locale),
+-        ]);
+-
+-        this.fields = [
+-          {
+-            defaultValue: '',
+-            param: 'Name',
+-            paramName: 'Name',
+-            type: 'string',
+-            description: this.$t('name-description'),
+-          },
+-          ...Object.keys(fields).map(key => ({
+-            description: descriptions[key],
+-            ...fields[key],
+-          })),
+-        ];
+-
+-        this.model = {};
+-        this.loading = false;
+-      },
        async onCreate() {
          if (this.creating) return;
  
@@ -23976,7 +24087,7 @@ index 2e00f9c..5bc69c9 100644
          const { Name: name, ...config } = JSON.parse(JSON.stringify(this.model));
  
          if (!name) {
-@@ -91,7 +161,7 @@
+@@ -91,7 +159,7 @@
            return;
          }
  
@@ -23985,9 +24096,26 @@ index 2e00f9c..5bc69c9 100644
            this.$error(this.$t('bot-create-name-asf'));
            return;
          }
-@@ -102,16 +172,130 @@
+@@ -101,29 +169,213 @@
+           return;
          }
  
++        if (!config.SteamLogin) {
++          this.$error(this.$t('bot-create-login'));
++          return;
++        }
++
++        if (!config.SteamPassword) {
++          this.$error(this.$t('bot-create-password'));
++          return;
++        }
++
++        // The schema default for Enabled is false, which would
++        // create a disabled bot that never connects. A new bot is
++        // created enabled and connects right away (user rule: it
++        // must connect first); disabling happens in bot config.
++        config.Enabled = true;
++
          this.creating = true;
 +        this.createError = '';
 +        this.cancelled = false;
@@ -23999,12 +24127,8 @@ index 2e00f9c..5bc69c9 100644
 +        this.guardCode = '';
 +        this.pendingName = name;
 +        this.pollTimer = setInterval(() => this.pollCreation(), 2000);
- 
-         try {
--          await this.$http.post(`bot/${name}`, { botConfig: config });
--          await delay(1000);
--          await this.$store.dispatch('bots/updateBot', { name });
--          this.$parent.close();
++
++        try {
 +          await this.$http.post(`bot/${encodeURIComponent(name)}`, { botConfig: config });
 +          // The creation may have been approved while the bot is still
 +          // waiting for a Guard code or an app approval; the poller
@@ -24083,8 +24207,12 @@ index 2e00f9c..5bc69c9 100644
 +        if (!this.guardCode || this.codeSubmitting || !this.pendingName) return;
 +
 +        this.codeSubmitting = true;
-+
-+        try {
+ 
+         try {
+-          await this.$http.post(`bot/${name}`, { botConfig: config });
+-          await delay(1000);
+-          await this.$store.dispatch('bots/updateBot', { name });
+-          this.$parent.close();
 +          const required = this.pendingBot ? this.pendingBot.requiredInput : 0;
 +          const type = (required === 3 || required === 5) ? required : 5;
 +          await this.$http.post(`bot/${encodeURIComponent(this.pendingName)}/input`, { type, value: this.guardCode });
@@ -24097,8 +24225,11 @@ index 2e00f9c..5bc69c9 100644
          } finally {
 -          this.creating = false;
 +          this.codeSubmitting = false;
-+        }
-+      },
+         }
+       },
+-      async onDownload() {
+-        const { Name: name, ...config } = JSON.parse(JSON.stringify(this.model));
+-        downloadConfig(config, name);
 +      cancelCreate() {
 +        // Deleting the bot server-side aborts the creation, so the bot
 +        // is simply never added. Fire and forget: the server removes
@@ -24118,13 +24249,57 @@ index 2e00f9c..5bc69c9 100644
 +        if (this.pollTimer) {
 +          clearInterval(this.pollTimer);
 +          this.pollTimer = null;
-         }
++        }
        },
-       async onDownload() {
-@@ -126,4 +310,22 @@
+     },
+   };
+ </script>
+ 
+ <style lang="scss">
++  /* Slim create form: narrow modal like the preview, not the wide
++     720px config width the full-schema form needed. */
++  .modal__main:has(.main-container--bot-create) {
++    width: min(92vw, 520px);
++  }
++
    .main-container--bot-create {
-     max-width: 1000px;
+-    max-width: 1000px;
++    max-width: 100%;
++  }
++
++  .bot-create-subtitle {
++    color: var(--color-text-secondary);
++    font-size: 0.95rem;
++    line-height: 1.5;
++    margin: -0.4rem 0 1.4rem;
++    text-align: center;
    }
++
++  .bot-create-note {
++    align-items: flex-start;
++    background: var(--color-background-light);
++    border-radius: 14px;
++    display: flex;
++    font-size: 0.9rem;
++    gap: 0.65rem;
++    line-height: 1.55;
++    margin: 1.2rem 0 0;
++    padding: 0.9rem 1rem;
++    text-align: left;
++  }
++
++  .bot-create-note__dot {
++    background: #22c55e;
++    border-radius: 50%;
++    flex: none;
++    height: 8px;
++    margin-top: 0.45rem;
++    width: 8px;
++  }
++
++  .bot-create-actions {
++    justify-content: center;
++  }
 +
 +  .bot-create-progress {
 +    text-align: center;
