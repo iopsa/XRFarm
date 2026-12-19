@@ -406,7 +406,7 @@ fn static_reply(text: &str) -> String {
 fn bot_reply(bot_name: &str, result: Result<String, String>) -> String {
     let text = result.unwrap_or_else(|err| err);
     // ASF formats every line of a bot response with the <Bot> prefix
-    // (multi-line replies like `owns` rely on it, e.g. ASF-ui's parser).
+    // (multi-line replies like `owns` rely on it, e.g. XRF-UI's parser).
     text.lines()
         .map(|line| format!("<{bot_name}> {line}"))
         .collect::<Vec<_>>()

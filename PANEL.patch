@@ -1,3 +1,35 @@
+diff --git a/package-lock.json b/package-lock.json
+index 9bd88fb..b20a267 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,11 +1,11 @@
+ {
+-  "name": "asf-ui",
++  "name": "xrf-ui",
+   "version": "0.0.0",
+   "lockfileVersion": 2,
+   "requires": true,
+   "packages": {
+     "": {
+-      "name": "asf-ui",
++      "name": "xrf-ui",
+       "version": "0.0.0",
+       "dependencies": {
+         "@fortawesome/fontawesome-svg-core": "6.7.2",
+diff --git a/package.json b/package.json
+index 4c4e826..2f77b00 100644
+--- a/package.json
++++ b/package.json
+@@ -1,7 +1,7 @@
+ {
+-  "name": "asf-ui",
++  "name": "xrf-ui",
+   "version": "0.0.0",
+-  "description": "The official web interface for ASF",
++  "description": "XRF-UI, the web panel for XRFarm (fork of ASF-ui)",
+   "scripts": {
+     "serve": "webpack serve --config webpack/config.js",
+     "serve:ci": "webpack serve --config webpack/config.ci.js",
 diff --git a/src/App.vue b/src/App.vue
 index 0fd55f4..06c2199 100644
 --- a/src/App.vue
