@@ -8116,7 +8116,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..579f66e 100644
+index d25fe57..7d22c73 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -8181,7 +8181,7 @@ index d25fe57..579f66e 100644
 +  "bot-create-failed": "The bot could not be created:",
 +  "bot-create-close": "Close",
 +  "bot-create-subtitle": "Just the essentials to get connected. Everything else can be set later in the bot config.",
-+  "bot-create-note": "The bot is created enabled and connects right away. Idle games, farming, trading and all other settings live in bot config after creation.",
++  "bot-create-note": "Connects right away. Other settings are in bot config.",
 +  "bot-create-button": "Create bot",
 +  "bot-create-login": "You have to enter a Steam login",
 +  "bot-create-password": "You have to enter a Steam password",
