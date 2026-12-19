@@ -192,10 +192,24 @@ pub fn hash(method: EHashingMethod, text: &str) -> String {
     }
 }
 
+/// Constant-time equality for secrets and secret hashes. Both sides
+/// are hashed first so neither content nor length leaks through the
+/// comparison loop (a plain `==` returns at the first difference).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    let mut diff = 0u8;
+    for i in 0..da.len() {
+        diff |= da[i] ^ db[i];
+    }
+    diff == 0
+}
+
 /// ASF's `ArchiCryptoHelper.VerifyHash`. An unknown method never
 /// verifies (fail closed instead of comparing plaintext).
 pub fn verify_hash(method: EHashingMethod, text: &str, expected: &str) -> bool {
-    method <= e_hashing_method::PBKDF2 && hash(method, text) == expected
+    method <= e_hashing_method::PBKDF2
+        && constant_time_eq(hash(method, text).as_bytes(), expected.as_bytes())
 }
 
 /// ASF's `ArchiCryptoHelper.Hash(byte[], salt, length, method)`: the raw
@@ -224,7 +238,10 @@ pub fn hash_parental(method: EHashingMethod, password: &[u8], salt: &[u8], out_l
 pub fn parental_code_matches(code: &str, password_hash: &[u8], salt: &[u8], method: EHashingMethod) -> bool {
     !code.is_empty()
         && code.bytes().all(|b| b.is_ascii_digit())
-        && hash_parental(method, code.as_bytes(), salt, password_hash.len()) == password_hash
+        && constant_time_eq(
+            &hash_parental(method, code.as_bytes(), salt, password_hash.len()),
+            password_hash,
+        )
 }
 
 /// ASF's `ArchiCryptoHelper.RecoverSteamParentalCode`: brute-force the
@@ -294,6 +311,15 @@ mod tests {
         // Unknown methods fail closed, never plaintext-compare.
         assert_eq!(hash(3, TEST_PASSWORD), "");
         assert!(!verify_hash(3, TEST_PASSWORD, TEST_PASSWORD));
+    }
+
+    #[test]
+    fn constant_time_eq_matches_equality() {
+        assert!(constant_time_eq(b"s3cret", b"s3cret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"s3cret", b"s3creu"));
+        assert!(!constant_time_eq(b"s3cret", b"s3cret-longer"));
+        assert!(!constant_time_eq(b"", b"x"));
     }
 
     #[test]

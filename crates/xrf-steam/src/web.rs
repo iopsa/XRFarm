@@ -33,11 +33,24 @@ pub struct ProxyConfig {
     pub password: Option<String>,
 }
 
-fn build_proxy(cfg: &ProxyConfig) -> Option<ureq::Proxy> {
-    // ASF: an unparseable proxy URI means no proxy at all.
-    let base = ureq::Proxy::new(&cfg.url).ok()?;
+/// Build the ureq proxy for `cfg`, or a visible error. ASF silently
+/// treats an unparseable proxy URI as "no proxy", which routes the
+/// bot's web traffic DIRECTLY — leaking the real IP the proxy was
+/// configured to hide, with nothing in the log. XRFarm deviates:
+/// an invalid configured proxy is an error the caller must surface,
+/// and no session is built on top of it (fail closed, never direct).
+/// The error never echoes the URL: it may carry userinfo credentials.
+pub fn build_proxy(cfg: &ProxyConfig) -> Result<ureq::Proxy, String> {
+    let invalid = || {
+        "Invalid WebProxy: expected a proxy URL like http://host:port,          https://host:port or socks5://host:port."
+            .to_owned()
+    };
+    let base = ureq::Proxy::new(cfg.url.trim()).map_err(|_| invalid())?;
+    if base.host().is_empty() || base.port() == 0 {
+        return Err(invalid());
+    }
     if cfg.username.is_none() && cfg.password.is_none() {
-        return Some(base);
+        return Ok(base);
     }
     let mut builder = ureq::Proxy::builder(base.protocol()).host(base.host()).port(base.port());
     if let Some(username) = &cfg.username {
@@ -46,17 +59,21 @@ fn build_proxy(cfg: &ProxyConfig) -> Option<ureq::Proxy> {
     if let Some(password) = &cfg.password {
         builder = builder.password(password);
     }
-    builder.build().ok()
+    builder.build().map_err(|_| invalid())
 }
 
-fn build_agent(proxy: Option<&ProxyConfig>) -> ureq::Agent {
+/// Validate a configured proxy without building a session (config
+/// save path): `Ok(())` when the proxy is usable.
+pub fn validate_proxy(cfg: &ProxyConfig) -> Result<(), String> {
+    build_proxy(cfg).map(|_| ())
+}
+
+fn build_agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_secs(30)));
-    if let Some(cfg) = proxy {
-        if let Some(proxy) = build_proxy(cfg) {
-            builder = builder.proxy(Some(proxy));
-        }
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(Some(proxy));
     }
     let agent: ureq::Agent = builder.build().into();
     agent
@@ -100,12 +117,18 @@ impl WebSession {
     }
 
     /// A session whose HTTP traffic goes through the bot's configured
-    /// web proxy (ASF's `BotConfig.WebProxy`).
-    pub fn new_proxied(steam_id: u64, token: impl Into<String>, proxy: &ProxyConfig) -> Self {
-        Self::build(steam_id, token.into(), Some(proxy))
+    /// web proxy (ASF's `BotConfig.WebProxy`). An invalid proxy is
+    /// an `Err` — the session is NOT built direct (see
+    /// [`build_proxy`]).
+    pub fn try_new_proxied(
+        steam_id: u64,
+        token: impl Into<String>,
+        proxy: &ProxyConfig,
+    ) -> Result<Self, String> {
+        Ok(Self::build(steam_id, token.into(), Some(build_proxy(proxy)?)))
     }
 
-    fn build(steam_id: u64, access_token: String, proxy: Option<&ProxyConfig>) -> Self {
+    fn build(steam_id: u64, access_token: String, proxy: Option<ureq::Proxy>) -> Self {
         Self {
             steam_id,
             access_token,
@@ -964,9 +987,27 @@ mod tests {
         assert_eq!(proxy.port(), 8080);
         assert_eq!(proxy.username(), Some("alice"));
         assert_eq!(proxy.password(), Some("s3cret"));
-        // ASF: an unparseable proxy URI means no proxy.
-        let bad = ProxyConfig { url: "not a uri".to_owned(), username: None, password: None };
-        assert!(build_proxy(&bad).is_none());
+        // An unparseable proxy is a visible error, never a silent
+        // direct connection (ASF's behaviour, deliberately not kept).
+        for url in ["not a uri", "ftp://proxy.example:21", "http://", "http://:8080"] {
+            let bad = ProxyConfig { url: url.to_owned(), username: None, password: None };
+            let err = build_proxy(&bad).unwrap_err();
+            assert!(err.contains("Invalid WebProxy"), "{url}: {err}");
+            assert!(validate_proxy(&bad).is_err(), "{url}");
+            assert!(
+                WebSession::try_new_proxied(1, "token", &bad).is_err(),
+                "{url}: session must not be built direct"
+            );
+        }
+        assert!(validate_proxy(&cfg).is_ok());
+        // A schemeless host:port is a usable HTTP proxy for ureq,
+        // not an invalid one: it routes through the proxy.
+        let schemeless = ProxyConfig {
+            url: "proxy.example:8080".to_owned(),
+            username: None,
+            password: None,
+        };
+        assert_eq!(build_proxy(&schemeless).unwrap().host(), "proxy.example");
     }
 
     #[test]
@@ -1008,7 +1049,7 @@ mod tests {
                 .unwrap();
             first_line
         });
-        let session = WebSession::new_proxied(
+        let session = WebSession::try_new_proxied(
             123,
             "token",
             &ProxyConfig {
@@ -1016,7 +1057,8 @@ mod tests {
                 username: None,
                 password: None,
             },
-        );
+        )
+        .expect("valid proxy");
         let (status, body) = session.get("http://example.invalid/thing").expect("proxied GET");
         assert_eq!(status, 200);
         assert_eq!(body, "hello");

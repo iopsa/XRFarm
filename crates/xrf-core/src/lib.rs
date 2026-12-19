@@ -42,6 +42,12 @@ pub enum BotError {
 /// requests out.
 const BADGE_PAGE_PACING: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// Hard cap on badge pages per discovery walk (50 badges a page, so
+/// ~5000 badges). Hitting it with fresh badges still arriving is
+/// announced in the log: games past the cap are not scanned and
+/// would otherwise silently never farm.
+const BADGE_PAGE_CAP: u32 = 100;
+
 /// How many times one badge page is retried after an HTTP 429 before
 /// the discovery gives up and fails (through the usual failure path).
 /// One retry only: journal evidence (Dec 2026) showed the old 3-retry
@@ -229,6 +235,10 @@ pub struct Bot<C: SteamClient> {
     /// (0 = friend, 1 = group, id) so the two id spaces never mix.
     invite_backoff: ItemRetryBackoff<(u8, u64)>,
     parental_cache: std::sync::Mutex<Option<ParentalResolution>>,
+    /// An invalid-WebProxy error was already logged for this handle:
+    /// web_session() is called on loop ticks, and the same visible
+    /// error must not spam the log every minute.
+    proxy_error_logged: std::sync::atomic::AtomicBool,
 }
 
 /// Outcome of ASF's `Bot.ValidateSteamParental` for the current logon:
@@ -267,6 +277,7 @@ impl<C: SteamClient> Bot<C> {
             min_farming_delay_after_block_minutes: 60,
             invite_backoff: ItemRetryBackoff::new(),
             parental_cache: std::sync::Mutex::new(None),
+            proxy_error_logged: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -301,6 +312,28 @@ impl<C: SteamClient> Bot<C> {
         self.client.access_token()
     }
 
+    /// The bot's configured web proxy, when `WebProxy` is set.
+    fn proxy_config(&self) -> Option<xrf_steam::web::ProxyConfig> {
+        self.config
+            .web_proxy_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| xrf_steam::web::ProxyConfig {
+                url: text.to_owned(),
+                username: self.config.web_proxy_username.clone().filter(|v| !v.is_empty()),
+                password: self.config.web_proxy_password.clone().filter(|v| !v.is_empty()),
+            })
+    }
+
+    /// Why the configured web proxy is unusable, when it is: lets
+    /// failure paths name the real cause instead of a generic
+    /// "web session unavailable".
+    pub fn proxy_error(&self) -> Option<String> {
+        self.proxy_config()
+            .and_then(|proxy| xrf_steam::web::validate_proxy(&proxy).err())
+    }
+
     /// A Steam web session for this bot (item 1 of the execution plan):
     /// built from the logon SteamID + the session access token, exactly
     /// like ASF's ArchiWebHandler.Init. `None` until the bot is logged on
@@ -312,18 +345,26 @@ impl<C: SteamClient> Bot<C> {
         let token = self.client.access_token()?;
         // ASF's BotConfig.WebProxy cluster: the bot's web traffic (and
         // only the web traffic) goes through the configured proxy.
-        let proxy = self
-            .config
-            .web_proxy_text
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .map(|text| xrf_steam::web::ProxyConfig {
-                url: text.to_owned(),
-                username: self.config.web_proxy_username.clone().filter(|v| !v.is_empty()),
-                password: self.config.web_proxy_password.clone().filter(|v| !v.is_empty()),
-            });
+        let proxy = self.proxy_config();
         let session = match &proxy {
-            Some(proxy) => xrf_steam::web::WebSession::new_proxied(steam_id, token, proxy),
+            Some(proxy) => match xrf_steam::web::WebSession::try_new_proxied(steam_id, token, proxy) {
+                Ok(session) => session,
+                Err(e) => {
+                    // Fail closed with a visible error: a configured
+                    // but invalid proxy must never silently fall
+                    // back to a direct connection (real IP leak).
+                    if !self
+                        .proxy_error_logged
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        eprintln!(
+                            "bot {}: {e} Web session refused; fix WebProxy in the bot config (traffic is NOT sent direct).",
+                            self.name
+                        );
+                    }
+                    return None;
+                }
+            },
             None => xrf_steam::web::WebSession::new(steam_id, token),
         };
         let resolution = self.parental_resolution();
@@ -758,7 +799,7 @@ impl<C: SteamClient> Bot<C> {
     fn scrape_badge_pages(
         &self,
         session: &xrf_steam::web::WebSession,
-    ) -> Result<Vec<crate::cards::FarmGame>, (BadgeFailureKind, String)> {
+    ) -> Result<(Vec<crate::cards::FarmGame>, bool), (BadgeFailureKind, String)> {
         let mut games = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         // Every badge AppID seen on any page, drops or not: this is
@@ -767,7 +808,13 @@ impl<C: SteamClient> Bot<C> {
         let mut seen_badges = std::collections::BTreeSet::new();
         let mut idless_pages = 0u32;
         let mut wait_budget_secs = BADGE_429_TOTAL_WAIT_BUDGET_SECS;
-        for page in 1..=100u32 {
+        // True only when the walk ended because the badge list did
+        // (empty/repeated/idless page). Running out of pages with
+        // fresh badges still arriving means the 100-page cap cut
+        // the list short — the caller announces that instead of
+        // silently farming a partial library.
+        let mut ended_naturally = false;
+        for page in 1..=BADGE_PAGE_CAP {
             if page > 1 {
                 // Pacing between consecutive page fetches (see
                 // BADGE_PAGE_PACING): an unspaced burst is what gets
@@ -813,6 +860,7 @@ impl<C: SteamClient> Bot<C> {
             // on later pages never farmed. The 100-page cap and the
             // 429 pacing/retry budget above still bound the walk.
             if rows_on_page == 0 {
+                ended_naturally = true;
                 break;
             }
             if new_badges == 0 {
@@ -823,17 +871,19 @@ impl<C: SteamClient> Bot<C> {
                 // pages so a pathological response cannot walk the
                 // full 100 pages every discovery).
                 if !page_badge_ids.is_empty() {
+                    ended_naturally = true;
                     break;
                 }
                 idless_pages += 1;
                 if idless_pages > 3 {
+                    ended_naturally = true;
                     break;
                 }
             } else {
                 idless_pages = 0;
             }
         }
-        Ok(games)
+        Ok((games, !ended_naturally))
     }
 
     fn refresh_farming_inner(&mut self) -> bool {
@@ -842,14 +892,17 @@ impl<C: SteamClient> Bot<C> {
         // that must not park every other bot's discovery behind it.
         // Only the badge-page walk itself is serialized (below).
         let Some(session) = self.web_session() else {
-            let reason = if self.steam_id.is_none() {
-                "not logged on"
+            let reason = if let Some(error) = self.proxy_error() {
+                format!("{error} Web session refused (not sent direct)")
+            } else if self.steam_id.is_none() {
+                "not logged on".to_owned()
             } else if self.client.access_token().is_none() {
                 "no web access token this session (the logon-time token mint did not produce one)"
+                    .to_owned()
             } else {
-                "web session unavailable (parental unlock failed)"
+                "web session unavailable (parental unlock failed)".to_owned()
             };
-            self.note_badge_failure(BadgeFailureKind::Other, reason);
+            self.note_badge_failure(BadgeFailureKind::Other, &reason);
             return false;
         };
         // One badge scrape at a time, process-wide: the bots share
@@ -874,8 +927,8 @@ impl<C: SteamClient> Bot<C> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.scrape_badge_pages(&session)
         };
-        let mut games = match scrape_result {
-            Ok(games) => games,
+        let (mut games, capped) = match scrape_result {
+            Ok(result) => result,
             Err((kind, reason)) => {
                 self.note_badge_failure(kind, &reason);
                 return false;
@@ -886,6 +939,12 @@ impl<C: SteamClient> Bot<C> {
             self.name,
             games.len()
         );
+        if capped {
+            eprintln!(
+                "badge discovery for {}: WARNING hit the {BADGE_PAGE_CAP}-page cap with more badges still listed; games past page {BADGE_PAGE_CAP} were NOT scanned and will not farm until the library shrinks below the cap.",
+                self.name
+            );
+        }
         // ASF's ShouldIdle filters + FarmingPreferences.
         let prefs = self.config.farming_preferences;
         games.retain(|g| !self.idling_blacklist.contains(&g.app_id));

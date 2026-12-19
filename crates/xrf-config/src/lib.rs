@@ -108,6 +108,96 @@ pub fn atomic_write(path: &std::path::Path, contents: &str) -> std::io::Result<(
     result
 }
 
+/// Whether a config-directory file name holds secrets and must be
+/// owner-only: bot/global configs (`*.json`), databases (`*.db`),
+/// session tokens (`*.tokens.json`, covered by `*.json`) and mobile
+/// authenticators (`*.maFile`), plus backup copies of any of those
+/// (`Friday.json.bak`, `Friday.db.old`, `Friday.maFile~`) and atomic
+/// -write temp files. `AppID.json` is the shared public app-name
+/// cache and is deliberately left alone.
+fn is_secret_config_file(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("AppID.json") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    // Atomic-write temp files carry the full secret document.
+    if lower.starts_with('.') && lower.contains(".tmp.") {
+        return true;
+    }
+    let mut base = lower.as_str();
+    for suffix in [".bak", ".backup", ".old", "~"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped;
+            break;
+        }
+    }
+    base.ends_with(".json") || base.ends_with(".db") || base.ends_with(".mafile")
+}
+
+/// Outcome of [`tighten_config_permissions`]: how many files were
+/// tightened, and the paths that could not be (for the caller to log
+/// — paths only, never contents).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TightenReport {
+    pub tightened: usize,
+    pub failed: Vec<std::path::PathBuf>,
+}
+
+/// Startup enforcement of owner-only permissions (0600) on every
+/// secret-bearing file in the config directory. Saves already write
+/// 0600 (see [`atomic_write`]), but files created by an older
+/// version, copied in by hand, restored from a backup or dropped in
+/// as a `.maFile` could sit world-readable indefinitely — and a
+/// bot that never saves would never tighten them. Group/other bits
+/// are stripped; owner bits are preserved within 0600 (a read-only
+/// 0400 config stays read-only). Symlinks are never followed: a
+/// link planted in the config dir must not chmod its target.
+/// No-op on non-Unix platforms.
+pub fn tighten_config_permissions(dir: &std::path::Path) -> TightenReport {
+    let mut report = TightenReport::default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return report;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_secret_config_file(name) {
+                continue;
+            }
+            // symlink_metadata: inspect the link itself, not its target.
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 == 0 {
+                continue;
+            }
+            let tightened_mode = {
+                let owner = mode & 0o600;
+                if owner == 0 { 0o600 } else { owner }
+            };
+            match std::fs::set_permissions(
+                &path,
+                std::fs::Permissions::from_mode(tightened_mode),
+            ) {
+                Ok(()) => report.tightened += 1,
+                Err(_) => report.failed.push(path),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    report
+}
+
 // ---------------------------------------------------------------------------
 // Enum value tables (ASF serializes enums as numbers).
 // ASF's own enums are copied from its source; the SteamKit2 ones
@@ -725,6 +815,60 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_tightening_covers_secret_files_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "xrf-config-tighten-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |name: &str| {
+            std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777
+        };
+        for name in [
+            "Friday.json", "XRF.json", "Friday.db", "XRF.db",
+            "Friday.tokens.json", "Friday.maFile", "Friday.json.bak",
+            ".Friday.json.tmp.1.2.3",
+        ] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // The public app-name cache and unrelated files stay as-is.
+        for name in ["AppID.json", "notes.txt"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // Owner read-only stays read-only (group/other stripped only).
+        std::fs::write(dir.join("ReadOnly.json"), "{}").unwrap();
+        std::fs::set_permissions(dir.join("ReadOnly.json"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        // A symlink is never followed to its target.
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("Linked.json")).unwrap();
+
+        let report = tighten_config_permissions(&dir);
+        assert_eq!(report.tightened, 9, "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        for name in [
+            "Friday.json", "XRF.json", "Friday.db", "XRF.db",
+            "Friday.tokens.json", "Friday.maFile", "Friday.json.bak",
+            ".Friday.json.tmp.1.2.3",
+        ] {
+            assert_eq!(mode(name), 0o600, "{name}");
+        }
+        assert_eq!(mode("ReadOnly.json"), 0o400);
+        assert_eq!(mode("AppID.json"), 0o644);
+        assert_eq!(mode("notes.txt"), 0o644);
+        assert_eq!(mode("outside.txt"), 0o644);
+        // Idempotent: a second sweep has nothing to do.
+        assert_eq!(tighten_config_permissions(&dir).tightened, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

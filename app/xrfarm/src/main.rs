@@ -238,7 +238,7 @@ struct BotHandle {
     loop_alive: std::sync::atomic::AtomicBool,
     /// Lock-free Guard wait probe (live bots only): lets the creation
     /// gate poll the logon wait state without touching the bot mutex.
-    awaiting_probe: Option<Arc<std::sync::atomic::AtomicU8>>,
+    awaiting_probe: Mutex<Option<Arc<std::sync::atomic::AtomicU8>>>,
     /// Lock-free counter of Guard codes Steam rejected for this
     /// bot (live bots only): the panel watches it to report a wrong
     /// code instead of leaving the user staring at a spinner.
@@ -326,7 +326,7 @@ impl BotHandle {
             pause_gen: std::sync::atomic::AtomicU64::new(0),
             ma: Mutex::new(ma),
             tokens_path: None,
-            awaiting_probe: None,
+            awaiting_probe: Mutex::new(None),
             guard_rejections_probe: None,
             manual_code: None,
             last_known: Mutex::new((false, None, None)),
@@ -365,7 +365,7 @@ impl BotHandle {
             pause_gen: std::sync::atomic::AtomicU64::new(0),
             ma: Mutex::new(ma),
             tokens_path: Some(tokens_path),
-            awaiting_probe: Some(awaiting_probe),
+            awaiting_probe: Mutex::new(Some(awaiting_probe)),
             guard_rejections_probe: Some(guard_rejections_probe),
             manual_code: Some(manual_code),
             last_known: Mutex::new((false, None, None)),
@@ -2443,8 +2443,14 @@ impl BotHandle {
     /// Guard wait state of the current logon (0 = not waiting), read
     /// without locking the bot: safe to poll while a start is running.
     fn awaiting_input_probe(&self) -> u8 {
-        self.awaiting_probe
-            .as_ref()
+        // Brief lock on the probe slot only (never the bot mutex):
+        // the probe itself stays lock-free for the logon thread.
+        let probe = self
+            .awaiting_probe
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        probe
             .map(|a| a.load(std::sync::atomic::Ordering::SeqCst))
             .unwrap_or(0)
     }
@@ -2782,10 +2788,27 @@ fn escrow_hold_days(escrow_end_date: u64) -> u8 {
     ((escrow_end_date - now).div_ceil(86_400)).min(255) as u8
 }
 
+/// Outcome of trying a key as a Steam wallet code. The background
+/// redeemer needs the distinction: a redeemed wallet key must leave
+/// the queue (its product-key result, 50, is not a terminal BGR
+/// outcome, so it used to stay queued and be retried forever), a
+/// definite "not a wallet key" is terminal for an invalid product
+/// key, and a transport/HTTP failure is transient — the key may
+/// still be a wallet key and must not be dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalletOutcome {
+    Redeemed,
+    NotWalletKey,
+    Failed,
+}
+
 /// ASF's `ArchiWebHandler.RedeemWalletKey`: try the code as a Steam
 /// wallet code; success requires EResult OK *and* detail NoDetail
 /// (ASF does not trust the result alone), and yields the new balance.
-fn redeem_wallet_key(session: &xrf_steam::web::WebSession, key: &str) -> String {
+fn redeem_wallet_key(
+    session: &xrf_steam::web::WebSession,
+    key: &str,
+) -> (WalletOutcome, String) {
     let params = vec![
         ("wallet_code".to_owned(), key.to_owned()),
         ("sessionid".to_owned(), session.session_id().to_owned()),
@@ -2805,25 +2828,37 @@ fn redeem_wallet_key(session: &xrf_steam::web::WebSession, key: &str) -> String 
                     .get("formattednewwalletbalance")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                Ok(format!("redeemed as wallet key, new balance: {balance}"))
+                Ok((
+                    WalletOutcome::Redeemed,
+                    format!("redeemed as wallet key, new balance: {balance}"),
+                ))
             } else {
-                Ok(format!("not a wallet key (result {result}, detail {detail})"))
+                Ok((
+                    WalletOutcome::NotWalletKey,
+                    format!("not a wallet key (result {result}, detail {detail})"),
+                ))
             }
         });
-    outcome.unwrap_or_else(|e| format!("wallet attempt failed: {e}"))
+    outcome.unwrap_or_else(|e| {
+        (
+            WalletOutcome::Failed,
+            format!("wallet attempt failed: {e}"),
+        )
+    })
 }
 
 /// Redeem one product key through the store's ajaxregisterkey
 /// endpoint. Returns Steam's purchase_result_details (None on a
-/// transport/HTTP failure) and the human-readable outcome. ASF: a
-/// code the client cannot redeem (50), or a bad activation code
-/// (14) when the wallet-key assumption is in effect, is retried as
-/// a wallet code and the wallet result becomes primary.
+/// transport/HTTP failure), the human-readable outcome, and the
+/// wallet outcome when a wallet attempt was made. ASF: a code the
+/// client cannot redeem (50), or a bad activation code (14) when
+/// the wallet-key assumption is in effect, is retried as a wallet
+/// code and the wallet result becomes primary.
 fn redeem_one_key(
     session: &xrf_steam::web::WebSession,
     key: &str,
     assume_wallet: bool,
-) -> (Option<i64>, String) {
+) -> (Option<i64>, String, Option<WalletOutcome>) {
     let params = vec![
         ("product_key".to_owned(), key.to_owned()),
         ("sessionid".to_owned(), session.session_id().to_owned()),
@@ -2875,12 +2910,13 @@ fn redeem_one_key(
     match outcome {
         Ok((details, text)) => {
             if details == 50 || (details == 14 && assume_wallet) {
-                (Some(details), redeem_wallet_key(session, key))
+                let (wallet, text) = redeem_wallet_key(session, key);
+                (Some(details), text, Some(wallet))
             } else {
-                (Some(details), text)
+                (Some(details), text, None)
             }
         }
-        Err(e) => (None, format!("failed: {e}")),
+        Err(e) => (None, format!("failed: {e}"), None),
     }
 }
 
@@ -2895,11 +2931,22 @@ enum BgrOutcome {
     KeepAndStop,
 }
 
-fn bgr_outcome(details: Option<i64>) -> BgrOutcome {
+fn bgr_outcome(details: Option<i64>, wallet: Option<WalletOutcome>) -> BgrOutcome {
+    // A redeemed wallet key leaves the queue whatever the
+    // product-key result was: result 50 (cannot redeem as a game)
+    // is not terminal on its own, so a wallet key queued in the
+    // background used to be retried on every pass forever.
+    if wallet == Some(WalletOutcome::Redeemed) {
+        return BgrOutcome::Remove;
+    }
     match details {
         // Activated, already owned, restricted country, duplicate
-        // key, invalid key: retrying can never change the answer.
-        Some(0 | 9 | 13 | 14 | 15) => BgrOutcome::Remove,
+        // key: retrying can never change the answer.
+        Some(0 | 9 | 13 | 15) => BgrOutcome::Remove,
+        // Invalid key: terminal — unless a wallet attempt was made
+        // and failed transiently, in which case the key may still
+        // be a wallet key and stays queued for the next pass.
+        Some(14) if wallet != Some(WalletOutcome::Failed) => BgrOutcome::Remove,
         _ => BgrOutcome::KeepAndStop,
     }
 }
@@ -2966,7 +3013,7 @@ impl BotHandle {
             .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
         let mut lines = Vec::new();
         for key in keys {
-            let (_, text) = redeem_one_key(&session, key, switches.assume_wallet);
+            let (_, text, _) = redeem_one_key(&session, key, switches.assume_wallet);
             lines.push(format!("{key} | {text}"));
         }
         Ok(lines.join("\n"))
@@ -3014,10 +3061,10 @@ impl BotHandle {
             if self.is_retired() || !self.is_running() {
                 break;
             }
-            let (details, text) = redeem_one_key(&session, key, assume_wallet);
+            let (details, text, wallet) = redeem_one_key(&session, key, assume_wallet);
             // Never log the key itself.
             elog(&format!("Bot {}: background redeem: {text}", self.name));
-            match bgr_outcome(details) {
+            match bgr_outcome(details, wallet) {
                 BgrOutcome::Remove => redeemed.push(key.clone()),
                 BgrOutcome::KeepAndStop => break,
             }
@@ -4167,8 +4214,18 @@ static BOT_NAME_LOCKS: std::sync::LazyLock<
 /// those: "new" is the panel create route (a bot named new could
 /// never be opened), XRF is the all-bots target, @... are command
 /// groups, and path/separator characters would escape the config
-/// folder or split the target list. Mirrors the panel validation.
+/// folder or split the target list. `#`, `%` and `;` break the
+/// route segment itself (fragment, percent-escape, path-parameter
+/// separator), so they are rejected server-side too — the panel
+/// validation alone never stopped an API caller. Existing bots
+/// whose names predate a rule are grandfathered: they keep loading
+/// and saving (see upsert_bot), and a case-only rename of such a
+/// bot stays allowed (`allow_route_chars`).
 fn valid_bot_name(name: &str) -> bool {
+    valid_bot_name_inner(name, false)
+}
+
+fn valid_bot_name_inner(name: &str, allow_route_chars: bool) -> bool {
     if name.is_empty() || name.len() > 64 || name.trim() != name {
         return false;
     }
@@ -4181,9 +4238,49 @@ fn valid_bot_name(name: &str) -> bool {
     if name.starts_with('@') || name.starts_with('!') {
         return false;
     }
-    !name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ',' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    !name.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '/' | '\\' | ',' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            || (!allow_route_chars && matches!(c, '#' | '%' | ';'))
+    })
+}
+
+/// Rename one bot file, case-only renames included. On a
+/// case-insensitive filesystem (Windows) `Friday.json` ->
+/// `friday.json` is a rename onto itself and can fail or no-op, so
+/// case-only moves go through a temp name in the same directory
+/// (named like an atomic-write temp, so the startup permission
+/// sweep covers it if a crash strands it).
+fn rename_bot_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let case_only = from
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&to.to_string_lossy());
+    if !case_only {
+        return std::fs::rename(from, to);
+    }
+    let file_name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bot".to_owned());
+    let tmp = to.with_file_name(format!(
+        ".{file_name}.tmp.rename-{}",
+        std::process::id()
+    ));
+    if tmp.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("temporary rename target {} already exists", tmp.display()),
+        ));
+    }
+    std::fs::rename(from, &tmp)?;
+    if let Err(e) = std::fs::rename(&tmp, to) {
+        let _ = std::fs::rename(&tmp, from);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn bot_name_lock(name: &str) -> Arc<Mutex<()>> {
@@ -4608,6 +4705,23 @@ impl IpcBotApi for IpcBots {
         let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         let cfg = xrf_config::BotConfig::from_json(&text)
             .map_err(|e| format!("Invalid bot config: {e}"))?;
+        // An invalid WebProxy is a visible save error, never a
+        // silent direct connection at runtime (ASF falls back to
+        // no proxy, leaking the real IP the proxy was meant to
+        // hide). Reject before anything is written.
+        if let Some(text) = cfg
+            .web_proxy_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            let proxy = xrf_steam::web::ProxyConfig {
+                url: text.to_owned(),
+                username: cfg.web_proxy_username.clone().filter(|v| !v.is_empty()),
+                password: cfg.web_proxy_password.clone().filter(|v| !v.is_empty()),
+            };
+            xrf_steam::web::validate_proxy(&proxy)?;
+        }
         let enabled = cfg.enabled;
         // ASF stores SteamPassword per PasswordFormat; encrypt the
         // on-disk copy when the format asks for it.
@@ -5291,9 +5405,6 @@ impl IpcBotApi for IpcBots {
         }
     }
     fn rename_bot(&self, name: &str, new_name: &str) -> Result<bool, String> {
-        if !valid_bot_name(new_name) {
-            return Err(format!("Invalid bot name: {new_name}"));
-        }
         // Serialize against upsert/delete/rollback of both names,
         // acquiring in a stable order to avoid deadlock.
         let (first, second) = if name.to_ascii_lowercase() <= new_name.to_ascii_lowercase() {
@@ -5309,31 +5420,60 @@ impl IpcBotApi for IpcBots {
         } else {
             Some(second_lock.lock().unwrap())
         };
-        if self.find(new_name).is_some() {
-            return Err(format!("A bot named {new_name} already exists."));
-        }
         let old = self
             .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         let canonical = old.name.clone();
+        // A case-only rename (Friday -> friday) targets the bot
+        // itself: the existence checks below must not treat the
+        // bot's own registration/files as a collision, and a
+        // grandfathered name keeps its route characters.
+        let case_only = canonical != new_name && canonical.eq_ignore_ascii_case(new_name);
+        if canonical == new_name {
+            return Err(format!("Bot {canonical} is already named {new_name}."));
+        }
+        if !valid_bot_name_inner(new_name, case_only) {
+            return Err(format!("Invalid bot name: {new_name}"));
+        }
+        if let Some(other) = self.find(new_name) {
+            if !Arc::ptr_eq(&other, &old) {
+                return Err(format!("A bot named {new_name} already exists."));
+            }
+        }
         let old_path = self.config_dir.join(format!("{canonical}.json"));
         if !old_path.exists() {
             return Err(format!("Couldn't find the config file for {canonical}."));
         }
         let new_path = self.config_dir.join(format!("{new_name}.json"));
-        if new_path.exists() {
+        if !case_only && new_path.exists() {
             return Err(format!("A bot config named {new_name} already exists."));
         }
         // Orphan sidecars under the new name (a previous bot deleted
         // incompletely, say) must not be silently overwritten by
         // the rename — on Unix rename(2) replaces the target, which
-        // would destroy that token/database/authenticator.
-        for suffix in ["tokens.json", "db", "maFile"] {
-            if self.config_dir.join(format!("{new_name}.{suffix}")).exists() {
-                return Err(format!(
-                    "A file {new_name}.{suffix} already exists; remove it before renaming."
-                ));
+        // would destroy that token/database/authenticator. A
+        // case-only rename's "orphans" are the bot's own sidecars.
+        if !case_only {
+            for suffix in ["tokens.json", "db", "maFile"] {
+                if self.config_dir.join(format!("{new_name}.{suffix}")).exists() {
+                    return Err(format!(
+                        "A file {new_name}.{suffix} already exists; remove it before renaming."
+                    ));
+                }
             }
+        }
+        // A bot parked at a Steam Guard wait holds its op lock for
+        // as long as the user takes to approve (up to the logon
+        // wait cap, ~30 minutes). Quiescing it here stalled the
+        // rename request — and, before the IPC handler moved to a
+        // blocking thread, the whole panel — for that long.
+        // Refuse up front with the honest reason instead: nothing
+        // is retired or moved, and the rename can be retried once
+        // the logon concludes or the bot is stopped.
+        if old.awaiting_input_probe() != 0 {
+            return Err(format!(
+                "Bot {canonical} is waiting for Steam Guard input; finish the logon (approve in the Steam app or enter the code) or stop the bot, then rename. The rename was not started."
+            ));
         }
         // Pre-load the config before quiescing anything: a load
         // failure must leave the running bot untouched.
@@ -5371,7 +5511,7 @@ impl IpcBotApi for IpcBots {
                 old.spawn_background_start();
             }
         };
-        if let Err(e) = std::fs::rename(&old_path, &new_path) {
+        if let Err(e) = rename_bot_file(&old_path, &new_path) {
             restore_old(&old);
             return Err(format!("Couldn't rename the bot config: {e}"));
         }
@@ -5380,14 +5520,14 @@ impl IpcBotApi for IpcBots {
             let from = self.config_dir.join(format!("{canonical}.{suffix}"));
             if from.exists() {
                 let to = self.config_dir.join(format!("{new_name}.{suffix}"));
-                if let Err(e) = std::fs::rename(&from, &to) {
+                if let Err(e) = rename_bot_file(&from, &to) {
                     for done in moved {
-                        let _ = std::fs::rename(
-                            self.config_dir.join(format!("{new_name}.{done}")),
-                            self.config_dir.join(format!("{canonical}.{done}")),
+                        let _ = rename_bot_file(
+                            &self.config_dir.join(format!("{new_name}.{done}")),
+                            &self.config_dir.join(format!("{canonical}.{done}")),
                         );
                     }
-                    let _ = std::fs::rename(&new_path, &old_path);
+                    let _ = rename_bot_file(&new_path, &old_path);
                     restore_old(&old);
                     return Err(format!(
                         "Couldn't rename {canonical}.{suffix}: {e}; the rename was rolled back."
@@ -5547,8 +5687,19 @@ fn load_ma_data(config_dir: &Path, bot: &str) -> Option<MaData> {
 
 /// First run: the config directory may not exist yet (fresh release
 /// package). Create it before anything tries to write XRF.db or a
-/// first bot config into it.
+/// first bot config into it. A newly created directory is
+/// owner-only (0700) on Unix; an existing directory's mode is left
+/// alone (it may be shared deliberately) — the files inside are
+/// tightened individually at startup regardless.
 fn ensure_config_dir(config_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        return builder.create(config_dir);
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir_all(config_dir)
 }
 
@@ -5632,6 +5783,26 @@ async fn main() {
         std::process::exit(1);
     }
     elog(&format!("XinuRustyFarm {VERSION} — config dir: {}", config_dir.display()));
+    // Owner-only enforcement for secret files already on disk
+    // (configs, databases, tokens, maFiles and their backups):
+    // saves write 0600, but a file copied in by hand or left by an
+    // older version could sit world-readable forever if its bot
+    // never saves. Runs before anything loads them.
+    {
+        let report = xrf_config::tighten_config_permissions(&config_dir);
+        if report.tightened > 0 {
+            elog(&format!(
+                "Tightened permissions to owner-only on {} config file(s).",
+                report.tightened
+            ));
+        }
+        for path in &report.failed {
+            eprintln!(
+                "WARNING: couldn't tighten permissions on {}; check it manually (it may hold secrets).",
+                path.display()
+            );
+        }
+    }
     // AppID cache lives in the configured dir for every mode
     // (live, dry-run, fake): initialized once here, not per bot.
     xrf_steam::init_app_id_cache(config_dir.join("AppID.json"));
@@ -6462,6 +6633,8 @@ mod tests {
         for bad in [
             "", " ", " new", "new", "NEW", "XRF", "xrf", "@ALL", "!status",
             "a/b", "a\\b", "a,b", ".", "..", "bot.", "a:b", "a|b",
+            // Route-breaking characters, rejected server-side.
+            "bot#1", "bot%20", "bot;param", "#bot", "%", ";",
         ] {
             assert!(!valid_bot_name(bad), "{bad:?} should be invalid");
         }
@@ -6525,6 +6698,110 @@ mod tests {
         assert!(ipc.find("RenamedQuiesce").is_some());
         assert!(dir.join("RenamedQuiesce.json").exists());
         assert!(!dir.join("RenameQuiesce.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_only_rename_moves_files_and_registration() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("CaseBot");
+        std::fs::write(
+            dir.join("CaseBot.json"),
+            r#"{ "Enabled": false, "SteamLogin": "test" }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("CaseBot.db"), "{}").unwrap();
+        std::fs::write(dir.join("CaseBot.maFile"), "{}").unwrap();
+        let ipc = ipc_bots(dir.clone(), vec![handle.clone()]);
+        ipc.rename_bot("CaseBot", "casebot").unwrap();
+        assert!(ipc.find("casebot").is_some());
+        assert!(handle.is_retired());
+        assert!(dir.join("casebot.json").exists());
+        assert!(!dir.join("CaseBot.json").exists());
+        assert!(dir.join("casebot.db").exists());
+        assert!(dir.join("casebot.maFile").exists());
+        // Exact same name is an honest error, not a silent no-op.
+        assert!(ipc.rename_bot("casebot", "casebot").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_refuses_guard_parked_bot_without_touching_it() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("GuardBot");
+        std::fs::write(
+            dir.join("GuardBot.json"),
+            r#"{ "Enabled": false, "SteamLogin": "test" }"#,
+        )
+        .unwrap();
+        // Simulate a logon parked at a Steam Guard wait.
+        *handle.awaiting_probe.lock().unwrap() =
+            Some(Arc::new(std::sync::atomic::AtomicU8::new(6)));
+        let ipc = ipc_bots(dir.clone(), vec![handle.clone()]);
+        let started = std::time::Instant::now();
+        let err = ipc.rename_bot("GuardBot", "RenamedGuard").unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "rename stalled");
+        assert!(err.contains("Steam Guard"), "{err}");
+        // Nothing retired, moved or re-registered.
+        assert!(!handle.is_retired());
+        assert!(ipc.find("GuardBot").is_some());
+        assert!(ipc.find("RenamedGuard").is_none());
+        assert!(dir.join("GuardBot.json").exists());
+        assert!(!dir.join("RenamedGuard.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_proxy_save_is_a_visible_error_and_writes_nothing() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("ProxyBot");
+        let ipc = ipc_bots(dir.clone(), vec![handle]);
+        let err = ipc
+            .upsert_bot(
+                "ProxyBot",
+                serde_json::json!({
+                    "Enabled": false,
+                    "SteamLogin": "test",
+                    "SteamPassword": "test",
+                    "WebProxy": "not a proxy"
+                }),
+            )
+            .unwrap_err();
+        assert!(err.contains("Invalid WebProxy"), "{err}");
+        assert!(!dir.join("ProxyBot.json").exists(), "invalid config was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_char_names_rejected_for_creation_but_grandfathered() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("Old#Bot");
+        let ipc = ipc_bots(dir.clone(), vec![handle]);
+        // Creation under a route-breaking name is refused.
+        for name in ["New#Bot", "New%Bot", "New;Bot"] {
+            assert!(
+                ipc.upsert_bot(
+                    name,
+                    serde_json::json!({ "Enabled": false, "SteamLogin": "test" })
+                )
+                .is_err(),
+                "{name}"
+            );
+        }
+        // The existing grandfathered bot still saves.
+        ipc.upsert_bot(
+            "Old#Bot",
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "test",
+                "SteamPassword": "test"
+            }),
+        )
+        .unwrap();
+        assert!(dir.join("Old#Bot.json").exists());
+        // And its case-only rename stays allowed.
+        ipc.rename_bot("Old#Bot", "old#bot").unwrap();
+        assert!(dir.join("old#bot.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6726,13 +7003,46 @@ mod tests {
     #[test]
     fn background_redeemer_outcomes_and_queue_removal() {
         for details in [0, 9, 13, 14, 15] {
-            assert_eq!(crate::bgr_outcome(Some(details)), crate::BgrOutcome::Remove, "{details}");
+            assert_eq!(
+                crate::bgr_outcome(Some(details), None),
+                crate::BgrOutcome::Remove,
+                "{details}"
+            );
         }
         // Rate limit, unknown results and transport failures keep
         // the key queued and stop the batch.
         for details in [Some(53), Some(50), Some(-1), None] {
-            assert_eq!(crate::bgr_outcome(details), crate::BgrOutcome::KeepAndStop, "{details:?}");
+            assert_eq!(
+                crate::bgr_outcome(details, None),
+                crate::BgrOutcome::KeepAndStop,
+                "{details:?}"
+            );
         }
+        // A redeemed wallet key dequeues even though its product
+        // result (50) is not terminal on its own.
+        assert_eq!(
+            crate::bgr_outcome(Some(50), Some(crate::WalletOutcome::Redeemed)),
+            crate::BgrOutcome::Remove
+        );
+        assert_eq!(
+            crate::bgr_outcome(Some(14), Some(crate::WalletOutcome::Redeemed)),
+            crate::BgrOutcome::Remove
+        );
+        // Not a wallet key + invalid product key: terminal.
+        assert_eq!(
+            crate::bgr_outcome(Some(14), Some(crate::WalletOutcome::NotWalletKey)),
+            crate::BgrOutcome::Remove
+        );
+        // A transient wallet failure keeps a possible wallet key
+        // queued instead of dropping it as an invalid game key.
+        assert_eq!(
+            crate::bgr_outcome(Some(14), Some(crate::WalletOutcome::Failed)),
+            crate::BgrOutcome::KeepAndStop
+        );
+        assert_eq!(
+            crate::bgr_outcome(Some(50), Some(crate::WalletOutcome::Failed)),
+            crate::BgrOutcome::KeepAndStop
+        );
         let mut queue = vec![
             ("KEY1".to_owned(), "A".to_owned()),
             ("KEY2".to_owned(), "B".to_owned()),

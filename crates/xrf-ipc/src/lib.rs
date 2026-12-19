@@ -24,7 +24,16 @@
 //!   carrying `X-Forwarded-For` (i.e. arriving through a reverse
 //!   proxy), so removing the password at runtime can never silently
 //!   expose an unauthenticated panel. Set an IPC password (and
-//!   restart) to reach the panel from other machines.
+//!   restart) to reach the panel from other machines. Open mode
+//!   additionally requires a loopback `Host` header and, when an
+//!   `Origin` header is present, a loopback origin: loopback-only
+//!   binding alone does not stop DNS rebinding (an attacker domain
+//!   resolving to 127.0.0.1) or CSRF from a page the owner visits
+//!   while the panel runs. The SSH-tunnel beginner flow
+//!   (`http://localhost:1242`) is exactly the allowed shape. In
+//!   password mode a present `Origin` must match the effective
+//!   `Host` (same-origin panel, reverse proxy included); non-browser
+//!   API clients send no `Origin` and are unaffected.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -881,6 +890,33 @@ fn wiki_cache_insert(
     }
 }
 
+/// Fetch a GitHub wiki/release document with hard timeouts. The
+/// bare `ureq::get` default agent has no global timeout: a hung
+/// connection parked a blocking-pool thread (and the panel request
+/// behind it) indefinitely, and a few such requests could exhaust
+/// the pool for every other IPC call. 15 s global / 5 s connect is
+/// generous for a wiki page and bounds the damage.
+const GITHUB_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const GITHUB_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn fetch_text(url: &str) -> Result<String, String> {
+    use std::sync::OnceLock;
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(GITHUB_FETCH_TIMEOUT))
+            .timeout_connect(Some(GITHUB_CONNECT_TIMEOUT))
+            .build()
+            .into()
+    });
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", "XinuRustyFarm")
+        .call()
+        .map_err(|e| e.to_string())?;
+    response.body_mut().read_to_string().map_err(|e| e.to_string())
+}
+
 /// GET Api/WWW/GitHub/Wiki/Page/{page} — ASF proxies the project's wiki
 /// page (the `markdown-body` fragment) for ASF-ui's parameter
 /// descriptions. We fetch it live the same way and cache it in memory.
@@ -902,14 +938,7 @@ async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
     }
     let url = format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}");
     // Blocking HTTP on a worker thread: this handler is async.
-    let fetched = tokio::task::spawn_blocking(move || {
-        let mut response = ureq::get(&url)
-            .header("User-Agent", "XinuRustyFarm")
-            .call()
-            .map_err(|e| e.to_string())?;
-        response.body_mut().read_to_string().map_err(|e| e.to_string())
-    })
-    .await;
+    let fetched = tokio::task::spawn_blocking(move || fetch_text(&url)).await;
     match fetched {
         Ok(Ok(html)) => {
             let mut fragment = extract_markdown_body(&html).unwrap_or(html);
@@ -1507,7 +1536,11 @@ async fn bot_rename(
     Path(bot_name): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
-    let new_name = body.get("NewName").and_then(|v| v.as_str()).unwrap_or("");
+    let new_name = body
+        .get("NewName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
     if new_name.is_empty() {
         return fail("\"NewName\" is empty!");
     }
@@ -1516,14 +1549,23 @@ async fn bot_rename(
         Ok(names) if names.len() == 1 => names,
         _ => return fail(format!("Couldn't find any bot named {bot_name}!")),
     };
-    match state.handler.rename_bot(&names[0], new_name) {
+    // Rename quiesces the bot (waits out an in-flight start, stops
+    // the session, moves files): blocking work that must not park
+    // an async worker and stall every other panel request behind
+    // it. A bot parked at a Steam Guard wait is refused up front by
+    // the handler instead of being waited out (see rename_bot).
+    let name = names[0].clone();
+    let state2 = state.clone();
+    tokio::task::spawn_blocking(move || match state2.handler.rename_bot(&name, &new_name) {
         Ok(done) => {
             let mut result = BTreeMap::new();
-            result.insert(names[0].clone(), done);
+            result.insert(name, done);
             ok(result)
         }
         Err(message) => fail(message),
-    }
+    })
+    .await
+    .unwrap_or_else(|_| fail("IPC rename task failed".to_owned()))
 }
 
 async fn bot_inventory_get(
@@ -1858,14 +1900,7 @@ async fn github_release_version_get(
         )
     };
     let fetched = tokio::task::spawn_blocking(move || {
-        let attempt = |u: &str| -> Result<String, String> {
-            let mut response = ureq::get(u)
-                .header("User-Agent", "XinuRustyFarm")
-                .call()
-                .map_err(|e| e.to_string())?;
-            response.body_mut().read_to_string().map_err(|e| e.to_string())
-        };
-        attempt(&url).or_else(|_| attempt(&alt_url))
+        fetch_text(&url).or_else(|_| fetch_text(&alt_url))
     })
     .await;
     match fetched {
@@ -1892,14 +1927,7 @@ async fn github_wiki_history_get(Path(page): Path<String>) -> Envelope {
     }
     let url =
         format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}/_history");
-    let fetched = tokio::task::spawn_blocking(move || {
-        let mut response = ureq::get(&url)
-            .header("User-Agent", "XinuRustyFarm")
-            .call()
-            .map_err(|e| e.to_string())?;
-        response.body_mut().read_to_string().map_err(|e| e.to_string())
-    })
-    .await;
+    let fetched = tokio::task::spawn_blocking(move || fetch_text(&url)).await;
     match fetched {
         Ok(Ok(html)) => {
             let fragment = extract_markdown_body(&html).unwrap_or_else(|| {
@@ -2185,14 +2213,144 @@ pub fn ipc_bind_addr(has_password: bool) -> &'static str {
     }
 }
 
-/// Whether an unauthenticated (open-mode) request may proceed: only
-/// a direct loopback peer with no `X-Forwarded-For` header. The
-/// header marks a request relayed by a reverse proxy — its real
-/// origin is not this machine even though the peer is — and a
-/// missing peer address (no ConnectInfo) fails closed.
+/// Parse a `Host`-style authority (`host`, `host:port`, `[::1]:port`)
+/// into (lowercased host without brackets/trailing dot, port).
+/// Anything with userinfo, a path, whitespace or a bad port is
+/// rejected (`None`) — header values are attacker-controlled in the
+/// rebinding/CSRF scenarios this guards.
+fn parse_authority(value: &str) -> Option<(String, Option<u16>)> {
+    let value = value.trim();
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#'))
+    {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        let port = match rest {
+            "" => None,
+            _ => Some(rest.strip_prefix(':')?.parse::<u16>().ok()?),
+        };
+        (host, port)
+    } else if let Some((host, port)) = value.rsplit_once(':') {
+        // A bare IPv6 literal without brackets is not a valid Host.
+        if host.contains(':') {
+            return None;
+        }
+        (host, Some(port.parse::<u16>().ok()?))
+    } else {
+        (value, None)
+    };
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port))
+}
+
+/// Whether a parsed host names this machine: `localhost` (and its
+/// subdomains, which browsers resolve to loopback), any 127.0.0.0/8
+/// address, or `::1`.
+fn is_loopback_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Parse an `Origin` header value into its authority. Only
+/// `http://`/`https://` origins with no path (the serialized form
+/// browsers send) parse; `null`, file origins and anything malformed
+/// are `None` and fail the checks below.
+fn parse_origin(value: &str) -> Option<(String, Option<u16>)> {
+    let rest = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))?;
+    if rest.contains('/') {
+        return None;
+    }
+    parse_authority(rest)
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Whether an unauthenticated (open-mode) request may proceed: a
+/// direct loopback peer, no proxy-relay headers, a loopback `Host`,
+/// and — when the browser sent one — a loopback `Origin`.
+///
+/// Loopback peer + loopback bind alone is NOT enough: DNS rebinding
+/// makes the victim's browser connect to 127.0.0.1 while believing
+/// it talks to the attacker's domain (the `Host`/`Origin` still
+/// name that domain), and plain CSRF from any visited page reaches
+/// localhost with the attacker's `Origin`. The legitimate open-mode
+/// flows — local browser, SSH tunnel to `localhost:1242` — always
+/// present a loopback Host and a loopback (or absent, for curl/API
+/// tools) Origin. A missing peer address or `Host` fails closed.
 fn open_mode_allowed(headers: &HeaderMap, remote: Option<std::net::SocketAddr>) -> bool {
-    remote.map(|a| a.ip().is_loopback()).unwrap_or(false)
-        && !headers.contains_key("x-forwarded-for")
+    if !remote.map(|a| a.ip().is_loopback()).unwrap_or(false) {
+        return false;
+    }
+    // Relayed through a reverse proxy: the real origin is not this
+    // machine even though the peer is.
+    if headers.contains_key("x-forwarded-for") || headers.contains_key("x-forwarded-host") {
+        return false;
+    }
+    let Some((host, _)) = header_str(headers, "host").and_then(parse_authority) else {
+        return false;
+    };
+    if !is_loopback_host(&host) {
+        return false;
+    }
+    match header_str(headers, "origin") {
+        None => !headers.contains_key("origin"),
+        Some(origin) => parse_origin(origin)
+            .map(|(origin_host, _)| is_loopback_host(&origin_host))
+            .unwrap_or(false),
+    }
+}
+
+/// Password-mode CSRF defense-in-depth: when an `Origin` header is
+/// present it must name the same host the request was addressed to
+/// (the effective Host: `X-Forwarded-Host`'s last entry when the
+/// direct peer is the trusted loopback reverse proxy, else `Host`).
+/// The same-origin panel satisfies this behind the public reverse
+/// proxy (`Origin: https://panel.example` vs `Host: panel.example`)
+/// and through an SSH tunnel alike; a cross-site page cannot forge
+/// either header. Ports are compared only when both sides state one
+/// explicitly (TLS termination makes the public 443 implicit while
+/// the internal Host may carry the backend port). No `Origin`
+/// (curl, API tools) passes — the password check still applies.
+fn origin_matches_host(headers: &HeaderMap, remote: Option<std::net::SocketAddr>) -> bool {
+    let Some(origin) = header_str(headers, "origin") else {
+        return !headers.contains_key("origin");
+    };
+    let Some((origin_host, origin_port)) = parse_origin(origin) else {
+        return false;
+    };
+    let from_proxy = remote.map(|a| a.ip().is_loopback()).unwrap_or(false);
+    let effective = if from_proxy {
+        header_str(headers, "x-forwarded-host")
+            .and_then(|v| v.rsplit(',').next())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| header_str(headers, "host"))
+    } else {
+        header_str(headers, "host")
+    };
+    let Some((host, host_port)) = effective.and_then(parse_authority) else {
+        return false;
+    };
+    origin_host == host
+        && match (origin_port, host_port) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
 }
 
 /// ASF's `ApiAuthenticationMiddleware`, reduced to the password check:
@@ -2213,8 +2371,28 @@ async fn require_authentication(
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
+    // An absolute-form request URI carries its own authority, which
+    // must not smuggle a foreign host past the Host checks below.
+    let uri_authority_ok = match request.uri().authority() {
+        None => true,
+        Some(authority) => parse_authority(authority.as_str())
+            .map(|(host, _)| {
+                if stored.password.as_deref().filter(|p| !p.is_empty()).is_none() {
+                    is_loopback_host(&host)
+                } else {
+                    // Password mode: the URI authority, when present,
+                    // must agree with the Origin/Host pair checked
+                    // below; compare against Host directly.
+                    header_str(&headers, "host")
+                        .and_then(parse_authority)
+                        .map(|(host_header, _)| host_header == host)
+                        .unwrap_or(false)
+                }
+            })
+            .unwrap_or(false),
+    };
     if stored.password.as_deref().filter(|p| !p.is_empty()).is_none()
-        && !open_mode_allowed(&headers, remote)
+        && (!open_mode_allowed(&headers, remote) || !uri_authority_ok)
     {
         let body = ApiResponse::<serde_json::Value>::fail(
             "Unauthorized: no IPC password is set, so the panel only answers local (loopback) requests. Set an IPC password to allow remote access.",
@@ -2225,6 +2403,15 @@ async fn require_authentication(
             .into_response();
     }
     if let Some(password) = stored.password.as_deref().filter(|p| !p.is_empty()) {
+        if !origin_matches_host(&headers, remote) || !uri_authority_ok {
+            let body = ApiResponse::<serde_json::Value>::fail(
+                "Forbidden: cross-origin request rejected.",
+            );
+            return (StatusCode::FORBIDDEN, Json(
+                serde_json::to_value(body).unwrap_or(serde_json::Value::Null),
+            ))
+                .into_response();
+        }
         let ip = AppState::client_ip(&headers, remote);
         // ASF: a banned IP stays banned even with the right password.
         if state.is_banned(&ip) {
@@ -2237,7 +2424,9 @@ async fn require_authentication(
         let provided = headers.get("Authentication").and_then(|v| v.to_str().ok());
         let check = |candidate: &str| {
             if stored.format == 0 {
-                candidate == password
+                // Constant-time: a plain == leaks the matching
+                // prefix length through response timing.
+                xrf_config::crypto::constant_time_eq(candidate.as_bytes(), password.as_bytes())
             } else {
                 xrf_config::crypto::verify_hash(stored.format, candidate, password)
             }
@@ -2681,19 +2870,197 @@ mod tests {
     fn no_password_binds_loopback_and_open_mode_is_loopback_only() {
         assert_eq!(ipc_bind_addr(false), "127.0.0.1:1242");
         assert_eq!(ipc_bind_addr(true), "0.0.0.0:1242");
-        let headers = axum::http::HeaderMap::new();
         let loopback: Option<std::net::SocketAddr> =
             Some("127.0.0.1:5000".parse().unwrap());
         let remote: Option<std::net::SocketAddr> =
             Some("203.0.113.7:5000".parse().unwrap());
-        assert!(open_mode_allowed(&headers, loopback));
-        assert!(!open_mode_allowed(&headers, remote));
-        assert!(!open_mode_allowed(&headers, None));
+        let headers = |pairs: &[(&str, &str)]| {
+            let mut h = axum::http::HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            h
+        };
+        // The beginner SSH-tunnel shape, with and without Origin.
+        assert!(open_mode_allowed(&headers(&[("host", "localhost:1242")]), loopback));
+        assert!(open_mode_allowed(
+            &headers(&[("host", "127.0.0.1:1242"), ("origin", "http://127.0.0.1:1242")]),
+            loopback
+        ));
+        assert!(open_mode_allowed(&headers(&[("host", "[::1]:1242")]), loopback));
+        assert!(open_mode_allowed(&headers(&[("host", "panel.localhost:1242")]), loopback));
+        // Non-loopback peer / missing peer / missing Host fail closed.
+        assert!(!open_mode_allowed(&headers(&[("host", "localhost:1242")]), remote));
+        assert!(!open_mode_allowed(&headers(&[("host", "localhost:1242")]), None));
+        assert!(!open_mode_allowed(&headers(&[]), loopback));
         // Relayed through a reverse proxy: peer is loopback but the
         // real origin is not this machine.
-        let mut proxied = axum::http::HeaderMap::new();
-        proxied.insert("x-forwarded-for", "198.51.100.9".parse().unwrap());
-        assert!(!open_mode_allowed(&proxied, loopback));
+        assert!(!open_mode_allowed(
+            &headers(&[("host", "localhost:1242"), ("x-forwarded-for", "198.51.100.9")]),
+            loopback
+        ));
+        assert!(!open_mode_allowed(
+            &headers(&[("host", "localhost:1242"), ("x-forwarded-host", "panel.example")]),
+            loopback
+        ));
+        // DNS rebinding: the browser thinks it talks to the attacker
+        // domain, so Host (and Origin) name it, not localhost.
+        assert!(!open_mode_allowed(&headers(&[("host", "evil.example:1242")]), loopback));
+        assert!(!open_mode_allowed(
+            &headers(&[("host", "evil.example"), ("origin", "http://evil.example")]),
+            loopback
+        ));
+        // CSRF: a visited page fetches localhost; Host is loopback
+        // but Origin names the attacker site.
+        assert!(!open_mode_allowed(
+            &headers(&[("host", "localhost:1242"), ("origin", "https://evil.example")]),
+            loopback
+        ));
+        assert!(!open_mode_allowed(
+            &headers(&[("host", "localhost:1242"), ("origin", "null")]),
+            loopback
+        ));
+        // Malformed authorities never parse as loopback.
+        for host in ["localhost@evil.example", "localhost:99999", "localhost/path", ""] {
+            assert!(!open_mode_allowed(&headers(&[("host", host)]), loopback), "{host}");
+        }
+    }
+
+    #[test]
+    fn password_mode_origin_must_match_effective_host() {
+        let loopback: Option<std::net::SocketAddr> =
+            Some("127.0.0.1:5000".parse().unwrap());
+        let remote: Option<std::net::SocketAddr> =
+            Some("203.0.113.7:5000".parse().unwrap());
+        let headers = |pairs: &[(&str, &str)]| {
+            let mut h = axum::http::HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            h
+        };
+        // Reverse-proxied panel: public Origin, public Host (the
+        // proxy preserves it) — unaffected.
+        assert!(origin_matches_host(
+            &headers(&[("host", "panel.example"), ("origin", "https://panel.example")]),
+            loopback
+        ));
+        // Proxy rewrites Host to the backend but forwards the public
+        // host: X-Forwarded-Host from the loopback peer counts.
+        assert!(origin_matches_host(
+            &headers(&[
+                ("host", "127.0.0.1:1242"),
+                ("x-forwarded-host", "panel.example"),
+                ("origin", "https://panel.example"),
+            ]),
+            loopback
+        ));
+        // A forged first X-Forwarded-Host entry does not count; the
+        // last (proxy-appended) entry does.
+        assert!(!origin_matches_host(
+            &headers(&[
+                ("host", "127.0.0.1:1242"),
+                ("x-forwarded-host", "evil.example, panel.example"),
+                ("origin", "https://evil.example"),
+            ]),
+            loopback
+        ));
+        // Direct remote caller cannot use X-Forwarded-Host at all.
+        assert!(!origin_matches_host(
+            &headers(&[
+                ("host", "192.168.1.5:1242"),
+                ("x-forwarded-host", "evil.example"),
+                ("origin", "https://evil.example"),
+            ]),
+            remote
+        ));
+        // SSH tunnel and LAN access, same-origin.
+        assert!(origin_matches_host(
+            &headers(&[("host", "localhost:1242"), ("origin", "http://localhost:1242")]),
+            loopback
+        ));
+        // Cross-site page with a stolen/guessed password header shape.
+        assert!(!origin_matches_host(
+            &headers(&[("host", "panel.example"), ("origin", "https://evil.example")]),
+            loopback
+        ));
+        // Port mismatch when both sides state one.
+        assert!(!origin_matches_host(
+            &headers(&[("host", "localhost:1242"), ("origin", "http://localhost:9999")]),
+            loopback
+        ));
+        // No Origin (curl / API tools) passes to the password check.
+        assert!(origin_matches_host(&headers(&[("host", "panel.example")]), remote));
+        // Origin without a Host to match fails closed.
+        assert!(!origin_matches_host(
+            &headers(&[("origin", "https://panel.example")]),
+            remote
+        ));
+    }
+
+    #[tokio::test]
+    async fn open_mode_rejects_rebinding_and_csrf_shapes() {
+        let app = router(test_state());
+        for (host, origin) in [
+            ("evil.example:1242", None),
+            ("localhost:1242", Some("https://evil.example")),
+        ] {
+            let mut builder = Request::builder()
+                .method("GET")
+                .uri("/Api/XRF")
+                .header("host", host);
+            if let Some(origin) = origin {
+                builder = builder.header("origin", origin);
+            }
+            let (status, json) = call(app.clone(), builder.body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{host} {origin:?}");
+            assert_eq!(json["Success"], false);
+        }
+        // The tunnel shape still works.
+        let request = Request::builder()
+            .method("GET")
+            .uri("/Api/XRF")
+            .header("host", "localhost:1242")
+            .header("origin", "http://localhost:1242")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+    }
+
+    #[tokio::test]
+    async fn password_mode_rejects_cross_origin_even_with_password() {
+        let state = test_state().with_ipc_password(Some("s3cret".into()));
+        let app = router(state);
+        let cross = Request::builder()
+            .method("GET")
+            .uri("/Api/XRF")
+            .header("host", "panel.example")
+            .header("origin", "https://evil.example")
+            .header("Authentication", "s3cret")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = call(app.clone(), cross).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Same-origin behind the reverse proxy passes.
+        let same = Request::builder()
+            .method("GET")
+            .uri("/Api/XRF")
+            .header("host", "panel.example")
+            .header("origin", "https://panel.example")
+            .header("Authentication", "s3cret")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(app, same).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
     }
 
     #[test]
@@ -2994,6 +3361,13 @@ mod tests {
             request.extensions_mut().insert(axum::extract::ConnectInfo(
                 "127.0.0.1:5000".parse::<std::net::SocketAddr>().unwrap(),
             ));
+        }
+        // A real HTTP/1.1 request always carries Host; the open-mode
+        // guard requires a loopback one (the SSH-tunnel shape).
+        if !request.headers().contains_key("host") {
+            request
+                .headers_mut()
+                .insert("host", "localhost:1242".parse().unwrap());
         }
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
