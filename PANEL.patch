@@ -1,8 +1,31 @@
+diff --git a/.eslintrc b/.eslintrc
+index b7f0d50..a6ceb25 100644
+--- a/.eslintrc
++++ b/.eslintrc
+@@ -31,6 +31,7 @@
+       "asyncArrow": "always"
+     }],
+     "prefer-template": "warn",
++    "quotes": ["error", "single", { "avoidEscape": true }],
+     "arrow-parens": ["error", "as-needed"],
+     "max-len": "off",
+     "consistent-return": "off",
+@@ -91,5 +92,10 @@
+     "rules": {
+       "indent": "off"
+     }
++  }, {
++    "files": ["src/views/**/*.vue"],
++    "rules": {
++      "vue/multi-word-component-names": "off"
++    }
+   }]
+ }
 diff --git a/package-lock.json b/package-lock.json
-index 9bd88fb..b20a267 100644
+index 9bd88fb..98695f9 100644
 --- a/package-lock.json
 +++ b/package-lock.json
-@@ -1,11 +1,11 @@
+@@ -1,22 +1,20 @@
  {
 -  "name": "asf-ui",
 +  "name": "xrf-ui",
@@ -16,8 +39,80 @@ index 9bd88fb..b20a267 100644
        "version": "0.0.0",
        "dependencies": {
          "@fortawesome/fontawesome-svg-core": "6.7.2",
+-        "@fortawesome/free-brands-svg-icons": "6.7.2",
+         "@fortawesome/free-solid-svg-icons": "6.7.2",
+         "@fortawesome/vue-fontawesome": "2.0.10",
+         "axios": "1.22.0",
+         "copy-to-clipboard": "4.0.2",
+         "flat": "6.0.1",
+         "html-webpack-plugin": "5.6.8",
+-        "humanize-duration": "3.36.1",
+         "linkify-html": "4.4.0",
+         "linkifyjs": "4.4.0",
+         "lodash-es": "4.18.1",
+@@ -1750,17 +1748,6 @@
+         "node": ">=6"
+       }
+     },
+-    "node_modules/@fortawesome/free-brands-svg-icons": {
+-      "version": "6.7.2",
+-      "resolved": "https://registry.npmjs.org/@fortawesome/free-brands-svg-icons/-/free-brands-svg-icons-6.7.2.tgz",
+-      "integrity": "sha512-zu0evbcRTgjKfrr77/2XX+bU+kuGfjm0LbajJHVIgBWNIDzrhpRxiCPNT8DW5AdmSsq7Mcf9D1bH0aSeSUSM+Q==",
+-      "dependencies": {
+-        "@fortawesome/fontawesome-common-types": "6.7.2"
+-      },
+-      "engines": {
+-        "node": ">=6"
+-      }
+-    },
+     "node_modules/@fortawesome/free-solid-svg-icons": {
+       "version": "6.7.2",
+       "resolved": "https://registry.npmjs.org/@fortawesome/free-solid-svg-icons/-/free-solid-svg-icons-6.7.2.tgz",
+@@ -6609,15 +6596,6 @@
+         "node": ">= 6"
+       }
+     },
+-    "node_modules/humanize-duration": {
+-      "version": "3.36.1",
+-      "resolved": "https://registry.npmjs.org/humanize-duration/-/humanize-duration-3.36.1.tgz",
+-      "integrity": "sha512-bbbopuTnTvONUt3jFcYkxOnMmQL3XlYpi1zCE9h3GgjrwvoYZ3FGE5T0BTmp+QPNvfVOg/rmRfU+oTNr2eQfhQ==",
+-      "license": "Unlicense",
+-      "funding": {
+-        "url": "https://github.com/sponsors/EvanHahn"
+-      }
+-    },
+     "node_modules/hyperdyperid": {
+       "version": "1.2.0",
+       "resolved": "https://registry.npmjs.org/hyperdyperid/-/hyperdyperid-1.2.0.tgz",
+@@ -12203,14 +12181,6 @@
+         "@fortawesome/fontawesome-common-types": "6.7.2"
+       }
+     },
+-    "@fortawesome/free-brands-svg-icons": {
+-      "version": "6.7.2",
+-      "resolved": "https://registry.npmjs.org/@fortawesome/free-brands-svg-icons/-/free-brands-svg-icons-6.7.2.tgz",
+-      "integrity": "sha512-zu0evbcRTgjKfrr77/2XX+bU+kuGfjm0LbajJHVIgBWNIDzrhpRxiCPNT8DW5AdmSsq7Mcf9D1bH0aSeSUSM+Q==",
+-      "requires": {
+-        "@fortawesome/fontawesome-common-types": "6.7.2"
+-      }
+-    },
+     "@fortawesome/free-solid-svg-icons": {
+       "version": "6.7.2",
+       "resolved": "https://registry.npmjs.org/@fortawesome/free-solid-svg-icons/-/free-solid-svg-icons-6.7.2.tgz",
+@@ -15681,11 +15651,6 @@
+         "debug": "4"
+       }
+     },
+-    "humanize-duration": {
+-      "version": "3.36.1",
+-      "resolved": "https://registry.npmjs.org/humanize-duration/-/humanize-duration-3.36.1.tgz",
+-      "integrity": "sha512-bbbopuTnTvONUt3jFcYkxOnMmQL3XlYpi1zCE9h3GgjrwvoYZ3FGE5T0BTmp+QPNvfVOg/rmRfU+oTNr2eQfhQ=="
+-    },
+     "hyperdyperid": {
+       "version": "1.2.0",
+       "resolved": "https://registry.npmjs.org/hyperdyperid/-/hyperdyperid-1.2.0.tgz",
 diff --git a/package.json b/package.json
-index 4c4e826..e8f44e7 100644
+index 4c4e826..ce01f07 100644
 --- a/package.json
 +++ b/package.json
 @@ -1,7 +1,7 @@
@@ -30,8 +125,23 @@ index 4c4e826..e8f44e7 100644
    "scripts": {
      "serve": "webpack serve --config webpack/config.js",
      "serve:ci": "webpack serve --config webpack/config.ci.js",
+@@ -41,14 +41,12 @@
+   },
+   "dependencies": {
+     "@fortawesome/fontawesome-svg-core": "6.7.2",
+-    "@fortawesome/free-brands-svg-icons": "6.7.2",
+     "@fortawesome/free-solid-svg-icons": "6.7.2",
+     "@fortawesome/vue-fontawesome": "2.0.10",
+     "axios": "1.22.0",
+     "copy-to-clipboard": "4.0.2",
+     "flat": "6.0.1",
+     "html-webpack-plugin": "5.6.8",
+-    "humanize-duration": "3.36.1",
+     "linkify-html": "4.4.0",
+     "linkifyjs": "4.4.0",
+     "lodash-es": "4.18.1",
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..06c2199 100644
+index 0fd55f4..8d924c5 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -1,12 +1,16 @@
@@ -56,7 +166,7 @@ index 0fd55f4..06c2199 100644
      </section>
  
      <AppModal></AppModal>
-@@ -15,44 +19,104 @@
+@@ -15,44 +19,42 @@
  </template>
  
  <script>
@@ -104,8 +214,60 @@ index 0fd55f4..06c2199 100644
        }),
 -      themeClass() {
 -        return `theme-${this.theme}`;
-+    },
-+    mounted() {
+-      },
+     },
+     watch: {
+       darkMode: {
+         immediate: true,
+         handler(value) {
+-          document.documentElement.style.setProperty('--color-background-dark', (value) ? '#0c0c0c' : '#a7a7a7');
++          document.documentElement.style.setProperty('--color-background-dark', (value) ? '#242424' : '#f4efe6');
+         },
+       },
+       $route: {
+@@ -61,36 +63,133 @@
+           document.body.style.overflowY = (value.meta.modal) ? 'hidden' : 'auto';
+         },
+       },
++      accent: {
++        immediate: true,
++        handler(value) {
++          const rgb = [1, 3, 5].map(offset => parseInt(value.slice(offset, offset + 2), 16)).join(', ');
++          document.documentElement.style.setProperty('--accent', value);
++          document.documentElement.style.setProperty('--accent-rgb', rgb);
++        },
++      },
++      bots: {
++        immediate: true,
++        handler(bots) {
++          this.updateFavicon(bots.some(bot => bot.isConnected));
++        },
++      },
+       status: {
+         immediate: true,
+         handler(value) {
+           switch (value) {
+             case STATUS.GATEWAY_TIMEOUT:
+             case STATUS.RATE_LIMITED:
++            case STATUS.FORBIDDEN:
++            case STATUS.NO_IPC_PASSWORD:
+             case STATUS.UNAUTHORIZED:
+             case STATUS.NETWORK_ERROR:
+-              if (this.$route.name && this.$route.name !== 'setup') this.$router.replace({ name: 'setup' });
++              if (this.$route.name && this.$route.name !== 'setup') {
++                // Preserve the current page/modal so re-login
++                // returns here instead of dropping to Bots.
++                const query = (this.$route.name !== 'home' && this.$route.name !== 'welcome')
++                  ? { redirect: this.$route.fullPath } : {};
++                this.$router.replace({ name: 'setup', query });
++              }
+               break;
+           }
+         },
+       },
+     },
+     mounted() {
+-      window.addEventListener('resize', this.handleResize);
 +      // Spotlight dot grid (user-approved preview 2026-12-12): dots near
 +      // the cursor glow orange. Large layouts with a fine pointer only;
 +      // radius 140px (20% of the preview slider), strength 0.30 (lowest).
@@ -115,25 +277,68 @@ index 0fd55f4..06c2199 100644
 +      let ty = window.innerHeight * 0.4;
 +      let x = tx;
 +      let y = ty;
++      let running = false;
 +      // Always on (user decision 2026-12-13): the glow never fades out,
-+      // it just follows the cursor with a slight lag.
++      // it just follows the cursor with a slight lag. The rAF loop
++      // itself pauses once the glow has settled on a still cursor
++      // (and while the tab is hidden) and resumes on the next move:
++      // identical visuals while moving, no 60fps wakeups at idle.
 +      root.style.setProperty('--dot-alpha', '1');
 +      root.style.setProperty('--dot-scale', '1');
-+      this._dotGlowMove = (e) => {
-+        tx = e.clientX;
-+        ty = e.clientY;
-+      };
-+      window.addEventListener('pointermove', this._dotGlowMove);
 +      const loop = () => {
 +        x += (tx - x) * 0.16;
 +        y += (ty - y) * 0.16;
 +        root.style.setProperty('--dot-x', `${x}px`);
 +        root.style.setProperty('--dot-y', `${y}px`);
++        if (Math.abs(tx - x) < 0.1 && Math.abs(ty - y) < 0.1) {
++          x = tx;
++          y = ty;
++          root.style.setProperty('--dot-x', `${x}px`);
++          root.style.setProperty('--dot-y', `${y}px`);
++          running = false;
++          this._dotGlowRaf = null;
++          return;
++        }
 +        this._dotGlowRaf = requestAnimationFrame(loop);
 +      };
-+      loop();
-+    },
-+    methods: {
++      const start = () => {
++        if (running || document.hidden) return;
++        running = true;
++        this._dotGlowRaf = requestAnimationFrame(loop);
++      };
++      this._dotGlowMove = e => {
++        tx = e.clientX;
++        ty = e.clientY;
++        start();
++      };
++      this._dotGlowVisibility = () => {
++        if (document.hidden) {
++          if (this._dotGlowRaf) cancelAnimationFrame(this._dotGlowRaf);
++          this._dotGlowRaf = null;
++          running = false;
++        } else {
++          start();
++        }
++      };
++      window.addEventListener('pointermove', this._dotGlowMove, { passive: true });
++      document.addEventListener('visibilitychange', this._dotGlowVisibility);
++      start();
+     },
+     beforeDestroy() {
+-      window.removeEventListener('resize', this.handleResize);
++      if (this._dotGlowMove) window.removeEventListener('pointermove', this._dotGlowMove);
++      if (this._dotGlowVisibility) document.removeEventListener('visibilitychange', this._dotGlowVisibility);
++      if (this._dotGlowRaf) cancelAnimationFrame(this._dotGlowRaf);
+     },
+     methods: {
+-      ...mapActions({
+-        toggleNavigation: 'layout/toggleNavigation',
+-      }),
+-      handleResize() {
+-        const width = document.body.clientWidth;
+-
+-        if ((width <= 700 && !this.smallNavigation) || (width > 700 && this.smallNavigation)) {
+-          this.toggleNavigation();
 +      // Live favicon (user-approved polish preview 2026-12-13): green
 +      // dot on the tab icon while any bot is connected.
 +      updateFavicon(online) {
@@ -144,11 +349,12 @@ index 0fd55f4..06c2199 100644
 +        if (!online) {
 +          link.href = `${window.__BASE_PATH__ || '/'}images/logo.png`;
 +          return;
-+        }
+         }
 +        const img = new Image();
 +        img.onload = () => {
 +          const canvas = document.createElement('canvas');
-+          canvas.width = canvas.height = 64;
++          canvas.width = 64;
++          canvas.height = 64;
 +          const ctx = canvas.getContext('2d');
 +          ctx.drawImage(img, 0, 0, 64, 64);
 +          ctx.fillStyle = '#22c55e';
@@ -163,67 +369,8 @@ index 0fd55f4..06c2199 100644
 +        img.src = `${window.__BASE_PATH__ || '/'}images/logo.png`;
        },
      },
-+    beforeDestroy() {
-+      if (this._dotGlowMove) window.removeEventListener('pointermove', this._dotGlowMove);
-+      if (this._dotGlowRaf) cancelAnimationFrame(this._dotGlowRaf);
-+    },
-     watch: {
-       darkMode: {
-         immediate: true,
-         handler(value) {
--          document.documentElement.style.setProperty('--color-background-dark', (value) ? '#0c0c0c' : '#a7a7a7');
-+          document.documentElement.style.setProperty('--color-background-dark', (value) ? '#242424' : '#f4efe6');
-         },
-       },
-       $route: {
-@@ -61,6 +125,21 @@
-           document.body.style.overflowY = (value.meta.modal) ? 'hidden' : 'auto';
-         },
-       },
-+      accent: {
-+        immediate: true,
-+        handler(value) {
-+          const n = parseInt(value.slice(1), 16);
-+          const rgb = `${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}`;
-+          document.documentElement.style.setProperty('--accent', value);
-+          document.documentElement.style.setProperty('--accent-rgb', rgb);
-+        },
-+      },
-+      bots: {
-+        immediate: true,
-+        handler(bots) {
-+          this.updateFavicon(bots.some(bot => bot.isConnected));
-+        },
-+      },
-       status: {
-         immediate: true,
-         handler(value) {
-@@ -75,24 +154,6 @@
-         },
-       },
-     },
--    mounted() {
--      window.addEventListener('resize', this.handleResize);
--    },
--    beforeDestroy() {
--      window.removeEventListener('resize', this.handleResize);
--    },
--    methods: {
--      ...mapActions({
--        toggleNavigation: 'layout/toggleNavigation',
--      }),
--      handleResize() {
--        const width = document.body.clientWidth;
--
--        if ((width <= 700 && !this.smallNavigation) || (width > 700 && this.smallNavigation)) {
--          this.toggleNavigation();
--        }
--      },
--    },
    };
- </script>
- 
-@@ -101,35 +162,36 @@
+@@ -101,35 +200,36 @@
    @import './style/components';
  
    :root {
@@ -277,7 +424,7 @@ index 0fd55f4..06c2199 100644
      font-size: 16px;
      height: 100%;
    }
-@@ -152,93 +214,72 @@
+@@ -152,93 +252,72 @@
      }
    }
  
@@ -290,29 +437,33 @@ index 0fd55f4..06c2199 100644
 -  ::-webkit-scrollbar-thumb {
 -    background: #333;
 -    border-radius: 2px;
--  }
--
--  a {
--    text-decoration: none;
--  }
--
--  .app {
--    background: var(--color-background);
--    color: var(--color-text-dark);
--    width: 100%;
--    -webkit-overflow-scrolling: touch;
 +  /* Polish pack (user-approved preview 2026-12-13): brand selection,
 +     focus glow, slim rounded scrollbar. */
 +  ::selection {
 +    background: rgba(var(--accent-rgb), 0.28);
    }
  
--  .app--small-navigation {
--    --navigation-width: #{$size-navigation-small};
+-  a {
+-    text-decoration: none;
 +  input:focus:not(.terminal__input), textarea:focus, select:focus {
 +    box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.45);
 +    outline: none;
 +    transition: box-shadow 0.25s;
+   }
+ 
+-  .app {
+-    background: var(--color-background);
+-    color: var(--color-text-dark);
+-    width: 100%;
+-    -webkit-overflow-scrolling: touch;
+-  }
+-
+-  .app--small-navigation {
+-    --navigation-width: #{$size-navigation-small};
++  ::-webkit-scrollbar {
++    background-color: transparent;
++    height: 6px;
++    width: 6px;
    }
  
 -  .app--boxed-layout {
@@ -323,10 +474,8 @@ index 0fd55f4..06c2199 100644
 -      overflow-x: hidden;
 -      position: relative;
 -    }
-+  ::-webkit-scrollbar {
-+    background-color: transparent;
-+    height: 6px;
-+    width: 6px;
++  ::-webkit-scrollbar-track {
++    background: transparent;
    }
  
 -  .app--dark-mode {
@@ -342,10 +491,8 @@ index 0fd55f4..06c2199 100644
 -    --color-button-default: #4f5454;
 -    --color-releases-pre: var(--color-text-dark);
 -    --color-releases-code: rgb(205 217 229 / 15%);
-+  ::-webkit-scrollbar-track {
-+    background: transparent;
-   }
- 
+-  }
+-
 -  .theme-blue {
 -    --color-theme: #{$color-theme-blue};
 -    --color-theme-dark: #{darken($color-theme-blue, 5)};
@@ -419,7 +566,7 @@ index 0fd55f4..06c2199 100644
    }
  
    .content {
-@@ -247,8 +288,7 @@
+@@ -247,8 +326,7 @@
      grid-template-rows: 1fr auto;
      grid-template-areas: 'main' 'footer';
      min-height: 100vh;
@@ -429,7 +576,7 @@ index 0fd55f4..06c2199 100644
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +298,133 @@
+@@ -258,12 +336,133 @@
        min-width: 0;
  
        &.main-container--fullheight {
@@ -1586,7 +1733,7 @@ index 67648d2..b4fa3f6 100644
    }
  </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..faa9c8b 100644
+index 4f27b44..1dff3c3 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
 @@ -2,20 +2,27 @@
@@ -1601,19 +1748,19 @@ index 4f27b44..faa9c8b 100644
 -      <NavigationLanguageSwitch></NavigationLanguageSwitch>
 +    <nav v-if="authenticated" class="header-nav">
 +      <router-link class="header-nav__link" :to="{ name: 'commands' }" :data-name="$t('console')" :aria-label="$t('console')">
-+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M12.5 15H17"/></svg>
++        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="m7 9 3 3-3 3M12.5 15H17" /></svg>
 +      </router-link>
 +      <router-link class="header-nav__link" :to="{ name: 'log' }" :data-name="$t('log')" :aria-label="$t('log')">
-+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5M8.5 13h7M8.5 17h5"/></svg>
++        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z" /><path d="M14 3v5h5M8.5 13h7M8.5 17h5" /></svg>
 +      </router-link>
 +      <router-link class="header-nav__link" :to="{ name: 'bots' }" :data-name="$t('bots')" :aria-label="$t('bots')">
-+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 8V4"/><circle cx="12" cy="4" r="1.4"/><circle cx="9" cy="13" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="13" r="1" fill="currentColor" stroke="none"/><path d="M9.5 16.5h5"/></svg>
++        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="3" /><path d="M12 8V4" /><circle cx="12" cy="4" r="1.4" /><circle cx="9" cy="13" r="1" fill="currentColor" stroke="none" /><circle cx="15" cy="13" r="1" fill="currentColor" stroke="none" /><path d="M9.5 16.5h5" /></svg>
 +      </router-link>
 +      <router-link class="header-nav__link" :to="{ name: 'config' }" :data-name="$t('config')" :aria-label="$t('config')">
-+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>
++        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2.2" /><circle cx="9" cy="17" r="2.2" /></svg>
 +      </router-link>
 +      <router-link class="header-nav__link" :to="{ name: 'mass-editor' }" :data-name="$t('mass-editor')" :aria-label="$t('mass-editor')">
-+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><path d="M17 13v8M13 17h8"/></svg>
++        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="2" /><rect x="13" y="3" width="8" height="8" rx="2" /><rect x="3" y="13" width="8" height="8" rx="2" /><path d="M17 13v8M13 17h8" /></svg>
 +      </router-link>
 +    </nav>
  
@@ -1900,7 +2047,7 @@ index 4f27b44..faa9c8b 100644
    }
  </style>
 diff --git a/src/components/App/Modal.vue b/src/components/App/Modal.vue
-index 6036a5d..b6e2513 100644
+index 6036a5d..902174a 100644
 --- a/src/components/App/Modal.vue
 +++ b/src/components/App/Modal.vue
 @@ -1,11 +1,11 @@
@@ -1930,7 +2077,8 @@ index 6036a5d..b6e2513 100644
 +  const focusableSelector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
  
    export default {
-     name: 'Modal',
+-    name: 'Modal',
++    name: 'AppModal',
 +    data() {
 +      return {
 +        previouslyFocused: null,
@@ -2582,13 +2730,13 @@ index 4304594..2ef8580 100644
    }
  </style>
 diff --git a/src/components/Bot/Action.vue b/src/components/Bot/Action.vue
-index 873a459..12357f9 100644
+index 873a459..b42d35e 100644
 --- a/src/components/Bot/Action.vue
 +++ b/src/components/Bot/Action.vue
 @@ -1,8 +1,8 @@
  <template>
 -  <div v-show="visible" class="bot-action" :class="[color ? `bot-action--${color}` : null]" @click="onClick">
-+  <button v-show="visible" type="button" class="bot-action" :class="[color ? `bot-action--${color}` : null, { 'bot-action--disabled': disabled }]" :disabled="disabled" @click="onClick">
++  <button v-show="visible" type="button" class="bot-action" :aria-label="label || name || null" :class="[color ? `bot-action--${color}` : null, { 'bot-action--disabled': disabled }]" :disabled="disabled" @click="onClick">
      <span v-if="name" class="bot-action__label">{{ name }}</span>
 -    <FontAwesomeIcon v-if="icon" class="bot-action__icon" :icon="icon"></FontAwesomeIcon>
 -  </div>
@@ -2597,7 +2745,11 @@ index 873a459..12357f9 100644
  </template>
  
  <script>
-@@ -14,6 +14,8 @@
+@@ -11,9 +11,12 @@
+     props: {
+       icon: String,
+       name: String,
++      label: String,
        action: Function,
        condition: Function,
        color: String,
@@ -2606,7 +2758,7 @@ index 873a459..12357f9 100644
      },
      computed: {
        visible() {
-@@ -23,6 +25,7 @@
+@@ -23,6 +26,7 @@
      },
      methods: {
        onClick() {
@@ -2614,7 +2766,7 @@ index 873a459..12357f9 100644
          if (this.action) this.action();
          this.$emit('click');
        },
-@@ -32,28 +35,32 @@
+@@ -32,28 +36,32 @@
  
  <style lang="scss">
    .bot-action {
@@ -2663,7 +2815,7 @@ index 873a459..12357f9 100644
    }
  </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..8320377 100644
+index a5425fc..76872cc 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
 @@ -1,105 +1,29 @@
@@ -2681,7 +2833,7 @@ index a5425fc..8320377 100644
 -        <span v-tooltip.bottom-start="bot.name" class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
 +  <router-link v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
 +    <div class="bot" :class="[`status--${bot.status}`]" role="button" tabindex="0" :aria-label="bot.viewableName" @click="navigate" @keydown.enter="navigate" @keydown.space.prevent="navigate">
-+      <img class="bot__avatar" :src="bot.avatarURL" :alt="bot.name">
++      <img class="bot__avatar" loading="lazy" decoding="async" :src="bot.avatarURL" :alt="bot.name">
 +
 +      <div class="bot__status">
 +        <span class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
@@ -3027,41 +3179,64 @@ index 1f5316c..7b1cb16 100644
    }
  </style>
 diff --git a/src/components/Bot/Games.vue b/src/components/Bot/Games.vue
-index 59fd051..1189180 100644
+index 59fd051..13959a8 100644
 --- a/src/components/Bot/Games.vue
 +++ b/src/components/Bot/Games.vue
-@@ -1,17 +1,21 @@
+@@ -1,21 +1,28 @@
  <template>
 -  <div v-if="bot.games.length && botsFarmingCount !== 0" :class="[gameName ? 'bot-games-text' : 'bot-games']">
 +  <div v-if="displayGames.length" :class="[gameName ? 'bot-games-text' : 'bot-games']">
      <template v-if="gameName">
 -      <div v-html="games"></div>
 +      <div>
-+        <template v-for="(game, i) in displayGames">
-+          <a :key="game.AppID" class="text-dark" target="_blank" rel="noreferrer noopener" :href="`https://store.steampowered.com/app/${game.AppID}/`">{{ game.GameName }}</a><span v-if="i < displayGames.length - 1" :key="`sep-${game.AppID}`">, </span>
++        <template v-for="(game, i) in visibleGames">
++          <a :key="game.AppID" class="text-dark" target="_blank" rel="noreferrer noopener" :href="`https://store.steampowered.com/app/${game.AppID}/`">{{ game.GameName }}</a><span v-if="i < visibleGames.length - 1" :key="`sep-${game.AppID}`">, </span>
 +        </template>
 +      </div>
      </template>
  
      <template v-else>
 -      <div v-for="(game, i) in bot.games" :key="i" v-tooltip="game.GameName" class="bot-game" :class="[game.farming ? 'status--farming' : 'status--disabled']">
-+      <div v-for="(game, i) in displayGames" :key="i" v-tooltip="game.GameName" class="bot-game" :class="[game.farming ? 'status--farming' : (game.idle ? 'status--online' : 'status--disabled')]">
++      <div v-for="(game, i) in visibleGames" :key="i" v-tooltip="game.GameName" class="bot-game" :class="[game.farming ? 'status--farming' : (game.idle ? 'status--online' : 'status--disabled')]">
          <a target="_blank" rel="noreferrer noopener" :href="`https://store.steampowered.com/app/${game.AppID}/`">
            <div class="bot-game__info">
              <span class="bot-game__name">{{ game.GameName }}</span>
            </div>
            <div class="bot-game__background">
 -            <img class="bot-game__image" :src="`https://steamcdn-a.akamaihd.net/steam/apps/${game.AppID}/header.jpg`">
-+            <img class="bot-game__image" :src="game.HeaderImage || `https://steamcdn-a.akamaihd.net/steam/apps/${game.AppID}/header.jpg`" @error="hideBrokenArtwork">
++            <img class="bot-game__image" loading="lazy" decoding="async" alt="" :src="game.HeaderImage || `https://steamcdn-a.akamaihd.net/steam/apps/${game.AppID}/header.jpg`" @error="hideBrokenArtwork">
            </div>
          </a>
        </div>
-@@ -32,15 +36,23 @@
+     </template>
++    <button v-if="displayGames.length > visibleLimit" type="button" class="bot-games__more" @click="visibleLimit = displayGames.length">
++      {{ $t('mass-editor-more', { n: displayGames.length - visibleLimit }) }}
++    </button>
+   </div>
+ </template>
+ 
+@@ -27,20 +34,39 @@
+     props: {
+       bot: Object,
+     },
++    data() {
++      return {
++        // A bot farming hundreds of games rendered every tile
++        // (and header image) at once; cap the first render and
++        // let the user expand. Artwork is lazy either way.
++        visibleLimit: 48,
++      };
++    },
+     computed: {
+       ...mapGetters({
          botsFarmingCount: 'bots/botsFarmingCount',
          gameName: 'settings/gameName',
        }),
 -      games() {
 -        let html = '';
++      visibleGames() {
++        return this.displayGames.slice(0, this.visibleLimit);
++      },
 +      displayGames() {
 +        if (this.bot.games.length && this.botsFarmingCount !== 0) return this.bot.games;
  
@@ -3087,7 +3262,7 @@ index 59fd051..1189180 100644
        },
      },
    };
-@@ -49,38 +61,33 @@
+@@ -49,38 +75,33 @@
  <style lang="scss">
    .bot-games {
      display: grid;
@@ -3134,7 +3309,7 @@ index 59fd051..1189180 100644
      position: absolute;
      top: 0;
      width: 100%;
-@@ -88,26 +95,25 @@
+@@ -88,29 +109,41 @@
    }
  
    .bot-game__name {
@@ -3166,18 +3341,56 @@ index 59fd051..1189180 100644
      width: 100%;
    }
  
++  .bot-games__more {
++    background: var(--color-input);
++    border: 0;
++    border-radius: 999px;
++    color: var(--color-text-dark);
++    cursor: pointer;
++    font: inherit;
++    font-size: 0.85em;
++    font-weight: 600;
++    grid-column: 1 / -1;
++    padding: 0.55em 1em;
++  }
++
+   .text-dark {
+     color: var(--color-text-dark)
+   }
 diff --git a/src/components/Bot/Link.vue b/src/components/Bot/Link.vue
-index 95748ca..f9781d3 100644
+index 95748ca..0145030 100644
 --- a/src/components/Bot/Link.vue
 +++ b/src/components/Bot/Link.vue
-@@ -27,28 +27,29 @@
+@@ -1,9 +1,9 @@
+ <template>
+   <router-link v-show="visible" v-slot="{ navigate }" custom :to="link">
+-    <div class="bot-action" @click="navigate">
++    <button type="button" class="bot-action" :aria-label="label || name || null" @click="navigate">
+       <span v-if="name" class="bot-action__label">{{ name }}</span>
+       <FontAwesomeIcon v-if="icon" class="bot-action__icon" :icon="icon"></FontAwesomeIcon>
+-    </div>
++    </button>
+   </router-link>
+ </template>
+ 
+@@ -13,6 +13,7 @@
+     props: {
+       icon: String,
+       name: String,
++      label: String,
+       link: Object,
+       condition: Function,
+     },
+@@ -27,28 +28,31 @@
  
  <style lang="scss">
    .bot-action {
 -    color: var(--color-text-disabled);
 +    align-items: center;
 +    background: var(--color-input);
++    border: 0;
 +    border-radius: 50%;
++    font: inherit;
 +    color: var(--color-text-dark);
      cursor: pointer;
 -    margin: 0 0.1em;
@@ -3859,10 +4072,18 @@ index 0000000..2c5cdf0
 +  }
 +</style>
 diff --git a/src/components/Config/Fields/Input.vue b/src/components/Config/Fields/Input.vue
-index 85d5c82..5adb225 100644
+index 85d5c82..a719d24 100644
 --- a/src/components/Config/Fields/Input.vue
 +++ b/src/components/Config/Fields/Input.vue
-@@ -62,6 +62,13 @@
+@@ -4,6 +4,7 @@
+   import validator from '../../../utils/validator';
+ 
+   export default {
++    name: 'InputField',
+     components: { InputLabel, InputDescription },
+     props: {
+       schema: {
+@@ -62,6 +63,13 @@
        },
      },
      methods: {
@@ -4030,7 +4251,7 @@ index ed0e516..f03cdda 100644
          return null;
        },
 diff --git a/src/components/Config/Fields/InputEnum.vue b/src/components/Config/Fields/InputEnum.vue
-index 6a8139c..257ba7b 100644
+index 6a8139c..3ce6b23 100644
 --- a/src/components/Config/Fields/InputEnum.vue
 +++ b/src/components/Config/Fields/InputEnum.vue
 @@ -1,13 +1,9 @@
@@ -4074,11 +4295,6 @@ index 6a8139c..257ba7b 100644
      },
      methods: {
        isLastValue(value) {
-@@ -32,3 +37,4 @@
-     },
-   };
- </script>
-+
 diff --git a/src/components/Config/Fields/InputFlag.vue b/src/components/Config/Fields/InputFlag.vue
 index f0d38dc..50c70f6 100644
 --- a/src/components/Config/Fields/InputFlag.vue
@@ -4129,10 +4345,10 @@ index f0d38dc..50c70f6 100644
          return this.schema.values;
        },
 diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
-index 23e3071..d9e689d 100644
+index 23e3071..20c6d50 100644
 --- a/src/components/Config/Fields/InputGames.vue
 +++ b/src/components/Config/Fields/InputGames.vue
-@@ -1,8 +1,18 @@
+@@ -1,8 +1,23 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
@@ -4140,7 +4356,7 @@ index 23e3071..d9e689d 100644
  
      <div class="form-item__value">
 +      <div v-if="value.length" class="game-rows">
-+        <button v-for="appid in value" :key="appid" type="button" class="game-row" :aria-label="`Remove ${gameNames[appid] || appid}`" @click.prevent="removeElement(appid)">
++        <button v-for="appid in visibleValue" :key="appid" type="button" class="game-row" :aria-label="`Remove ${gameNames[appid] || appid}`" @click.prevent="removeElement(appid)">
 +          <span class="game-row__art">{{ gameInitials(appid) }}</span>
 +          <span class="game-row__meta">
 +            <span class="game-row__name">{{ gameNames[appid] || appid }}</span>
@@ -4148,11 +4364,16 @@ index 23e3071..d9e689d 100644
 +          </span>
 +          <span class="game-row__x">✕</span>
 +        </button>
++        <button v-if="value.length > visibleLimit" type="button" class="game-row game-row--more" @click.prevent="showAllGames">
++          <span class="game-row__meta">
++            <span class="game-row__name">{{ $t('mass-editor-more', { n: value.length - visibleLimit }) }}</span>
++          </span>
++        </button>
 +      </div>
        <Multiselect
          v-bind="{
            value: null,
-@@ -18,21 +28,14 @@
+@@ -18,21 +33,14 @@
            selectLabel: '',
            selectedLabel: ''
          }"
@@ -4175,16 +4396,25 @@ index 23e3071..d9e689d 100644
      </div>
  
      <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
-@@ -42,8 +45,6 @@
+@@ -42,8 +50,15 @@
  <script>
    import Multiselect from 'vue-multiselect';
    import Input from './Input.vue';
 -  import validator from '../../../utils/validator';
 -  import parseOwnedGames from '../../../utils/parseOwnedGames';
++
++  // AppID -> name, shared across every picker instance (bot
++  // config, mass editor, copy) for the life of the tab: resolving
++  // the same selected games in each form used to re-issue one
++  // GamesSearch request per game per form (N+1). In-flight
++  // lookups are shared too, so simultaneous forms dedupe.
++  const nameCache = new Map();
++  const inFlight = new Map();
++  const MAX_VISIBLE_GAMES = 50;
  
    export default {
      name: 'InputGames',
-@@ -54,73 +55,105 @@
+@@ -54,73 +69,147 @@
      data() {
        return {
          games: [],
@@ -4194,6 +4424,7 @@ index 23e3071..d9e689d 100644
          unavailable: false,
 +        searchTimer: null,
 +        searchSeq: 0,
++        visibleLimit: MAX_VISIBLE_GAMES,
        };
      },
      computed: {
@@ -4203,7 +4434,9 @@ index 23e3071..d9e689d 100644
 -
 -        // Whitespaces and commas would split the command, such bots can only be targeted with a regex
 -        return `r!^${botName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[\s,]/g, '.')}$`;
--      },
++      visibleValue() {
++        return this.value.slice(0, this.visibleLimit);
+       },
        gameNames() {
 -        const gameNames = {};
 -        this.games.forEach(game => { gameNames[game.appid] = game.name; });
@@ -4274,7 +4507,10 @@ index 23e3071..d9e689d 100644
 +
 +          const list = (result && result[this.schema.botName]) || [];
 +          this.games = list.map(game => ({ appid: game.AppID, name: game.Name }));
-+          this.games.forEach(game => { this.$set(this.names, game.appid, game.name); });
++          this.games.forEach(game => {
++            nameCache.set(game.appid, game.name);
++            this.$set(this.names, game.appid, game.name);
++          });
 +          this.unavailable = false;
          } catch (err) {
 -          // Bot is most likely offline, adding games by appID still works
@@ -4289,17 +4525,49 @@ index 23e3071..d9e689d 100644
          }
        },
 +      async resolveSelectedNames() {
-+        const missing = this.value.filter(appid => !this.names[appid]);
-+        await Promise.all(missing.map(async appid => {
-+          try {
-+            const result = await this.$http.get(`bot/${encodeURIComponent(this.schema.botName)}/GamesSearch`, { q: `${appid}` });
-+            const list = (result && result[this.schema.botName]) || [];
-+            const hit = list.find(game => game.AppID === appid);
-+            if (hit) this.$set(this.names, appid, hit.Name);
-+          } catch (err) {
-+            // Best effort only: an unresolvable chip shows its appID
++        // Only rendered rows need names; the rest resolve when
++        // the user expands the list. Cached names are free, and
++        // uncached lookups run four at a time instead of one
++        // request per selected game all at once.
++        const missing = this.visibleValue.filter(appid => !this.names[appid]);
++        const uncached = [];
++        missing.forEach(appid => {
++          if (nameCache.has(appid)) this.$set(this.names, appid, nameCache.get(appid));
++          else uncached.push(appid);
++        });
++        let nextIndex = 0;
++        const worker = async () => {
++          while (nextIndex < uncached.length) {
++            const appid = uncached[nextIndex];
++            nextIndex += 1;
++            // eslint-disable-next-line no-await-in-loop
++            const name = await this.lookupName(appid);
++            if (name) this.$set(this.names, appid, name);
 +          }
-+        }));
++        };
++        await Promise.all(
++          Array.from({ length: Math.min(4, uncached.length) }, () => worker()),
++        );
++      },
++      lookupName(appid) {
++        if (nameCache.has(appid)) return Promise.resolve(nameCache.get(appid));
++        if (inFlight.has(appid)) return inFlight.get(appid);
++        const { botName } = this.schema;
++        const request = this.$http.get(`bot/${encodeURIComponent(botName)}/GamesSearch`, { q: `${appid}` })
++          .then(result => {
++            const list = (result && result[botName]) || [];
++            const hit = list.find(game => game.AppID === appid);
++            if (hit) nameCache.set(appid, hit.Name);
++            return hit ? hit.Name : null;
++          })
++          .catch(() => null) // Best effort: an unresolvable chip shows its appID
++          .finally(() => inFlight.delete(appid));
++        inFlight.set(appid, request);
++        return request;
++      },
++      showAllGames() {
++        this.visibleLimit = this.value.length;
++        this.resolveSelectedNames();
 +      },
 +      gameInitials(appid) {
 +        const name = this.gameNames[appid];
@@ -4323,12 +4591,15 @@ index 23e3071..d9e689d 100644
        },
 -      addElement({ appid }) {
 +      addElement({ appid, name }) {
-+        if (name) this.$set(this.names, appid, name);
++        if (name) {
++          nameCache.set(appid, name);
++          this.$set(this.names, appid, name);
++        }
          if (this.value.includes(appid)) return;
          this.value.push(appid);
        },
 diff --git a/src/components/Config/Fields/InputLabel.vue b/src/components/Config/Fields/InputLabel.vue
-index c18e604..724ea92 100644
+index c18e604..1a148f5 100644
 --- a/src/components/Config/Fields/InputLabel.vue
 +++ b/src/components/Config/Fields/InputLabel.vue
 @@ -1,7 +1,9 @@
@@ -4344,17 +4615,19 @@ index c18e604..724ea92 100644
    </label>
  </template>
  
-@@ -15,7 +17,7 @@
+@@ -15,8 +17,8 @@
      },
      computed: {
        showKey() {
 -        return this.label === 'IPCPassword' && this.$route.name === 'asf-config'
-+        return this.label === 'IPCPassword' && this.$route.name === 'config'
-           || this.label === 'SteamPassword' && this.$route.name === 'bot-config';
+-          || this.label === 'SteamPassword' && this.$route.name === 'bot-config';
++        return (this.label === 'IPCPassword' && this.$route.name === 'config')
++          || (this.label === 'SteamPassword' && this.$route.name === 'bot-config');
        },
      },
+     methods: {
 diff --git a/src/components/Config/Fields/InputList.vue b/src/components/Config/Fields/InputList.vue
-index fb6b92d..d88b1a8 100644
+index fb6b92d..da9e9d3 100644
 --- a/src/components/Config/Fields/InputList.vue
 +++ b/src/components/Config/Fields/InputList.vue
 @@ -1,17 +1,9 @@
@@ -4373,7 +4646,7 @@ index fb6b92d..d88b1a8 100644
 -          {{ $t('input-all-selected') }}
 -        </option>
 -      </select>
-+      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :empty-text="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
++      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :emptyText="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
  
        <div class="input-option__items">
          <button v-for="(item, index) in value" :key="index" class="button input-option__item" @click.prevent="removeElementAtIndex(index)">
@@ -4429,7 +4702,7 @@ index c7080a1..1eba539 100644
    };
  </script>
 diff --git a/src/components/Config/Fields/InputSelect.vue b/src/components/Config/Fields/InputSelect.vue
-index 4f81172..31a0616 100644
+index 4f81172..2ce1903 100644
 --- a/src/components/Config/Fields/InputSelect.vue
 +++ b/src/components/Config/Fields/InputSelect.vue
 @@ -1,6 +1,6 @@
@@ -4463,7 +4736,7 @@ index 4f81172..31a0616 100644
            {{ resolveKey(key) }} => {{ resolveValue(keyValue) }}
          </button>
        </div>
-@@ -48,13 +44,13 @@
+@@ -48,13 +44,12 @@
  <script>
    import { mapGetters } from 'vuex';
    import Multiselect from 'vue-multiselect';
@@ -4472,14 +4745,14 @@ index 4f81172..31a0616 100644
  
    export default {
      name: 'InputSelect',
-     components: {
+-    components: {
 -      Multiselect,
 -    },
-+      Multiselect, EnumDropdown },
++    components: { Multiselect, EnumDropdown },
      mixins: [Input],
      data() {
        return {
-@@ -63,6 +59,9 @@
+@@ -63,6 +58,9 @@
        };
      },
      computed: {
@@ -4489,7 +4762,7 @@ index 4f81172..31a0616 100644
        ...mapGetters({
          bots: 'bots/bots',
        }),
-@@ -90,6 +89,17 @@
+@@ -90,6 +88,17 @@
        this.elementValue = this.getDefaultValue();
      },
      methods: {
@@ -4497,7 +4770,7 @@ index 4f81172..31a0616 100644
 +        if (this.elementKey) {
 +          // A typed SteamID must be a SteamID, not free text that
 +          // the server then rejects (or stores as a bogus key).
-+          const key = this.elementKey.key;
++          const { key } = this.elementKey;
 +          if (!/^[1-9][0-9]{16,17}$/.test(`${key}`)) return false;
 +          this.addElement();
 +        }
@@ -4508,7 +4781,7 @@ index 4f81172..31a0616 100644
          return null;
        },
 diff --git a/src/components/Config/Fields/InputSet.vue b/src/components/Config/Fields/InputSet.vue
-index 0172bf2..47cfc29 100644
+index 0172bf2..e883c2e 100644
 --- a/src/components/Config/Fields/InputSet.vue
 +++ b/src/components/Config/Fields/InputSet.vue
 @@ -1,17 +1,9 @@
@@ -4527,7 +4800,7 @@ index 0172bf2..47cfc29 100644
 -          {{ $t('input-all-selected') }}
 -        </option>
 -      </select>
-+      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :empty-text="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
++      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :emptyText="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
  
        <div class="input-option__items">
          <button v-for="(item, index) in value" :key="index" class="button input-option__item" @click.prevent="removeElement(item)">
@@ -4669,7 +4942,7 @@ index 69f463d..c40f400 100644
        <span class="input-unknown">{{ $t('input-unknown-type') }}</span>
 diff --git a/src/components/Config/Tabs.vue b/src/components/Config/Tabs.vue
 new file mode 100644
-index 0000000..bbbddf7
+index 0000000..ac9c311
 --- /dev/null
 +++ b/src/components/Config/Tabs.vue
 @@ -0,0 +1,217 @@
@@ -4680,7 +4953,7 @@ index 0000000..bbbddf7
 +    class="config-tabs"
 +    :class="{
 +      'config-tabs--fade-left': canScrollLeft,
-+      'config-tabs--fade-right': canScrollRight,
++      'config-tabs--fade-right': canScrollRight
 +    }"
 +    :aria-label="label"
 +    @scroll="updateFade"
@@ -4820,7 +5093,7 @@ index 0000000..bbbddf7
 +        if (Date.now() < this.spyLockedUntil) return;
 +        if (!this.tabs.length) return;
 +
-+        const bar = this.$refs.bar;
++        const { bar } = this.$refs;
 +        const threshold = (bar ? bar.getBoundingClientRect().bottom : 0) + 24;
 +
 +        // At the very bottom of the scroll container the last
@@ -4853,13 +5126,13 @@ index 0000000..bbbddf7
 +      // more tabs behind them instead of hard-clipping a tab
 +      // mid-word against the bar edge.
 +      updateFade() {
-+        const bar = this.$refs.bar;
++        const { bar } = this.$refs;
 +        if (!bar) return;
 +        this.canScrollLeft = bar.scrollLeft > 4;
 +        this.canScrollRight = bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 4;
 +      },
 +      ensureActiveVisible() {
-+        const bar = this.$refs.bar;
++        const { bar } = this.$refs;
 +        const buttons = this.$refs.tabButtons || [];
 +        const index = this.tabs.findIndex(tab => tab.id === this.activeId);
 +        const button = buttons[index];
@@ -4892,10 +5165,10 @@ index 0000000..bbbddf7
 +</script>
 diff --git a/src/components/Config/ThemeAccent.vue b/src/components/Config/ThemeAccent.vue
 new file mode 100644
-index 0000000..0d8ff63
+index 0000000..71a6e4d
 --- /dev/null
 +++ b/src/components/Config/ThemeAccent.vue
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,135 @@
 +<template>
 +  <div class="theme-accent">
 +    <h3 class="theme-accent__title">{{ $t('theme') }}</h3>
@@ -4910,6 +5183,7 @@ index 0000000..0d8ff63
 +        :style="{ background: color.hex }"
 +        :title="color.name"
 +        :aria-label="color.name"
++        :aria-pressed="accent === color.hex ? 'true' : 'false'"
 +        @click="choose(color.hex)"
 +      >
 +        <span v-if="accent === color.hex">✔</span>
@@ -5031,10 +5305,10 @@ index 0000000..0d8ff63
 +  }
 +</style>
 diff --git a/src/components/MassEditor/Bots.vue b/src/components/MassEditor/Bots.vue
-index 431d125..edd9f00 100644
+index 431d125..360fcb4 100644
 --- a/src/components/MassEditor/Bots.vue
 +++ b/src/components/MassEditor/Bots.vue
-@@ -1,77 +1,134 @@
+@@ -1,77 +1,144 @@
  <template>
 -  <div class="mass-editor">
 -    <div class="mass-editor__title">
@@ -5069,7 +5343,7 @@ index 431d125..edd9f00 100644
 +      <div ref="scroll" class="mass-bots__scroll" @scroll="updateFade">
 +        <div class="mass-bots__grid">
 +          <button
-+            v-for="bot in filteredBots"
++            v-for="bot in visibleBots"
 +            :key="bot.name"
 +            type="button"
 +            class="mass-bot"
@@ -5081,12 +5355,15 @@ index 431d125..edd9f00 100644
 +            @click="$emit('update', bot)"
 +          >
 +            <span class="mass-bot__check">✓</span>
-+            <img class="mass-bot__avatar" :src="bot.avatarURL" :alt="bot.name">
++            <img class="mass-bot__avatar" loading="lazy" decoding="async" :src="bot.avatarURL" :alt="bot.name">
 +            <span class="mass-bot__name">{{ bot.viewableName }}</span>
 +            <span class="mass-bot__status">
 +              <span class="mass-bot__dot" :class="`mass-bot__dot--${bot.status}`"></span>
 +              {{ bot.statusText }}
 +            </span>
++          </button>
++          <button v-if="filteredBots.length > visibleLimit" type="button" class="mass-bot mass-bot--more" @click="visibleLimit += 60">
++            <span class="mass-bot__name">{{ $t('mass-editor-more', { n: filteredBots.length - visibleLimit }) }}</span>
            </button>
          </div>
        </div>
@@ -5152,6 +5429,7 @@ index 431d125..edd9f00 100644
 +    data() {
 +      return {
 +        search: '',
++        visibleLimit: 60,
 +        showAllSelected: false,
 +        scrolledToBottom: false,
 +      };
@@ -5167,6 +5445,11 @@ index 431d125..edd9f00 100644
 +        if (!query) return this.bots;
 +        return this.bots.filter(bot => bot.name.toLowerCase().includes(query)
 +          || (bot.viewableName && bot.viewableName.toLowerCase().includes(query)));
++      },
++      visibleBots() {
++        // Cap rendered bot tiles (each with an avatar) on very
++        // large farms; search still filters the full list.
++        return this.filteredBots.slice(0, this.visibleLimit);
 +      },
 +      visibleSelected() {
 +        return (this.showAllSelected) ? this.selectedBots : this.selectedBots.slice(0, 8);
@@ -5185,6 +5468,7 @@ index 431d125..edd9f00 100644
 +    },
 +    watch: {
 +      search() {
++        this.visibleLimit = 60;
 +        this.scrolledToBottom = false;
 +        this.$nextTick(this.updateFade);
        },
@@ -7017,7 +7301,7 @@ index c5babf6..0000000
 -</style>
 diff --git a/src/components/XRF/Bots.vue b/src/components/XRF/Bots.vue
 new file mode 100644
-index 0000000..f1d771b
+index 0000000..4d94a88
 --- /dev/null
 +++ b/src/components/XRF/Bots.vue
 @@ -0,0 +1,156 @@
@@ -7045,11 +7329,6 @@ index 0000000..f1d771b
 +    data() {
 +      return { waited: false };
 +    },
-+    mounted() {
-+      // Skeleton shimmer only while the first bot fetch is in flight;
-+      // after 2.5s an empty list is a real empty list, not loading.
-+      setTimeout(() => { this.waited = true; }, 2500);
-+    },
 +    computed: {
 +      ...mapGetters({
 +        bots: 'bots/bots',
@@ -7066,11 +7345,16 @@ index 0000000..f1d771b
 +        return visibleBots;
 +      },
 +    },
++    mounted() {
++      // Skeleton shimmer only while the first bot fetch is in flight;
++      // after 2.5s an empty list is a real empty list, not loading.
++      setTimeout(() => { this.waited = true; }, 2500);
++    },
 +    methods: {
 +      sortDefault() {
 +        if (!this.orderBotsNumeric) return undefined;
 +
-+        return function(a, b) {
++        return function compareNumeric(a, b) {
 +          return a.name - b.name;
 +        };
 +      },
@@ -7182,13 +7466,13 @@ similarity index 100%
 rename from src/components/ASF/BotsFilter.vue
 rename to src/components/XRF/BotsFilter.vue
 diff --git a/src/components/ASF/FarmingInfo.vue b/src/components/XRF/FarmingInfo.vue
-similarity index 58%
+similarity index 54%
 rename from src/components/ASF/FarmingInfo.vue
 rename to src/components/XRF/FarmingInfo.vue
-index 9a2996f..fca4b98 100644
+index 9a2996f..2e2914e 100644
 --- a/src/components/ASF/FarmingInfo.vue
 +++ b/src/components/XRF/FarmingInfo.vue
-@@ -1,7 +1,7 @@
+@@ -1,15 +1,14 @@
  <template>
    <div class="info-cards">
      <AsfFarmingInfoCard :title="$t('farming-info-games')" :value="gamesRemaining" icon="gamepad"></AsfFarmingInfoCard>
@@ -7197,15 +7481,17 @@ index 9a2996f..fca4b98 100644
      <AsfFarmingInfoCard :title="$t('farming-info-cards')" :value="cardsRemaining" icon="clone"></AsfFarmingInfoCard>
    </div>
  </template>
-@@ -15,19 +15,23 @@
+ 
+ <script>
+   import { mapGetters } from 'vuex';
+-  import humanizeDuration from 'humanize-duration';
+-  import getLocaleForHD from '../../utils/getLocaleForHD';
++  import humanizeDuration from '../../utils/humanizeDuration';
+   import AsfFarmingInfoCard from './FarmingInfoCard.vue';
+ 
    export default {
-     name: 'AsfFarmingInfo',
+@@ -17,31 +16,45 @@
      components: { AsfFarmingInfoCard },
-+    methods: {
-+      formatDuration(seconds) {
-+        return humanizeDuration(seconds * 1000, { language: getLocaleForHD() });
-+      },
-+    },
      computed: {
        ...mapGetters({ botsFarmingCount: 'bots/botsFarmingCount' }),
 -      timeRemaining() {
@@ -7227,7 +7513,12 @@ index 9a2996f..fca4b98 100644
          return this.$store.getters['bots/cardsRemaining'];
        },
      },
-@@ -35,13 +39,23 @@
++    methods: {
++      formatDuration(seconds) {
++        return humanizeDuration(seconds * 1000);
++      },
++    },
+   };
  </script>
  
  <style lang="scss">
@@ -7255,7 +7546,7 @@ index 9a2996f..fca4b98 100644
  </style>
 diff --git a/src/components/XRF/FarmingInfoCard.vue b/src/components/XRF/FarmingInfoCard.vue
 new file mode 100644
-index 0000000..37eb71a
+index 0000000..4b60236
 --- /dev/null
 +++ b/src/components/XRF/FarmingInfoCard.vue
 @@ -0,0 +1,98 @@
@@ -7314,9 +7605,9 @@ index 0000000..37eb71a
 +        }
 +        const from = this.shown;
 +        const start = performance.now();
-+        const step = (now) => {
++        const step = now => {
 +          const p = Math.min(1, (now - start) / 1100);
-+          const eased = 1 - Math.pow(1 - p, 3);
++          const eased = 1 - (1 - p) ** 3;
 +          this.shown = from + (target - from) * eased;
 +          if (p < 1) this._raf = requestAnimationFrame(step);
 +        };
@@ -7359,10 +7650,10 @@ index 0000000..37eb71a
 +</style>
 diff --git a/src/components/XRF/Log.vue b/src/components/XRF/Log.vue
 new file mode 100644
-index 0000000..abe0f16
+index 0000000..baabd07
 --- /dev/null
 +++ b/src/components/XRF/Log.vue
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,488 @@
 +<template>
 +  <div class="terminal-container">
 +    <div class="form-item">
@@ -7378,10 +7669,11 @@ index 0000000..abe0f16
 +      </div>
 +    </div>
 +
-+    <div ref="terminal" class="terminal" role="log" aria-label="Log">
-+      <div v-for="entry in log" :key="entry.id" class="terminal-message terminal-message--truncated">
++    <div ref="terminal" class="terminal" role="log" aria-label="Log" @scroll="onScroll">
++      <div v-if="topSpacerHeight" class="terminal-spacer" aria-hidden="true" :style="{ height: `${topSpacerHeight}px` }"></div>
++      <div v-for="entry in visibleLog" :key="entry.id" class="terminal-message terminal-message--truncated">
 +        <span class="terminal-message__content">
-+          <span v-if="entry.message.time && selectedLayout.includes('time')" class="terminal-message__time">[{{ handleTime(entry.message.time) }}]</span>
++          <span v-if="entry.message.time && selectedLayout.includes('time')" class="terminal-message__time">[{{ formatTime(entry) }}]</span>
 +          <span v-if="entry.message.process && selectedLayout.includes('process')" class="terminal-message__process">{{ entry.message.process }}</span>
 +          <span v-if="entry.message.level && selectedLayout.includes('level')" class="terminal-message__level" :class="`terminal-message__level--${entry.message.level.toLowerCase()}`">{{ entry.message.level }}</span>
 +          <span v-if="entry.message.logger && selectedLayout.includes('logger')" class="terminal-message__logger">{{ entry.message.logger }}</span>
@@ -7389,6 +7681,7 @@ index 0000000..abe0f16
 +          <span v-if="entry.message.text" class="terminal-message__text">{{ entry.message.text }}</span>
 +        </span>
 +      </div>
++      <div v-if="bottomSpacerHeight" class="terminal-spacer" aria-hidden="true" :style="{ height: `${bottomSpacerHeight}px` }"></div>
 +    </div>
 +  </div>
 +</template>
@@ -7401,6 +7694,16 @@ index 0000000..abe0f16
 +  // Live lines are capped so a long-lived tab cannot grow without
 +  // bound; history stays available through Load previous/download.
 +  const MAX_LIVE_LINES = 2000;
++  // Only a window of rows is in the DOM (2000 rows used to be
++  // ~12k nodes re-laid-out on every line). Scrolling towards an
++  // edge expands the window that way; spacers stand in for the
++  // unrendered rows so the scrollbar still spans the whole log.
++  const WINDOW_STEP = 300;
++  const WINDOW_MAX = 700;
++  // The server caps one NLog/File page at 1000 lines.
++  const MAX_FILE_PAGE = 1000;
++  const PING_INTERVAL = 20000;
++  const WATCHDOG_TIMEOUT = 55000;
 +
 +  export default {
 +    name: 'AsfLog',
@@ -7416,6 +7719,15 @@ index 0000000..abe0f16
 +        reconnectTimer: null,
 +        reconnectDelay: 1000,
 +        destroyed: false,
++        renderStart: 0,
++        renderEnd: 0,
++        estRowHeight: 19,
++        followTail: true,
++        pendingLines: [],
++        flushTimer: null,
++        pingTimer: null,
++        watchdogTimer: null,
++        lastSeenAt: 0,
 +      };
 +    },
 +    computed: {
@@ -7425,12 +7737,15 @@ index 0000000..abe0f16
 +        logInformation: 'settings/logInformation',
 +        logTimestamp: 'settings/logTimestamp',
 +      }),
++      effectiveCount() {
++        return Math.min(Math.max(this.count || 1, 1), MAX_FILE_PAGE);
++      },
 +      fullLogLoaded() {
 +        return this.initialized && this.lastAt <= 0;
 +      },
 +      loadLogText() {
 +        if (this.fullLogLoaded) return this.$t('log-previous-done');
-+        return this.$t('log-previous', { amount: this.count });
++        return this.$t('log-previous', { amount: this.effectiveCount });
 +      },
 +      selectedLayout() {
 +        return Array.from(this.logInformation.toString(2))
@@ -7440,43 +7755,106 @@ index 0000000..abe0f16
 +            return activeOptions;
 +          }, []);
 +      },
++      visibleLog() {
++        return this.log.slice(this.renderStart, this.renderEnd);
++      },
++      topSpacerHeight() {
++        return Math.round(this.renderStart * this.estRowHeight);
++      },
++      bottomSpacerHeight() {
++        return Math.round(Math.max(0, this.log.length - this.renderEnd) * this.estRowHeight);
++      },
 +    },
 +    watch: {
-+      log() {
-+        const { terminal } = this.$refs;
-+        if (!terminal) return;
-+        // Follow the tail only when the reader is already at it;
-+        // prepending history or reading older lines must not yank
-+        // the scroll position to the bottom.
-+        const nearBottom = terminal.scrollTop >= terminal.scrollHeight - terminal.clientHeight - 20;
-+        if (!nearBottom) return;
-+
-+        this.$nextTick(() => {
-+          if (this.$refs.terminal) {
-+            this.$refs.terminal.scrollTop = Math.max(0, this.$refs.terminal.scrollHeight - this.$refs.terminal.clientHeight);
-+          }
-+        });
++      password() {
++        // The IPC password changed (login/logout/password save):
++        // the live socket authenticated with the old one, so
++        // reconnect and re-authenticate with the new one.
++        if (this.destroyed) return;
++        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
++        this.reconnectTimer = null;
++        this.closeSocket();
++        this.connect();
 +      },
 +    },
 +    created() {
 +      this.connect();
 +    },
++    updated() {
++      this.measureRowHeight();
++    },
 +    beforeDestroy() {
 +      this.destroyed = true;
 +      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-+      if (this.ws) {
-+        this.ws.onclose = null;
-+        this.ws.close();
-+      }
++      if (this.flushTimer) clearTimeout(this.flushTimer);
++      this.stopHeartbeat();
++      this.closeSocket();
 +    },
 +    methods: {
 +      connect() {
-+        const websocketURL = `${window.__BASE_URL__.replace(/^http/, 'ws')}api/nlog${(this.password) ? `?password=${encodeURIComponent(this.password)}` : ''}`;
-+
-+        this.ws = new WebSocket(websocketURL);
-+        this.ws.onopen = () => { this.reconnectDelay = 1000; };
-+        this.ws.onmessage = this.onMessage.bind(this);
-+        this.ws.onclose = this.onClose.bind(this);
++        if (this.destroyed) return;
++        // No password in the URL: query strings land in proxy and
++        // server logs and browser history. Browsers cannot set
++        // headers on a WebSocket, so the password goes in the
++        // first message after the upgrade instead; the server
++        // streams nothing until it verifies (see nlog_ws).
++        const websocketURL = `${window.__BASE_URL__.replace(/^http/, 'ws')}api/nlog`;
++        const ws = new WebSocket(websocketURL);
++        this.ws = ws;
++        this.lastSeenAt = Date.now();
++        ws.onopen = () => {
++          if (this.ws !== ws) return;
++          this.reconnectDelay = 1000;
++          this.lastSeenAt = Date.now();
++          ws.send(JSON.stringify({ type: 'auth', password: this.password || null }));
++          this.startHeartbeat(ws);
++        };
++        ws.onmessage = event => {
++          if (this.ws === ws) this.onMessage(event);
++        };
++        ws.onclose = event => {
++          if (this.ws === ws) this.onClose(event);
++        };
++        ws.onerror = () => {};
++      },
++      closeSocket() {
++        this.stopHeartbeat();
++        if (this.ws) {
++          this.ws.onopen = null;
++          this.ws.onmessage = null;
++          this.ws.onclose = null;
++          this.ws.onerror = null;
++          try {
++            this.ws.close();
++          } catch (err) { /* already closed */ }
++          this.ws = null;
++        }
++      },
++      startHeartbeat(ws) {
++        this.stopHeartbeat();
++        // Application-level ping/pong: protocol pings are invisible
++        // to JS, so only a text pong (or a log line) proves the
++        // socket is alive. A half-open socket (sleeping laptop,
++        // dropped NAT) otherwise looks open forever.
++        this.pingTimer = setInterval(() => {
++          if (ws.readyState === WebSocket.OPEN) {
++            ws.send(JSON.stringify({ type: 'ping' }));
++          }
++        }, PING_INTERVAL);
++        this.watchdogTimer = setInterval(() => {
++          if (Date.now() - this.lastSeenAt > WATCHDOG_TIMEOUT) {
++            // Force the close path, which reconnects with backoff.
++            try {
++              ws.close();
++            } catch (err) { /* already closed */ }
++          }
++        }, 5000);
++      },
++      stopHeartbeat() {
++        if (this.pingTimer) clearInterval(this.pingTimer);
++        if (this.watchdogTimer) clearInterval(this.watchdogTimer);
++        this.pingTimer = null;
++        this.watchdogTimer = null;
 +      },
 +      makeEntry(message) {
 +        const entry = { id: this.nextId, type: 'in', message: this.parseMessage(message) };
@@ -7484,16 +7862,95 @@ index 0000000..abe0f16
 +        return entry;
 +      },
 +      onMessage(event) {
-+        let message;
++        this.lastSeenAt = Date.now();
++        let frame;
 +        try {
-+          message = JSON.parse(event.data).Result;
++          frame = JSON.parse(event.data);
 +        } catch (err) {
 +          return;
 +        }
-+        if (typeof message !== 'string') return;
-+        this.log.push(this.makeEntry(message));
++        // Control frames (auth-ok / pong) are not log lines.
++        if (!frame || typeof frame.Result !== 'string') return;
++        // Coalesce bursts into one render instead of one per line.
++        this.pendingLines.push(frame.Result);
++        if (!this.flushTimer) {
++          this.flushTimer = setTimeout(() => this.flushPending(), 50);
++        }
++      },
++      flushPending() {
++        this.flushTimer = null;
++        if (this.destroyed || !this.pendingLines.length) return;
++        const lines = this.pendingLines;
++        this.pendingLines = [];
++        const wasAtTail = this.renderEnd >= this.log.length;
++        lines.forEach(line => this.log.push(this.makeEntry(line)));
 +        if (this.log.length > MAX_LIVE_LINES) {
-+          this.log.splice(0, this.log.length - MAX_LIVE_LINES);
++          const removed = this.log.length - MAX_LIVE_LINES;
++          this.log.splice(0, removed);
++          this.renderStart = Math.max(0, this.renderStart - removed);
++          this.renderEnd = Math.max(this.renderStart, this.renderEnd - removed);
++        }
++        if (this.followTail || wasAtTail) this.renderEnd = this.log.length;
++        if (this.followTail) {
++          if (this.renderEnd - this.renderStart > WINDOW_MAX) {
++            this.renderStart = this.renderEnd - WINDOW_STEP;
++          }
++          this.scrollToBottom();
++        }
++      },
++      scrollToBottom() {
++        this.$nextTick(() => {
++          const { terminal } = this.$refs;
++          if (terminal) terminal.scrollTop = terminal.scrollHeight;
++        });
++      },
++      onScroll() {
++        const { terminal } = this.$refs;
++        if (!terminal) return;
++        const nearBottom = terminal.scrollTop >= terminal.scrollHeight - terminal.clientHeight - 20;
++        // Following the tail only while the reader is at it;
++        // reading older lines must not yank the scroll position.
++        this.followTail = nearBottom && this.renderEnd >= this.log.length;
++        if (terminal.scrollTop < 400 && this.renderStart > 0) this.expandWindowUp();
++        const renderedBottom = terminal.scrollHeight - this.bottomSpacerHeight;
++        if (this.renderEnd < this.log.length
++          && terminal.scrollTop + terminal.clientHeight > renderedBottom - 400) {
++          this.expandWindowDown();
++        }
++      },
++      expandWindowUp() {
++        const { terminal } = this.$refs;
++        const previousHeight = terminal ? terminal.scrollHeight : 0;
++        const previousTop = terminal ? terminal.scrollTop : 0;
++        this.renderStart = Math.max(0, this.renderStart - WINDOW_STEP);
++        // Keep the reader on the same line: the added rows and the
++        // shrunken spacer change the height by a measured delta.
++        this.$nextTick(() => {
++          if (this.$refs.terminal) {
++            this.$refs.terminal.scrollTop = previousTop
++              + (this.$refs.terminal.scrollHeight - previousHeight);
++          }
++        });
++      },
++      expandWindowDown() {
++        this.renderEnd = Math.min(this.log.length, this.renderEnd + WINDOW_STEP);
++        if (this.renderEnd - this.renderStart > WINDOW_MAX && !this.followTail) {
++          // Trim the top only when the reader is nowhere near it.
++          const { terminal } = this.$refs;
++          if (terminal && terminal.scrollTop > this.topSpacerHeight + 1000) {
++            this.renderStart = this.renderEnd - WINDOW_STEP;
++          }
++        }
++      },
++      measureRowHeight() {
++        const { terminal } = this.$refs;
++        const rendered = this.renderEnd - this.renderStart;
++        if (!terminal || rendered < 50) return;
++        const contentHeight = terminal.scrollHeight - this.topSpacerHeight - this.bottomSpacerHeight;
++        if (contentHeight <= 0) return;
++        const average = contentHeight / rendered;
++        if (average >= 10 && average <= 80 && Math.abs(average - this.estRowHeight) > 1) {
++          this.estRowHeight = average;
 +        }
 +      },
 +      parseMessage(message) {
@@ -7523,7 +7980,15 @@ index 0000000..abe0f16
 +        };
 +      },
 +      onClose(event) {
++        this.stopHeartbeat();
 +        if (this.destroyed) return;
++        if (event.code === 4401) {
++          // Auth rejected (wrong/changed password or banned):
++          // reconnecting would just rack up failed-auth counts.
++          // Re-check status so the router returns to Setup.
++          this.$store.dispatch('auth/updateStatus');
++          return;
++        }
 +        // Reconnect with backoff instead of leaving a dead log
 +        // page after a server restart or a dropped socket.
 +        if (event.code !== 1000) console.error(`Websocket closed! Error code: ${event.code}`);
@@ -7537,9 +8002,12 @@ index 0000000..abe0f16
 +        this.downloading = true;
 +
 +        try {
-+          const intMaxValue = 2_147_483_647;
-+          const fullLog = await this.$http.get(`nlog/file?count=${intMaxValue}`);
-+          downloadLog(fullLog.Content);
++          const fullLog = await this.$http.get(`nlog/file?count=${MAX_FILE_PAGE}`);
++          const { downloaded } = downloadLog(fullLog.Content || []);
++          const total = fullLog.TotalLines || downloaded;
++          if (total > downloaded) {
++            this.$info(this.$t('log-download-capped', { n: downloaded, total }));
++          }
 +        } catch (err) {
 +          this.$error(err.message);
 +        } finally {
@@ -7549,6 +8017,7 @@ index 0000000..abe0f16
 +      async onLoadPrevious() {
 +        if (this.loading || this.fullLogLoaded) return;
 +        this.loading = true;
++        this.followTail = false;
 +
 +        try {
 +          if (!this.initialized) {
@@ -7556,7 +8025,7 @@ index 0000000..abe0f16
 +            // overlap the live tail, so drop the overlapping
 +            // suffix before prepending, and remember where the
 +            // loaded history starts (absolute sequence numbers).
-+            const initialCall = await this.$http.get(`nlog/file?count=${this.count}`);
++            const initialCall = await this.$http.get(`nlog/file?count=${this.effectiveCount}`);
 +            this.totalLines = initialCall.TotalLines;
 +            const content = initialCall.Content || [];
 +            this.lastAt = this.totalLines - content.length;
@@ -7565,10 +8034,10 @@ index 0000000..abe0f16
 +            return;
 +          }
 +
-+          const previous = await this.$http.get(`nlog/file?count=${this.count}&lastAt=${this.lastAt}`);
++          const previous = await this.$http.get(`nlog/file?count=${this.effectiveCount}&lastAt=${this.lastAt}`);
 +          const content = previous.Content || [];
 +          this.lastAt -= content.length;
-+          if (content.length < this.count) this.lastAt = Math.min(this.lastAt, 0);
++          if (content.length < this.effectiveCount) this.lastAt = Math.min(this.lastAt, 0);
 +          this.prependHistory(content, false);
 +        } catch (err) {
 +          this.$error(err.message);
@@ -7580,13 +8049,23 @@ index 0000000..abe0f16
 +        let lines = content;
 +        if (dedupeTail && this.log.length) {
 +          // Find the longest overlap between the end of the
-+          // fetched page and the start of the live lines.
++          // fetched page and the start of the live lines. Texts
++          // are parsed once up front; re-parsing inside the size
++          // loop made this quadratic in the page size.
 +          const liveTexts = this.log.map(entry => entry.message.text);
++          const fetchedTexts = lines.map(line => this.parseMessage(line).text);
 +          let overlap = 0;
 +          const maxOverlap = Math.min(lines.length, liveTexts.length);
 +          for (let size = maxOverlap; size > 0; size -= 1) {
-+            const fetchedTail = lines.slice(lines.length - size).map(line => this.parseMessage(line).text);
-+            if (fetchedTail.every((text, index) => text === liveTexts[index])) {
++            const offset = fetchedTexts.length - size;
++            let matches = true;
++            for (let index = 0; index < size; index += 1) {
++              if (fetchedTexts[offset + index] !== liveTexts[index]) {
++                matches = false;
++                break;
++              }
++            }
++            if (matches) {
 +              overlap = size;
 +              break;
 +            }
@@ -7598,18 +8077,37 @@ index 0000000..abe0f16
 +        const { terminal } = this.$refs;
 +        const previousHeight = terminal ? terminal.scrollHeight : 0;
 +        const previousTop = terminal ? terminal.scrollTop : 0;
++        const added = lines.length;
 +        this.log = lines.map(line => this.makeEntry(line)).concat(this.log);
 +        // Load-previous respects the same cap as the live tail:
 +        // repeated clicks used to grow the DOM without bound. The
 +        // loaded (older) window is kept; the newest tail beyond
 +        // the cap remains available via download/reload.
 +        if (this.log.length > MAX_LIVE_LINES) this.log = this.log.slice(0, MAX_LIVE_LINES);
++        // Shift the render window with the lines it was showing,
++        // expanded upwards so the loaded history is visible.
++        this.renderEnd = Math.min(this.log.length, this.renderEnd + added);
++        this.renderStart = Math.max(0, this.renderStart + added - WINDOW_STEP);
++        if (this.renderEnd - this.renderStart > WINDOW_MAX) {
++          this.renderEnd = this.renderStart + WINDOW_MAX;
++        }
 +        // Keep the reader on the same line after prepending.
 +        this.$nextTick(() => {
 +          if (this.$refs.terminal) {
-+            this.$refs.terminal.scrollTop = previousTop + (this.$refs.terminal.scrollHeight - previousHeight);
++            this.$refs.terminal.scrollTop = previousTop
++              + (this.$refs.terminal.scrollHeight - previousHeight);
 +          }
 +        });
++      },
++      formatTime(entry) {
++        // Formatted once per entry (and again only if the user
++        // changes the timestamp format), not for every rendered
++        // row on every incoming line.
++        if (entry.timeTextFormat === this.logTimestamp && entry.timeText) return entry.timeText;
++        const text = this.handleTime(entry.message.time);
++        entry.timeText = text;
++        entry.timeTextFormat = this.logTimestamp;
++        return text;
 +      },
 +      handleTime(time) {
 +        const timeDateOptions = {
@@ -7638,6 +8136,11 @@ index 0000000..abe0f16
 +    display: flex;
 +    flex-direction: column;
 +	}
++
++  .terminal-spacer {
++    flex: none;
++    width: 100%;
++  }
 +</style>
 diff --git a/src/components/utils/FitText.vue b/src/components/utils/FitText.vue
 deleted file mode 100644
@@ -7757,7 +8260,7 @@ index fe1efb0..0000000
 -</style>
 diff --git a/src/directives/magnetic.js b/src/directives/magnetic.js
 new file mode 100644
-index 0000000..193093c
+index 0000000..e9a6306
 --- /dev/null
 +++ b/src/directives/magnetic.js
 @@ -0,0 +1,26 @@
@@ -7768,7 +8271,7 @@ index 0000000..193093c
 +  bind(el, binding) {
 +    const base = binding.value || '';
 +    if (!window.matchMedia('(hover: hover) and (pointer: fine) and (min-width: 701px)').matches) return;
-+    el._magneticMove = (e) => {
++    el._magneticMove = e => {
 +      const r = el.getBoundingClientRect();
 +      const dx = (e.clientX - r.left - r.width / 2) / r.width;
 +      const dy = (e.clientY - r.top - r.height / 2) / r.height;
@@ -9037,7 +9540,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..49b13b5 100644
+index d25fe57..583c842 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -9145,7 +9648,7 @@ index d25fe57..49b13b5 100644
    "config-no-changes": "You did not make any changes!",
    "config-not-saved": "Config was not saved.",
    "confirm": "Confirm",
-@@ -90,14 +94,12 @@
+@@ -90,20 +94,19 @@
    "confirmation-title": "Are you absolutely sure?",
    "connection": "Connection",
    "continue": "Continue",
@@ -9161,7 +9664,14 @@ index d25fe57..49b13b5 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -113,9 +115,10 @@
+   "encrypt": "Encrypt",
+   "encrypt-success": "Password successfully encrypted, remember to save your config.",
+   "error": "Error",
++  "error-unknown": "Something went wrong. Please try again.",
+   "farming": "Farming",
+   "farming-info-cards": "cards remaining",
+   "farming-info-games": "games remaining",
+@@ -113,9 +116,10 @@
    "hash-success": "Hash successfully generated, remember to save your config.",
    "info": "Info",
    "input-all-selected": "All values selected",
@@ -9175,7 +9685,7 @@ index d25fe57..49b13b5 100644
    "input-info-login": "You have not set a login name for this account.",
    "input-info-password": "You have not set a password for this account.",
    "input-info-steamguard": "This account is currently using Steam Guard.",
-@@ -139,10 +142,6 @@
+@@ -139,13 +143,10 @@
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -9185,8 +9695,13 @@ index d25fe57..49b13b5 100644
 -  "language-translation-medium": "{percent}% of selected language is translated!",
    "last-visited-page": "Last visited page",
    "log": "Log",
-   "log-download": "Download full log",
-@@ -154,7 +153,7 @@
+-  "log-download": "Download full log",
++  "log-download": "Download log",
++  "log-download-capped": "Downloaded the latest {n} of {total} log lines.",
+   "log-information": "Log information",
+   "log-information-description": "Select which logging information you want to be shown",
+   "log-information-level": "Level",
+@@ -154,7 +155,7 @@
    "log-information-time": "Time",
    "log-previous": "Load {amount} previous lines",
    "log-previous-amount": "Amount of previous lines",
@@ -9195,7 +9710,7 @@ index d25fe57..49b13b5 100644
    "log-previous-done": "Full log loaded",
    "log-timestamp": "Timestamp format",
    "log-timestamp-description": "Select how the timestamp should be formatted",
-@@ -164,27 +163,59 @@
+@@ -164,27 +165,59 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -9258,7 +9773,7 @@ index d25fe57..49b13b5 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -195,31 +226,21 @@
+@@ -195,31 +228,21 @@
    "notification-position-left-top": "Left top",
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
@@ -9267,7 +9782,8 @@ index d25fe57..49b13b5 100644
    "official": "Official",
    "other": "Other",
    "password": "Password",
-   "password-invalid": "Invalid password!",
+-  "password-invalid": "Invalid password!",
++  "password-invalid": "Invalid password! Repeated failures temporarily ban this address.",
    "performance": "Performance",
 -  "plugin-unknown-name": "Unknown plugin #{number}",
 -  "plugin-unknown-version": "Unknown version",
@@ -9293,17 +9809,19 @@ index d25fe57..49b13b5 100644
    "restart-failure": "Restart not detected within timeout",
    "restart-initiated": "Restarting...",
    "save": "Save",
-@@ -229,34 +250,27 @@
+@@ -229,34 +252,28 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
 -  "setup-network-error": "Lost connection to ASF. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
 -  "setup-no-ipc-password": "You forgot to set <code>IPCPassword</code> in ASF config. Read more about it <a target='_blank' rel='noreferrer noopener' href='https://github.com/JustArchiNET/ArchiSteamFarm/wiki/IPC#why-am-i-getting-403-forbidden-error-when-not-using-ipcpassword'>here</a>.",
 -  "setup-not-connected": "Unable to connect to ASF IPC server. Make sure ASF is running!",
+-  "setup-rate-limited": "You have been rate limited due to too many failed tries. Please try again in an hour.",
 +  "setup-network-error": "Lost connection to XRF. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
-+  "setup-no-ipc-password": "You forgot to set <code>IPCPassword</code> in the XRF config.",
++  "setup-no-ipc-password": "No <code>IPCPassword</code> is set, so the panel only answers local (loopback) requests. Set an IPC password in the XRF config to allow remote access.",
 +  "setup-not-connected": "Unable to connect to XRF IPC server. Make sure XRF is running!",
-   "setup-rate-limited": "You have been rate limited due to too many failed tries. Please try again in an hour.",
++  "setup-rate-limited": "Too many requests. Please wait a while and try again.",
++  "setup-forbidden": "This request was rejected as cross-origin. Open the panel from its own address, not through another site.",
    "setup-restart": "Restart in progress, please wait...",
    "setup-update": "Update in progress, please wait...",
    "shutdown": "Shutdown",
@@ -9336,7 +9854,7 @@ index d25fe57..49b13b5 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -270,17 +284,26 @@
+@@ -270,17 +287,26 @@
    "tooltip-instant": "Instant",
    "trade": "Trade",
    "ui-config": "UI Config",
@@ -18161,10 +18679,25 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..df34438 100644
+index a23a71d..0076df3 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
-@@ -20,20 +20,46 @@ export class Bot {
+@@ -12,6 +12,14 @@ export const BotStatus = {
+ 
+ export class Bot {
+   constructor(data) {
++    // Non-enumerable fingerprint of the raw payload, so the bots
++    // poll can reuse this object (and skip re-rendering its card)
++    // when a poll returns identical data. Non-enumerable keeps it
++    // out of Vue's reactivity walk and any serialization.
++    Object.defineProperty(this, '_fingerprint', {
++      value: JSON.stringify(data),
++      enumerable: false,
++    });
+     this.name = data.BotName;
+     this.nickname = data.Nickname;
+     this.steamid = data.s_SteamID;
+@@ -20,20 +28,46 @@ export class Bot {
      this.walletBalance = data.WalletBalance;
      this.walletBalanceDelayed = data.WalletBalanceDelayed;
      this.walletCurrency = data.WalletCurrency;
@@ -18212,7 +18745,7 @@ index a23a71d..df34438 100644
      if (!this.active) return BotStatus.DISABLED;
      if (!this.isConnected) return BotStatus.OFFLINE;
      if (this.paused || this.timeRemaining === '00:00:00') return BotStatus.ONLINE;
-@@ -42,10 +68,26 @@ export class Bot {
+@@ -42,10 +76,26 @@ export class Bot {
    }
  
    get statusText() {
@@ -18241,7 +18774,7 @@ index a23a71d..df34438 100644
      if (this.status === 'disabled' && this.requiredInput !== 0) return Vue.i18n.translate('bot-status-input');
  
      return statusText;
-@@ -128,6 +170,6 @@ export class Bot {
+@@ -128,6 +178,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
@@ -18250,18 +18783,27 @@ index a23a71d..df34438 100644
    return Object.keys(codes).find(value => codes[value] === currency);
  }
 diff --git a/src/plugins/http.js b/src/plugins/http.js
-index 7f1840e..7d9a73b 100644
+index 7f1840e..1050bd5 100644
 --- a/src/plugins/http.js
 +++ b/src/plugins/http.js
-@@ -1,6 +1,5 @@
+@@ -1,33 +1,57 @@
  import axios from 'axios';
 -
 -import * as storage from '../utils/storage';
 +import { injectUint64Twins } from '../utils/uint64';
  
  export class NotificationError extends Error {
-   constructor(message, result) {
-@@ -13,21 +12,36 @@ export class NotificationError extends Error {
+-  constructor(message, result) {
+-    super();
++  constructor(message, result, status) {
++    super(message || 'Request failed');
+ 
+-    this.message = message;
++    this.message = message || 'Request failed';
+     this.result = result;
++    this.status = status;
+ 
+     Object.setPrototypeOf(this, NotificationError.prototype);
    }
  }
  
@@ -18280,6 +18822,15 @@ index 7f1840e..7d9a73b 100644
 +  transformResponse: [data => {
 +    if (typeof data !== 'string' || !data) return data;
 +    try {
++      // Only responses that can carry a 64-bit config ID need the
++      // string-aware twin scan; running it over every poll/log/
++      // command response was quadratic-feeling work for nothing.
++      // The includes() probes are native and linear, and a hit
++      // inside a string value only costs one scan, never a wrong
++      // twin (the scanner itself is string-aware).
++      if (!data.includes('SteamOwnerID') && !data.includes('SteamMasterClanID')) {
++        return JSON.parse(data);
++      }
 +      return JSON.parse(injectUint64Twins(data));
 +    } catch (err) {
 +      return data;
@@ -18302,7 +18853,25 @@ index 7f1840e..7d9a73b 100644
      if (acceptedLanguages.includes(language)) continue;
      acceptedLanguages.push(language);
    }
-@@ -78,8 +92,12 @@ function catchError(err) {
+@@ -57,11 +81,14 @@ function extractResult(response) {
+ 
+ function checkForError(response) {
+   if (response.status !== 200) {
+-    if (response.status === 400 && response.data && response.data.Message) throw new NotificationError(response.data.Message);
+-    throw new NotificationError(`HTTP Error ${response.status}`, response.data);
++    // Surface the server's own message (e.g. the no-IPC-password
++    // loopback explanation) instead of a bare "HTTP Error 401";
++    // the numeric status rides along for callers that map it.
++    const message = (response.data && response.data.Message) || `HTTP Error ${response.status}`;
++    throw new NotificationError(message, response.data, response.status);
+   }
+ 
+-  if (response.data && !response.data.Success) throw new NotificationError(response.data.Message, response.data.result);
++  if (response.data && !response.data.Success) throw new NotificationError(response.data.Message, response.data.Result, response.status);
+   return response;
+ }
+ 
+@@ -78,8 +105,12 @@ function catchError(err) {
  }
  
  export function authenticate(password) {
@@ -18316,15 +18885,29 @@ index 7f1840e..7d9a73b 100644
  }
  
  export function get(endpoint, params = {}, options = {}) {
-@@ -99,7 +117,7 @@ export function command(...args) {
+@@ -99,11 +130,17 @@ export function command(...args) {
  }
  
  export function botAction(bots, action, params) {
 -  const botsString = (Array.isArray(bots)) ? bots.join(',') : bots;
+-  return http.post(`bot/${botsString}/${action}`, params).then(response => {
+-    if (!response.data.Success) throw response.data.Message;
+-    return response.data.Message;
+-  });
 +  const botsString = (Array.isArray(bots)) ? bots.map(bot => encodeURIComponent(bot)).join(',') : encodeURIComponent(bots);
-   return http.post(`bot/${botsString}/${action}`, params).then(response => {
-     if (!response.data.Success) throw response.data.Message;
-     return response.data.Message;
++  // Same error path as get/post: failures reject with a real
++  // NotificationError carrying .message. Throwing the raw server
++  // string here made every caller's err.message undefined, so the
++  // toast showed "undefined" instead of the failure reason.
++  return http.post(`bot/${botsString}/${action}`, params)
++    .then(response => {
++      checkForError(response);
++      return response.data.Message;
++    })
++    .catch(catchError);
+ }
+ 
+ export default {
 diff --git a/src/plugins/i18n.js b/src/plugins/i18n.js
 index 1d1802f..ecad321 100644
 --- a/src/plugins/i18n.js
@@ -18348,32 +18931,140 @@ index 1d1802f..ecad321 100644
    if (selectedLocale && availableLocales.includes(selectedLocale)) return selectedLocale;
  
 diff --git a/src/plugins/icons.js b/src/plugins/icons.js
-index 9e34627..aedcfe5 100644
+index 9e34627..3e1c788 100644
 --- a/src/plugins/icons.js
 +++ b/src/plugins/icons.js
-@@ -3,7 +3,7 @@ import { faGithub } from '@fortawesome/free-brands-svg-icons';
+@@ -1,66 +1,44 @@
+ import { library } from '@fortawesome/fontawesome-svg-core';
+-import { faGithub } from '@fortawesome/free-brands-svg-icons';
  
  import {
-   faWrench, faBars, faLaptop, faUsers, faFileAlt, faTachometerAlt, faPowerOff, faPause, faCogs,
+-  faWrench, faBars, faLaptop, faUsers, faFileAlt, faTachometerAlt, faPowerOff, faPause, faCogs,
 -  faClock, faTimesCircle, faCheckCircle, faEdit, faTimes, faSquare, faMoon, faPalette, faPlay,
-+  faClock, faTimesCircle, faCheckCircle, faEdit, faTimes, faSquare, faMoon, faSun, faPalette, faPlay, faRocket, faHand,
-   faQuestion, faPlus, faSpinner, faKey, faTrash, faCloudDownloadAlt, faSignOutAlt, faAngleDown,
-   faLanguage, faGamepad, faClone, faLock, faBookOpen, faCodeBranch, faHourglassEnd, faPaste,
-   faHourglassHalf, faHourglassStart, faRedoAlt, faClipboard, faPuzzlePiece, faUndoAlt, faEye,
-@@ -29,8 +29,11 @@ library.add(
+-  faQuestion, faPlus, faSpinner, faKey, faTrash, faCloudDownloadAlt, faSignOutAlt, faAngleDown,
+-  faLanguage, faGamepad, faClone, faLock, faBookOpen, faCodeBranch, faHourglassEnd, faPaste,
+-  faHourglassHalf, faHourglassStart, faRedoAlt, faClipboard, faPuzzlePiece, faUndoAlt, faEye,
+-  faEyeSlash, faChevronLeft, faChevronRight, faExclamation, faComments, faBan,
++  faWrench, faPowerOff, faPause, faClock, faTimes, faMoon, faSun,
++  faPlay, faRocket, faHand, faSpinner, faKey, faTrash, faAngleDown,
++  faGamepad, faClone, faHourglassEnd, faHourglassHalf,
++  faHourglassStart, faClipboard, faUndoAlt, faEye, faEyeSlash,
++  faChevronLeft, faChevronRight,
+ } from '@fortawesome/free-solid-svg-icons';
+ 
+ import { FontAwesomeIcon, FontAwesomeLayers } from '@fortawesome/vue-fontawesome';
+ 
++// Only icons actually referenced by a template are registered;
++// the old list carried ~25 dead icons (and the whole brands set
++// for a GitHub icon nothing renders) into the main bundle.
+ library.add(
+   faWrench,
+-  faBars,
+-  faLaptop,
+-  faUsers,
+-  faFileAlt,
+-  faTachometerAlt,
+   faPowerOff,
+   faPause,
+-  faCogs,
+   faClock,
+-  faTimesCircle,
+-  faCheckCircle,
+-  faEdit,
    faTimes,
-   faSquare,
+-  faSquare,
    faMoon,
+-  faPalette,
 +  faSun,
-   faPalette,
    faPlay,
+-  faQuestion,
+-  faPlus,
 +  faRocket,
 +  faHand,
-   faQuestion,
-   faPlus,
    faSpinner,
+   faKey,
+   faTrash,
+-  faCloudDownloadAlt,
+-  faSignOutAlt,
+   faAngleDown,
+-  faLanguage,
+   faGamepad,
+   faClone,
+-  faLock,
+-  faGithub,
+-  faBookOpen,
+-  faPaste,
+-  faExclamation,
+-  faCodeBranch,
+   faHourglassEnd,
+   faHourglassHalf,
+   faHourglassStart,
+-  faRedoAlt,
+   faClipboard,
+-  faPuzzlePiece,
+   faUndoAlt,
+   faEye,
+   faEyeSlash,
+   faChevronLeft,
+   faChevronRight,
+-  faComments,
+-  faBan,
+ );
+ 
+ export default {
+diff --git a/src/plugins/notifications.js b/src/plugins/notifications.js
+index 9bb3116..957d45c 100644
+--- a/src/plugins/notifications.js
++++ b/src/plugins/notifications.js
+@@ -15,7 +15,9 @@ export default {
+     });
+ 
+     Vue.prototype.$error = function notifyError(message) {
+-      Vue.prototype.$snotify.error(message, this.$t('error'));
++      // Never toast "undefined": a rejection without a message
++      // still owes the user an explanation.
++      Vue.prototype.$snotify.error(message || this.$t('error-unknown'), this.$t('error'));
+     };
+ 
+     Vue.prototype.$success = function notifySuccess(message) {
+diff --git a/src/router/index.js b/src/router/index.js
+index d94085a..18137e7 100644
+--- a/src/router/index.js
++++ b/src/router/index.js
+@@ -16,14 +16,26 @@ const router = new VueRouter({
+ 
+ router.beforeEach(async (routeTo, routeFrom, next) => {
+   const noPasswordRequired = routeTo.matched.every(route => route.meta.noPasswordRequired);
+-  if (storage.get('first-time', true) && routeTo.name !== 'welcome') next({ name: 'welcome' });
+-  else if (noPasswordRequired || await store.dispatch('auth/validate')) next();
+-  else next({ name: 'setup' });
++  if (storage.get('first-time', true) && routeTo.name !== 'welcome') {
++    // Keep the deep link through the welcome/setup detour instead
++    // of dropping the user on Bots after login.
++    const query = (routeTo.name && routeTo.name !== 'home') ? { redirect: routeTo.fullPath } : {};
++    next({ name: 'welcome', query });
++  } else if (noPasswordRequired || await store.dispatch('auth/validate')) next();
++  else {
++    // Refresh/deep link with no password in memory (it is never
++    // persisted): remember where the user was headed so Setup can
++    // return there - bot modal included - after login.
++    const query = (routeTo.name && routeTo.name !== 'home') ? { redirect: routeTo.fullPath } : {};
++    next({ name: 'setup', query });
++  }
+ });
+ 
+ router.afterEach(to => {
+-  if (to.name === 'setup') return;
+-  storage.set('last-visited-page', to.name);
++  if (to.name === 'setup' || to.name === 'welcome') return;
++  // A modal route name cannot be a landing page (it needs a bot
++  // param); remember the page underneath it instead.
++  storage.set('last-visited-page', to.meta.modal ? (to.meta.closeRoute || 'bots') : to.name);
+ });
+ 
+ router.onError(err => {
 diff --git a/src/router/routes.js b/src/router/routes.js
-index 4336414..c7e451c 100644
+index 4336414..253028f 100644
 --- a/src/router/routes.js
 +++ b/src/router/routes.js
 @@ -2,11 +2,9 @@ import store from '../store';
@@ -18390,7 +19081,7 @@ index 4336414..c7e451c 100644
    botBgr: 'bot-bgr',
    botConfig: 'bot-config',
    botCopy: 'bot-copy',
-@@ -15,14 +13,13 @@ const routes = {
+@@ -15,22 +13,26 @@ const routes = {
    botInput: 'bot-input',
    bots: 'bots',
    commands: 'commands',
@@ -18406,7 +19097,30 @@ index 4336414..c7e451c 100644
    setup: 'setup',
    uiConfig: 'ui-config',
    welcome: 'welcome',
-@@ -79,10 +76,15 @@ export default [
+ };
+ 
++// Only plain pages can be a landing view: a stored modal/setup/
++// welcome name (older panels recorded modal visits) would strand
++// the root redirect on a route that needs params or auth detours.
++const landingViews = [routes.bots, routes.commands, routes.log, routes.config, routes.massEditor];
++
+ let defaultView = store.getters['settings/defaultView'];
+ if (defaultView === '_last-visited-page') defaultView = storage.get('last-visited-page', routes.home);
+-if (!Object.values(routes).includes(defaultView)) {
++if (!landingViews.includes(defaultView)) {
+   defaultView = routes.bots;
+   store.dispatch('settings/setDefaultView', routes.bots);
+ }
+@@ -59,7 +61,7 @@ export default [
+         storage.set('setup-complete', true);
+         let defaultView = store.getters['settings/defaultView'];
+         if (defaultView === '_last-visited-page') defaultView = storage.get('last-visited-page', routes.bots);
+-        if (!Object.values(routes).includes(defaultView) || defaultView === routes.home) {
++        if (!landingViews.includes(defaultView)) {
+           defaultView = routes.bots;
+           store.dispatch('settings/setDefaultView', routes.bots);
+         }
+@@ -79,10 +81,15 @@ export default [
        update: false,
      },
    },
@@ -18423,7 +19137,7 @@ index 4336414..c7e451c 100644
    },
    {
      path: '/welcome',
-@@ -90,16 +92,6 @@ export default [
+@@ -90,16 +97,6 @@ export default [
      component: () => import('../views/Welcome.vue'),
      meta: { noPasswordRequired: true },
    },
@@ -18440,7 +19154,7 @@ index 4336414..c7e451c 100644
    {
      path: '/bots',
      name: routes.bots,
-@@ -168,32 +160,6 @@ export default [
+@@ -168,32 +165,6 @@ export default [
        closeRoute: routes.bots,
      },
    },
@@ -18473,7 +19187,7 @@ index 4336414..c7e451c 100644
    {
      path: '/bot/:bot/input/:type',
      name: routes.botInput,
-@@ -245,20 +211,20 @@ export default [
+@@ -245,20 +216,20 @@ export default [
      component: () => import('../views/Log.vue'),
    },
    {
@@ -18581,10 +19295,10 @@ index 2f6acc3..764d711 100644
  };
  
 diff --git a/src/store/modules/bots.js b/src/store/modules/bots.js
-index 8fcc50e..47f1007 100644
+index 8fcc50e..6f9284d 100644
 --- a/src/store/modules/bots.js
 +++ b/src/store/modules/bots.js
-@@ -1,13 +1,40 @@
+@@ -1,45 +1,175 @@
 +import Vue from 'vue';
  import * as http from '../../plugins/http';
  import { Bot } from '../../models/Bot';
@@ -18614,11 +19328,20 @@ index 8fcc50e..47f1007 100644
 +
  export const state = {
    bots: {},
++  // True once the first bot list has actually arrived. Bot modals
++  // opened by deep link/refresh must wait for this instead of
++  // bouncing to Bots because the poll has not landed yet; only a
++  // loaded list that lacks the bot means it does not exist.
++  loaded: false,
  };
  
  export const mutations = {
-   setBots: (state, bots) => (state.bots = bots),
+-  setBots: (state, bots) => (state.bots = bots),
 -  setBot: (state, bot) => (state.bots[bot.name] = bot),
++  setBots: (state, bots) => {
++    state.bots = bots;
++    state.loaded = true;
++  },
 +  // Vue.set: a brand-new bot key must be reactive, plain assignment
 +  // on an existing object is not observed by Vue 2.
 +  setBot: (state, bot) => Vue.set(state.bots, bot.name, bot),
@@ -18626,22 +19349,48 @@ index 8fcc50e..47f1007 100644
    updateBot: (state, { name, ...changes }) => {
      if (!state.bots[name]) return;
      Object.keys(changes).forEach(key => {
-@@ -17,29 +44,83 @@ export const mutations = {
+       state.bots[name][key] = changes[key];
+     });
++    // Optimistic local edits diverge from the payload fingerprint:
++    // the next poll must replace this object even if the server
++    // payload is unchanged, or a rejected action's optimistic
++    // state would stick forever.
++    Object.defineProperty(state.bots[name], '_dirty', {
++      value: true, configurable: true, enumerable: false,
++    });
+   },
  };
  
  export const actions = {
 -  init: async ({ dispatch }) => {
 -    setInterval(() => dispatch('updateBots'), 2500);
 +  init: async ({ dispatch, state }) => {
++    let timer = null;
++    let schedule;
 +    const poll = async () => {
++      timer = null;
 +      await dispatch('updateBots');
 +      // Poll faster only while a bot is queued/starting/stopping so
-+      // the Start/Stop button tracks the transition closely.
++      // the Start/Stop button tracks the transition closely. A
++      // hidden tab polls slowly instead of waking every 2.5s for
++      // a page nobody is looking at.
 +      const transitional = Object.values(state.bots).some(bot => bot.lifecycleTransitional);
-+      setTimeout(poll, transitional ? 1000 : 2500);
++      let delay = transitional ? 1000 : 2500;
++      if (document.hidden) delay = 30000;
++      schedule(delay);
++    };
++    schedule = delay => {
++      if (timer) clearTimeout(timer);
++      timer = setTimeout(poll, delay);
 +    };
 +
-+    setTimeout(poll, 2500);
++    // Coming back to the tab refreshes immediately rather than
++    // showing up-to-30s-old state until the slow poll fires.
++    document.addEventListener('visibilitychange', () => {
++      if (!document.hidden) schedule(0);
++    });
++
++    schedule(2500);
    },
    onAuth: async ({ dispatch }) => {
      dispatch('updateBots');
@@ -18660,10 +19409,21 @@ index 8fcc50e..47f1007 100644
 +    const sequence = nextFetchSequence();
      try {
 -      const response = await http.get('bot/asf');
-+      const response = await http.get('bot/xrf');
-       // eslint-disable-next-line no-sequences
+-      // eslint-disable-next-line no-sequences
 -      commit('setBots', Object.values(response).map(data => new Bot(data)).reduce((bots, bot) => ((bots[bot.name] = bot), bots), {}));
-+      const fresh = Object.values(response).map(data => new Bot(data)).reduce((bots, bot) => ((bots[bot.name] = bot), bots), {});
++      const response = await http.get('bot/xrf');
++      const fresh = {};
++      Object.values(response).forEach(data => {
++        const bot = new Bot(data);
++        // Reuse the previous object when the payload is identical:
++        // replacing every bot every 2.5s re-rendered every card
++        // (and the Mass Editor selection) even when nothing had
++        // changed.
++        const previous = state.bots[bot.name];
++        fresh[bot.name] = (previous && !previous._dirty && previous._fingerprint === bot._fingerprint)
++          ? previous
++          : bot;
++      });
 +      const merged = {};
 +      Object.entries(fresh).forEach(([name, bot]) => {
 +        if (claimBotCommit(name, sequence)) {
@@ -18689,7 +19449,14 @@ index 8fcc50e..47f1007 100644
 +      Object.keys(committedSequences).forEach(name => {
 +        if (!(name in merged)) delete committedSequences[name];
 +      });
-+      commit('setBots', merged);
++      // Commit only on a real change (new/removed bot or a
++      // replaced object); an identical poll must not invalidate
++      // every getter and component watching the list. The first
++      // load still commits so `loaded` flips for deep links.
++      const unchanged = state.loaded
++        && Object.keys(merged).length === Object.keys(state.bots).length
++        && Object.entries(merged).every(([name, bot]) => state.bots[name] === bot);
++      if (!unchanged) commit('setBots', merged);
      } catch (err) {
        dispatch('auth/updateStatus', '', { root: true });
 +    } finally {
@@ -18717,11 +19484,12 @@ index 8fcc50e..47f1007 100644
      } catch (err) {
        console.warn(err.message);
      }
-@@ -51,7 +132,7 @@ export const actions = {
+@@ -51,7 +181,8 @@ export const actions = {
  };
  
  export const getters = {
 -  bots: state => Object.values(state.bots).sort((a, b) => (a.name > b.name ? 1 : -1)),
++  loaded: state => state.loaded,
 +  bots: state => Object.values(state.bots).filter(Boolean).sort((a, b) => (a.name > b.name ? 1 : -1)),
    bot: state => name => state.bots[name],
    status: (state, getters) => status => getters.bots.filter(bot => bot.status === status),
@@ -18861,20 +19629,25 @@ index 0bb898d..78d3f69 100644
    selectedBots: state => state.selectedBots,
    timestamps: state => state.timestamps,
 diff --git a/src/store/modules/storage.js b/src/store/modules/storage.js
-index 11ce0ec..e171eab 100644
+index 11ce0ec..a311117 100644
 --- a/src/store/modules/storage.js
 +++ b/src/store/modules/storage.js
-@@ -1,50 +1,105 @@
+@@ -1,50 +1,163 @@
  import * as http from '../../plugins/http';
  import * as storage from '../../utils/storage';
  
-+// Dark mode is the only server-stored UI preference left (the theme
-+// picker is gone). The choice is timestamped locally and on the
-+// server, and only the darkMode fields are posted — the old code
-+// posted the whole state snapshot, so a stale tab could overwrite a
-+// newer choice from another tab/device, and the server value always
-+// overwrote a newer explicit local choice (e.g. toggled on the
-+// login page, where the post 401s) on the next load.
++// Dark mode and theme accent are server-stored UI preferences.
++// Each choice is timestamped locally and on the server, and the
++// newer timestamp wins per field (last-writer-wins across tabs
++// and devices): a stale tab cannot overwrite a newer choice from
++// another device, and the server value never overwrites a newer
++// explicit local choice (e.g. toggled on the login page, where
++// the post 401s) on the next load.
++//
++// The storage endpoint replaces the whole xrfui-settings value,
++// so every post carries the merged snapshot of both preferences
++// with their timestamps. Posting only { darkMode } used to wipe
++// the stored accent, and posting only { accent } wiped dark mode.
  export const state = {
 -  theme: 'blue',
    darkMode: false,
@@ -18882,8 +19655,27 @@ index 11ce0ec..e171eab 100644
 +  // Theme accent (user-approved preview 2026-12-13): recolors every
 +  // glow/highlight effect. Default is the brand orange.
 +  accent: '#e86a2c',
++  accentAt: 0,
  };
  
++function snapshot(state) {
++  return {
++    darkMode: state.darkMode,
++    darkModeAt: state.darkModeAt,
++    accent: state.accent,
++    accentAt: state.accentAt,
++  };
++}
++
++function postSnapshot(state) {
++  // Best effort: on the login page this 401s, local storage (with
++  // its timestamp) already saved the choice, and the next load
++  // re-posts the merged snapshot if local is newer.
++  http.post('/storage/xrfui-settings', snapshot(state)).catch(() => {});
++}
++
++let accentPostTimer = null;
++
  export const mutations = {
 -  changeTheme: (state, theme) => (state.theme = theme),
 -  setDarkMode: (state, value) => (state.darkMode = value),
@@ -18892,8 +19684,9 @@ index 11ce0ec..e171eab 100644
 +    state.darkMode = value;
 +    if (at) state.darkModeAt = at;
 +  },
-+  setAccent: (state, value) => {
++  setAccent: (state, { value, at }) => {
 +    state.accent = value;
++    if (at) state.accentAt = at;
 +  },
  };
  
@@ -18901,8 +19694,9 @@ index 11ce0ec..e171eab 100644
 -  init: async ({ commit }) => {
 +  init: async ({ commit, state }) => {
 +    const localAccent = storage.get('layout:accent');
++    const localAccentAt = storage.get('layout:accent-at', 0) || 0;
 +    if (typeof localAccent === 'string' && /^#[0-9a-f]{6}$/i.test(localAccent)) {
-+      commit('setAccent', localAccent);
++      commit('setAccent', { value: localAccent, at: localAccentAt });
 +    }
 +
 +    const localDarkMode = storage.get('layout:dark-mode');
@@ -18917,16 +19711,23 @@ index 11ce0ec..e171eab 100644
 +    // Keep other tabs in sync instead of letting each tab keep (and
 +    // later re-post) its own stale snapshot.
 +    window.addEventListener('storage', event => {
-+      if (event.key !== 'xrf-ui:layout:dark-mode') return;
 +      try {
-+        const value = JSON.parse(event.newValue);
-+        if (typeof value === 'boolean') {
-+          commit('setDarkMode', { value, at: storage.get('layout:dark-mode-at', 0) || 0 });
++        if (event.key === 'xrf-ui:layout:dark-mode') {
++          const value = JSON.parse(event.newValue);
++          if (typeof value === 'boolean') {
++            commit('setDarkMode', { value, at: storage.get('layout:dark-mode-at', 0) || 0 });
++          }
++        } else if (event.key === 'xrf-ui:layout:accent') {
++          const value = JSON.parse(event.newValue);
++          if (typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)) {
++            commit('setAccent', { value, at: storage.get('layout:accent-at', 0) || 0 });
++          }
 +        }
 +      } catch (err) { /* ignore malformed values */ }
 +    });
 +
-+    const atBeforeFetch = state.darkModeAt;
++    const darkAtBeforeFetch = state.darkModeAt;
++    const accentAtBeforeFetch = state.accentAt;
 +
      try {
 -      // get and set config from local storage
@@ -18943,24 +19744,43 @@ index 11ce0ec..e171eab 100644
 -      if (asfTheme) commit('changeTheme', asfTheme);
 -      if (asfDarkmode) commit('setDarkMode', asfDarkmode);
 +      const response = await http.get('/storage/xrfui-settings');
-+      const { darkMode: serverDarkMode, darkModeAt: serverAt = 0, accent: serverAccent } = response || {};
++      const {
++        darkMode: serverDarkMode,
++        darkModeAt: serverAt = 0,
++        accent: serverAccent,
++        accentAt: serverAccentAt = 0,
++      } = response || {};
 +
-+      if (typeof localAccent !== 'string' && typeof serverAccent === 'string'
-+        && /^#[0-9a-f]{6}$/i.test(serverAccent)) {
-+        commit('setAccent', serverAccent);
++      // Accent, same LWW rule as dark mode. A server accent
++      // without a timestamp (stored by an older panel) applies
++      // only when there is no explicit local choice.
++      const accentChangedDuringFetch = state.accentAt !== accentAtBeforeFetch;
++      if (!accentChangedDuringFetch && typeof serverAccent === 'string'
++        && /^#[0-9a-f]{6}$/i.test(serverAccent)
++        && (serverAccentAt > state.accentAt
++          || (typeof localAccent !== 'string' && serverAccentAt === 0))) {
++        commit('setAccent', { value: serverAccent, at: serverAccentAt });
 +        storage.set('layout:accent', serverAccent);
++        if (serverAccentAt) storage.set('layout:accent-at', serverAccentAt);
 +      }
 +
 +      // Apply the server value only when it is newer than the local
 +      // choice and the user has not toggled while the fetch was in
 +      // flight. A server value without a timestamp (stored by an
 +      // older panel) never overrides an explicit local choice.
-+      const toggledDuringFetch = state.darkModeAt !== atBeforeFetch;
++      const toggledDuringFetch = state.darkModeAt !== darkAtBeforeFetch;
 +      if (!toggledDuringFetch && typeof serverDarkMode === 'boolean'
 +        && (serverAt > state.darkModeAt || (typeof localDarkMode !== 'boolean' && serverAt === 0))) {
 +        commit('setDarkMode', { value: serverDarkMode, at: serverAt });
 +        storage.set('layout:dark-mode', serverDarkMode);
 +        if (serverAt) storage.set('layout:dark-mode-at', serverAt);
++      }
++
++      // Heal the server copy when local choices are newer (e.g.
++      // made on the login page where the post 401'd, or stored by
++      // an older panel that wiped the other field).
++      if (state.darkModeAt > serverAt || state.accentAt > serverAccentAt) {
++        postSnapshot(state);
 +      }
      } catch (err) {
        console.warn(err.message);
@@ -18976,19 +19796,25 @@ index 11ce0ec..e171eab 100644
 +    commit('setDarkMode', { value, at });
 +    storage.set('layout:dark-mode', value);
 +    storage.set('layout:dark-mode-at', at);
-+    // Best effort: on the login page this 401s, local storage (with
-+    // its timestamp) already saved the choice.
-+    http.post('/storage/xrfui-settings', { darkMode: value, darkModeAt: at }).catch(() => {});
++    postSnapshot(state);
    },
 -  toggleDarkMode: ({ commit, getters }) => {
 -    commit('toggleDarkMode');
 -    storage.set('layout:dark-mode', getters.darkMode);
 -    http.post('/storage/asfui-settings', state);
-+  setAccent: ({ commit }, value) => {
++  setAccent: ({ commit, state }, value) => {
 +    if (!/^#[0-9a-f]{6}$/i.test(value)) return;
-+    commit('setAccent', value);
++    const at = Date.now();
++    commit('setAccent', { value, at });
 +    storage.set('layout:accent', value);
-+    http.post('/storage/xrfui-settings', { accent: value }).catch(() => {});
++    storage.set('layout:accent-at', at);
++    // The custom colour input fires continuously while picking;
++    // apply locally at once but post only the settled value.
++    if (accentPostTimer) clearTimeout(accentPostTimer);
++    accentPostTimer = setTimeout(() => {
++      accentPostTimer = null;
++      postSnapshot(state);
++    }, 400);
    },
  };
  
@@ -18998,34 +19824,44 @@ index 11ce0ec..e171eab 100644
 +  accent: state => state.accent,
  };
 diff --git a/src/store/modules/asf.js b/src/store/modules/xrf.js
-similarity index 73%
+similarity index 51%
 rename from src/store/modules/asf.js
 rename to src/store/modules/xrf.js
-index 79ec151..e65f5ed 100644
+index 79ec151..432bae4 100644
 --- a/src/store/modules/asf.js
 +++ b/src/store/modules/xrf.js
-@@ -3,6 +3,8 @@ import Vue from 'vue';
+@@ -1,28 +1,8 @@
+-import * as humanizeDuration from 'humanize-duration';
+ import Vue from 'vue';
++import { humanizeUptime } from '../../utils/humanizeDuration';
  import * as http from '../../plugins/http';
- import { getResponseBody } from '../../utils/swagger/parse';
+-import { getResponseBody } from '../../utils/swagger/parse';
  
-+let updateInFlight = false;
-+
- const humanizer = humanizeDuration.humanizer({
-   language: 'shortEn',
-   units: ['d', 'h', 'm', 's'],
-@@ -18,22 +20,14 @@ const humanizer = humanizeDuration.humanizer({
-   },
- });
- 
+-const humanizer = humanizeDuration.humanizer({
+-  language: 'shortEn',
+-  units: ['d', 'h', 'm', 's'],
+-  round: true,
+-  delimiter: ' ',
+-  languages: {
+-    shortEn: {
+-      d: () => 'd',
+-      h: () => 'h',
+-      m: () => 'm',
+-      s: () => 's',
+-    },
+-  },
+-});
+-
 -export const UPDATECHANNEL = {
 -  NONE: 0,
 -  STABLE: 1,
 -  PRERELEASE: 2,
 -};
--
++let updateInFlight = false;
+ 
  export const state = {
    memoryUsage: 0,
-   startTime: null,
+@@ -30,10 +10,8 @@ export const state = {
    buildVariant: null,
    version: null,
    uptime: '0s',
@@ -19036,7 +19872,7 @@ index 79ec151..e65f5ed 100644
    service: false,
    currencyCodes: {},
  };
-@@ -43,17 +37,14 @@ export const mutations = {
+@@ -43,54 +21,82 @@ export const mutations = {
    updateStartTime: (state, startTime) => (state.startTime = startTime),
    updateVersion: (state, version) => (state.version = version),
    updateBuildVariant: (state, buildVariant) => (state.buildVariant = buildVariant),
@@ -19045,7 +19881,8 @@ index 79ec151..e65f5ed 100644
      if (!state.startTime) return;
  
      const timeDiff = Date.now() - state.startTime.getTime();
-     state.uptime = (timeDiff > 0) ? humanizer(timeDiff) : Vue.i18n.translate('error');
+-    state.uptime = (timeDiff > 0) ? humanizer(timeDiff) : Vue.i18n.translate('error');
++    state.uptime = (timeDiff > 0) ? humanizeUptime(timeDiff) : Vue.i18n.translate('error');
    },
 -  updateUpdateChannel: (state, updateChannel) => (state.updateChannel = updateChannel),
    updateSteamOwnerID: (state, steamOwnerID) => (state.steamOwnerID = steamOwnerID),
@@ -19054,8 +19891,25 @@ index 79ec151..e65f5ed 100644
    updateService: (state, service) => (state.service = service),
    updateCurrencyCodes: (state, currencyCodes) => (state.currencyCodes = currencyCodes),
  };
-@@ -64,33 +55,42 @@ export const actions = {
-     setInterval(() => dispatch('update'), 60000);
+ 
+ export const actions = {
+   init: async ({ dispatch, commit }) => {
+-    setInterval(() => commit('calculateUptime'), 1000);
+-    setInterval(() => dispatch('update'), 60000);
++    // Uptime/version polling pauses in a hidden tab (nothing is
++    // on screen to update) and refreshes on return.
++    setInterval(() => {
++      if (!document.hidden) commit('calculateUptime');
++    }, 1000);
++    setInterval(() => {
++      if (!document.hidden) dispatch('update');
++    }, 60000);
++    document.addEventListener('visibilitychange', () => {
++      if (!document.hidden) {
++        commit('calculateUptime');
++        dispatch('update');
++      }
++    });
      dispatch('setCurrencyCodes');
    },
 -  onAuth: async ({ dispatch }) => {
@@ -19063,7 +19917,10 @@ index 79ec151..e65f5ed 100644
      await dispatch('update');
 +    if (!Object.keys(state.currencyCodes).length) dispatch('setCurrencyCodes');
    },
-   update: async ({ dispatch, commit, rootGetters }) => {
+-  update: async ({ dispatch, commit, rootGetters }) => {
++  update: async ({
++    dispatch, commit, state, rootGetters,
++  }) => {
      if (!rootGetters['auth/authenticated']) return;
 +    if (updateInFlight) return;
 +    updateInFlight = true;
@@ -19072,7 +19929,13 @@ index 79ec151..e65f5ed 100644
 -      const response = await http.get('asf');
 +      const response = await http.get('xrf');
        commit('updateMemoryUsage', response.MemoryUsage);
-       commit('updateStartTime', new Date(response.ProcessStartTime));
+-      commit('updateStartTime', new Date(response.ProcessStartTime));
++      // A fresh Date object every poll invalidated uptime
++      // watchers even when the process had not restarted.
++      const startTime = new Date(response.ProcessStartTime);
++      if (!state.startTime || state.startTime.getTime() !== startTime.getTime()) {
++        commit('updateStartTime', startTime);
++      }
        commit('updateVersion', response.Version);
        commit('updateBuildVariant', response.BuildVariant);
        commit('calculateUptime');
@@ -19094,6 +19957,9 @@ index 79ec151..e65f5ed 100644
 -    commit('updateCurrencyCodes', codes);
 +    try {
 +      // Currency codes are the x-definition of the WalletCurrency enum of a bot, looked up through the response of GET /Api/Bot/{botNames}
++      // Loaded lazily: the swagger parser (and its lodash helpers)
++      // does not belong in the main bundle for one enum lookup.
++      const { getResponseBody } = await import('../../utils/swagger/parse');
 +      const { properties: { Result: bots } } = await getResponseBody('/Api/Bot/{botNames}');
 +      const codes = bots.additionalProperties.properties.WalletCurrency['x-definition'];
 +      commit('updateCurrencyCodes', codes);
@@ -19105,7 +19971,7 @@ index 79ec151..e65f5ed 100644
    },
  };
  
-@@ -100,11 +100,8 @@ export const getters = {
+@@ -100,11 +106,8 @@ export const getters = {
    version: state => state.version,
    buildVariant: state => state.buildVariant,
    startTime: state => state.startTime,
@@ -21589,6 +22455,42 @@ index d3b3ba5..f3ec45f 100644
 -  return false;
 +  return bots.some(bot => bot.name.toLowerCase() === `${name}`.toLowerCase());
  }
+diff --git a/src/utils/botModal.js b/src/utils/botModal.js
+new file mode 100644
+index 0000000..6810579
+--- /dev/null
++++ b/src/utils/botModal.js
+@@ -0,0 +1,30 @@
++// Deep-link/refresh guard for bot modals: the modal route can be
++// entered before the first bots poll lands (the password lives in
++// memory only, so a refresh also passes through Setup first). The
++// old created() check bounced straight to Bots whenever the bot
++// was not in the store yet. Wait for the first loaded list; only
++// then does a missing bot mean it really does not exist (or was
++// just deleted).
++export default {
++  computed: {
++    botsLoaded() {
++      return this.$store.getters['bots/loaded'];
++    },
++  },
++  watch: {
++    bot() {
++      this.checkBotExists();
++    },
++    botsLoaded() {
++      this.checkBotExists();
++    },
++  },
++  created() {
++    this.checkBotExists();
++  },
++  methods: {
++    checkBotExists() {
++      if (this.botsLoaded && !this.bot) this.$router.replace({ name: 'bots' });
++    },
++  },
++};
 diff --git a/src/utils/botName.js b/src/utils/botName.js
 new file mode 100644
 index 0000000..f14da01
@@ -21931,13 +22833,29 @@ index 35fbb98..0000000
 -  virtualDocumentHMLT.innerHTML = html;
 -  return virtualDocumentHMLT;
 -}
+diff --git a/src/utils/delay.js b/src/utils/delay.js
+index 687beeb..24a76f2 100644
+--- a/src/utils/delay.js
++++ b/src/utils/delay.js
+@@ -1,3 +1,3 @@
+ export default function delay(ms = 1000) {
+-  return new Promise(resolve => setTimeout(resolve, ms));
++  return new Promise(resolve => { setTimeout(resolve, ms); });
+ }
 diff --git a/src/utils/download.js b/src/utils/download.js
-index 9b6377a..a8a7aba 100644
+index 9b6377a..ffd3a50 100644
 --- a/src/utils/download.js
 +++ b/src/utils/download.js
-@@ -1,7 +1,15 @@
+@@ -1,24 +1,50 @@
 -const sPropertyRegex = /"s_(\w+)":\s*"(\d+)"/g;
 +import { restoreUint64Twins } from './uint64';
++
++// Hard cap for a log download: the newest lines win. The server
++// already caps one NLog/File page, but the panel must never build
++// an unbounded in-memory string / data URI from whatever it is
++// handed (the old encodeURIComponent data URI also hit browser
++// URL-length limits and silently failed on big logs).
++export const MAX_LOG_DOWNLOAD_LINES = 10000;
  
  function prepareModelForDownload(model) {
 -  return JSON.stringify(model, null, 2).replace(sPropertyRegex, '"$1":$2');
@@ -21952,7 +22870,41 @@ index 9b6377a..a8a7aba 100644
 +  return restoreUint64Twins(JSON.stringify(copy, null, 2));
  }
  
- function handleDownload(data, prepareModel, name, extenstion) {
+-function handleDownload(data, prepareModel, name, extenstion) {
++function handleDownload(text, name, extension) {
++  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
++  const url = URL.createObjectURL(blob);
+   const element = document.createElement('a');
+-  const config = (prepareModel) ? prepareModelForDownload(data) : data.join('\n');
+-  element.setAttribute('href', `data:text/plain;charset=utf-8,${encodeURIComponent(config)}`);
+-  element.setAttribute('download', `${name}.${extenstion}`);
++  element.setAttribute('href', url);
++  element.setAttribute('download', `${name}.${extension}`);
+   element.style.display = 'none';
+   document.body.appendChild(element);
+   element.click();
+   document.body.removeChild(element);
++  // Revoke after the click has been dispatched; revoking in the
++  // same tick can cancel the download in some browsers.
++  setTimeout(() => URL.revokeObjectURL(url), 1000);
+ }
+ 
+ export function downloadConfig(model, name) {
+-  handleDownload(model, true, name, 'json');
++  handleDownload(prepareModelForDownload(model), name, 'json');
+ }
+ 
++// Returns { downloaded, total } so the caller can tell the user
++// when the cap trimmed older lines.
+ export function downloadLog(log) {
+-  handleDownload(log, false, 'log', 'txt');
++  const lines = Array.isArray(log) ? log : [];
++  const capped = (lines.length > MAX_LOG_DOWNLOAD_LINES)
++    ? lines.slice(lines.length - MAX_LOG_DOWNLOAD_LINES)
++    : lines;
++  handleDownload(capped.join('\n'), 'log', 'txt');
++  return { downloaded: capped.length, total: lines.length };
+ }
 diff --git a/src/utils/escapeHtml.js b/src/utils/escapeHtml.js
 new file mode 100644
 index 0000000..c3fd2a4
@@ -22073,6 +23025,30 @@ index 6c1aa02..0000000
 -  const endpoint = await getEndpoint(page, version, locale);
 -  return http.get(endpoint);
 -}
+diff --git a/src/utils/getLocaleForHD.js b/src/utils/getLocaleForHD.js
+deleted file mode 100644
+index 64f4d92..0000000
+--- a/src/utils/getLocaleForHD.js
++++ /dev/null
+@@ -1,18 +0,0 @@
+-import Vue from 'vue';
+-import humanizeDuration from 'humanize-duration';
+-
+-export default function getLocaleForHD() {
+-  const supportedLanguages = humanizeDuration.getSupportedLanguages();
+-  const { locale, noRegionalLocale } = Vue.i18n;
+-
+-  switch (locale) {
+-    case 'zh-CN':
+-      return 'zh_CN';
+-    case 'zh-TW':
+-    case 'zh-HK':
+-      return 'zh_TW';
+-    default:
+-      if (supportedLanguages.includes(noRegionalLocale)) return noRegionalLocale;
+-      return 'en';
+-  }
+-}
 diff --git a/src/utils/getLocaleForWiki.js b/src/utils/getLocaleForWiki.js
 deleted file mode 100644
 index 30c9231..0000000
@@ -22083,10 +23059,17 @@ index 30c9231..0000000
 -  return (locale !== 'en-US') ? `-${locale}` : '';
 -}
 diff --git a/src/utils/getStatus.js b/src/utils/getStatus.js
-index 50e6fe8..e84908c 100644
+index 50e6fe8..427d9b0 100644
 --- a/src/utils/getStatus.js
 +++ b/src/utils/getStatus.js
-@@ -12,25 +12,21 @@ export const STATUS = {
+@@ -6,40 +6,44 @@ export const STATUS = {
+   UNAUTHORIZED: 'UNAUTHORIZED',
+   AUTHENTICATED: 'AUTHENTICATED',
+   RATE_LIMITED: 'RATE_LIMITED',
++  FORBIDDEN: 'FORBIDDEN',
+   GATEWAY_TIMEOUT: 'GATEWAY_TIMEOUT',
+   NETWORK_ERROR: 'NETWORK_ERROR',
+   NO_IPC_PASSWORD: 'NO_IPC_PASSWORD',
  };
  
  export async function getStatus() {
@@ -22115,14 +23098,90 @@ index 50e6fe8..e84908c 100644
 -        storage.set('cache:authentication-required', true);
 -        return STATUS.UNAUTHORIZED;
 -      }
-+      if (err.message === 'HTTP Error 401') return STATUS.UNAUTHORIZED;
- 
-       if (err.message === 'HTTP Error 403') {
+-
+-      if (err.message === 'HTTP Error 403') {
 -        const result = err.result.Result;
-+        const result = err.result && err.result.Result;
-         if (result && result.Permanent) {
-           // assume lack of IPCPassword since Result.Permanent is true
-           return STATUS.NO_IPC_PASSWORD;
+-        if (result && result.Permanent) {
+-          // assume lack of IPCPassword since Result.Permanent is true
+-          return STATUS.NO_IPC_PASSWORD;
+-        }
++      // Map what the server actually sends (see require_authentication
++      // in xrf-ipc): 401 = wrong/missing password, a banned IP, or
++      // open mode refusing a non-loopback caller because no IPC
++      // password is set (that one carries an explanatory Message);
++      // 403 = cross-origin request rejected; 429 = a proxy rate
++      // limit. The old mapping waited for a Result.Permanent flag
++      // the server never sends (dead NO_IPC_PASSWORD branch) and
++      // reported every 403 as "rate limited, try in an hour".
++      const status = err.status
++        || Number((/^HTTP Error (\d+)$/.exec(err.message || '') || [])[1])
++        || null;
++      const serverMessage = (err.result && err.result.Message) || err.message || '';
+ 
+-        return STATUS.RATE_LIMITED;
++      if (status === 401) {
++        if (/no IPC password is set/i.test(serverMessage)) return STATUS.NO_IPC_PASSWORD;
++        return STATUS.UNAUTHORIZED;
+       }
+-
+-      if (err.message === 'HTTP Error 504') return STATUS.GATEWAY_TIMEOUT;
++      if (status === 403) return STATUS.FORBIDDEN;
++      if (status === 429) return STATUS.RATE_LIMITED;
++      if (status === 504) return STATUS.GATEWAY_TIMEOUT;
+       if (err.message === 'Network Error') return STATUS.NETWORK_ERROR;
+       return STATUS.NOT_CONNECTED;
+     });
+diff --git a/src/utils/humanizeDuration.js b/src/utils/humanizeDuration.js
+new file mode 100644
+index 0000000..926346e
+--- /dev/null
++++ b/src/utils/humanizeDuration.js
+@@ -0,0 +1,45 @@
++// English-only duration formatting. The panel is English-only, so
++// bundling humanize-duration with all of its locales (~47KB) for
++// three call sites was pure weight. Output matches the library's
++// English defaults for the values the panel shows: whole units,
++// largest first, zero units omitted ("1 day, 3 hours, 2 minutes"),
++// plus the short "1 d 3 h" form used for uptime.
++const UNITS = [
++  ['year', 365.25 * 24 * 60 * 60 * 1000],
++  ['month', (365.25 / 12) * 24 * 60 * 60 * 1000],
++  ['week', 7 * 24 * 60 * 60 * 1000],
++  ['day', 24 * 60 * 60 * 1000],
++  ['hour', 60 * 60 * 1000],
++  ['minute', 60 * 1000],
++  ['second', 1000],
++];
++
++export default function humanizeDuration(ms) {
++  if (!Number.isFinite(ms) || ms <= 0) return '0 seconds';
++  let remaining = Math.round(ms);
++  const parts = [];
++  UNITS.forEach(([name, size]) => {
++    const value = Math.floor(remaining / size);
++    if (value > 0) {
++      parts.push(`${value} ${name}${value === 1 ? '' : 's'}`);
++      remaining -= value * size;
++    }
++  });
++  return parts.length ? parts.join(', ') : '0 seconds';
++}
++
++// Uptime form: "2 d 3 h 4 m 5 s", rounded to whole seconds, units
++// capped at days (the old humanizer config).
++export function humanizeUptime(ms) {
++  if (!Number.isFinite(ms) || ms <= 0) return '0 s';
++  let remaining = Math.round(ms / 1000);
++  const parts = [];
++  [['d', 86400], ['h', 3600], ['m', 60], ['s', 1]].forEach(([name, size]) => {
++    const value = Math.floor(remaining / size);
++    if (value > 0 || (name === 's' && !parts.length)) {
++      parts.push(`${value} ${name}`);
++      remaining -= value * size;
++    }
++  });
++  return parts.join(' ');
++}
 diff --git a/src/utils/isAprilFoolsDay.js b/src/utils/isAprilFoolsDay.js
 deleted file mode 100644
 index 97189df..0000000
@@ -22227,7 +23286,7 @@ index db02699..2ca0e2a 100644
  }
 diff --git a/src/utils/parameterDescriptions.js b/src/utils/parameterDescriptions.js
 new file mode 100644
-index 0000000..75904ae
+index 0000000..c7392a7
 --- /dev/null
 +++ b/src/utils/parameterDescriptions.js
 @@ -0,0 +1,77 @@
@@ -22243,70 +23302,70 @@ index 0000000..75904ae
 +export default {
 +  // Bot config
 +  AcceptGifts: "Automatically accept games gifted to this bot's Steam account. Turn it off if you want to accept gifts yourself in Steam. Default: off.",
-+  BotBehaviour: "Small automatic housekeeping for this bot: rejecting invalid friend invites, group invites and trade offers, and marking messages as read. Leave everything unticked if you want the bot to do none of this. Default: nothing ticked.",
-+  CompleteTypesToSend: "When the bot sends its items to the master account (the loot command), these item types are only sent as complete sets - for example a full set of trading cards. Default: none.",
-+  Enabled: "Turns this bot on or off. An enabled bot logs in to Steam and starts farming; a disabled bot stays offline. Default: off for a new bot.",
-+  FarmingOrders: "The order in which the bot farms games for trading cards, for example fewest card drops left first, or shortest playtime first. Leave empty to let the bot decide. Default: empty.",
-+  FarmingPreferences: "Extra farming behaviour. The most used options: pause farming by default, skip games that can still be refunded, skip games that were never played, and send farmed items to the master when farming finishes. Default: nothing ticked.",
-+  GamesPlayedWhileIdle: "Games the bot pretends to play when it has no cards left to farm, so their playtime keeps growing. Start typing a game name or AppID and pick from the list; the bot does not need to own the game. Default: none.",
-+  GamingDeviceType: "What kind of device Steam should think this bot is logged in on, for example a normal PC or a Steam Deck. This only changes how the login looks to Steam. Default: StandardPC.",
-+  HoursUntilCardDrops: "How many hours a game must be played before Steam starts dropping its trading cards. Games below this playtime are farmed together first. Set 0 if card drops start right away on this account. Default: 3.",
-+  LootableTypes: "Item types the bot may send to the master account when you use the loot command. Default: booster packs, foil trading cards and trading cards.",
++  BotBehaviour: 'Small automatic housekeeping for this bot: rejecting invalid friend invites, group invites and trade offers, and marking messages as read. Leave everything unticked if you want the bot to do none of this. Default: nothing ticked.',
++  CompleteTypesToSend: 'When the bot sends its items to the master account (the loot command), these item types are only sent as complete sets - for example a full set of trading cards. Default: none.',
++  Enabled: 'Turns this bot on or off. An enabled bot logs in to Steam and starts farming; a disabled bot stays offline. Default: off for a new bot.',
++  FarmingOrders: 'The order in which the bot farms games for trading cards, for example fewest card drops left first, or shortest playtime first. Leave empty to let the bot decide. Default: empty.',
++  FarmingPreferences: 'Extra farming behaviour. The most used options: pause farming by default, skip games that can still be refunded, skip games that were never played, and send farmed items to the master when farming finishes. Default: nothing ticked.',
++  GamesPlayedWhileIdle: 'Games the bot pretends to play when it has no cards left to farm, so their playtime keeps growing. Start typing a game name or AppID and pick from the list; the bot does not need to own the game. Default: none.',
++  GamingDeviceType: 'What kind of device Steam should think this bot is logged in on, for example a normal PC or a Steam Deck. This only changes how the login looks to Steam. Default: StandardPC.',
++  HoursUntilCardDrops: 'How many hours a game must be played before Steam starts dropping its trading cards. Games below this playtime are farmed together first. Set 0 if card drops start right away on this account. Default: 3.',
++  LootableTypes: 'Item types the bot may send to the master account when you use the loot command. Default: booster packs, foil trading cards and trading cards.',
 +  MachineName: "A name for this computer that Steam sees when the bot logs in. Leave empty to use this computer's real name. Changing it makes Steam treat the login as a new device, so a Steam Guard check may follow.",
-+  MatchableTypes: "Item types the bot may trade with other bots and SteamTradeMatcher users when SteamTradeMatcher is on. Default: trading cards only.",
++  MatchableTypes: 'Item types the bot may trade with other bots and SteamTradeMatcher users when SteamTradeMatcher is on. Default: trading cards only.',
 +  OnlineFlags: "Extra details shown with the bot's Steam status, such as appearing to be on mobile or in VR. Most people should leave this empty. Default: nothing ticked.",
 +  OnlineStatus: "The status shown on the bot's Steam profile after login: Online, Busy, Away, Snooze, LookingToTrade, LookingToPlay or Invisible. Default: Online.",
-+  PasswordFormat: "How the Steam password is stored: as plain text, encrypted (AES), or read from a file or environment variable. PlainText is simplest; the key icon next to SteamPassword can encrypt it for you. Default: PlainText.",
-+  RedeemingPreferences: "What the bot does with game keys it receives in Steam chat: forward them to the master, share them with other bots (distributing), or keep keys for games it already owns. Default: nothing ticked, so keys are redeemed on this bot.",
-+  SendTradePeriod: "How often, in days, the bot automatically sends its farmed items to the master account. 0 turns the automatic sending off. Default: 0 (off).",
-+  SteamLogin: "The Steam account name this bot logs in with. Always fill it in here; leave it empty only for bots that should ask at startup.",
-+  SteamParentalCode: "The Steam Family View PIN for this account, if Family View is turned on. Leave empty if the account does not use Family View.",
++  PasswordFormat: 'How the Steam password is stored: as plain text, encrypted (AES), or read from a file or environment variable. PlainText is simplest; the key icon next to SteamPassword can encrypt it for you. Default: PlainText.',
++  RedeemingPreferences: 'What the bot does with game keys it receives in Steam chat: forward them to the master, share them with other bots (distributing), or keep keys for games it already owns. Default: nothing ticked, so keys are redeemed on this bot.',
++  SendTradePeriod: 'How often, in days, the bot automatically sends its farmed items to the master account. 0 turns the automatic sending off. Default: 0 (off).',
++  SteamLogin: 'The Steam account name this bot logs in with. Always fill it in here; leave it empty only for bots that should ask at startup.',
++  SteamParentalCode: 'The Steam Family View PIN for this account, if Family View is turned on. Leave empty if the account does not use Family View.',
 +  SteamPassword: "The password of the Steam account above. It is stored in the bot's config file on this server; use the key icon next to the field if you want it stored encrypted instead.",
 +  SteamTradeToken: "This account's trade token, needed so other accounts can send it trade offers without being friends. You can find it in Steam under your trade offer privacy settings. Leave empty if the bot only trades with friends.",
-+  SteamUserPermissions: "Steam accounts that may command this bot, and how much power they have: FamilySharing (may borrow the library), Operator (most commands) or Master (full control, and receives looted items). Enter SteamIDs, one per row.",
-+  TradeCheckPeriod: "How often, in seconds, the bot checks for new trade offers to accept automatically, for example donations. Default: 60.",
++  SteamUserPermissions: 'Steam accounts that may command this bot, and how much power they have: FamilySharing (may borrow the library), Operator (most commands) or Master (full control, and receives looted items). Enter SteamIDs, one per row.',
++  TradeCheckPeriod: 'How often, in seconds, the bot checks for new trade offers to accept automatically, for example donations. Default: 60.',
 +  TradingPreferences: "Which trade offers the bot accepts by itself. AcceptDonations accepts offers that only give items and ask for nothing back; offers that ask for the bot's items are never accepted automatically and wait for you. SteamTradeMatcher enables fair card-for-card trades with other users. Default: nothing ticked.",
-+  TransferableTypes: "Item types the bot may send when you use the transfer command to move items to another account. Default: booster packs, foil trading cards and trading cards.",
-+  UseLoginKeys: "Kept so ASF config files keep loading. XRFarm always reuses its saved login token when it can, so this setting currently has no effect.",
++  TransferableTypes: 'Item types the bot may send when you use the transfer command to move items to another account. Default: booster packs, foil trading cards and trading cards.',
++  UseLoginKeys: 'Kept so ASF config files keep loading. XRFarm always reuses its saved login token when it can, so this setting currently has no effect.',
 +
 +  // Global config
-+  AutoRestart: "In ASF this restarts the program after an update. XRFarm does not update itself, so this setting currently has no effect.",
-+  Blacklist: "Games the bots must never farm, by AppID. Add a game here if you never want its cards farmed, for example a game you play yourself. Default: empty.",
-+  CommandPrefix: "The character that starts a command in Steam chat. XRFarm always uses !, so this setting currently has no effect.",
-+  ConfirmationsLimiterDelay: "In ASF this slows down trade confirmation requests to avoid Steam rate limits. XRFarm paces itself, so this setting currently has no effect.",
-+  ConnectionTimeout: "In ASF this is how long to wait for Steam to answer before giving up, in seconds. XRFarm uses its own timeout, so this setting currently has no effect.",
-+  CurrentCulture: "In ASF this sets the language and number format. The panel is English-only, so this setting currently has no effect.",
-+  Debug: "In ASF this turns on extra detailed logging. XRFarm currently ignores this setting.",
-+  DefaultBot: "In ASF this names the bot that commands apply to when none is specified. XRFarm currently ignores this setting.",
-+  FarmingDelay: "How often, in minutes, bots check whether there are new games to farm. Lower means quicker reactions but more requests to Steam. Default: 15.",
-+  FilterBadBots: "In ASF this hides bots that failed to log in from some lists. XRFarm currently ignores this setting.",
-+  GiftsLimiterDelay: "In ASF this slows down gift checks to avoid Steam rate limits. XRFarm paces itself, so this setting currently has no effect.",
-+  Headless: "In ASF this runs without a console, so Steam Guard codes must come from the panel. XRFarm always works that way, so this setting currently has no effect.",
-+  IdleFarmingPeriod: "In ASF this is how often idle bots re-check for cards, in hours. XRFarm uses FarmingDelay instead, so this setting currently has no effect.",
-+  InventoryLimiterDelay: "In ASF this slows down inventory checks to avoid Steam rate limits. XRFarm paces itself, so this setting currently has no effect.",
-+  IPC: "This web panel and its API are built in and always on; they cannot be turned off.",
-+  IPCPassword: "The password for this web panel. Empty means no password: the panel then only listens on this computer itself (127.0.0.1), so it cannot be opened from another device or through a reverse proxy until you set a password here and restart. Anyone who can reach a passwordless panel can control your bots, so always set one before exposing it. A new password takes effect as soon as you save.",
-+  IPCPasswordFormat: "How the panel password is stored: as plain text, or hashed (SCrypt or Pbkdf2) so it cannot be read back from the file. The key icon next to IPCPassword can hash it for you. Default: PlainText.",
-+  LicenseID: "An ASF licence identifier. XRFarm is free and needs no licence, so this setting has no effect.",
-+  LoginLimiterDelay: "In ASF this slows down login attempts to avoid Steam rate limits. XRFarm paces itself, so this setting currently has no effect.",
-+  MaxFarmingTime: "The longest time, in hours, a bot farms one game in a single session before moving on and checking again later. Default: 10.",
-+  MaxTradeHoldDuration: "Trade offers with a hold longer than this many days are not accepted automatically. Default: 15.",
-+  MinFarmingDelayAfterBlock: "When Steam temporarily rate-limits a bot for too many requests, the bot waits at least this many minutes before checking for cards again, instead of retrying right away. Default: 60.",
-+  OptimizationMode: "In ASF this trades speed against memory use. XRFarm is already light, so this setting currently has no effect.",
-+  PluginsUpdateList: "ASF plugin update settings. XRFarm has no plugins, so this setting has no effect.",
-+  PluginsUpdateMode: "ASF plugin update settings. XRFarm has no plugins, so this setting has no effect.",
-+  ShutdownIfPossible: "In ASF this shuts the computer down when farming finishes. XRFarm never does that, so this setting has no effect.",
++  AutoRestart: 'In ASF this restarts the program after an update. XRFarm does not update itself, so this setting currently has no effect.',
++  Blacklist: 'Games the bots must never farm, by AppID. Add a game here if you never want its cards farmed, for example a game you play yourself. Default: empty.',
++  CommandPrefix: 'The character that starts a command in Steam chat. XRFarm always uses !, so this setting currently has no effect.',
++  ConfirmationsLimiterDelay: 'In ASF this slows down trade confirmation requests to avoid Steam rate limits. XRFarm paces itself, so this setting currently has no effect.',
++  ConnectionTimeout: 'In ASF this is how long to wait for Steam to answer before giving up, in seconds. XRFarm uses its own timeout, so this setting currently has no effect.',
++  CurrentCulture: 'In ASF this sets the language and number format. The panel is English-only, so this setting currently has no effect.',
++  Debug: 'In ASF this turns on extra detailed logging. XRFarm currently ignores this setting.',
++  DefaultBot: 'In ASF this names the bot that commands apply to when none is specified. XRFarm currently ignores this setting.',
++  FarmingDelay: 'How often, in minutes, bots check whether there are new games to farm. Lower means quicker reactions but more requests to Steam. Default: 15.',
++  FilterBadBots: 'In ASF this hides bots that failed to log in from some lists. XRFarm currently ignores this setting.',
++  GiftsLimiterDelay: 'In ASF this slows down gift checks to avoid Steam rate limits. XRFarm paces itself, so this setting currently has no effect.',
++  Headless: 'In ASF this runs without a console, so Steam Guard codes must come from the panel. XRFarm always works that way, so this setting currently has no effect.',
++  IdleFarmingPeriod: 'In ASF this is how often idle bots re-check for cards, in hours. XRFarm uses FarmingDelay instead, so this setting currently has no effect.',
++  InventoryLimiterDelay: 'In ASF this slows down inventory checks to avoid Steam rate limits. XRFarm paces itself, so this setting currently has no effect.',
++  IPC: 'This web panel and its API are built in and always on; they cannot be turned off.',
++  IPCPassword: 'The password for this web panel. Empty means no password: the panel then only listens on this computer itself (127.0.0.1), so it cannot be opened from another device or through a reverse proxy until you set a password here and restart. Anyone who can reach a passwordless panel can control your bots, so always set one before exposing it. A new password takes effect as soon as you save.',
++  IPCPasswordFormat: 'How the panel password is stored: as plain text, or hashed (SCrypt or Pbkdf2) so it cannot be read back from the file. The key icon next to IPCPassword can hash it for you. Default: PlainText.',
++  LicenseID: 'An ASF licence identifier. XRFarm is free and needs no licence, so this setting has no effect.',
++  LoginLimiterDelay: 'In ASF this slows down login attempts to avoid Steam rate limits. XRFarm paces itself, so this setting currently has no effect.',
++  MaxFarmingTime: 'The longest time, in hours, a bot farms one game in a single session before moving on and checking again later. Default: 10.',
++  MaxTradeHoldDuration: 'Trade offers with a hold longer than this many days are not accepted automatically. Default: 15.',
++  MinFarmingDelayAfterBlock: 'When Steam temporarily rate-limits a bot for too many requests, the bot waits at least this many minutes before checking for cards again, instead of retrying right away. Default: 60.',
++  OptimizationMode: 'In ASF this trades speed against memory use. XRFarm is already light, so this setting currently has no effect.',
++  PluginsUpdateList: 'ASF plugin update settings. XRFarm has no plugins, so this setting has no effect.',
++  PluginsUpdateMode: 'ASF plugin update settings. XRFarm has no plugins, so this setting has no effect.',
++  ShutdownIfPossible: 'In ASF this shuts the computer down when farming finishes. XRFarm never does that, so this setting has no effect.',
 +  SteamMessagePrefix: "In ASF this text is put in front of the bot's Steam chat replies. XRFarm currently ignores this setting.",
 +  SteamOwnerID: "The SteamID of the owner account. Bots accept this account's commands as master and send looted items to it. 0 means no owner is set.",
-+  SteamProtocols: "In ASF this chooses how bots connect to Steam (TCP, UDP or WebSocket). XRFarm picks automatically, so this setting currently has no effect.",
-+  UpdateChannel: "ASF self-update settings. XRFarm does not update itself, so this setting has no effect.",
-+  UpdatePeriod: "ASF self-update settings. XRFarm does not update itself, so this setting has no effect.",
-+  WebLimiterDelay: "In ASF this slows down web requests to Steam to avoid rate limits. XRFarm paces itself, so this setting currently has no effect.",
++  SteamProtocols: 'In ASF this chooses how bots connect to Steam (TCP, UDP or WebSocket). XRFarm picks automatically, so this setting currently has no effect.',
++  UpdateChannel: 'ASF self-update settings. XRFarm does not update itself, so this setting has no effect.',
++  UpdatePeriod: 'ASF self-update settings. XRFarm does not update itself, so this setting has no effect.',
++  WebLimiterDelay: 'In ASF this slows down web requests to Steam to avoid rate limits. XRFarm paces itself, so this setting currently has no effect.',
 +
 +  // Both configs
-+  WebProxy: "Send Steam web traffic through a proxy server, written as address:port. On a bot this overrides the global proxy. Leave empty for a direct connection; most people should leave this empty.",
-+  WebProxyPassword: "Password for the proxy above, if the proxy needs one. Leave empty otherwise.",
-+  WebProxyUsername: "Username for the proxy above, if the proxy needs one. Leave empty otherwise.",
++  WebProxy: 'Send Steam web traffic through a proxy server, written as address:port. On a bot this overrides the global proxy. Leave empty for a direct connection; most people should leave this empty.',
++  WebProxyPassword: 'Password for the proxy above, if the proxy needs one. Leave empty otherwise.',
++  WebProxyUsername: 'Username for the proxy above, if the proxy needs one. Leave empty otherwise.',
 +};
 diff --git a/src/utils/parseOwnedGames.js b/src/utils/parseOwnedGames.js
 deleted file mode 100644
@@ -22332,6 +23391,22 @@ index d90e119..0000000
 -
 -  return games;
 -}
+diff --git a/src/utils/redirectTarget.js b/src/utils/redirectTarget.js
+new file mode 100644
+index 0000000..dd9f4a4
+--- /dev/null
++++ b/src/utils/redirectTarget.js
+@@ -0,0 +1,10 @@
++// A preserved deep link (Setup/Welcome detour) is only honoured
++// when it is a plain in-panel path: no scheme, no protocol-relative
++// //host, and never back into Setup/Welcome themselves.
++export default function redirectTarget(route) {
++  const target = route && route.query && route.query.redirect;
++  if (typeof target !== 'string') return null;
++  if (!target.startsWith('/') || target.startsWith('//') || target.includes('\\')) return null;
++  if (/^\/(setup|welcome)([/?#]|$)/.test(target)) return null;
++  return target;
++}
 diff --git a/src/utils/storage.js b/src/utils/storage.js
 index 433792c..cc6a082 100644
 --- a/src/utils/storage.js
@@ -22343,13 +23418,39 @@ index 433792c..cc6a082 100644
  }
  
  export function set(key, value) {
+diff --git a/src/utils/swagger/dereference.js b/src/utils/swagger/dereference.js
+index 115cbe3..f2b4288 100644
+--- a/src/utils/swagger/dereference.js
++++ b/src/utils/swagger/dereference.js
+@@ -10,16 +10,16 @@ function resolveRef(path, schema) {
+ }
+ 
+ function resolve(tree, schema, resolved = new WeakSet()) {
+-  if (resolved.has(tree)) return;  // Prevent infinite loop
++  if (resolved.has(tree)) return; // Prevent infinite loop
+   resolved.add(tree);
+ 
+-  for (const key of Object.keys(tree)) {
++  Object.keys(tree).forEach(key => {
+     if (isRef(tree[key])) tree[key] = resolveRef(tree[key].$ref, schema);
+     if (isObject(tree[key])) resolve(tree[key], schema, resolved);
+-  }
++  });
+ }
+ 
+-export function dereference(schema) {
++export default function dereference(schema) {
+   const localSchema = cloneDeep(schema);
+   resolve(localSchema, localSchema);
+   return localSchema;
 diff --git a/src/utils/swagger/parse.js b/src/utils/swagger/parse.js
-index 95fdc09..f4a1c44 100644
+index 95fdc09..fe11c35 100644
 --- a/src/utils/swagger/parse.js
 +++ b/src/utils/swagger/parse.js
 @@ -1,7 +1,7 @@
  import axios from 'axios';
- import { dereference } from './dereference';
+-import { dereference } from './dereference';
++import dereference from './dereference';
  
 -const endpoint = `${window.__BASE_PATH__ ?? '/'}swagger/ASF/swagger.json`;
 +const endpoint = `${window.__BASE_PATH__ ?? '/'}swagger/XRF/swagger.json`;
@@ -22417,10 +23518,10 @@ index f88eea7..15489cc 100644
 -}
 diff --git a/src/utils/uint64.js b/src/utils/uint64.js
 new file mode 100644
-index 0000000..9908d85
+index 0000000..871921b
 --- /dev/null
 +++ b/src/utils/uint64.js
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,239 @@
 +// 64-bit config IDs (SteamOwnerID, SteamMasterClanID) travel as the
 +// exact string twin s_<field>; the numeric twin in a fetched config
 +// is already JS-rounded and must never be posted back. Strip it
@@ -22467,13 +23568,21 @@ index 0000000..9908d85
 +    // honouring backslash escapes, then decode via JSON.parse.
 +    const start = index;
 +    index += 1;
++    let escaped = false;
 +    while (index < text.length) {
 +      const char = text[index];
 +      if (char === '\\') {
++        escaped = true;
 +        index += 2;
 +      } else if (char === '"') {
 +        index += 1;
-+        return { value: JSON.parse(text.slice(start, index)), start, end: index };
++        // Fast path: most strings have no escapes, so the value
++        // is the raw slice - JSON.parse per string was the bulk
++        // of the scanner's cost on large responses.
++        const value = escaped
++          ? JSON.parse(text.slice(start, index))
++          : text.slice(start + 1, index - 1);
++        return { value, start, end: index };
 +      } else {
 +        index += 1;
 +      }
@@ -22524,22 +23633,28 @@ index 0000000..9908d85
 +      skipWhitespace();
 +      if (text[index] !== '"') fail();
 +      const key = parseString();
-+      keys.add(key.value);
++      // Only twin presence matters for de-duplication.
++      if (key.value.startsWith('s_')) keys.add(key.value);
 +      skipWhitespace();
 +      if (text[index] !== ':') fail();
 +      index += 1;
 +      const value = parseValue();
-+      entries.push({
-+        objectId,
-+        key: key.value,
-+        keyStart: key.start,
-+        keyEnd: key.end,
-+        valueType: value.type,
-+        value: value.value,
-+        rawValue: value.raw,
-+        valueStart: value.start,
-+        valueEnd: value.end,
-+      });
++      // Record only keys a twin edit can touch (the 64-bit fields
++      // and their s_ twins); recording every key of a large bot
++      // list allocated an entry object per field for nothing.
++      if (UINT64_FIELDS.includes(key.value) || /^s_\w+$/.test(key.value)) {
++        entries.push({
++          objectId,
++          key: key.value,
++          keyStart: key.start,
++          keyEnd: key.end,
++          valueType: value.type,
++          value: value.value,
++          rawValue: value.raw,
++          valueStart: value.start,
++          valueEnd: value.end,
++        });
++      }
 +      skipWhitespace();
 +      if (text[index] === ',') {
 +        index += 1;
@@ -22580,13 +23695,20 @@ index 0000000..9908d85
 +}
 +
 +function applyEdits(text, edits) {
-+  // edits: { start, end, replacement } in original offsets,
-+  // applied back-to-front so earlier offsets stay valid.
-+  let out = text;
-+  edits.sort((a, b) => b.start - a.start).forEach(edit => {
-+    out = out.slice(0, edit.start) + edit.replacement + out.slice(edit.end);
++  // edits: { start, end, replacement } in original offsets.
++  // Build the result in one forward pass; the old back-to-front
++  // slicing copied the whole response once per edit (quadratic
++  // on responses with many bots/configs).
++  if (!edits.length) return text;
++  const sorted = edits.sort((a, b) => a.start - b.start);
++  const parts = [];
++  let cursor = 0;
++  sorted.forEach(edit => {
++    parts.push(text.slice(cursor, edit.start), edit.replacement);
++    cursor = edit.end;
 +  });
-+  return out;
++  parts.push(text.slice(cursor));
++  return parts.join('');
 +}
 +
 +// Derive the exact s_<field> string twin from the raw response text
@@ -22699,20 +23821,74 @@ index 0a8c3ea..d851106 100644
      return errors;
    };
 diff --git a/src/utils/waitForRestart.js b/src/utils/waitForRestart.js
-index 65bddb2..245cc85 100644
+index 65bddb2..ecbe6eb 100644
 --- a/src/utils/waitForRestart.js
 +++ b/src/utils/waitForRestart.js
-@@ -6,8 +6,8 @@ export default async function waitForRestart(timeout = 120000) {
-   const timeStarted = Date.now();
+@@ -1,15 +1,59 @@
+ import Vue from 'vue';
+ import delay from './delay';
+ import store from '../store';
++import * as http from '../plugins/http';
  
-   while (timeStarted > Date.now() - timeout) {
++// Wait until the server has actually restarted. The old check
++// ("process start time is under 10s old") false-failed whenever
++// the first successful poll landed more than 10s after the new
++// process started - a slow restart reported failure while the
++// panel was in fact back. Restart is now detected by evidence:
++// the server was seen down and then answers again, or its
++// ProcessStartTime changed from the pre-restart baseline.
+ export default async function waitForRestart(timeout = 120000) {
+-  const timeStarted = Date.now();
++  const waitStarted = Date.now();
++  const baseline = store.getters['xrf/startTime'];
++  const baselineMs = baseline ? baseline.getTime() : null;
++  let sawDown = false;
++  let restarted = false;
++  let firstStartMs = null;
+ 
+-  while (timeStarted > Date.now() - timeout) {
 -    await store.dispatch('asf/update');
 -    if (Date.now() - store.getters['asf/startTime'].getTime() < 10000) return;
-+    await store.dispatch('xrf/update');
-+    if (Date.now() - store.getters['xrf/startTime'].getTime() < 10000) return;
++  while (Date.now() - waitStarted < timeout) {
++    try {
++      // eslint-disable-next-line no-await-in-loop
++      const response = await http.get('xrf');
++      const startMs = new Date(response.ProcessStartTime).getTime();
++      if (!Number.isNaN(startMs)) {
++        if (sawDown) { restarted = true; break; }
++        if (baselineMs !== null && startMs !== baselineMs) { restarted = true; break; }
++        if (baselineMs === null) {
++          // No baseline (deep-linked into Setup): a process that
++          // started moments before we began waiting is the
++          // restarted one; an older one becomes the baseline and
++          // we wait for it to change or go down/up.
++          if (firstStartMs === null && waitStarted - startMs < 30000) { restarted = true; break; }
++          if (firstStartMs === null) firstStartMs = startMs;
++          else if (startMs !== firstStartMs) { restarted = true; break; }
++        }
++      } else if (sawDown) {
++        restarted = true;
++        break;
++      }
++    } catch (err) {
++      // An auth rejection still proves the server is answering:
++      // after a down period that means the restart completed
++      // (Setup's status check then shows the login form).
++      if ((err.status === 401 || err.status === 403) && sawDown) { restarted = true; break; }
++      if (err.status !== 401 && err.status !== 403) sawDown = true;
++    }
++    // eslint-disable-next-line no-await-in-loop
      await delay(1000);
    }
  
+-  throw new Error(Vue.i18n.translate('restart-failure'));
++  if (!restarted) {
++    throw new Error(Vue.i18n.translate('restart-failure'));
++  }
++
++  // Refresh version/start time/uptime from the new process.
++  await store.dispatch('xrf/update');
+ }
 diff --git a/src/views/ASFBans.vue b/src/views/ASFBans.vue
 deleted file mode 100644
 index 6bc3e20..0000000
@@ -23045,7 +24221,7 @@ index 621304f..0000000
 -  };
 -</script>
 diff --git a/src/views/Bots.vue b/src/views/Bots.vue
-index 48d515c..e09c92f 100644
+index 48d515c..b5e7fd5 100644
 --- a/src/views/Bots.vue
 +++ b/src/views/Bots.vue
 @@ -1,15 +1,22 @@
@@ -23067,10 +24243,10 @@ index 48d515c..e09c92f 100644
 -  import AsfFarmingInfo from '../components/ASF/FarmingInfo.vue';
 -  import AsfBots from '../components/ASF/Bots.vue';
 -  import AsfBotsFilter from '../components/ASF/BotsFilter.vue';
++  import { mapGetters } from 'vuex';
 +  import AsfFarmingInfo from '../components/XRF/FarmingInfo.vue';
 +  import AsfBots from '../components/XRF/Bots.vue';
 +  import AsfBotsFilter from '../components/XRF/BotsFilter.vue';
-+  import { mapGetters } from 'vuex';
  
    export default {
      name: 'BotsOverview',
@@ -23464,7 +24640,7 @@ index a6e3a40..67fbe8a 100644
    export default {
      name: 'Log',
 diff --git a/src/views/MassEditor.vue b/src/views/MassEditor.vue
-index d7afd61..846bbef 100644
+index d7afd61..bd62b3f 100644
 --- a/src/views/MassEditor.vue
 +++ b/src/views/MassEditor.vue
 @@ -1,74 +1,108 @@
@@ -23816,7 +24992,7 @@ index d7afd61..846bbef 100644
        updateSelectedBots(bot) {
          const selectedBotNames = this.selectedBots.map(bot => bot.name);
          if (selectedBotNames.includes(bot.name)) {
-@@ -204,76 +344,134 @@
+@@ -204,76 +344,148 @@
            this.selectedBots.push(bot);
          }
        },
@@ -23919,12 +25095,26 @@ index d7afd61..846bbef 100644
 +        let failures = 0;
 +
 +        try {
-+          // eslint-disable-next-line no-restricted-syntax
-+          for (const bot of bots) {
-+            this.savingCount += 1;
-+            // eslint-disable-next-line no-await-in-loop
-+            if (!await this.saveConfigForBot(config, bot)) failures += 1;
-+          }
++          // Bounded parallelism: each bot still does its own
++          // fetch-compare-post (identical-config skipping,
++          // keep-unchanged secrets and 64-bit twin stripping are
++          // per-bot and unchanged), but 50 bots no longer queue
++          // 100 sequential requests. Four at a time keeps the
++          // server load and error toasts manageable; progress
++          // counts bots started, as the sequential loop did.
++          let nextIndex = 0;
++          const worker = async () => {
++            while (nextIndex < bots.length) {
++              const bot = bots[nextIndex];
++              nextIndex += 1;
++              this.savingCount += 1;
++              // eslint-disable-next-line no-await-in-loop
++              if (!await this.saveConfigForBot(config, bot)) failures += 1;
++            }
++          };
++          await Promise.all(
++            Array.from({ length: Math.min(4, bots.length) }, () => worker()),
++          );
 +        } finally {
 +          this.saving = false;
 +          this.savingCount = 0;
@@ -24064,10 +25254,10 @@ index 34dd9d9..0000000
 -  };
 -</script>
 diff --git a/src/views/Setup.vue b/src/views/Setup.vue
-index 7c76f5d..07fa45c 100644
+index 7c76f5d..688c954 100644
 --- a/src/views/Setup.vue
 +++ b/src/views/Setup.vue
-@@ -1,47 +1,43 @@
+@@ -1,39 +1,35 @@
  <template>
    <main class="main-container main-container--center">
 -    <div class="container container--small">
@@ -24129,21 +25319,23 @@ index 7c76f5d..07fa45c 100644
      </div>
    </main>
  </template>
- 
-+
+@@ -41,8 +37,8 @@
  <script>
    import { mapGetters } from 'vuex';
    import { STATUS } from '../utils/getStatus';
 -  import * as storage from '../utils/storage';
    import waitForRestart from '../utils/waitForRestart';
++  import redirectTarget from '../utils/redirectTarget';
  
    export default {
-@@ -57,16 +53,18 @@
+     name: 'Setup',
+@@ -57,16 +53,19 @@
          processing: false,
          countdown: 5,
          timer: null,
 +        countdownTimer: null,
          inputHidden: true,
++        destroyed: false,
        };
      },
      computed: {
@@ -24159,7 +25351,16 @@ index 7c76f5d..07fa45c 100644
            default:
              return this.$t('refresh');
          }
-@@ -96,15 +94,9 @@
+@@ -85,6 +84,8 @@
+             return this.$t('setup-no-ipc-password');
+           case STATUS.RATE_LIMITED:
+             return this.$t('setup-rate-limited');
++          case STATUS.FORBIDDEN:
++            return this.$t('setup-forbidden');
+           default:
+             return null;
+         }
+@@ -96,15 +97,9 @@
      watch: {
        status() {
          this.cancelAutoUpdate();
@@ -24176,15 +25377,21 @@ index 7c76f5d..07fa45c 100644
        $route: {
          immediate: true,
          async handler() {
-@@ -116,6 +108,7 @@
+@@ -115,7 +110,13 @@
+       },
      },
      beforeDestroy() {
++      // Async continuations (restart wait, password reset, status
++      // refresh) check this flag before touching timers or the
++      // router: the reconnect interval used to be re-created after
++      // destroy and then polled forever from a dead component.
++      this.destroyed = true;
        this.cancelAutoUpdate();
 +      this.stopCountdown();
      },
      mounted() {
        this.onButtonClick();
-@@ -130,11 +123,38 @@
+@@ -130,11 +131,39 @@
        },
        async handleWaiting(mode = 'restart') {
          this.processing = true;
@@ -24203,7 +25410,7 @@ index 7c76f5d..07fa45c 100644
 +          this.$error(err.message);
 +        } finally {
 +          this.processing = false;
-+          this.checkStatus();
++          if (!this.destroyed) this.checkStatus();
 +        }
 +      },
 +      // One managed interval for the reconnect countdown. The old
@@ -24211,6 +25418,7 @@ index 7c76f5d..07fa45c 100644
 +      // never cleared any of them, so timers accumulated for the
 +      // life of the page (and past it).
 +      syncCountdown() {
++        if (this.destroyed) return;
 +        if ([STATUS.GATEWAY_TIMEOUT, STATUS.NETWORK_ERROR].includes(this.status)) {
 +          if (this.countdownTimer) return;
 +          this.countdown = 5;
@@ -24228,7 +25436,7 @@ index 7c76f5d..07fa45c 100644
        },
        async onButtonClick() {
          if (this.processing) return;
-@@ -151,12 +171,14 @@
+@@ -151,13 +180,14 @@
          }
        },
        async updatePassword() {
@@ -24241,11 +25449,29 @@ index 7c76f5d..07fa45c 100644
          this.processing = true;
  
 -        storage.remove('cache:authentication-required');
- 
+-
          try {
            await this.$store.dispatch('auth/setPassword', this.password);
-@@ -191,7 +213,8 @@
-         this.$router.replace({ name: 'home' }, () => {}, () => {});
+ 
+@@ -175,6 +205,7 @@
+         }
+       },
+       async refreshStatus() {
++        if (this.destroyed) return;
+         this.processing = true;
+ 
+         try {
+@@ -186,20 +217,30 @@
+         }
+       },
+       redirect() {
++        if (this.destroyed) return;
++        // Return to the deep link that detoured through Setup
++        // (bot modal included); otherwise the home/default view.
+         // Add empty onAbort callback, since we are expecting navigation abort and redirect via beforeEnter guard
+         // https://router.vuejs.org/guide/advanced/navigation-failures.html#navigation-failures
+-        this.$router.replace({ name: 'home' }, () => {}, () => {});
++        this.$router.replace(redirectTarget(this.$route) || { name: 'home' }, () => {}, () => {});
        },
        cancelAutoUpdate() {
 -        clearInterval(this.timer);
@@ -24253,8 +25479,22 @@ index 7c76f5d..07fa45c 100644
 +        this.timer = null;
        },
        async checkStatus() {
++        if (this.destroyed) return;
          switch (this.status) {
-@@ -207,7 +230,9 @@
+           case STATUS.AUTHENTICATED:
+             this.redirect();
+             break;
+           case STATUS.RATE_LIMITED:
++          case STATUS.FORBIDDEN:
++            // Neither is a wrong password: keep whatever was typed
++            // and stop auto-retrying (a 403 will not heal by
++            // polling, and hammering a rate limit extends it).
+             this.cancelAutoUpdate();
++            this.stopCountdown();
+             break;
+           case STATUS.UNAUTHORIZED:
+           case STATUS.NO_IPC_PASSWORD:
+@@ -207,7 +248,9 @@
              await this.resetPassword();
              break;
            default:
@@ -24265,7 +25505,7 @@ index 7c76f5d..07fa45c 100644
          }
        },
        async resetPassword() {
-@@ -219,15 +244,130 @@
+@@ -219,15 +262,129 @@
  </script>
  
  <style lang="scss">
@@ -24401,7 +25641,6 @@ index 7c76f5d..07fa45c 100644
 +    }
    }
  </style>
-+
 diff --git a/src/views/UIConfig.vue b/src/views/UIConfig.vue
 index b28a355..e52d1fa 100644
 --- a/src/views/UIConfig.vue
@@ -24537,6 +25776,45 @@ index b28a355..e52d1fa 100644
  
          this.$success(this.$t('settings-saved'));
  
+diff --git a/src/views/Welcome.vue b/src/views/Welcome.vue
+index 2d52b17..4977f2b 100644
+--- a/src/views/Welcome.vue
++++ b/src/views/Welcome.vue
+@@ -13,7 +13,7 @@
+ 
+       <div class="form-item">
+         <div class="form-item__buttons form-item__buttons--center">
+-          <router-link v-slot="{ navigate }" custom :to="{ name: 'home' }">
++          <router-link v-slot="{ navigate }" custom :to="continueTarget">
+             <button class="button button--confirm" @click="navigate">
+               {{ $t('continue') }}
+             </button>
+@@ -27,6 +27,7 @@
+ <script>
+   import { mapGetters } from 'vuex';
+   import { set } from '../utils/storage';
++  import redirectTarget from '../utils/redirectTarget';
+ 
+   export default {
+     name: 'Welcome',
+@@ -35,9 +36,14 @@
+         title: this.$t('welcome'),
+       };
+     },
+-    computed: mapGetters({
+-      bots: 'bots/bots',
+-    }),
++    computed: {
++      ...mapGetters({
++        bots: 'bots/bots',
++      }),
++      continueTarget() {
++        return redirectTarget(this.$route) || { name: 'home' };
++      },
++    },
+     mounted() {
+       set('first-time', false);
+     },
 diff --git a/src/views/XRFBans.vue b/src/views/XRFBans.vue
 new file mode 100644
 index 0000000..8f6dd36
@@ -25055,9 +26333,21 @@ index 0000000..77968d2
 +  };
 +</script>
 diff --git a/src/views/modals/Bot.vue b/src/views/modals/Bot.vue
-index 15878f1..7458a06 100644
+index 15878f1..6f044c2 100644
 --- a/src/views/modals/Bot.vue
 +++ b/src/views/modals/Bot.vue
+@@ -3,9 +3,9 @@
+     <div class="bot-profile" :class="[`status--${bot.status}`]">
+       <div class="bot-profile__avatar-wrapper">
+         <a v-if="bot.steamid !== '0'" target="_blank" rel="noreferrer noopener" :href="bot.profileURL">
+-          <img class="bot-profile__avatar" :src="bot.avatarURL">
++          <img class="bot-profile__avatar" :src="bot.avatarURL" :alt="bot.name">
+         </a>
+-        <img v-else class="bot-profile__avatar" :src="bot.avatarURL">
++        <img v-else class="bot-profile__avatar" :src="bot.avatarURL" :alt="bot.name">
+       </div>
+ 
+       <div class="bot-profile__meta">
 @@ -17,20 +17,20 @@
          </div>
          <p class="bot-profile__status">{{ bot.statusText }}</p>
@@ -25069,39 +26359,47 @@ index 15878f1..7458a06 100644
 -        <BotLink v-tooltip="$t('bot-fav-buttons-bgr')" icon="key" :link="{ name: 'bot-bgr', params: { bot: bot.name } }"></BotLink>
 -        <BotLink v-tooltip="$t('bot-fav-buttons-2fa')" icon="lock" :link="{ name: 'bot-2fa', params: { bot: bot.name } }"></BotLink>
 +    <div class="bot-profile__actions">
-+      <BotLink v-tooltip="$t('bot-fav-buttons-config')" icon="wrench" :link="{ name: 'bot-config', params: { bot: bot.name } }"></BotLink>
-+      <BotLink v-tooltip="$t('bot-fav-buttons-bgr')" icon="key" :link="{ name: 'bot-bgr', params: { bot: bot.name } }"></BotLink>
++      <BotLink v-tooltip="$t('bot-fav-buttons-config')" :label="$t('bot-fav-buttons-config')" icon="wrench" :link="{ name: 'bot-config', params: { bot: bot.name } }"></BotLink>
++      <BotLink v-tooltip="$t('bot-fav-buttons-bgr')" :label="$t('bot-fav-buttons-bgr')" icon="key" :link="{ name: 'bot-bgr', params: { bot: bot.name } }"></BotLink>
  
 -        <BotAction v-if="bot.paused && bot.active" v-tooltip="$t('bot-title-resume', { bot: bot.name })" icon="play" @click="resume"></BotAction>
 -        <BotAction v-if="!bot.paused && bot.active" v-tooltip="$t('bot-title-pause', { bot: bot.name })" icon="pause" @click="pause"></BotAction>
-+      <BotAction v-if="bot.paused && bot.lifecycleRunning && !lifecycleTransitional" v-tooltip="$t('bot-title-resume', { bot: bot.name })" icon="play" @click="resume"></BotAction>
-+      <BotAction v-if="!bot.paused && bot.lifecycleRunning && !lifecycleTransitional" v-tooltip="$t('bot-title-pause', { bot: bot.name })" icon="pause" @click="pause"></BotAction>
++      <BotAction v-if="bot.paused && bot.lifecycleRunning && !lifecycleTransitional" v-tooltip="$t('bot-title-resume', { bot: bot.name })" icon="play" :label="$t('bot-title-resume', { bot: bot.name })" @click="resume"></BotAction>
++      <BotAction v-if="!bot.paused && bot.lifecycleRunning && !lifecycleTransitional" v-tooltip="$t('bot-title-pause', { bot: bot.name })" icon="pause" :label="$t('bot-title-pause', { bot: bot.name })" @click="pause"></BotAction>
  
 -        <BotAction v-if="!bot.active" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="power-off" @click="start"></BotAction>
 -        <BotAction v-if="bot.active" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="power-off" @click="stop"></BotAction>
-+      <BotAction v-if="lifecycleTransitional" v-tooltip="bot.statusText" icon="spinner" spin disabled></BotAction>
-+      <BotAction v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="rocket" @click="start"></BotAction>
-+      <BotAction v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="hand" @click="stop"></BotAction>
++      <BotAction v-if="lifecycleTransitional" v-tooltip="bot.statusText" icon="spinner" spin disabled :label="bot.statusText"></BotAction>
++      <BotAction v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="rocket" :label="$t('bot-title-start', { bot: bot.name })" @click="start"></BotAction>
++      <BotAction v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="hand" :label="$t('bot-title-stop', { bot: bot.name })" @click="stop"></BotAction>
  
 -        <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="pull-right"></BotLink>
 -      </div>
-+      <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="bot-profile__delete"></BotLink>
++      <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" :label="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="bot-profile__delete"></BotLink>
      </div>
  
      <div class="bot-farming-info">
-@@ -51,6 +51,7 @@
+@@ -45,12 +45,13 @@
+ 
+ <script>
+   import { mapGetters } from 'vuex';
+-  import humanizeDuration from 'humanize-duration';
+-  import getLocaleForHD from '../../utils/getLocaleForHD';
++  import humanizeDuration from '../../utils/humanizeDuration';
+   import BotAction from '../../components/Bot/Action.vue';
    import BotFarmingInfo from '../../components/Bot/FarmingInfo.vue';
    import BotGames from '../../components/Bot/Games.vue';
    import BotLink from '../../components/Bot/Link.vue';
 +  import lifecycleAction from '../../components/Bot/lifecycleAction';
++  import botModal from '../../utils/botModal';
    import getUserInputType from '../../utils/getUserInputType';
  
    export default {
-@@ -58,9 +59,10 @@
+@@ -58,17 +59,17 @@
      components: {
        BotAction, BotFarmingInfo, BotGames, BotLink,
      },
-+    mixins: [lifecycleAction],
++    mixins: [lifecycleAction, botModal],
      computed: {
        ...mapGetters({
 -        isRunningHeadless: 'asf/isRunningHeadless',
@@ -25109,9 +26407,22 @@ index 15878f1..7458a06 100644
        }),
        bot() {
          return this.$store.getters['bots/bot'](this.$route.params.bot);
-@@ -83,38 +85,65 @@
-       if (!this.bot) this.$router.replace({ name: 'bots' });
+       },
+       timeRemaining() {
+         if (this.bot.status !== 'farming') return '-';
+-        const language = getLocaleForHD();
+-        return humanizeDuration(this.bot.timeRemainingSeconds * 1000, { language });
++        return humanizeDuration(this.bot.timeRemainingSeconds * 1000);
+       },
+       gamesRemaining() {
+         if (this.bot.status !== 'farming') return '-';
+@@ -79,42 +80,66 @@
+         return this.bot.cardsRemaining;
+       },
      },
+-    created() {
+-      if (!this.bot) this.$router.replace({ name: 'bots' });
+-    },
      methods: {
 -      async action(name, params = {}) {
 +      // Every action captures the bot it was started on. The arrow
@@ -25188,7 +26499,7 @@ index 15878f1..7458a06 100644
        },
      },
    };
-@@ -122,23 +151,22 @@
+@@ -122,23 +147,22 @@
  
  <style lang="scss">
    .bot-profile {
@@ -25219,7 +26530,7 @@ index 15878f1..7458a06 100644
      width: 100%;
    }
  
-@@ -147,22 +175,28 @@
+@@ -147,22 +171,28 @@
    }
  
    .bot-profile__info {
@@ -25251,7 +26562,7 @@ index 15878f1..7458a06 100644
    }
  
    .bot-profile__name,
-@@ -174,26 +208,31 @@
+@@ -174,26 +204,31 @@
      width: 100%;
    }
  
@@ -25643,7 +26954,7 @@ index a6a055c..0000000
 -  }
 -</style>
 diff --git a/src/views/modals/BotBGR.vue b/src/views/modals/BotBGR.vue
-index 6f74261..e46a568 100644
+index 6f74261..7f315a7 100644
 --- a/src/views/modals/BotBGR.vue
 +++ b/src/views/modals/BotBGR.vue
 @@ -21,7 +21,7 @@
@@ -25655,7 +26966,20 @@ index 6f74261..e46a568 100644
        <BgrCheck v-if="state === 'check'" :keys="keys" :title="$t('bgr-check', { n: foundKeysCount })" :bot="bot" :confirming="confirming" @confirm="onConfirm" @cancel="onCancel"></BgrCheck>
        <BgrReset v-if="state === 'reset'" :title="$t('bgr-reset')" :resetting="resetting" @reset="onReset" @cancel="onCancel"></BgrReset>
        <BgrSummary v-if="state === 'summary'" :keys="summaryKeys" :title="$t('bgr-summary-success', { n: addedKeysCount })" @back="$parent.back()"></BgrSummary>
-@@ -48,6 +48,7 @@
+@@ -37,17 +37,20 @@
+   import BgrReset from '../../components/BGR/Reset.vue';
+   import BgrStatus from '../../components/BGR/Status.vue';
+   import BgrSummary from '../../components/BGR/Summary.vue';
++  import botModal from '../../utils/botModal';
+ 
+   export default {
+     name: 'BotBgr',
+     components: {
+       BgrCheck, BgrInput, BgrReset, BgrStatus, BgrSummary,
+     },
++    mixins: [botModal],
+     data() {
+       return {
          loading: true,
          confirming: false,
          resetting: false,
@@ -25663,7 +26987,7 @@ index 6f74261..e46a568 100644
          state: 'input',
          unusedKeys: {},
          usedKeys: {},
-@@ -75,11 +76,30 @@
+@@ -75,32 +78,58 @@
          immediate: true,
          async handler() {
            if (!this.bot) return;
@@ -25698,9 +27022,9 @@ index 6f74261..e46a568 100644
          },
        },
      },
-@@ -87,20 +107,30 @@
-       if (!this.bot) this.$router.replace({ name: 'bots' });
-     },
+-    created() {
+-      if (!this.bot) this.$router.replace({ name: 'bots' });
+-    },
      methods: {
 -      async loadBGR() {
 -        return (await this.$http.get(`bot/${this.bot.name}/gamesToRedeemInBackground`))[this.bot.name];
@@ -25733,7 +27057,7 @@ index 6f74261..e46a568 100644
          } finally {
            this.confirming = false;
          }
-@@ -112,12 +142,17 @@
+@@ -112,12 +141,17 @@
          this.state = 'reset';
        },
        async onReset() {
@@ -25753,7 +27077,7 @@ index 6f74261..e46a568 100644
            this.resetting = false;
            this.state = 'input';
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..6c08b0b 100644
+index 35922a2..dd513a9 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
 @@ -1,30 +1,59 @@
@@ -25761,7 +27085,7 @@ index 35922a2..6c08b0b 100644
    <main v-if="bot" class="main-container main-container--bot-config">
 -    <h2 v-tooltip="bot.name" class="title">{{ bot.viewableName }}</h2>
 +    <div class="bot-config-head">
-+      <img class="bot-config-head__avatar" :src="bot.avatarURL" :alt="bot.name">
++      <img class="bot-config-head__avatar" decoding="async" :src="bot.avatarURL" :alt="bot.name">
 +      <div>
 +        <h2 v-tooltip="bot.name" class="bot-config-head__name">{{ bot.viewableName }}</h2>
 +        <p class="bot-config-head__status">
@@ -25821,7 +27145,7 @@ index 35922a2..6c08b0b 100644
              {{ $t('download-raw-config') }}
            </button>
          </div>
-@@ -36,19 +65,42 @@
+@@ -36,19 +65,44 @@
  <script>
    import { mapGetters } from 'vuex';
    import ConfigEditor from '../../components/Config/Editor.vue';
@@ -25835,11 +27159,13 @@ index 35922a2..6c08b0b 100644
 +  import botNameError from '../../utils/botName';
 +  import { stashDraft, takeDraft, clearDraft } from '../../utils/configDraft';
 +  import stripNumericUint64Twins from '../../utils/uint64';
++  import botModal from '../../utils/botModal';
  
    export default {
      name: 'BotConfig',
 -    components: { ConfigEditor },
 +    components: { ConfigEditor, ConfigTabs },
++    mixins: [botModal],
 +    beforeRouteLeave(to, from, next) {
 +      // The encrypt helper replaces this modal; stash unsaved edits
 +      // so returning restores them instead of reloading the saved
@@ -25866,7 +27192,7 @@ index 35922a2..6c08b0b 100644
          fields: [],
          model: {},
          categories: botCategories,
-@@ -56,13 +108,31 @@
+@@ -56,13 +110,31 @@
      },
      computed: {
        ...mapGetters({
@@ -25899,8 +27225,13 @@ index 35922a2..6c08b0b 100644
      },
      watch: {
        $route: {
-@@ -78,26 +148,47 @@
+@@ -73,31 +145,49 @@
+         },
+       },
      },
+-    created() {
+-      if (!this.bot) this.$router.replace({ name: 'bots' });
+-    },
      methods: {
        async loadConfig() {
 -        if (this.loading) return;
@@ -25952,7 +27283,7 @@ index 35922a2..6c08b0b 100644
  
            // if we got routed to bot-config with params, we propably
            // came from PasswordEncrypt.vue and want to set password data from params
-@@ -111,8 +202,12 @@
+@@ -111,8 +201,12 @@
              }
            }
  
@@ -25966,7 +27297,7 @@ index 35922a2..6c08b0b 100644
              SteamLogin: { placeholder: this.$t('keep-unchanged') },
              SteamPassword: { placeholder: this.$t('keep-unchanged') },
              SteamParentalCode: { placeholder: this.$t('keep-unchanged') },
-@@ -128,34 +223,79 @@
+@@ -128,34 +222,79 @@
  
            // Sort the config properties alphabetically to make them easier to find when not using config categories
            if (!this.displayCategories) this.fields = this.fields.sort((a, b) => a.paramName.localeCompare(b.paramName));
@@ -26055,7 +27386,7 @@ index 35922a2..6c08b0b 100644
          } catch (err) {
            this.$error(err.message);
          } finally {
-@@ -163,7 +303,8 @@
+@@ -163,7 +302,8 @@
          }
        },
        async onDownload() {
@@ -26065,7 +27396,7 @@ index 35922a2..6c08b0b 100644
        },
      },
    };
-@@ -173,4 +314,15 @@
+@@ -173,4 +313,15 @@
    .main-container--bot-config {
      max-width: 1000px;
    }
@@ -26082,7 +27413,7 @@ index 35922a2..6c08b0b 100644
 +  }
  </style>
 diff --git a/src/views/modals/BotCopy.vue b/src/views/modals/BotCopy.vue
-index 45d2298..de471db 100644
+index 45d2298..3c0aa17 100644
 --- a/src/views/modals/BotCopy.vue
 +++ b/src/views/modals/BotCopy.vue
 @@ -2,18 +2,54 @@
@@ -26146,7 +27477,7 @@ index 45d2298..de471db 100644
            <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-config', params: { bot: bot.name } }">
              <button class="button button--cancel pull-right" @click="navigate">{{ $t('cancel') }}</button>
            </router-link>
-@@ -26,14 +62,17 @@
+@@ -26,14 +62,18 @@
  <script>
    import { mapGetters } from 'vuex';
    import ConfigEditor from '../../components/Config/Editor.vue';
@@ -26158,15 +27489,16 @@ index 45d2298..de471db 100644
 +  import parameterDescriptions from '../../utils/parameterDescriptions';
    import { newBotCategories } from '../../utils/configCategories';
 +  import stripNumericUint64Twins from '../../utils/uint64';
++  import botModal from '../../utils/botModal';
  
    export default {
      name: 'BotCopy',
      components: { ConfigEditor },
-+    mixins: [botCreation],
++    mixins: [botCreation, botModal],
      data() {
        const fields = [
          {
-@@ -48,20 +87,18 @@
+@@ -48,20 +88,18 @@
            param: 'SteamLogin',
            paramName: 'SteamLogin',
            type: 'string',
@@ -26189,7 +27521,7 @@ index 45d2298..de471db 100644
          categories: newBotCategories,
          fields,
          model: {},
-@@ -81,7 +118,13 @@
+@@ -81,47 +119,71 @@
          immediate: true,
          async handler() {
            if (!this.bot) return;
@@ -26204,7 +27536,10 @@ index 45d2298..de471db 100644
          },
        },
      },
-@@ -92,36 +135,57 @@
+-    created() {
+-      if (!this.bot) this.$router.replace({ name: 'bots' });
+-    },
+     methods: {
        async onCreate() {
          if (this.creating) return;
  
@@ -26244,22 +27579,22 @@ index 45d2298..de471db 100644
 +
 +        if (botExists(this.bots, name)) {
 +          this.$error(this.$t('bot-create-name-exist', { name }));
-           return;
-         }
- 
--        if (botExists(this.bots, this.model.Name)) {
--          this.$error(this.$t('bot-create-name-exist', { name: this.model.Name }));
++          return;
++        }
++
 +        if (!config.SteamLogin || !`${config.SteamLogin}`.trim()) {
 +          this.$error(this.$t('bot-create-login'));
            return;
          }
  
--        this.creating = true;
+-        if (botExists(this.bots, this.model.Name)) {
+-          this.$error(this.$t('bot-create-name-exist', { name: this.model.Name }));
 +        if (!config.SteamPassword) {
 +          this.$error(this.$t('bot-create-password'));
-+          return;
-+        }
-+
+           return;
+         }
+ 
+-        this.creating = true;
 +        this.beginCreation(name);
  
          try {
@@ -26277,7 +27612,7 @@ index 45d2298..de471db 100644
          }
        },
      },
-@@ -137,4 +201,22 @@
+@@ -137,4 +199,22 @@
      text-align: center;
      margin-bottom: 2em;
    }
@@ -26614,7 +27949,7 @@ index 2e00f9c..9649a3b 100644
 +
  </style>
 diff --git a/src/views/modals/BotDelete.vue b/src/views/modals/BotDelete.vue
-index 68356fb..5d3005e 100644
+index 68356fb..f6b5d2b 100644
 --- a/src/views/modals/BotDelete.vue
 +++ b/src/views/modals/BotDelete.vue
 @@ -2,16 +2,16 @@
@@ -26637,15 +27972,20 @@ index 68356fb..5d3005e 100644
            <FontAwesomeIcon v-if="deleting" icon="spinner" spin></FontAwesomeIcon>
            <span v-else>{{ $t('delete') }}</span>
          </button>
-@@ -26,6 +26,7 @@
+@@ -26,9 +26,12 @@
  
  <script>
    import delay from '../../utils/delay';
 +  import escapeHtml from '../../utils/escapeHtml';
++  import botModal from '../../utils/botModal';
  
    export default {
      name: 'BotDelete',
-@@ -39,6 +40,11 @@
++    mixins: [botModal],
+     data() {
+       return {
+         deleting: false,
+@@ -39,22 +42,28 @@
        bot() {
          return this.$store.getters['bots/bot'](this.$route.params.bot);
        },
@@ -26657,8 +27997,10 @@ index 68356fb..5d3005e 100644
        confirmed() {
          return this.confirmationText === this.bot.viewableName;
        },
-@@ -48,13 +54,17 @@
      },
+-    created() {
+-      if (!this.bot) this.$router.replace({ name: 'bots' });
+-    },
      methods: {
        async onDelete() {
 +        if (this.deleting || !this.confirmed) return;
@@ -26678,7 +28020,7 @@ index 68356fb..5d3005e 100644
            this.deleting = false;
          }
 diff --git a/src/views/modals/BotInput.vue b/src/views/modals/BotInput.vue
-index e9997da..3b01179 100644
+index e9997da..e30ac2b 100644
 --- a/src/views/modals/BotInput.vue
 +++ b/src/views/modals/BotInput.vue
 @@ -10,7 +10,7 @@
@@ -26690,7 +28032,39 @@ index e9997da..3b01179 100644
              <FontAwesomeIcon v-if="inputHidden" icon="eye" size="lg"></FontAwesomeIcon>
              <FontAwesomeIcon v-else icon="eye-slash" size="lg"></FontAwesomeIcon>
            </button>
-@@ -84,12 +84,14 @@
+@@ -28,9 +28,11 @@
+ 
+ <script>
+   import getUserInputType from '../../utils/getUserInputType';
++  import botModal from '../../utils/botModal';
+ 
+   export default {
+     name: 'BotInput',
++    mixins: [botModal],
+     data() {
+       return {
+         submitting: false,
+@@ -50,14 +52,17 @@
+       },
+     },
+     created() {
+-      if (!this.bot || !this.$route.params.type) this.$router.replace({ name: 'bots' });
++      if (!this.$route.params.type) this.$router.replace({ name: 'bots' });
+       document.addEventListener('keydown', this.onEnterClick);
+     },
+     beforeDestroy() {
+       document.removeEventListener('keydown', this.onEnterClick);
+     },
+     mounted() {
+-      document.getElementById('input').focus();
++      // On a deep link the bot (and its form) may not be rendered
++      // yet; focus once it appears instead of throwing on null.
++      const field = document.getElementById('input');
++      if (field) field.focus();
+     },
+     methods: {
+       switchInputType() {
+@@ -84,12 +89,14 @@
          }
  
          this.submitting = true;
@@ -26710,7 +28084,7 @@ index e9997da..3b01179 100644
            this.$router.back();
          } catch (err) {
 diff --git a/src/views/modals/PasswordEncrypt.vue b/src/views/modals/PasswordEncrypt.vue
-index e313c2f..c7116e1 100644
+index e313c2f..687f7a2 100644
 --- a/src/views/modals/PasswordEncrypt.vue
 +++ b/src/views/modals/PasswordEncrypt.vue
 @@ -7,12 +7,22 @@
@@ -26745,10 +28119,25 @@ index e313c2f..c7116e1 100644
                <FontAwesomeIcon v-if="inputHidden" icon="eye" size="lg"></FontAwesomeIcon>
                <FontAwesomeIcon v-else icon="eye-slash" size="lg"></FontAwesomeIcon>
              </button>
-@@ -60,13 +70,14 @@
+@@ -48,25 +58,29 @@
+   import ConfigEditor from '../../components/Config/Editor.vue';
+   import fetchConfigSchema from '../../utils/fetchConfigSchema';
+   import loadParameterDescriptions from '../../utils/loadParameterDescriptions';
++  import botModal from '../../utils/botModal';
+ 
+   export default {
+     name: 'PasswordEncrypt',
+     components: {
+       ConfigEditor,
+     },
++    mixins: [botModal],
+     data() {
+       return {
+         password: '',
          inputHidden: true,
          config: {},
          loading: true,
++        loadStarted: false,
 +        loadError: '',
          fields: [],
          saving: false,
@@ -26761,10 +28150,11 @@ index e313c2f..c7116e1 100644
        }),
        label() {
          return this.$route.params.label;
-@@ -83,32 +94,44 @@
+@@ -82,33 +96,56 @@
+         return this.inputHidden ? this.$t('input-switch-show') : this.$t('input-switch-hide');
        },
      },
-     async created() {
+-    async created() {
 -      if (!this.label || !this.bot) this.$router.replace({ name: 'bots' });
 -
 -      const [
@@ -26789,11 +28179,23 @@ index e313c2f..c7116e1 100644
 -      this.fields = [{ description, ...fields[this.key] }];
 -
 -      this.loading = false;
-+      if (!this.label || !this.bot) {
-+        this.$router.replace({ name: 'bots' });
-+        return;
-+      }
-+      await this.load();
++    watch: {
++      // Deep link: load once the bot list arrives and this bot is
++      // in it; botModal bounces to Bots only if a loaded list
++      // proves the bot does not exist.
++      bot: {
++        immediate: true,
++        handler(bot) {
++          if (!this.label) {
++            this.$router.replace({ name: 'bots' });
++            return;
++          }
++          if (bot && !this.loadStarted) {
++            this.loadStarted = true;
++            this.load();
++          }
++        },
++      },
      },
      methods: {
 +      async load() {
@@ -26830,7 +28232,7 @@ index e313c2f..c7116e1 100644
        switchInputType() {
          this.inputHidden = !this.inputHidden;
          const field = document.getElementById('password');
-@@ -121,15 +144,17 @@
+@@ -121,15 +158,17 @@
          this.saving = true;
  
          try {
