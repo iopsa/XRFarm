@@ -4161,6 +4161,31 @@ static BOT_NAME_LOCKS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+/// Bot names become a panel route segment (/bot/:bot), a
+/// comma-joined API path segment, a command target and a config
+/// file name (<name>.json). Reserve anything that breaks one of
+/// those: "new" is the panel create route (a bot named new could
+/// never be opened), XRF is the all-bots target, @... are command
+/// groups, and path/separator characters would escape the config
+/// folder or split the target list. Mirrors the panel validation.
+fn valid_bot_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.trim() != name {
+        return false;
+    }
+    if name.eq_ignore_ascii_case("XRF") || name.eq_ignore_ascii_case("new") {
+        return false;
+    }
+    if name == "." || name == ".." || name.ends_with('.') {
+        return false;
+    }
+    if name.starts_with('@') || name.starts_with('!') {
+        return false;
+    }
+    !name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ',' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+}
+
 fn bot_name_lock(name: &str) -> Arc<Mutex<()>> {
     let key = name.to_ascii_lowercase();
     let mut locks = BOT_NAME_LOCKS.lock().unwrap();
@@ -4508,7 +4533,9 @@ impl IpcBotApi for IpcBots {
         CmdBotApi::resume(h.as_ref()).map(|_| true)
     }
     fn upsert_bot(&self, name: &str, config: serde_json::Value) -> Result<bool, String> {
-        if name.eq_ignore_ascii_case("XRF") || name.contains(['/', '\\']) || name.is_empty() {
+        // Existing bots keep saving even if their name predates the
+        // reserved-name rules; only creation is gated.
+        if !valid_bot_name(name) && self.find(name).is_none() {
             return Err(format!("Invalid bot name: {name}"));
         }
         // XinuRustyFarm has no remote-communication feature (removed at the
@@ -5264,10 +5291,7 @@ impl IpcBotApi for IpcBots {
         }
     }
     fn rename_bot(&self, name: &str, new_name: &str) -> Result<bool, String> {
-        if new_name.is_empty()
-            || new_name.eq_ignore_ascii_case("XRF")
-            || new_name.contains(['/', '\\'])
-        {
+        if !valid_bot_name(new_name) {
             return Err(format!("Invalid bot name: {new_name}"));
         }
         // Serialize against upsert/delete/rollback of both names,
@@ -6427,6 +6451,21 @@ mod tests {
         assert!(dir.join("RenamedLatch.json").exists());
         assert!(!dir.join("RenameLatch.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_name_validation_reserves_route_and_separator_names() {
+        use crate::valid_bot_name;
+        for ok in ["Friday", "Bot 1", "bot-2", "NewBot", "xrf2"] {
+            assert!(valid_bot_name(ok), "{ok} should be valid");
+        }
+        for bad in [
+            "", " ", " new", "new", "NEW", "XRF", "xrf", "@ALL", "!status",
+            "a/b", "a\\b", "a,b", ".", "..", "bot.", "a:b", "a|b",
+        ] {
+            assert!(!valid_bot_name(bad), "{bad:?} should be invalid");
+        }
+        assert!(!valid_bot_name(&"a".repeat(65)));
     }
 
     #[test]
