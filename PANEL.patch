@@ -219,10 +219,10 @@ index 0000000..8f9350f
 +});
 diff --git a/scripts/checkPanelAudit4.js b/scripts/checkPanelAudit4.js
 new file mode 100644
-index 0000000..acfc661
+index 0000000..0b7b1f3
 --- /dev/null
 +++ b/scripts/checkPanelAudit4.js
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,356 @@
 +// Regression checks for the audit-4 panel batch:
 +// - deep-link race: BotConfig/BotCopy/BotBGR created before the
 +//   first bots poll must load when the bot arrives;
@@ -237,6 +237,7 @@ index 0000000..acfc661
 +const fs = require('fs');
 +const path = require('path');
 +const Vue = require('vue');
++const VueRouter = require('vue-router');
 +
 +Vue.config.productionTip = false;
 +Vue.config.devtools = false;
@@ -505,6 +506,58 @@ index 0000000..acfc661
 +  check('Bans render capped', bans.includes('visibleBannedIps') && bans.includes('slice(0, this.visibleLimit)'));
 +}
 +
++// Bot Copy button in BotConfig: the click handler must pass
++// $event to router-link's navigate(). vue-router's guardEvent
++// reads e.metaKey, so navigate() with no argument throws a
++// TypeError and the button silently did nothing (config stayed
++// open, no navigation). Drive the real RouterLink navigate with
++// the exact handler expression from the template.
++async function testBotCopyButtonClick() {
++  Vue.use(VueRouter);
++  const router = new VueRouter({
++    mode: 'abstract',
++    routes: [
++      { path: '/bot/:bot/config', name: 'bot-config' },
++      { path: '/bot/:bot/copy', name: 'bot-copy' },
++    ],
++  });
++  await router.push('/bot/Friday/config').catch(() => {});
++  const { RouterLink } = Vue.options.components;
++  let slotProps = null;
++  const link = new RouterLink({
++    parent: new Vue({ router }),
++    propsData: { to: { name: 'bot-copy', params: { bot: 'Friday' } }, custom: true },
++  });
++  link.$scopedSlots = {
++    default: props => {
++      slotProps = props;
++      return link.$createElement('button');
++    },
++  };
++  link._render();
++
++  const source = readSource('src/views/modals/BotConfig.vue');
++  const handler = source.match(/@click="([^"]*navigate[^"]*)"/)[1];
++  let threw = null;
++  try {
++    // eslint-disable-next-line no-new-func
++    new Function('isLoaded', 'navigate', '$event', `return (${handler});`)(
++      true,
++      slotProps.navigate,
++      { button: 0, preventDefault: () => {} },
++    );
++  } catch (err) {
++    threw = err;
++  }
++  await tick();
++  check('Bot Copy click handler does not throw', threw === null);
++  check(
++    'Bot Copy click navigates to bot-copy route',
++    router.currentRoute.name === 'bot-copy' && router.currentRoute.params.bot === 'Friday',
++  );
++  link.$destroy();
++}
++
 +async function main() {
 +  await testBotConfigDeepLink();
 +  await testBotCopyDeepLink();
@@ -513,6 +566,8 @@ index 0000000..acfc661
 +  testSensitiveCommands();
 +  await testRenderCaps();
 +  testSourceGuards();
++  // Last: Vue.use(VueRouter) replaces the $route stub above.
++  await testBotCopyButtonClick();
 +  if (failures) {
 +    console.error(`${failures} check(s) failed`);
 +    process.exit(1);
@@ -27736,10 +27791,10 @@ index 6f74261..730458e 100644
            this.resetting = false;
            this.state = 'input';
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..79b31c8 100644
+index 35922a2..6a86468 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
-@@ -1,30 +1,59 @@
+@@ -1,30 +1,62 @@
  <template>
    <main v-if="bot" class="main-container main-container--bot-config">
 -    <h2 v-tooltip="bot.name" class="title">{{ bot.viewableName }}</h2>
@@ -27790,7 +27845,10 @@ index 35922a2..79b31c8 100644
            </button>
            <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-copy', params: { bot: bot.name } }">
 -            <button class="button button--confirm" @click="navigate">{{ $t('bot-copy') }}</button>
-+            <button class="button button--ghost" :disabled="!isLoaded" @click="isLoaded && navigate()">{{ $t('bot-copy') }}</button>
++            <!-- navigate needs the click event: vue-router's
++                 guardEvent reads e.metaKey, so navigate() with
++                 no argument throws and Copy silently did nothing -->
++            <button class="button button--ghost" :disabled="!isLoaded" @click="isLoaded && navigate($event)">{{ $t('bot-copy') }}</button>
            </router-link>
 +        </div>
 +      </div>
@@ -27804,7 +27862,7 @@ index 35922a2..79b31c8 100644
              {{ $t('download-raw-config') }}
            </button>
          </div>
-@@ -36,19 +65,44 @@
+@@ -36,19 +68,44 @@
  <script>
    import { mapGetters } from 'vuex';
    import ConfigEditor from '../../components/Config/Editor.vue';
@@ -27851,7 +27909,7 @@ index 35922a2..79b31c8 100644
          fields: [],
          model: {},
          categories: botCategories,
-@@ -56,48 +110,94 @@
+@@ -56,48 +113,94 @@
      },
      computed: {
        ...mapGetters({
@@ -27958,7 +28016,7 @@ index 35922a2..79b31c8 100644
  
            // if we got routed to bot-config with params, we propably
            // came from PasswordEncrypt.vue and want to set password data from params
-@@ -111,8 +211,12 @@
+@@ -111,8 +214,12 @@
              }
            }
  
@@ -27972,7 +28030,7 @@ index 35922a2..79b31c8 100644
              SteamLogin: { placeholder: this.$t('keep-unchanged') },
              SteamPassword: { placeholder: this.$t('keep-unchanged') },
              SteamParentalCode: { placeholder: this.$t('keep-unchanged') },
-@@ -128,34 +232,79 @@
+@@ -128,34 +235,79 @@
  
            // Sort the config properties alphabetically to make them easier to find when not using config categories
            if (!this.displayCategories) this.fields = this.fields.sort((a, b) => a.paramName.localeCompare(b.paramName));
@@ -28061,7 +28119,7 @@ index 35922a2..79b31c8 100644
          } catch (err) {
            this.$error(err.message);
          } finally {
-@@ -163,7 +312,8 @@
+@@ -163,7 +315,8 @@
          }
        },
        async onDownload() {
@@ -28071,7 +28129,7 @@ index 35922a2..79b31c8 100644
        },
      },
    };
-@@ -173,4 +323,15 @@
+@@ -173,4 +326,15 @@
    .main-container--bot-config {
      max-width: 1000px;
    }
