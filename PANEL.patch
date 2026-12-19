@@ -20774,7 +20774,7 @@ index 0000000..3d514aa
 +	}
 +}
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..ce98196 100644
+index 1ce4eb8..bd156db 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,15 +1,19 @@
@@ -20818,7 +20818,7 @@ index 1ce4eb8..ce98196 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,138 @@
+@@ -40,3 +42,146 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -20906,14 +20906,22 @@ index 1ce4eb8..ce98196 100644
 +	}
 +}
 +
-+/* Bot create/copy modals: like bot config, the action buttons stick
++/* Bot copy modal: like bot config, the action buttons stick
 +   inside the card instead of floating fixed at the viewport bottom,
 +   detached from the modal (and over the mobile nav/pills). */
-+.main-container--bot-create .container:has(.config-editor) > .form-item,
 +.main-container--bot-copy .container:has(.config-editor) > .form-item {
 +	bottom: 1rem;
 +	position: sticky;
 +	z-index: 200;
++}
++
++/* Bot create modal: the slim form is short, so its Create/Cancel
++   row stays in normal flow below the note with a clear gap.
++   Sticky positioning made the buttons float up over the note
++   text on shorter/mobile viewports (user report 2026-12-19). */
++.main-container--bot-create .container:has(.config-editor) > .form-item {
++	margin-top: 1.4rem;
++	position: static;
 +}
 +
 +.main-container--bot-create .container:has(.config-editor) > .form-item .form-item__buttons,
