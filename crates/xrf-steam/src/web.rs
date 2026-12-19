@@ -68,12 +68,13 @@ fn new_session_id() -> String {
     // should be unpredictable (ASF uses random bytes). Time/pid
     // remains only as a fallback seed.
     let mut seed = [0u8; 8];
-    let from_os = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| {
-            use std::io::Read;
-            f.read_exact(&mut seed)
-        })
-        .is_ok();
+    let from_os = match xrf_config::crypto::os_random_bytes(8) {
+        Some(bytes) => {
+            seed.copy_from_slice(&bytes);
+            true
+        }
+        None => false,
+    };
     let mut x = u64::from_le_bytes(seed);
     if !from_os || x == 0 {
         let nanos = std::time::SystemTime::now()
@@ -359,12 +360,14 @@ impl WebSession {
         matches!(self.post_form(url, &params), Ok((200, _)))
     }
 
-    /// The account's Steam Community inventory (app 753, context 6 —
-    /// where tradeable community items live), with ASF's description
-    /// derivations applied; ASF's `GetMyInventoryAsync` equivalent for
-    /// the trading engine.
-    pub fn inventory_trade_items(&self) -> Result<Vec<TradeItem>, String> {
-        let mut items = Vec::new();
+    /// Every page of the account's Steam Community inventory
+    /// (app 753, context 6), following Steam's start_assetid
+    /// cursor. The old panel path fetched a single count=5000 page
+    /// and silently truncated larger inventories. Truncation is
+    /// still possible at the page cap (or a non-advancing cursor),
+    /// but it is now announced instead of silent.
+    fn inventory_pages(&self) -> Result<Vec<serde_json::Value>, String> {
+        let mut pages = Vec::new();
         let mut start: Option<String> = None;
         // Page cap (the badge walk uses the same bound): a response
         // that keeps claiming more_items with a non-advancing cursor
@@ -383,27 +386,84 @@ impl WebSession {
             }
             let value: serde_json::Value =
                 serde_json::from_str(&body).map_err(|e| format!("Invalid response: {e}"))?;
-            let descriptions = collect_descriptions(&value);
-            if let Some(assets) = value.get("assets").and_then(|v| v.as_array()) {
+            let more = value.get("more_items").and_then(|v| v.as_i64()) == Some(1);
+            let next = value
+                .get("last_assetid")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            pages.push(value);
+            if !more {
+                return Ok(pages);
+            }
+            match next {
+                Some(next) if start.as_deref() != Some(next.as_str()) => {
+                    start = Some(next);
+                }
+                _ => {
+                    eprintln!(
+                        "inventory for {} truncated: Steam reported more items but no advancing cursor",
+                        self.steam_id
+                    );
+                    return Ok(pages);
+                }
+            }
+        }
+        eprintln!(
+            "inventory for {} truncated at the 40-page cap (200000 items)",
+            self.steam_id
+        );
+        Ok(pages)
+    }
+
+    /// The account's Steam Community inventory (app 753, context 6 —
+    /// where tradeable community items live), with ASF's description
+    /// derivations applied; ASF's `GetMyInventoryAsync` equivalent for
+    /// the trading engine.
+    pub fn inventory_trade_items(&self) -> Result<Vec<TradeItem>, String> {
+        let mut items = Vec::new();
+        for page in self.inventory_pages()? {
+            let descriptions = collect_descriptions(&page);
+            if let Some(assets) = page.get("assets").and_then(|v| v.as_array()) {
                 for asset in assets {
                     items.push(trade_item_from_json(asset, &descriptions));
                 }
             }
-            if value.get("more_items").and_then(|v| v.as_i64()) == Some(1) {
-                let next = value
-                    .get("last_assetid")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
-                match next {
-                    Some(next) if start.as_deref() != Some(next.as_str()) => {
-                        start = Some(next);
-                    }
-                    // Missing or non-advancing cursor: stop instead
-                    // of refetching the same page forever.
-                    _ => break,
+        }
+        Ok(items)
+    }
+
+    /// The same paginated inventory with the description fields the
+    /// panel/loot paths need (type name, market fee app).
+    pub fn inventory_detailed_items(&self) -> Result<Vec<DetailedItem>, String> {
+        let mut items = Vec::new();
+        for page in self.inventory_pages()? {
+            let descriptions = collect_descriptions(&page);
+            if let Some(assets) = page.get("assets").and_then(|v| v.as_array()) {
+                for asset in assets {
+                    let class_id = json_u64(asset.get("classid"));
+                    let instance_id = json_u64(asset.get("instanceid"));
+                    let description = descriptions.get(&(class_id, instance_id));
+                    items.push(DetailedItem {
+                        asset_id: json_u64(asset.get("assetid")).to_string(),
+                        amount: u32::try_from(json_u64(asset.get("amount")))
+                            .unwrap_or(u32::MAX),
+                        market_fee_app: description.and_then(|d| {
+                            let raw = json_u64(d.get("market_fee_app"));
+                            u32::try_from(raw).ok().filter(|v| *v != 0)
+                        }),
+                        tradable: description
+                            .map(|d| json_u64(d.get("tradable")) == 1)
+                            .unwrap_or(false),
+                        marketable: description
+                            .map(|d| json_u64(d.get("marketable")) == 1)
+                            .unwrap_or(false),
+                        type_name: description
+                            .and_then(|d| d.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                    });
                 }
-            } else {
-                break;
             }
         }
         Ok(items)
@@ -630,6 +690,18 @@ pub struct TradeItem {
     pub rarity: u8,
     pub marketable: bool,
     pub tradable: bool,
+}
+
+/// One inventory item with its description fields, for the panel
+/// inventory and the loot type filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedItem {
+    pub asset_id: String,
+    pub amount: u32,
+    pub market_fee_app: Option<u32>,
+    pub tradable: bool,
+    pub marketable: bool,
+    pub type_name: String,
 }
 
 /// A trade offer as reported by IEconService (ASF's `TradeOffer`).

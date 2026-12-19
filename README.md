@@ -83,13 +83,23 @@ You need: a computer or server that stays on, and a Steam account.
    ```
 
 4. **Open the panel** in your browser: <http://localhost:1242>
-   (If XRFarm runs on another machine, use that machine's address instead,
-   for example `http://192.168.1.10:1242`.)
+
+   Until you set a panel password (next step), the panel only answers on
+   the same machine (`localhost`) — a fresh install is never exposed to
+   your network without a password. If XRFarm runs on a server, open the
+   panel through an SSH tunnel first:
+   `ssh -L 1242:localhost:1242 your-server`, then browse to
+   <http://localhost:1242> as above.
 
 5. **Set a panel password** (strongly recommended — anyone who can open the
    panel can control your bots). Go to **Config**, set **IPCPassword** to a
-   password of your choice and save. It applies immediately — no restart
-   needed — and from then on the panel asks for that password.
+   password of your choice and save. It applies immediately, and from then
+   on the panel asks for that password. **Restart XRFarm once after setting
+   it** if you want to open the panel from other machines (for example
+   `http://192.168.1.10:1242` or through a reverse proxy): with a password
+   set, XRFarm listens on all network interfaces; without one it stays
+   local-only. Removing the password likewise returns the panel to
+   local-only access.
 
 6. **Add your first bot.** Go to **Bots → Create new bot** and fill in:
    - **Name** — any name you like, e.g. `MyBot`
@@ -130,6 +140,19 @@ You need: a computer or server that stays on, and a Steam account.
 - **Settings reference:** most settings match ArchiSteamFarm's, so ASF's
   [configuration wiki](https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Configuration)
   explains what each one does.
+- **Settings that are read but have no effect:** for ASF config
+  compatibility XRFarm parses (and preserves) some settings it does not
+  act on, so an ASF config folder loads unchanged. These currently do
+  nothing: `AutoRestart`, `CommandPrefix`, `ConfirmationsLimiterDelay`,
+  `ConnectionTimeout`, `CurrentCulture`, `Debug`, `DefaultBot`,
+  `FilterBadBots`, `GiftsLimiterDelay`, `IdleFarmingPeriod`,
+  `InventoryLimiterDelay`, `LoginLimiterDelay`, `OptimizationMode`,
+  `PluginsUpdateList`, `PluginsUpdateMode`, `ShutdownIfPossible`,
+  `SteamMessagePrefix`, `SteamProtocols`, `UpdateChannel`,
+  `UpdatePeriod`, `UserInterfaceMode` and `WebLimiterDelay` (global
+  config), plus `IPC` (the panel is always on) and the bot-level
+  `SteamMasterClanID` (bots never join a Steam group). Self-update and
+  plugins are not implemented; update by replacing the program as above.
 
 ## Build from source
 

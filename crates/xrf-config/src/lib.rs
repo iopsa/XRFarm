@@ -76,11 +76,18 @@ pub fn atomic_write(path: &std::path::Path, contents: &str) -> std::io::Result<(
             options.mode(0o600);
         }
         let mut file = options.open(&tmp)?;
-        // Preserve an existing target permissions across the rename
-        // (a deliberately chmodded config keeps its mode).
+        // Config/database files hold secrets (passwords, refresh
+        // tokens, maFile data): the result is always owner-only.
+        // An existing target mode is preserved only within that
+        // bound — a config created world-readable by an older
+        // version or another tool tightens to 0600 on its next
+        // save instead of staying exposed forever.
         #[cfg(unix)]
         if let Ok(metadata) = std::fs::metadata(path) {
-            let _ = file.set_permissions(metadata.permissions());
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode() & 0o600;
+            let mode = if mode == 0 { 0o600 } else { mode };
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
@@ -694,6 +701,32 @@ impl BotConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_is_owner_only_and_tightens_existing_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "xrf-config-perms-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bot.json");
+        atomic_write(&path, "{}").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A pre-existing world-readable secret file tightens on save.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write(&path, "{\"a\":1}").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_real_xrf_bot_config_shape() {

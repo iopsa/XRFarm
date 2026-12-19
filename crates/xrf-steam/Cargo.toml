@@ -10,6 +10,7 @@ default = []
 steamkit = ["dep:steamkit-rs", "dep:steamkit-protos", "dep:tokio", "dep:async-trait", "dep:tokio-util", "dep:prost"]
 
 [dependencies]
+xrf-config = { path = "../xrf-config" }
 steamkit-rs = { version = "1.0.2", optional = true }
 steamkit-protos = { package = "steamkit-rs-protos", version = "1.0.2", optional = true, default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }

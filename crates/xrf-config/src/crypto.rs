@@ -50,13 +50,51 @@ pub fn has_default_key() -> bool {
     ENCRYPTION_KEY.lock().unwrap().is_empty()
 }
 
-fn random_bytes(len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut buf);
+/// Bytes from the operating system RNG, or `None` when it is
+/// unavailable. The old implementation read `/dev/urandom` only
+/// and silently returned ZEROS elsewhere — on Windows every AES
+/// encryption used a deterministic all-zero IV. Callers that need
+/// unpredictability (the AES IV above all) fail closed on `None`
+/// instead of encrypting with a known IV; decryption is unchanged
+/// (the IV travels inside the payload), so ciphertexts written
+/// before this fix still decrypt.
+pub fn os_random_bytes(len: usize) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        // BCryptGenRandom with BCRYPT_USE_SYSTEM_PREFERRED_RNG.
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut core::ffi::c_void,
+                buffer: *mut u8,
+                length: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        let mut buf = vec![0u8; len];
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                len as u32,
+                0x0000_0002,
+            )
+        };
+        if status == 0 {
+            Some(buf)
+        } else {
+            None
+        }
     }
-    buf
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut buf = vec![0u8; len];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut buf))
+            .ok()
+            .map(|()| buf)
+    }
 }
 
 /// ASF's `ArchiCryptoHelper.Encrypt`. `None` mirrors ASF's null
@@ -94,7 +132,9 @@ fn encrypt_aes(text: &str) -> Option<String> {
     use aes::cipher::KeyInit;
     use cbc::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
     let key = Sha256::digest(encryption_key());
-    let iv = random_bytes(16);
+    // Fail closed: no OS randomness, no encryption — never a
+    // deterministic IV.
+    let iv = os_random_bytes(16)?;
     let mut iv_block = aes::Block::clone_from_slice(&iv);
     Aes256EcbEnc::new_from_slice(&key).ok()?.encrypt_block_mut(&mut iv_block);
     let encrypted_text = Aes256CbcEnc::new_from_slices(&key, &iv)
@@ -277,6 +317,15 @@ mod tests {
             Some("0007")
         );
         assert_eq!(recover_parental_code(&[], &salt, e_hashing_method::PBKDF2), None);
+    }
+
+    #[test]
+    fn os_random_bytes_are_unpredictable() {
+        let a = os_random_bytes(16).expect("OS RNG");
+        let b = os_random_bytes(16).expect("OS RNG");
+        assert_eq!(a.len(), 16);
+        assert_ne!(a, b);
+        assert_ne!(a, vec![0u8; 16]);
     }
 
     #[test]

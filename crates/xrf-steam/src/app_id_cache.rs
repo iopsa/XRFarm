@@ -231,7 +231,24 @@ impl AppIdCache {
             std::sync::atomic::AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        // Same owner-only discipline as the config writer: the
+        // cache lives beside secret-bearing files in the config
+        // directory and must not be the world-readable exception.
+        let written = {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .open(&tmp)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .is_ok()
+        };
+        if written && std::fs::rename(&tmp, path).is_ok() {
             self.dirty = false;
         } else {
             let _ = std::fs::remove_file(&tmp);

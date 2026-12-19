@@ -1690,11 +1690,11 @@ impl BotHandle {
         let Some(secret) = secret.as_deref() else { return };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if let Some(code) = xrf_core::ma::generate_token_for_time(&secret, now) {
+        if let Some(_code) = xrf_core::ma::generate_token_for_time(&secret, now) {
             match &self.inner {
                 Inner::Fake(_) => {}
                 #[cfg(feature = "steamkit")]
-                Inner::Live(bot) => bot.lock().unwrap().set_two_factor_code(Some(code)),
+                Inner::Live(bot) => bot.lock().unwrap().set_two_factor_code(Some(_code)),
             }
         }
     }
@@ -1707,6 +1707,7 @@ impl BotHandle {
         }
     }
 
+    #[cfg(feature = "steamkit")]
     fn account_name(&self) -> Option<String> {
         match &self.inner {
             Inner::Fake(bot) => bot.lock().unwrap().account_name(),
@@ -1800,70 +1801,26 @@ impl BotHandle {
             .map_err(|e| format!("Couldn't save the bot database: {e}"))
     }
 
-    /// One Steam Community inventory item (app 753, context 6).
+    /// The bot's Steam Community inventory (app 753, context 6),
+    /// fully paginated: the old single count=5000 fetch silently
+    /// truncated inventories past 5000 items, so loot and the panel
+    /// never saw the rest.
     fn inventory_items(&self) -> Result<Vec<InvItem>, String> {
         let session = self
             .web_session()
             .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
-        let (status, body) = session.get(&format!(
-            "https://steamcommunity.com/profiles/{}/inventory/json/753/6?l=english&count=5000",
-            session.steam_id()
-        ))?;
-        if status != 200 {
-            return Err(format!("Inventory request failed with HTTP {status}."));
-        }
-        let value: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| format!("Invalid inventory response: {e}"))?;
-        if value.get("success").and_then(|v| v.as_bool()) != Some(true) {
-            return Err("Steam refused the inventory request.".into());
-        }
-        let mut descriptions = std::collections::HashMap::new();
-        if let Some(map) = value.get("rgDescriptions").and_then(|v| v.as_object()) {
-            for (key, desc) in map {
-                descriptions.insert(key.clone(), desc.clone());
-            }
-        }
-        let mut items = Vec::new();
-        // The classic endpoint answers with rgInventory, the newer one
-        // with rgAssets; accept either.
-        let assets = value
-            .get("rgInventory")
-            .or_else(|| value.get("rgAssets"));
-        if let Some(map) = assets.and_then(|v| v.as_object()) {
-            for (_, asset) in map {
-                let classid = asset.get("classid").and_then(|v| v.as_str()).unwrap_or("");
-                let instanceid = asset.get("instanceid").and_then(|v| v.as_str()).unwrap_or("0");
-                let desc = descriptions.get(&format!("{classid}_{instanceid}"));
-                let type_name = desc
-                    .and_then(|d| d.get("type"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                items.push(InvItem {
-                    asset_id: asset
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned(),
-                    amount: asset.get("amount").and_then(|v| v.as_str())
-                        .and_then(|s| s.parse().ok()).unwrap_or(1),
-                    market_fee_app: desc
-                        .and_then(|d| d.get("market_fee_app"))
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse().ok()),
-                    tradable: desc
-                        .and_then(|d| d.get("tradable"))
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) == 1,
-                    marketable: desc
-                        .and_then(|d| d.get("marketable"))
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) == 1,
-                    type_name,
-                });
-            }
-        }
-        Ok(items)
+        Ok(session
+            .inventory_detailed_items()?
+            .into_iter()
+            .map(|item| InvItem {
+                asset_id: item.asset_id,
+                amount: item.amount,
+                market_fee_app: item.market_fee_app,
+                tradable: item.tradable,
+                marketable: item.marketable,
+                type_name: item.type_name,
+            })
+            .collect())
     }
 
     fn ma_data(&self) -> Result<MaData, String> {
@@ -4339,7 +4296,7 @@ impl IpcBots {
         // turned a posted plain password into None whenever
         // PasswordFormat was not PlainText.
         let ma = load_ma_data(&self.config_dir, name);
-        let tokens_path = self.config_dir.join(format!("{name}.tokens.json"));
+        let _tokens_path = self.config_dir.join(format!("{name}.tokens.json"));
         let handle = if self.live {
             #[cfg(feature = "steamkit")]
             {
@@ -4347,7 +4304,7 @@ impl IpcBots {
                     name.to_owned(),
                     cfg,
                     ma,
-                    tokens_path,
+                    _tokens_path,
                     self.config_dir.clone(),
                 )
             }
@@ -4389,6 +4346,7 @@ fn rfc3339_utc(secs: u64) -> String {
 /// a token bound to an account only ever logs that account on; an
 /// unbound token (stored before the binding existed) is presented
 /// once and bound on success.
+#[cfg(any(feature = "steamkit", test))]
 fn refresh_token_bound_to(bound_account: Option<&str>, login: Option<&str>) -> bool {
     match bound_account {
         None => true,
@@ -4443,7 +4401,15 @@ fn rollback_new_bot(
     }
     let _db_guard = handle.db_guard();
     for suffix in ["json", "tokens.json", "db", "maFile"] {
-        let _ = std::fs::remove_file(config_dir.join(format!("{name}.{suffix}")));
+        let path = config_dir.join(format!("{name}.{suffix}"));
+        if path.exists() {
+            if let Err(e) = std::fs::remove_file(&path) {
+                elog(&format!(
+                    "Bot {name} creation rollback: couldn't remove {}: {e}",
+                    path.display()
+                ));
+            }
+        }
     }
     elog(&format!(
         "Bot {name} creation rolled back: it could not connect, so it was not added."
@@ -5006,12 +4972,16 @@ impl IpcBotApi for IpcBots {
         // take minutes to unwind (its logon holds the bot mutex), so
         // the stop runs on a detached thread and never delays the
         // deletion itself.
+        let mut undeleted: Vec<String> = Vec::new();
         {
             let _db_guard = handle.db_guard();
             for suffix in ["json", "tokens.json", "db", "maFile"] {
-                let _ = std::fs::remove_file(
-                    self.config_dir.join(format!("{}.{suffix}", handle.name)),
-                );
+                let path = self.config_dir.join(format!("{}.{suffix}", handle.name));
+                if path.exists() {
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        undeleted.push(format!("{}.{suffix} ({e})", handle.name));
+                    }
+                }
             }
         }
         // A recreate under the same name waits for this retired
@@ -5024,7 +4994,16 @@ impl IpcBotApi for IpcBots {
                 ALL_BOT_IDS.lock().unwrap().remove(&id);
             }
         });
-        Ok(true)
+        if undeleted.is_empty() {
+            Ok(true)
+        } else {
+            // Never report a clean delete over files that remain:
+            // a surviving config resurrects the bot on restart.
+            Err(format!(
+                "Bot deleted, but these files could not be removed and must be deleted manually: {}",
+                undeleted.join(", ")
+            ))
+        }
     }
     fn two_factor_token(&self, name: &str) -> Result<String, String> {
         let h = self.find(name)
@@ -5321,6 +5300,17 @@ impl IpcBotApi for IpcBots {
         if new_path.exists() {
             return Err(format!("A bot config named {new_name} already exists."));
         }
+        // Orphan sidecars under the new name (a previous bot deleted
+        // incompletely, say) must not be silently overwritten by
+        // the rename — on Unix rename(2) replaces the target, which
+        // would destroy that token/database/authenticator.
+        for suffix in ["tokens.json", "db", "maFile"] {
+            if self.config_dir.join(format!("{new_name}.{suffix}")).exists() {
+                return Err(format!(
+                    "A file {new_name}.{suffix} already exists; remove it before renaming."
+                ));
+            }
+        }
         // Pre-load the config before quiescing anything: a load
         // failure must leave the running bot untouched.
         let mut cfg = xrf_config::BotConfig::load(&old_path)
@@ -5347,15 +5337,39 @@ impl IpcBotApi for IpcBots {
         // handles persist nothing).
         old.retire_and_quiesce();
         let _ = old.stop_inner();
-        if let Err(e) = std::fs::rename(&old_path, &new_path) {
+        // Any failure from here rolls every moved file back and
+        // revives the old handle: a half-renamed bot (config under
+        // the new name, database/authenticator left behind, errors
+        // swallowed) lost its stopped marker, token and maFile.
+        let restore_old = |old: &Arc<BotHandle>| {
             old.unretire();
+            if enabled && !old.is_stopped_by_user() {
+                old.spawn_background_start();
+            }
+        };
+        if let Err(e) = std::fs::rename(&old_path, &new_path) {
+            restore_old(&old);
             return Err(format!("Couldn't rename the bot config: {e}"));
         }
+        let mut moved: Vec<&str> = Vec::new();
         for suffix in ["tokens.json", "db", "maFile"] {
             let from = self.config_dir.join(format!("{canonical}.{suffix}"));
             if from.exists() {
                 let to = self.config_dir.join(format!("{new_name}.{suffix}"));
-                let _ = std::fs::rename(from, to);
+                if let Err(e) = std::fs::rename(&from, &to) {
+                    for done in moved {
+                        let _ = std::fs::rename(
+                            self.config_dir.join(format!("{new_name}.{done}")),
+                            self.config_dir.join(format!("{canonical}.{done}")),
+                        );
+                    }
+                    let _ = std::fs::rename(&new_path, &old_path);
+                    restore_old(&old);
+                    return Err(format!(
+                        "Couldn't rename {canonical}.{suffix}: {e}; the rename was rolled back."
+                    ));
+                }
+                moved.push(suffix);
             }
         }
         old.kill_loop();
@@ -5645,11 +5659,18 @@ async fn main() {
         let gdb_corrupt = db_path.exists()
             && xrf_config::database::GlobalDatabase::load(&db_path).is_err();
         if gdb.identifier.is_none() {
-            let mut raw = [0u8; 16];
-            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-                use std::io::Read;
-                let _ = f.read_exact(&mut raw);
-            }
+            // OS RNG on every platform (the /dev/urandom-only read
+            // minted an all-zero identifier on Windows).
+            let raw = xrf_config::crypto::os_random_bytes(16).unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let mut fallback = [0u8; 16];
+                fallback[..8].copy_from_slice(&nanos.to_le_bytes()[..8]);
+                fallback[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+                fallback.to_vec()
+            });
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             gdb.identifier = Some(format!(
                 "{}-{}-{}-{}-{}",
@@ -5734,11 +5755,11 @@ async fn main() {
             }
         }
         let ma = load_ma_data(&config_dir, &name);
-        let tokens_path = config_dir.join(format!("{name}.tokens.json"));
+        let _tokens_path = config_dir.join(format!("{name}.tokens.json"));
         let handle = if live {
             #[cfg(feature = "steamkit")]
             {
-                BotHandle::live(name.clone(), cfg.clone(), ma, tokens_path.clone(), config_dir.clone())
+                BotHandle::live(name.clone(), cfg.clone(), ma, _tokens_path.clone(), config_dir.clone())
             }
             #[cfg(not(feature = "steamkit"))]
             {
@@ -6653,7 +6674,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
     #[test]
     fn refresh_token_only_presented_for_its_account() {
         // Bound token: only its own account (case-insensitive).
