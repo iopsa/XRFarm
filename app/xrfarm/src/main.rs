@@ -3703,11 +3703,40 @@ fn parse_app_id_args(arg: Option<&String>) -> Result<Vec<u32>, String> {
     Ok(apps)
 }
 
+/// The loot/transfer intercept, with the caller's access threaded
+/// through exactly as [`xrf_commands::execute_with_access`] receives
+/// it: `receiving_name`/`receiving_access` describe the bot that
+/// received the command, and `access_of` resolves the caller's access
+/// on any other bot for ASF's proxy rule. Every source bot is gated
+/// per bot (Master, per `min_access`) before anything is sent from
+/// it, so a future chat ingress through `run_command_with_access`
+/// cannot loot or transfer from a bot the caller does not master.
+/// IPC and the local CLI call as Owner, so production is unchanged.
 fn run_transfer_family(
     handles: &[Arc<BotHandle>],
+    receiving_name: &str,
     cmd: &xrf_commands::Command,
+    receiving_access: u8,
+    access_of: &dyn Fn(&str) -> u8,
 ) -> Option<String> {
     use xrf_commands::Command;
+    // Only the forms this intercept actually runs are handled here;
+    // a bare `transfer <Bots>` with no destination still falls
+    // through to the dispatcher, as before.
+    let handled = matches!(
+        cmd,
+        Command::Loot { .. }
+            | Command::TransferAdvanced { .. }
+            | Command::Transfer { destination: Some(_), .. }
+    );
+    if !handled {
+        return None;
+    }
+    // ASF feedback rule, same as the dispatcher: a caller below
+    // FamilySharing on the receiving bot gets total silence.
+    if receiving_access < xrf_commands::access::FAMILY_SHARING {
+        return Some(String::new());
+    }
     let find = |name: &str| {
         handles.iter().find(|h| h.name.eq_ignore_ascii_case(name))
     };
@@ -3726,6 +3755,21 @@ fn run_transfer_family(
                dest: &BotHandle,
                types: &std::collections::BTreeSet<xrf_config::EAssetType>,
                apps: Option<(&[u32], bool)>| {
+        // Per-source-bot gate, mirroring the dispatcher's fan-out:
+        // the receiving bot itself uses the receiving access, any
+        // other source goes through ASF's proxy rule (Owner on the
+        // receiving bot carries over; below that the caller's access
+        // on the source bot itself governs). A source the caller
+        // does not master is denied in place and sends nothing,
+        // while mastered sources in the same fan-out still run.
+        let effective = if source.name.eq_ignore_ascii_case(receiving_name) {
+            receiving_access
+        } else {
+            xrf_commands::proxy_access(receiving_access, access_of(&source.name))
+        };
+        if effective < xrf_commands::min_access(cmd) {
+            return format!("<{}> Access denied!", source.name);
+        }
         let result = source.transfer_items_to(dest, types, apps);
         let text = result.unwrap_or_else(|e| e);
         format!("<{}> {text}", source.name)
@@ -3822,7 +3866,33 @@ fn run_transfer_family(
     }
 }
 
+/// Run a command as the IPC panel and the local CLI do: as Owner,
+/// exactly like ASF's IPC controllers. Production callers use this;
+/// it is a thin wrapper over [`run_command_with_access`].
 fn run_command(handles: &[Arc<BotHandle>], text: &str) -> Result<String, String> {
+    run_command_with_access(
+        handles,
+        0,
+        text,
+        xrf_commands::access::OWNER,
+        &|_| xrf_commands::access::OWNER,
+    )
+}
+
+/// Run a command for a caller with limited access (the shape a
+/// future Steam chat ingress must use): `current` is the index of
+/// the bot that received the command, `receiving_access` is the
+/// caller's effective access on that bot, and `access_of` resolves
+/// the caller's access on any other bot. Loot/transfer and every
+/// other command go through the same access rules; there is no
+/// ungated path around the dispatcher.
+fn run_command_with_access(
+    handles: &[Arc<BotHandle>],
+    current: usize,
+    text: &str,
+    receiving_access: u8,
+    access_of: &dyn Fn(&str) -> u8,
+) -> Result<String, String> {
     let prefixed = if text.trim_start().starts_with('!') {
         text.trim().to_owned()
     } else {
@@ -3840,11 +3910,23 @@ fn run_command(handles: &[Arc<BotHandle>], text: &str) -> Result<String, String>
             xrf_commands::tr(xrf_commands::Msg::NoBotsConfigured)
         ));
     }
-    if let Some(reply) = run_transfer_family(handles, &cmd) {
+    let current = current.min(handles.len() - 1);
+    if let Some(reply) = run_transfer_family(
+        handles,
+        &handles[current].name,
+        &cmd,
+        receiving_access,
+        access_of,
+    ) {
         return Ok(reply);
     }
-    let resolver = Resolver { handles, current: 0, global: Global };
-    Ok(xrf_commands::execute(&cmd, &resolver))
+    let resolver = Resolver { handles, current, global: Global };
+    Ok(xrf_commands::execute_with_access(
+        &cmd,
+        &resolver,
+        receiving_access,
+        access_of,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -6248,6 +6330,87 @@ mod tests {
             vec![730, 570]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loot_transfer_require_master_per_source_bot() {
+        use xrf_commands::access::{FAMILY_SHARING, MASTER, NONE, OPERATOR, OWNER};
+        // LootDest is the master bot loot sends to (its SteamID is
+        // the configured SteamOwnerID); LootAlpha/LootBeta are the
+        // sources. The sources stay logged off, so an allowed source
+        // answers "not logged on" instead of sending anything.
+        let (dest, dir_dest) = temp_handle("LootDest");
+        dest.start_by_user().unwrap();
+        let (alpha, dir_alpha) = temp_handle("LootAlpha");
+        let (beta, dir_beta) = temp_handle("LootBeta");
+        let handles = vec![dest.clone(), alpha, beta];
+        let previous_owner = {
+            let mut owner = crate::STEAM_OWNER_ID.lock().unwrap();
+            std::mem::replace(&mut *owner, dest.steam_id().unwrap())
+        };
+        let run = |current: usize, text: &str, receiving: u8, access_of: &dyn Fn(&str) -> u8| {
+            crate::run_command_with_access(&handles, current, text, receiving, access_of)
+                .unwrap()
+        };
+        // Master on LootAlpha only (Operator on LootBeta), command
+        // received by LootDest where the caller rates feedback.
+        let master_alpha = |name: &str| match name {
+            "LootAlpha" => MASTER,
+            "LootDest" => FAMILY_SHARING,
+            _ => OPERATOR,
+        };
+        let loot_xrf_master_alpha = run(0, "loot XRF", FAMILY_SHARING, &master_alpha);
+        let loot_beta_master_alpha = run(0, "loot LootBeta", FAMILY_SHARING, &master_alpha);
+        let transfer_xrf_master_alpha =
+            run(0, "transfer XRF LootDest", FAMILY_SHARING, &master_alpha);
+        let transfer_beta_master_alpha =
+            run(0, "transfer LootBeta LootDest", FAMILY_SHARING, &master_alpha);
+        // Owner on the receiving bot carries over to every source,
+        // even with no per-bot access recorded anywhere else; the
+        // production Owner wrapper answers identically.
+        let loot_xrf_owner = run(0, "loot XRF", OWNER, &|_| NONE);
+        let loot_xrf_wrapper = crate::run_command(&handles, "loot XRF").unwrap();
+        // Below Master on every source: all denied, nothing sent.
+        let loot_xrf_operator = run(0, "loot XRF", OPERATOR, &|_| OPERATOR);
+        // Master on the receiving bot alone does not carry over:
+        // below Owner, each source bot is re-evaluated (proxy rule).
+        let loot_xrf_master_dest_only = run(0, "loot XRF", MASTER, &|_| NONE);
+        // Received by the mastered bot itself: it loots, the other
+        // source is still denied.
+        let loot_xrf_received_by_alpha = run(1, "loot XRF", MASTER, &|_| NONE);
+        // Below FamilySharing on the receiving bot: total silence,
+        // like the dispatcher, even if mastered elsewhere.
+        let loot_xrf_stranger = run(0, "loot XRF", NONE, &|_| MASTER);
+        // Comma targets stay fail-safe: no source resolves, nothing
+        // is sent, even for the Owner.
+        let loot_comma_owner = crate::run_command(&handles, "loot LootAlpha,LootBeta").unwrap();
+        *crate::STEAM_OWNER_ID.lock().unwrap() = previous_owner;
+        let allowed_alpha = "<LootAlpha> Bot is not logged on (no web session).";
+        let allowed_beta = "<LootBeta> Bot is not logged on (no web session).";
+        assert_eq!(
+            loot_xrf_master_alpha,
+            format!("{allowed_alpha}\n<LootBeta> Access denied!")
+        );
+        assert_eq!(loot_beta_master_alpha, "<LootBeta> Access denied!");
+        assert_eq!(transfer_xrf_master_alpha, loot_xrf_master_alpha);
+        assert_eq!(transfer_beta_master_alpha, "<LootBeta> Access denied!");
+        assert_eq!(loot_xrf_owner, format!("{allowed_alpha}\n{allowed_beta}"));
+        assert_eq!(loot_xrf_wrapper, loot_xrf_owner);
+        assert_eq!(
+            loot_xrf_operator,
+            "<LootAlpha> Access denied!\n<LootBeta> Access denied!"
+        );
+        assert_eq!(loot_xrf_master_dest_only, loot_xrf_operator);
+        assert_eq!(
+            loot_xrf_received_by_alpha,
+            format!("{allowed_alpha}\n<LootBeta> Access denied!")
+        );
+        assert_eq!(loot_xrf_stranger, "");
+        assert_eq!(loot_comma_owner, "");
+        let _ = dest.stop_inner();
+        let _ = std::fs::remove_dir_all(&dir_dest);
+        let _ = std::fs::remove_dir_all(&dir_alpha);
+        let _ = std::fs::remove_dir_all(&dir_beta);
     }
 
     #[test]

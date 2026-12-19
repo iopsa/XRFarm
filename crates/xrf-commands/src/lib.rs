@@ -501,7 +501,9 @@ pub fn min_access(cmd: &Command) -> u8 {
 
 /// ASF's `Commands.GetProxyAccess`: Owner access carries over to any
 /// target bot; anything lower is re-evaluated against the target bot.
-fn proxy_access(receiving_access: u8, target_access: u8) -> u8 {
+/// Public so the app layer's two-bot loot/transfer intercept applies
+/// exactly the same rule as this dispatcher instead of a copy of it.
+pub fn proxy_access(receiving_access: u8, target_access: u8) -> u8 {
     if receiving_access >= access::OWNER {
         receiving_access
     } else {
