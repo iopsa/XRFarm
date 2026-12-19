@@ -1868,7 +1868,7 @@ index 4f27b44..faa9c8b 100644
    }
  </style>
 diff --git a/src/components/App/Modal.vue b/src/components/App/Modal.vue
-index 6036a5d..0517c8f 100644
+index 6036a5d..b6e2513 100644
 --- a/src/components/App/Modal.vue
 +++ b/src/components/App/Modal.vue
 @@ -1,11 +1,11 @@
@@ -1876,32 +1876,66 @@ index 6036a5d..0517c8f 100644
 -  <transition name="modal" duration="200" appear>
 -    <div v-if="isShown" class="modal">
 +  <transition name="modal" duration="340" appear>
-+    <div v-if="isShown" class="modal" role="dialog" aria-modal="true">
++    <div v-if="isShown" ref="modalRoot" class="modal" role="dialog" aria-modal="true">
        <div class="modal__background" @click.self="close"></div>
        <div class="modal__body">
 -        <FontAwesomeIcon icon="times" class="modal__close" @click="close"></FontAwesomeIcon>
 -        <FontAwesomeIcon v-if="showArrows" icon="chevron-left" class="modal__arrow left" @click="next('left')"></FontAwesomeIcon>
 -        <FontAwesomeIcon v-if="showArrows" icon="chevron-right" class="modal__arrow right" @click="next('right')"></FontAwesomeIcon>
 +        <button ref="closeButton" type="button" class="modal__close" aria-label="Close" @click="close()"><FontAwesomeIcon icon="times"></FontAwesomeIcon></button>
-+        <button v-if="showArrows" type="button" class="modal__arrow left" aria-label="Previous bot" @click="next('left')"><FontAwesomeIcon icon="chevron-left"></FontAwesomeIcon></button>
-+        <button v-if="showArrows" type="button" class="modal__arrow right" aria-label="Next bot" @click="next('right')"><FontAwesomeIcon icon="chevron-right"></FontAwesomeIcon></button>
++        <button v-if="showArrows" type="button" class="modal__arrow left" aria-label="Previous bot" @click="next('left', $event)"><FontAwesomeIcon icon="chevron-left"></FontAwesomeIcon></button>
++        <button v-if="showArrows" type="button" class="modal__arrow right" aria-label="Next bot" @click="next('right', $event)"><FontAwesomeIcon icon="chevron-right"></FontAwesomeIcon></button>
          <div class="modal__main">
            <router-view ref="modal" name="modal"></router-view>
          </div>
-@@ -30,6 +30,11 @@
+@@ -16,9 +16,18 @@
+ 
+ <script>
+   import { mapGetters } from 'vuex';
++  import { clearAllDrafts } from '../../utils/configDraft';
++
++  const interactiveSelector = 'button, a, input, select, textarea, [contenteditable], [role="button"], [role="switch"], [role="listbox"], [role="option"], [role="menu"], [role="menuitem"], .multiselect';
++  const focusableSelector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+ 
+   export default {
+     name: 'Modal',
++    data() {
++      return {
++        previouslyFocused: null,
++      };
++    },
+     computed: {
+       ...mapGetters({
+         bots: 'bots/bots',
+@@ -30,41 +39,113 @@
          return !!this.$route.meta.arrows && this.bots.length > 1;
        },
      },
 +    watch: {
 +      isShown(shown) {
-+        if (shown) this.$nextTick(() => { if (this.$refs.closeButton && document.activeElement === document.body) this.$refs.closeButton.focus(); });
++        if (shown) {
++          this.previouslyFocused = document.activeElement;
++          this.$nextTick(() => {
++            // Move focus into the dialog (unless a field inside
++            // already claimed it, e.g. BotCreate's name input).
++            const root = this.$refs.modalRoot;
++            if (root && !root.contains(document.activeElement) && this.$refs.closeButton) {
++              this.$refs.closeButton.focus();
++            }
++          });
++        } else if (this.previouslyFocused && this.previouslyFocused.focus) {
++          this.previouslyFocused.focus();
++          this.previouslyFocused = null;
++        }
 +      },
 +    },
      created() {
        document.addEventListener('keyup', this.onKeyPress);
++      document.addEventListener('keydown', this.onKeyDown);
      },
-@@ -37,7 +42,17 @@
+     beforeDestroy() {
        document.removeEventListener('keyup', this.onKeyPress);
++      document.removeEventListener('keydown', this.onKeyDown);
      },
      methods: {
 -      close() {
@@ -1916,35 +1950,88 @@ index 6036a5d..0517c8f 100644
 +          child.cancelCreate();
 +          return;
 +        }
++        // Closing abandons any hash/encrypt draft instead of
++        // resurrecting it (secrets included) on a later open.
++        clearAllDrafts();
          this.$router.push({ name: this.$route.meta.closeRoute });
        },
++      onKeyDown(event) {
++        // Focus trap: Tab cycles inside the modal instead of
++        // wandering into the page behind it.
++        if (!this.isShown || event.key !== 'Tab') return;
++        const root = this.$refs.modalRoot;
++        if (!root) return;
++        const focusable = [...root.querySelectorAll(focusableSelector)]
++          .filter(el => el.offsetParent !== null || el === document.activeElement);
++        if (!focusable.length) return;
++        const first = focusable[0];
++        const last = focusable[focusable.length - 1];
++        if (event.shiftKey && (document.activeElement === first || !root.contains(document.activeElement))) {
++          event.preventDefault();
++          last.focus();
++        } else if (!event.shiftKey && (document.activeElement === last || !root.contains(document.activeElement))) {
++          event.preventDefault();
++          first.focus();
++        }
++      },
        back() {
-@@ -56,15 +71,22 @@
-             this.close();
+         this.$router.push(this.$route.path.slice(0, this.$route.path.lastIndexOf('/')));
+       },
+       onKeyPress(event) {
+         // Ignore key presses when the modal is not visible
+         if (!this.isShown) return;
++        if (event.ctrlKey || event.metaKey || event.altKey) return;
+ 
+-        // Ignore key presses inside inputs
+-        if (document.activeElement.tagName === 'TEXTAREA') return;
+-        if (document.activeElement.tagName === 'INPUT') return;
++        const active = document.activeElement;
++        const inTextField = active && ['TEXTAREA', 'INPUT', 'SELECT'].includes(active.tagName);
+ 
+         switch (event.key) {
+           case 'Escape':
+-            this.close();
++            if (!inTextField) this.close();
              break;
            case 'ArrowRight':
 -            this.next('right');
-+            // Only modals that show bot-switch arrows react to the
-+            // arrow keys. In every other modal (delete, copy,
-+            // input, password helpers) an arrow press used to
-+            // silently retarget the modal to another bot.
-+            if (this.showArrows) this.next('right');
-             break;
-           case 'ArrowLeft':
+-            break;
+-          case 'ArrowLeft':
 -            this.next('left');
-+            if (this.showArrows) this.next('left');
++          case 'ArrowLeft': {
++            // Only modals that show bot-switch arrows react, and
++            // never while focus is on an interactive control: an
++            // arrow on a button/dropdown/toggle used to switch
++            // bot (discarding unsaved edits) instead of operating
++            // the control.
++            if (!this.showArrows) return;
++            const target = (event.target && event.target.closest) ? event.target : active;
++            if (target && target.closest && target.closest(interactiveSelector)) return;
++            if (active && active.closest && active.closest(interactiveSelector)) return;
++            this.next((event.key === 'ArrowRight') ? 'right' : 'left');
              break;
++          }
 +          // no default
          }
        },
-       next(direction) {
+-      next(direction) {
++      next(direction, event) {
 +        if (!this.showArrows) return;
++        // Unsaved edits are never discarded silently by a switch.
++        const child = this.$refs.modal;
++        if (child && typeof child.hasUnsavedChanges === 'function' && child.hasUnsavedChanges()) {
++          // eslint-disable-next-line no-alert
++          if (!window.confirm(this.$t('config-unsaved-switch'))) return;
++        }
++        // Blur the arrow button so keyboard arrows keep working
++        // after a mouse switch (focus on a button scopes them out).
++        if (event && event.currentTarget && event.currentTarget.blur) event.currentTarget.blur();
          const currentIndex = this.bots.findIndex(bot => bot.name === this.$route.params.bot);
 +        if (currentIndex === -1) return;
          let targetIndex = currentIndex + ((direction === 'left') ? -1 : 1);
  
          if (targetIndex > this.bots.length - 1) targetIndex = 0;
-@@ -90,7 +112,7 @@
+@@ -90,7 +171,7 @@
    }
  
    .modal__background {
@@ -1953,7 +2040,7 @@ index 6036a5d..0517c8f 100644
      bottom: 0;
      left: 0;
      position: fixed;
-@@ -101,18 +123,18 @@
+@@ -101,18 +182,18 @@
  
    .modal__body {
      position: relative;
@@ -1976,7 +2063,7 @@ index 6036a5d..0517c8f 100644
      position: relative;
      z-index: 21;
  
-@@ -123,13 +145,33 @@
+@@ -123,13 +204,33 @@
      }
    }
  
@@ -2014,7 +2101,7 @@ index 6036a5d..0517c8f 100644
    }
  
    .modal-enter, .modal-leave-to {
-@@ -139,12 +181,14 @@
+@@ -139,12 +240,14 @@
  
      .modal__body {
        opacity: 0;
@@ -3098,10 +3185,10 @@ index 95748ca..f9781d3 100644
  </style>
 diff --git a/src/components/Bot/lifecycleAction.js b/src/components/Bot/lifecycleAction.js
 new file mode 100644
-index 0000000..37f4926
+index 0000000..7f575ed
 --- /dev/null
 +++ b/src/components/Bot/lifecycleAction.js
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,76 @@
 +// Shared Start/Stop button state for the dashboard card and the bot
 +// page. A click keeps the spinner up until the server-reported
 +// lifecycle actually reaches the target state (running after Start,
@@ -3115,32 +3202,48 @@ index 0000000..37f4926
 +    return {
 +      actionPending: false,
 +      pendingTarget: null,
++      pendingBotName: null,
 +      pendingTimer: null,
 +    };
 +  },
 +  computed: {
 +    lifecycleTransitional() {
-+      return this.actionPending || this.bot.lifecycleTransitional;
++      // The pending spinner belongs to the bot the action was
++      // started on: arrow-switching mid-action must not stick it
++      // (or its target state) onto the bot now on screen.
++      const pendingHere = this.actionPending
++        && (!this.pendingBotName || (this.bot && this.bot.name === this.pendingBotName));
++      return pendingHere || this.bot.lifecycleTransitional;
 +    },
 +  },
 +  watch: {
 +    'bot.lifecycleState': function lifecycleStateChanged(state) {
-+      if (this.pendingTarget && state === this.pendingTarget) this.clearPending();
++      if (!this.pendingTarget || state !== this.pendingTarget) return;
++      if (this.pendingBotName && (!this.bot || this.bot.name !== this.pendingBotName)) return;
++      this.clearPending();
 +    },
 +  },
 +  beforeDestroy() {
 +    if (this.pendingTimer) clearTimeout(this.pendingTimer);
 +  },
 +  methods: {
-+    beginPending(target) {
++    beginPending(target, botName) {
 +      this.actionPending = true;
 +      this.pendingTarget = target;
++      this.pendingBotName = botName || (this.bot && this.bot.name) || null;
 +      if (this.pendingTimer) clearTimeout(this.pendingTimer);
 +      // Absolute fallback so a hung request cannot lock the button
 +      // forever; the server lifecycle drives the spinner meanwhile.
 +      this.pendingTimer = setTimeout(() => this.clearPending(), 120000);
 +    },
-+    finishPending(success) {
++    finishPending(success, botName) {
++      // Action finished for a bot that is no longer on screen:
++      // drop the pending flag instead of judging the new bot
++      // against the old bot's target state.
++      if (botName && (!this.bot || this.bot.name !== botName)) {
++        this.clearPending();
++        return;
++      }
 +      if (!success || this.bot.lifecycleState === this.pendingTarget) {
 +        this.clearPending();
 +        return;
@@ -3156,6 +3259,7 @@ index 0000000..37f4926
 +    clearPending() {
 +      this.actionPending = false;
 +      this.pendingTarget = null;
++      this.pendingBotName = null;
 +      if (this.pendingTimer) clearTimeout(this.pendingTimer);
 +      this.pendingTimer = null;
 +    },
@@ -3195,7 +3299,7 @@ index 7815e1a..b810390 100644
      computed: {
        isValid() {
 diff --git a/src/components/Config/Editor.vue b/src/components/Config/Editor.vue
-index f0fd337..dd8ed1a 100644
+index f0fd337..5940bcb 100644
 --- a/src/components/Config/Editor.vue
 +++ b/src/components/Config/Editor.vue
 @@ -1,24 +1,37 @@
@@ -3320,7 +3424,12 @@ index f0fd337..dd8ed1a 100644
        componentFromField(field) {
          switch (field.type) {
            case 'string':
-@@ -121,17 +169,16 @@
+@@ -117,22 +165,27 @@
+         }
+       },
+       updateModel(value, field) {
++        const before = JSON.stringify(this.model[field]);
+         const fieldSchema = this.fields.find(fieldSchema => fieldSchema.paramName === field);
          const defaultCheck = this.deleteDefaultValues && fieldSchema && typeof fieldSchema.defaultValue !== 'undefined' && this.isDefault(value, fieldSchema);
  
          if (defaultCheck) {
@@ -3343,9 +3452,15 @@ index f0fd337..dd8ed1a 100644
 -          this.model[field] = value;
 +          Vue.set(this.model, field, value);
          }
++
++        // Real changes only: flushPending() re-emits every field,
++        // and parents tracking unsaved edits must not go dirty
++        // just because a save/switch check flushed the form.
++        if (JSON.stringify(this.model[field]) !== before) this.$emit('change', field);
        },
        isDefault(value, fieldSchema) {
-@@ -162,29 +209,17 @@
+         return this.isEqual(value, fieldSchema.defaultValue, fieldSchema.type);
+@@ -162,29 +215,17 @@
        getFields(names) {
          return this.fields.filter(field => names.includes(field.param));
        },
@@ -5904,7 +6019,7 @@ index d8d3ad4..0000000
 -  }
 -</style>
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
-index 3525596..978163b 100644
+index 3525596..6381a03 100644
 --- a/src/components/Navigation/Brand.vue
 +++ b/src/components/Navigation/Brand.vue
 @@ -1,27 +1,44 @@
@@ -5974,7 +6089,7 @@ index 3525596..978163b 100644
  
    export default {
      name: 'NavigationBrand',
-@@ -38,75 +54,84 @@
+@@ -38,75 +54,103 @@
        return {
          brandMenu: false,
          restarting: false,
@@ -6075,7 +6190,6 @@ index 3525596..978163b 100644
 -        if (newVersionAvailable) {
 -          const notification = this.$snotify.info(this.$t('update-trying'), this.$t('info'));
 -          notification.on('click', toast => this.redirectToLog());
--        }
 +      cancelConfirm(event) {
 +        if (event) event.stopPropagation();
 +        if (this.confirmBusy) return;
@@ -6084,6 +6198,25 @@ index 3525596..978163b 100644
 +      },
 +      onConfirmKeydown(event) {
 +        if (event.key === 'Escape') this.cancelConfirm(event);
++        if (event.key !== 'Tab') return;
++        // Focus trap for the alertdialog: Tab cycles between its
++        // two buttons instead of leaving for the page behind.
++        const card = this.$el.querySelector('.brand__confirm-card');
++        if (!card) return;
++        const focusable = [...card.querySelectorAll('button:not([disabled])')];
++        if (!focusable.length) return;
++        const first = focusable[0];
++        const last = focusable[focusable.length - 1];
++        if (event.shiftKey && document.activeElement === first) {
++          event.preventDefault();
++          last.focus();
++        } else if (!event.shiftKey && document.activeElement === last) {
++          event.preventDefault();
++          first.focus();
++        } else if (!card.contains(document.activeElement)) {
++          event.preventDefault();
++          first.focus();
+         }
 +      },
 +      async doConfirm(event) {
 +        if (event) event.stopPropagation();
@@ -6109,7 +6242,7 @@ index 3525596..978163b 100644
          }
        },
        async restart() {
-@@ -114,7 +139,7 @@
+@@ -114,7 +158,7 @@
          this.restarting = true;
  
          try {
@@ -6118,7 +6251,7 @@ index 3525596..978163b 100644
            this.$info(this.$t('restart-initiated'));
            this.brandMenu = false;
            this.$router.push({ name: 'setup', params: { restart: true } });
-@@ -126,7 +151,7 @@
+@@ -126,7 +170,7 @@
        },
        async shutdown() {
          try {
@@ -6127,7 +6260,7 @@ index 3525596..978163b 100644
            this.$info(this.$t('shutdown-message'));
            this.brandMenu = false;
          } catch (err) {
-@@ -138,9 +163,6 @@
+@@ -138,9 +182,6 @@
          if (path.includes(this.$el)) return;
          this.brandMenu = false;
        },
@@ -6137,7 +6270,7 @@ index 3525596..978163b 100644
      },
    };
  </script>
-@@ -148,92 +170,220 @@
+@@ -148,92 +189,220 @@
  <style lang="scss">
    .brand {
      align-items: center;
@@ -6260,12 +6393,17 @@ index 3525596..978163b 100644
 -    margin-right: 0.5em;
 +    margin-right: 0.6rem;
 +  }
-+
+ 
+-    .app--small-navigation & {
+-      margin-right: 0;
 +  .brand__menu-enter, .brand__menu-leave-to {
 +    opacity: 0;
 +    transform: scaleY(0.9);
 +  }
-+
+ 
+-      + span {
+-        display: none;
+-      }
 +  /* Restart/Shutdown confirmation: fixed overlay above header (1002)
 +     and route modal (1020); the brand pill itself stays in flow. */
 +  .brand__confirm {
@@ -6281,9 +6419,7 @@ index 3525596..978163b 100644
 +    top: 0;
 +    z-index: 1030;
 +  }
- 
--    .app--small-navigation & {
--      margin-right: 0;
++
 +  .brand__confirm-backdrop {
 +    background: rgba(10, 10, 10, 0.45);
 +    bottom: 0;
@@ -6306,10 +6442,7 @@ index 3525596..978163b 100644
 +    transition: opacity .3s cubic-bezier(.22, 1.4, .36, 1), transform .3s cubic-bezier(.22, 1.4, .36, 1);
 +    width: 100%;
 +  }
- 
--      + span {
--        display: none;
--      }
++
 +  .brand__confirm-icon {
 +    align-items: center;
 +    background: var(--color-background);
@@ -7194,10 +7327,10 @@ index 0000000..37eb71a
 +</style>
 diff --git a/src/components/XRF/Log.vue b/src/components/XRF/Log.vue
 new file mode 100644
-index 0000000..06d97bc
+index 0000000..abe0f16
 --- /dev/null
 +++ b/src/components/XRF/Log.vue
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,276 @@
 +<template>
 +  <div class="terminal-container">
 +    <div class="form-item">
@@ -7434,6 +7567,11 @@ index 0000000..06d97bc
 +        const previousHeight = terminal ? terminal.scrollHeight : 0;
 +        const previousTop = terminal ? terminal.scrollTop : 0;
 +        this.log = lines.map(line => this.makeEntry(line)).concat(this.log);
++        // Load-previous respects the same cap as the live tail:
++        // repeated clicks used to grow the DOM without bound. The
++        // loaded (older) window is kept; the newest tail beyond
++        // the cap remains available via download/reload.
++        if (this.log.length > MAX_LIVE_LINES) this.log = this.log.slice(0, MAX_LIVE_LINES);
 +        // Keep the reader on the same line after prepending.
 +        this.$nextTick(() => {
 +          if (this.$refs.terminal) {
@@ -8867,7 +9005,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..2727137 100644
+index d25fe57..49b13b5 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,18 @@
@@ -8957,7 +9095,7 @@ index d25fe57..2727137 100644
    "bot-title-delete": "Delete {bot}",
    "bot-title-pause": "Pause {bot}",
    "bot-title-resume": "Resume {bot}",
-@@ -76,12 +77,13 @@
+@@ -76,13 +77,16 @@
    "bot-title-stop": "Stop {bot}",
    "bots": "Bots",
    "cancel": "Cancel",
@@ -8970,9 +9108,12 @@ index d25fe57..2727137 100644
 +  "configuration": "Configuration",
 +  "configuration-subtitle": "Global settings for the farm. Changes apply when you save.",
    "config-invalid-license": "LicenseID is not valid!",
++  "config-load-error": "Could not load this config",
++  "config-unsaved-switch": "You have unsaved changes. Switch bot and discard them?",
    "config-no-changes": "You did not make any changes!",
    "config-not-saved": "Config was not saved.",
-@@ -90,14 +92,12 @@
+   "confirm": "Confirm",
+@@ -90,14 +94,12 @@
    "confirmation-title": "Are you absolutely sure?",
    "connection": "Connection",
    "continue": "Continue",
@@ -8988,7 +9129,7 @@ index d25fe57..2727137 100644
    "display-categories": "Display categories",
    "display-categories-description": "Decide if you want config properties to be categorized.",
    "download-raw-config": "Download raw config file",
-@@ -113,9 +113,10 @@
+@@ -113,9 +115,10 @@
    "hash-success": "Hash successfully generated, remember to save your config.",
    "info": "Info",
    "input-all-selected": "All values selected",
@@ -9002,7 +9143,7 @@ index d25fe57..2727137 100644
    "input-info-login": "You have not set a login name for this account.",
    "input-info-password": "You have not set a password for this account.",
    "input-info-steamguard": "This account is currently using Steam Guard.",
-@@ -139,10 +140,6 @@
+@@ -139,10 +142,6 @@
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -9013,7 +9154,7 @@ index d25fe57..2727137 100644
    "last-visited-page": "Last visited page",
    "log": "Log",
    "log-download": "Download full log",
-@@ -154,7 +151,7 @@
+@@ -154,7 +153,7 @@
    "log-information-time": "Time",
    "log-previous": "Load {amount} previous lines",
    "log-previous-amount": "Amount of previous lines",
@@ -9022,7 +9163,7 @@ index d25fe57..2727137 100644
    "log-previous-done": "Full log loaded",
    "log-timestamp": "Timestamp format",
    "log-timestamp-description": "Select how the timestamp should be formatted",
-@@ -164,27 +161,58 @@
+@@ -164,27 +163,59 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -9051,6 +9192,7 @@ index d25fe57..2727137 100644
 +  "mass-editor-everything-else": "Everything else",
 +  "mass-editor-games-count": "{n} {PLURAL:n|game|games}",
 +  "mass-editor-items-count": "{n} {PLURAL:n|item|items}",
++  "mass-editor-load-error": "Could not load the Mass Editor",
 +  "mass-editor-more": "+{n} more",
    "mass-editor-no-bots": "No bots found",
 +  "mass-editor-no-bots-match": "No bots match your search.",
@@ -9084,7 +9226,7 @@ index d25fe57..2727137 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -195,31 +223,20 @@
+@@ -195,31 +226,21 @@
    "notification-position-left-top": "Left top",
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
@@ -9109,6 +9251,7 @@ index d25fe57..2727137 100644
 -  "releases-changelog": "<p>There is currently no changelog available for this release.</p>",
 -  "releases-install": "Install this version",
 -  "releases-not-found": "No releases found!",
++  "retry": "Retry",
    "remote-access": "Remote access",
    "reset": "Reset",
    "restart": "Restart",
@@ -9118,7 +9261,7 @@ index d25fe57..2727137 100644
    "restart-failure": "Restart not detected within timeout",
    "restart-initiated": "Restarting...",
    "save": "Save",
-@@ -229,34 +246,27 @@
+@@ -229,34 +250,27 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -9161,7 +9304,7 @@ index d25fe57..2727137 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -270,17 +280,26 @@
+@@ -270,17 +284,26 @@
    "tooltip-instant": "Instant",
    "trade": "Trade",
    "ui-config": "UI Config",
@@ -17922,10 +18065,10 @@ index 88cd9de..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/index.html b/src/index.html
-index af85175..4ed0763 100644
+index af85175..c9205e7 100644
 --- a/src/index.html
 +++ b/src/index.html
-@@ -1,7 +1,7 @@
+@@ -1,17 +1,23 @@
  <!DOCTYPE html>
  <html>
    <head>
@@ -17934,13 +18077,16 @@ index af85175..4ed0763 100644
      <meta charset="utf-8">
      <meta name="robots" content="noindex">
      <meta content="IE=edge,chrome=1" http-equiv="X-UA-Compatible">
-@@ -11,7 +11,14 @@
+-    <meta content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" name="viewport">
+-    <link href="https://fonts.googleapis.com/css?family=Source+Sans+Pro:300,400,600" rel="stylesheet">
++    <meta content="width=device-width, initial-scale=1" name="viewport">
+     <link href="/manifest.json" rel="manifest" crossorigin="use-credentials">
      <link href="/images/logo.png" rel="shortcut icon">
    </head>
    <body>
 -    <div id="app"></div>
 +    <div id="app">
-+      <div style="position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; background:#1e2a33; color:#cfd8dc; font-family:'Source Sans Pro',sans-serif;">
++      <div style="position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; background:#1e2a33; color:#cfd8dc; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;">
 +        <img id="xrf-loading-logo" src="/images/logo.png" alt="XRF" style="width:84px; height:84px; border-radius:22%;">
 +        <div style="font-size:28px; font-weight:600; letter-spacing:2px;">XRF</div>
 +        <div style="width:26px; height:26px; border-radius:50%; border:3px solid rgba(255,255,255,.25); border-top-color:#fff; animation:xrf-spin 0.8s linear infinite;"></div>
@@ -17950,7 +18096,7 @@ index af85175..4ed0763 100644
  
      <script>
        const mainScript = document.querySelector('script[src^="/scripts/main"]');
-@@ -40,8 +47,8 @@
+@@ -40,8 +46,8 @@
        function createLoadHandler(onError) {
          return function() {
            // onLoad is fired when script is loaded. We do not want to be fooled by server returning index.html
@@ -17961,7 +18107,7 @@ index af85175..4ed0763 100644
  
            // It is possible we loaded main script on first attempt
            if (!window.__BASE_PATH__) {
-@@ -54,6 +61,8 @@
+@@ -54,6 +60,8 @@
            }
  
            document.querySelector('link[rel="shortcut icon"]').setAttribute('href', `${__BASE_PATH__}images/logo.png`);
@@ -18072,46 +18218,30 @@ index a23a71d..df34438 100644
    return Object.keys(codes).find(value => codes[value] === currency);
  }
 diff --git a/src/plugins/http.js b/src/plugins/http.js
-index 7f1840e..d34b189 100644
+index 7f1840e..7d9a73b 100644
 --- a/src/plugins/http.js
 +++ b/src/plugins/http.js
 @@ -1,6 +1,5 @@
  import axios from 'axios';
- 
+-
 -import * as storage from '../utils/storage';
++import { injectUint64Twins } from '../utils/uint64';
  
  export class NotificationError extends Error {
    constructor(message, result) {
-@@ -13,21 +12,53 @@ export class NotificationError extends Error {
+@@ -13,21 +12,36 @@ export class NotificationError extends Error {
    }
  }
  
 +// uint64 config fields (SteamOwnerID, SteamMasterClanID) exceed
-+// the JS safe-integer range: JSON.parse rounds 76561198437801718
-+// to ...710, and the editor binds the ASF string twin
-+// (s_SteamOwnerID) so the exact value displays and round-trips.
-+// The server serializes only the numeric field, so derive the
-+// twin from the raw response text before parsing - the digits in
-+// the text are still exact. Editors delete the numeric twin when
++// the JS safe-integer range: JSON.parse rounds the value, and the
++// editor binds the ASF string twin (s_SteamOwnerID) so the exact
++// value displays and round-trips. The server serializes only the
++// numeric field, so injectUint64Twins derives the twin from the raw
++// response text before parsing (string-aware: identical text inside
++// a nickname must not match). Editors delete the numeric twin when
 +// the s_ copy exists and post the string back, which the server
 +// parses exactly, so a save can never corrupt the ID.
-+const UINT64_TWIN_FIELDS = ['SteamOwnerID', 'SteamMasterClanID'];
-+
-+function injectUint64Twins(text) {
-+  let out = text;
-+  UINT64_TWIN_FIELDS.forEach(field => {
-+    // Global: a bot list carries one numeric field per bot, and
-+    // replacing only the first left every other bot with a rounded
-+    // numeric ID and no exact twin (a copy then posted the rounded
-+    // value). The negative lookahead keeps an existing twin from
-+    // being duplicated.
-+    out = out.replace(
-+      new RegExp(`("${field}"\\s*:\\s*)(\\d+)(?!\\s*,\\s*"s_${field}")`, 'g'),
-+      `$1$2, "s_${field}": "$2"`,
-+    );
-+  });
-+  return out;
-+}
 +
  const http = axios.create({
    baseURL: (window.__BASE_PATH__) ? `${window.__BASE_PATH__}api` : '/api',
@@ -18140,7 +18270,7 @@ index 7f1840e..d34b189 100644
      if (acceptedLanguages.includes(language)) continue;
      acceptedLanguages.push(language);
    }
-@@ -78,8 +109,12 @@ function catchError(err) {
+@@ -78,8 +92,12 @@ function catchError(err) {
  }
  
  export function authenticate(password) {
@@ -18154,7 +18284,7 @@ index 7f1840e..d34b189 100644
  }
  
  export function get(endpoint, params = {}, options = {}) {
-@@ -99,7 +134,7 @@ export function command(...args) {
+@@ -99,7 +117,7 @@ export function command(...args) {
  }
  
  export function botAction(bots, action, params) {
@@ -20110,10 +20240,10 @@ index 0807289..0fa050f 100644
 +}
 diff --git a/src/style/_mass-editor.scss b/src/style/_mass-editor.scss
 new file mode 100644
-index 0000000..85215d3
+index 0000000..02b129e
 --- /dev/null
 +++ b/src/style/_mass-editor.scss
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,817 @@
 +/* Mass Editor "Modern cards" redesign (user-approved preview
 +   2026-12-12): one scrolling page, stepper pill on top, four
 +   stacked cards (Bots / Properties / Values / Check) in the same
@@ -20166,6 +20296,25 @@ index 0000000..85215d3
 +
 +	@media screen and (max-width: 700px) {
 +		top: 20px;
++	}
++
++	/* Narrow viewports: wrap the stepper instead of cutting the
++	   Check step off behind a hidden horizontal scroll. */
++	@media screen and (max-width: 640px) {
++		border-radius: 20px;
++		flex-wrap: wrap;
++		gap: 0.35rem;
++		overflow-x: visible;
++
++		.mass-steps__step {
++			flex: 1 1 40%;
++			justify-content: center;
++			padding-right: 0.5rem;
++		}
++
++		.mass-steps__link {
++			display: none;
++		}
 +	}
 +
 +	&::-webkit-scrollbar {
@@ -20733,10 +20882,24 @@ index 0000000..85215d3
 +	align-items: center;
 +	border-bottom: 1px solid var(--mass-line);
 +	display: flex;
++	flex-wrap: wrap;
 +	font-size: 0.875rem;
-+	gap: 1rem;
++	gap: 0.25rem 1rem;
 +	justify-content: space-between;
 +	padding: 0.7rem 0;
++
++	@media screen and (max-width: 480px) {
++		.mass-check__key {
++			overflow: visible;
++			text-overflow: clip;
++			white-space: normal;
++			word-break: break-word;
++		}
++
++		.mass-check__value {
++			text-align: left;
++		}
++	}
 +}
 +
 +.mass-check__key {
@@ -20914,7 +21077,7 @@ index eead8e2..cf72c1a 100644
 +	--color-status: var(--accent);
  }
 diff --git a/src/style/_terminal.scss b/src/style/_terminal.scss
-index eb4686c..5d846be 100644
+index eb4686c..5930050 100644
 --- a/src/style/_terminal.scss
 +++ b/src/style/_terminal.scss
 @@ -1,16 +1,16 @@
@@ -20938,6 +21101,26 @@ index eb4686c..5d846be 100644
  	width: 100%;
  
  	@media screen and (max-width: 600px) {
+@@ -26,13 +26,13 @@
+ 	margin: 0 0 0.1em;
+ 	width: 100%;
+ 
++	/* Long lines wrap: truncation that only expanded on hover
++	   hid log text from touch and keyboard users entirely. */
+ 	&.terminal-message--truncated {
+-		&:not(:hover) {
+-			.terminal-message__content {
+-				overflow: hidden;
+-				text-overflow: ellipsis;
+-				white-space: nowrap;
+-			}
++		.terminal-message__content {
++			min-width: 0;
++			overflow-wrap: anywhere;
++			white-space: pre-wrap;
+ 		}
+ 	}
+ }
 diff --git a/src/style/_tooltip.scss b/src/style/_tooltip.scss
 index afb002f..54f5cc2 100644
 --- a/src/style/_tooltip.scss
@@ -21376,24 +21559,26 @@ index d3b3ba5..f3ec45f 100644
  }
 diff --git a/src/utils/botName.js b/src/utils/botName.js
 new file mode 100644
-index 0000000..904fc60
+index 0000000..f14da01
 --- /dev/null
 +++ b/src/utils/botName.js
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,22 @@
 +// Bot names become a panel route segment (/bot/:bot), a comma-joined
 +// API path segment, a command target and a config file name
 +// (<name>.json). Reserve anything that breaks one of those: "new"
 +// is the create route (a bot named new could never be opened), XRF
 +// is the all-bots target, @… are command groups, and path or
 +// separator characters would escape the config folder or split the
-+// target list. The server enforces the same rules on create/rename.
++// target list; # starts a URL fragment, % an escape and ; a
++// path parameter, so those break the route/API segment too.
++// The server enforces the same rules on create/rename.
 +export default function botNameError(name) {
 +  if (!name || typeof name !== 'string' || !name.trim()) return 'empty';
 +  if (name !== name.trim()) return 'invalid';
 +  if (name.length > 64) return 'invalid';
 +  if (['xrf', 'new'].includes(name.toLowerCase())) return 'reserved';
 +  if (name === '.' || name === '..') return 'invalid';
-+  if (/[/\\,:*?"<>|]/.test(name)) return 'invalid';
++  if (/[/\\,:*?"<>|#%;]/.test(name)) return 'invalid';
 +  // eslint-disable-next-line no-control-regex
 +  if (/[\u0000-\u001f\u007f]/.test(name)) return 'invalid';
 +  if (name.startsWith('@') || name.startsWith('!')) return 'invalid';
@@ -21653,29 +21838,54 @@ index 9ecd8e2..9585e3a 100644
  };
 diff --git a/src/utils/configDraft.js b/src/utils/configDraft.js
 new file mode 100644
-index 0000000..682a72f
+index 0000000..29b3165
 --- /dev/null
 +++ b/src/utils/configDraft.js
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,45 @@
 +// In-memory drafts for the hash/encrypt detour: clicking the key
 +// icon routes away from the config editor, which used to discard
 +// every unsaved edit on the page. The editor stashes its model here
 +// (memory only, never storage - it can hold secrets) and restores it
-+// when it loads again; a successful save clears the draft.
++// when it loads again.
++//
++// A draft is only meant to survive that one detour. It expires
++// after a short TTL (the timer deletes it even if nothing ever
++// comes back for it, so a secret is not held for the whole
++// session), a successful save clears it, and closing the modal
++// clears all drafts instead of resurrecting stale edits - secrets
++// included - the next time the editor happens to open.
++const DRAFT_TTL_MS = 5 * 60 * 1000;
 +const drafts = new Map();
 +
++function deleteDraft(key) {
++  const entry = drafts.get(key);
++  if (entry && entry.timer) clearTimeout(entry.timer);
++  drafts.delete(key);
++}
++
 +export function stashDraft(key, model) {
-+  drafts.set(key, JSON.parse(JSON.stringify(model)));
++  deleteDraft(key);
++  const timer = setTimeout(() => drafts.delete(key), DRAFT_TTL_MS);
++  drafts.set(key, {
++    model: JSON.parse(JSON.stringify(model)),
++    expiresAt: Date.now() + DRAFT_TTL_MS,
++    timer,
++  });
 +}
 +
 +export function takeDraft(key) {
-+  const draft = drafts.get(key);
-+  drafts.delete(key);
-+  return draft;
++  const entry = drafts.get(key);
++  deleteDraft(key);
++  if (!entry || entry.expiresAt <= Date.now()) return undefined;
++  return entry.model;
 +}
 +
 +export function clearDraft(key) {
-+  drafts.delete(key);
++  deleteDraft(key);
++}
++
++export function clearAllDrafts() {
++  [...drafts.keys()].forEach(deleteDraft);
 +}
 diff --git a/src/utils/createVirtualDOM.js b/src/utils/createVirtualDOM.js
 deleted file mode 100644
@@ -21689,6 +21899,28 @@ index 35fbb98..0000000
 -  virtualDocumentHMLT.innerHTML = html;
 -  return virtualDocumentHMLT;
 -}
+diff --git a/src/utils/download.js b/src/utils/download.js
+index 9b6377a..a8a7aba 100644
+--- a/src/utils/download.js
++++ b/src/utils/download.js
+@@ -1,7 +1,15 @@
+-const sPropertyRegex = /"s_(\w+)":\s*"(\d+)"/g;
++import { restoreUint64Twins } from './uint64';
+ 
+ function prepareModelForDownload(model) {
+-  return JSON.stringify(model, null, 2).replace(sPropertyRegex, '"$1":$2');
++  // Drop the rounded numeric twin where the exact s_ string exists,
++  // then restore the numeric key with the exact digits. The restore
++  // is string-aware: the same text inside a nickname is untouched.
++  const copy = { ...model };
++  Object.keys(copy).forEach(key => {
++    const match = /^s_(\w+)$/.exec(key);
++    if (match && typeof copy[key] === 'string' && /^\d+$/.test(copy[key])) delete copy[match[1]];
++  });
++  return restoreUint64Twins(JSON.stringify(copy, null, 2));
+ }
+ 
+ function handleDownload(data, prepareModel, name, extenstion) {
 diff --git a/src/utils/escapeHtml.js b/src/utils/escapeHtml.js
 new file mode 100644
 index 0000000..c3fd2a4
@@ -22153,10 +22385,10 @@ index f88eea7..15489cc 100644
 -}
 diff --git a/src/utils/uint64.js b/src/utils/uint64.js
 new file mode 100644
-index 0000000..9a45ab4
+index 0000000..9908d85
 --- /dev/null
 +++ b/src/utils/uint64.js
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,218 @@
 +// 64-bit config IDs (SteamOwnerID, SteamMasterClanID) travel as the
 +// exact string twin s_<field>; the numeric twin in a fetched config
 +// is already JS-rounded and must never be posted back. Strip it
@@ -22170,6 +22402,210 @@ index 0000000..9a45ab4
 +    if (typeof out[`s_${field}`] !== 'undefined') delete out[field];
 +  });
 +  return out;
++}
++
++// --- String-aware twin extraction ----------------------------------
++// The twin used to be injected/restored with a regex over the raw
++// JSON text. A regex cannot tell a real key from the same text
++// inside a string value: a nickname containing
++//   "SteamOwnerID": 123
++// matched, the injected twin landed inside the string, and the
++// response either failed to parse or silently corrupted the value.
++// Instead, walk the JSON with a tiny recursive-descent scanner that
++// knows where strings start and end (escapes included) and only
++// records real object keys. Anything unparseable is returned
++// untouched, so callers keep their existing fallback behaviour.
++
++function scanObjectEntries(text) {
++  const entries = [];
++  const objectKeys = new Map();
++  let index = 0;
++  let nextObjectId = 0;
++
++  function fail() {
++    throw new Error('invalid JSON');
++  }
++
++  function skipWhitespace() {
++    while (index < text.length && ' \t\n\r'.includes(text[index])) index += 1;
++  }
++
++  function parseString() {
++    // text[index] is the opening quote; find the closing one,
++    // honouring backslash escapes, then decode via JSON.parse.
++    const start = index;
++    index += 1;
++    while (index < text.length) {
++      const char = text[index];
++      if (char === '\\') {
++        index += 2;
++      } else if (char === '"') {
++        index += 1;
++        return { value: JSON.parse(text.slice(start, index)), start, end: index };
++      } else {
++        index += 1;
++      }
++    }
++    return fail();
++  }
++
++  function parseValue() {
++    skipWhitespace();
++    const start = index;
++    const char = text[index];
++    if (char === '{') {
++      parseObject();
++      return { type: 'object', start, end: index };
++    }
++    if (char === '[') {
++      parseArray();
++      return { type: 'array', start, end: index };
++    }
++    if (char === '"') {
++      const parsed = parseString();
++      return {
++        type: 'string', value: parsed.value, start, end: index,
++      };
++    }
++    // Number or literal (true/false/null): runs to the next
++    // structural delimiter or whitespace.
++    while (index < text.length && !',}] \t\n\r'.includes(text[index])) index += 1;
++    if (index === start) fail();
++    const raw = text.slice(start, index);
++    return {
++      type: (/^-?\d/.test(raw)) ? 'number' : 'literal', raw, start, end: index,
++    };
++  }
++
++  function parseObject() {
++    const objectId = nextObjectId;
++    nextObjectId += 1;
++    const keys = new Set();
++    objectKeys.set(objectId, keys);
++    index += 1; // {
++    skipWhitespace();
++    if (text[index] === '}') {
++      index += 1;
++      return;
++    }
++    for (;;) {
++      skipWhitespace();
++      if (text[index] !== '"') fail();
++      const key = parseString();
++      keys.add(key.value);
++      skipWhitespace();
++      if (text[index] !== ':') fail();
++      index += 1;
++      const value = parseValue();
++      entries.push({
++        objectId,
++        key: key.value,
++        keyStart: key.start,
++        keyEnd: key.end,
++        valueType: value.type,
++        value: value.value,
++        rawValue: value.raw,
++        valueStart: value.start,
++        valueEnd: value.end,
++      });
++      skipWhitespace();
++      if (text[index] === ',') {
++        index += 1;
++      } else if (text[index] === '}') {
++        index += 1;
++        return;
++      } else {
++        fail();
++      }
++    }
++  }
++
++  function parseArray() {
++    index += 1; // [
++    skipWhitespace();
++    if (text[index] === ']') {
++      index += 1;
++      return;
++    }
++    for (;;) {
++      parseValue();
++      skipWhitespace();
++      if (text[index] === ',') {
++        index += 1;
++      } else if (text[index] === ']') {
++        index += 1;
++        return;
++      } else {
++        fail();
++      }
++    }
++  }
++
++  parseValue();
++  skipWhitespace();
++  if (index !== text.length) fail();
++  return { entries, objectKeys };
++}
++
++function applyEdits(text, edits) {
++  // edits: { start, end, replacement } in original offsets,
++  // applied back-to-front so earlier offsets stay valid.
++  let out = text;
++  edits.sort((a, b) => b.start - a.start).forEach(edit => {
++    out = out.slice(0, edit.start) + edit.replacement + out.slice(edit.end);
++  });
++  return out;
++}
++
++// Derive the exact s_<field> string twin from the raw response text
++// (digits there are still exact, before JSON.parse rounds them).
++// Only real numeric object values count; identical text inside a
++// string value is left alone, and an object that already carries
++// the twin (before or after the numeric field) is not duplicated.
++export function injectUint64Twins(text) {
++  let scanned;
++  try {
++    scanned = scanObjectEntries(text);
++  } catch (err) {
++    return text;
++  }
++
++  const edits = [];
++  scanned.entries.forEach(entry => {
++    if (!UINT64_FIELDS.includes(entry.key)) return;
++    if (entry.valueType !== 'number' || !/^\d+$/.test(entry.rawValue)) return;
++    if (scanned.objectKeys.get(entry.objectId).has(`s_${entry.key}`)) return;
++    edits.push({
++      start: entry.valueEnd,
++      end: entry.valueEnd,
++      replacement: `, "s_${entry.key}": "${entry.rawValue}"`,
++    });
++  });
++
++  return applyEdits(text, edits);
++}
++
++// Inverse for config downloads: "s_<field>": "123" becomes
++// "<field>": 123 with the exact digits, again only for real keys -
++// the same text inside a nickname or other string stays untouched.
++export function restoreUint64Twins(text) {
++  let scanned;
++  try {
++    scanned = scanObjectEntries(text);
++  } catch (err) {
++    return text;
++  }
++
++  const edits = [];
++  scanned.entries.forEach(entry => {
++    const match = /^s_(\w+)$/.exec(entry.key);
++    if (!match) return;
++    if (entry.valueType !== 'string' || !/^\d+$/.test(entry.value)) return;
++    edits.push({ start: entry.keyStart, end: entry.keyEnd, replacement: `"${match[1]}"` });
++    edits.push({ start: entry.valueStart, end: entry.valueEnd, replacement: entry.value });
++  });
++
++  return applyEdits(text, edits);
 +}
 diff --git a/src/utils/validator.js b/src/utils/validator.js
 index 0a8c3ea..d851106 100644
@@ -22396,6 +22832,186 @@ index 6bc3e20..0000000
 -    }
 -  }
 -</style>
+diff --git a/src/views/ASFConfig.vue b/src/views/ASFConfig.vue
+deleted file mode 100644
+index 621304f..0000000
+--- a/src/views/ASFConfig.vue
++++ /dev/null
+@@ -1,174 +0,0 @@
+-<template>
+-  <main class="main-container main-container--fullheight">
+-    <div class="container">
+-      <template v-if="loading">
+-        <h3 class="subtitle">
+-          <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
+-        </h3>
+-      </template>
+-      <template v-else>
+-        <ConfigEditor
+-          :fields="fields"
+-          :model="model"
+-          :categories="displayCategories ? categories : null"
+-          :descriptions="descriptions"
+-          :deleteDefaultValues="false"
+-        ></ConfigEditor>
+-
+-        <div class="form-item">
+-          <div class="form-item__buttons">
+-            <button class="button button--confirm" @click="onSave">
+-              <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
+-              <span v-else>{{ $t('save') }}</span>
+-            </button>
+-
+-            <button class="button button--link pull-right" @click="onDownload">
+-              {{ $t('download-raw-config') }}
+-            </button>
+-          </div>
+-        </div>
+-      </template>
+-    </div>
+-  </main>
+-</template>
+-
+-<script>
+-  import { mapGetters } from 'vuex';
+-  import ConfigEditor from '../components/Config/Editor.vue';
+-  import loadParameterDescriptions from '../utils/loadParameterDescriptions';
+-  import fetchConfigSchema from '../utils/fetchConfigSchema';
+-  import { downloadConfig } from '../utils/download';
+-  import { asfCategories } from '../utils/configCategories';
+-  import isSameConfig from '../utils/isSameConfig';
+-
+-  export default {
+-    name: 'ASFConfig',
+-    metaInfo() {
+-      return {
+-        title: this.$t('asf-config'),
+-      };
+-    },
+-    components: { ConfigEditor },
+-    data() {
+-      return {
+-        loading: false,
+-        saving: false,
+-        fields: [],
+-        model: {},
+-        descriptions: {},
+-        categories: asfCategories,
+-      };
+-    },
+-    computed: {
+-      ...mapGetters({
+-        version: 'asf/version',
+-        displayCategories: 'settings/displayCategories',
+-      }),
+-    },
+-    watch: {
+-      $route: {
+-        immediate: true,
+-        async handler() {
+-          if (this.$route.name !== 'asf-config') return;
+-          await this.loadConfig();
+-        },
+-      },
+-    },
+-    methods: {
+-      async loadConfig() {
+-        if (this.loading) return;
+-
+-        this.loading = true;
+-
+-        try {
+-          const [
+-            { GlobalConfig: model },
+-            { body: fields },
+-            descriptions,
+-          ] = await Promise.all([
+-            this.$http.get('asf'),
+-            fetchConfigSchema('ArchiSteamFarm.Storage.GlobalConfig'),
+-            loadParameterDescriptions(this.version, this.$i18n.locale),
+-          ]);
+-
+-          Object.keys(model).forEach(key => {
+-            if (key.startsWith('s_')) delete model[key.substr(2)];
+-          });
+-
+-          this.model = model;
+-
+-          // if we got routed to asf-config with params, we propably
+-          // came from PasswordHash.vue and want to set ipc data from params
+-          if (Object.keys(this.$route.params).length !== 0) {
+-            // only set the values if they exist in the params
+-            if (typeof this.$route.params.ipcPassword !== 'undefined') {
+-              this.model.IPCPassword = this.$route.params.ipcPassword;
+-            }
+-            if (typeof this.$route.params.ipcPasswordFormat !== 'undefined') {
+-              this.model.IPCPasswordFormat = this.$route.params.ipcPasswordFormat;
+-            }
+-          }
+-
+-          const extendedFields = {
+-            IPCPassword: { placeholder: this.$t('keep-unchanged') },
+-            LicenseID: { placeholder: this.$t('keep-unchanged') },
+-          };
+-
+-          this.fields = Object.keys(fields).map(key => {
+-            const description = (!descriptions[key])
+-              ? this.$t('description-not-found')
+-              : descriptions[key].replace(/<a href="/g, '<a target="_blank" rel="noreferrer noopener" href="');
+-
+-            return { description, ...fields[key], ...(extendedFields[key] || []) };
+-          });
+-
+-          // Sort the config properties alphabetically to make them easier to find when not using config categories
+-          if (!this.displayCategories) this.fields = this.fields.sort((a, b) => a.paramName.localeCompare(b.paramName));
+-        } catch (err) {
+-          this.$error(err.message);
+-        } finally {
+-          this.loading = false;
+-        }
+-      },
+-      async onSave() {
+-        if (this.saving) return;
+-        this.saving = true;
+-
+-        try {
+-          // fetch current ASF config
+-          const { GlobalConfig: oldConfig } = await this.$http.get('asf');
+-
+-          // we do not want to save identical config
+-          if (isSameConfig(this.model, oldConfig)) {
+-            this.$info(this.$t('config-no-changes'));
+-            this.$info(this.$t('config-not-saved'));
+-            return;
+-          }
+-
+-          // check if LicenseID is valid guid
+-          if (this.model.LicenseID) {
+-            const pattern = new RegExp(/^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$/);
+-            const isValid = pattern.test(this.model.LicenseID);
+-
+-            if (!isValid) {
+-              this.$error(this.$t('config-invalid-license'));
+-              this.$info(this.$t('config-not-saved'));
+-              return;
+-            }
+-          }
+-
+-          await this.$http.post('asf', { globalConfig: this.model });
+-          this.$info(this.$t('restart-initiated'));
+-          this.$router.push({ name: 'setup', params: { restart: true } });
+-        } catch (err) {
+-          this.$error(err.message);
+-        } finally {
+-          this.saving = false;
+-        }
+-      },
+-      onDownload() {
+-        downloadConfig(this.model, 'ASF');
+-      },
+-    },
+-  };
+-</script>
 diff --git a/src/views/Bots.vue b/src/views/Bots.vue
 index 48d515c..e09c92f 100644
 --- a/src/views/Bots.vue
@@ -22471,7 +23087,7 @@ index 48d515c..e09c92f 100644
    }
  </style>
 diff --git a/src/views/Commands.vue b/src/views/Commands.vue
-index 45901f5..5ecfa0a 100644
+index 45901f5..ac01bb1 100644
 --- a/src/views/Commands.vue
 +++ b/src/views/Commands.vue
 @@ -10,7 +10,7 @@
@@ -22483,7 +23099,7 @@ index 45901f5..5ecfa0a 100644
              @input="command = $event.target.value"
              @keydown.enter="sendCommand"
              @keydown.tab.prevent="autocomplete"
-@@ -31,9 +31,25 @@
+@@ -31,9 +31,27 @@
  <script>
    import { mapGetters } from 'vuex';
    import * as storage from '../utils/storage';
@@ -22497,21 +23113,23 @@ index 45901f5..5ecfa0a 100644
 +  // game keys): never kept in history, and masked in the terminal
 +  // echo. History itself is memory-only now - it used to persist
 +  // every command, codes and keys included, in localStorage.
-+  const sensitiveCommands = ['input', 'redeem', 'redeem^'];
++  // Every redeem form, aliases included: r and r^ leaked the key
++  // into the echo and the history while redeem/redeem^ were masked.
++  const sensitiveCommands = ['input', 'redeem', 'redeem^', 'r', 'r^'];
 +
 +  function isSensitiveCommand(command) {
-+    return sensitiveCommands.includes(command.trim().split(' ')[0].toLowerCase());
++    return sensitiveCommands.includes(command.trim().split(/\s+/)[0].toLowerCase());
 +  }
 +
 +  function maskCommand(command) {
 +    if (!isSensitiveCommand(command)) return command;
-+    const parts = command.trim().split(' ');
++    const parts = command.trim().split(/\s+/);
 +    return `${parts[0]} ••••••`;
 +  }
  
    class CommandsCache {
      constructor(maxLength) {
-@@ -50,23 +66,21 @@
+@@ -50,23 +68,21 @@
      }
  
      add(el) {
@@ -22541,7 +23159,7 @@ index 45901f5..5ecfa0a 100644
      }
  
      clear() {
-@@ -79,7 +93,7 @@
+@@ -79,7 +95,7 @@
      name: 'Commands',
      metaInfo() {
        return {
@@ -22550,7 +23168,7 @@ index 45901f5..5ecfa0a 100644
        };
      },
      data() {
-@@ -88,18 +102,18 @@
+@@ -88,18 +104,18 @@
          log: [],
          commandHistory: new CommandsCache(20),
          commandHistoryIndex: -1,
@@ -22572,7 +23190,7 @@ index 45901f5..5ecfa0a 100644
            { command: 'oa', description: this.$t('terminal-command-oa') },
            { command: 'r', description: this.$t('terminal-command-r') },
            { command: 'r^', description: this.$t('terminal-command-r-mode') },
-@@ -189,9 +203,10 @@
+@@ -189,9 +205,10 @@
          switch (this.currentParameter.toLowerCase()) {
            case '[bot]':
            case '[bots]':
@@ -22584,16 +23202,16 @@ index 45901f5..5ecfa0a 100644
  
              // eslint-disable-next-line no-case-declarations
              const suggestedBot = [...this.$store.getters['bots/bots'].map(bot => bot.name), ...botGroups]
-@@ -209,7 +224,7 @@
+@@ -209,7 +226,7 @@
                  .find(name => name.toLowerCase().startsWith(this.currentParameterValue.toLowerCase()));
              }
  
 -            if (this.selectedCommand === 'redeem^') {
-+            if (this.selectedCommand === 'redeem^' || this.selectedCommand === 'transfer^') {
++            if (['redeem^', 'r^', 'transfer^'].includes(this.selectedCommand)) {
                return ['FD', 'FF', 'FKMD', 'SD', 'SF', 'SI', 'SKMG', 'V']
                  .find(name => name.toLowerCase().startsWith(this.currentParameterValue.toLowerCase()));
              }
-@@ -240,9 +255,8 @@
+@@ -240,9 +257,8 @@
          });
        },
      },
@@ -22604,7 +23222,7 @@ index 45901f5..5ecfa0a 100644
      },
      mounted() {
        this.log.push({ type: 'in', time: this.getTimestamp(), message: this.$t('commands-default') });
-@@ -260,8 +274,9 @@
+@@ -260,8 +276,9 @@
  
          const response = { type: 'in', time: '...', message: '...' };
  
@@ -22615,7 +23233,7 @@ index 45901f5..5ecfa0a 100644
  
          try {
            const result = await this.executeCommand(commandToExecute);
-@@ -311,9 +326,9 @@
+@@ -311,9 +328,9 @@
  
            this.command = [...splitCommand.slice(0, -1), [...splitCurrentParameter.slice(0, -1), this.suggestedParameterValue].join(',')].join(' ');
          } else if (this.command === 'oa') {
@@ -22627,7 +23245,7 @@ index 45901f5..5ecfa0a 100644
          } else if (this.command === 'r') {
            this.command = 'redeem';
          } else if (this.command === 'r^') {
-@@ -368,34 +383,6 @@
+@@ -368,34 +385,6 @@
          this.removeBeforeCursor();
          this.jumpToStart();
        },
@@ -22664,10 +23282,10 @@ index 45901f5..5ecfa0a 100644
  </script>
 diff --git a/src/views/Config.vue b/src/views/Config.vue
 new file mode 100644
-index 0000000..0cc0ee4
+index 0000000..35ecc75
 --- /dev/null
 +++ b/src/views/Config.vue
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,132 @@
 +<template>
 +  <main class="main-container main-container--fullheight config-merged">
 +    <div class="config-page">
@@ -22701,6 +23319,7 @@ index 0000000..0cc0ee4
 +  import UIConfig from './UIConfig.vue';
 +  import XRFBans from './XRFBans.vue';
 +  import ConfigTabs from '../components/Config/Tabs.vue';
++  import { clearDraft } from '../utils/configDraft';
 +
 +  export default {
 +    name: 'Config',
@@ -22714,6 +23333,7 @@ index 0000000..0cc0ee4
 +    },
 +    beforeRouteLeave(to, from, next) {
 +      if (to.name === 'password-hash' && this.$refs.xrf) this.$refs.xrf.stashUnsavedDraft();
++      else clearDraft('global');
 +      next();
 +    },
 +    data() {
@@ -22812,20 +23432,21 @@ index a6e3a40..67fbe8a 100644
    export default {
      name: 'Log',
 diff --git a/src/views/MassEditor.vue b/src/views/MassEditor.vue
-index d7afd61..c98d7dc 100644
+index d7afd61..846bbef 100644
 --- a/src/views/MassEditor.vue
 +++ b/src/views/MassEditor.vue
-@@ -1,74 +1,103 @@
+@@ -1,74 +1,108 @@
  <template>
    <main class="main-container main-container--fullheight">
 -    <div class="container">
-+    <div class="mass-editor-page">
-       <template v-if="loading || noBotsFound">
+-      <template v-if="loading || noBotsFound">
 -        <h3 v-if="loading" class="subtitle">
++    <div class="mass-editor-page">
++      <template v-if="loading || loadError || noBotsFound">
 +        <h1 class="config-page__title">{{ $t('mass-editor') }}</h1>
 +        <p class="config-page__subtitle">{{ $t('mass-editor-subtitle') }}</p>
 +
-+        <section v-if="loading" class="mass-card mass-editor__empty">
++        <section v-if="loading && !loadError" class="mass-card mass-editor__empty">
            <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
 -        </h3>
 -
@@ -22839,10 +23460,15 @@ index d7afd61..c98d7dc 100644
 -        </template>
 +        </section>
 +
-+        <section v-if="loadError" class="mass-card mass-editor__empty">
-+          <h2 class="mass-card__title">{{ loadError }}</h2>
++        <!-- A failed load must be visible: the error section used
++             to sit inside a template that only rendered while
++             loading/no-bots, so a failure fell through to an empty
++             editor and the bots poll retried every 2.5s forever. -->
++        <section v-else-if="loadError" class="mass-card mass-editor__empty">
++          <h2 class="mass-card__title">{{ $t('mass-editor-load-error') }}</h2>
++          <p class="mass-card__desc">{{ loadError }}</p>
 +          <p class="mass-card__desc">
-+            <button type="button" class="mass-editor__empty-link" @click="retryLoad">{{ $t('refresh') }}</button>
++            <button type="button" class="mass-editor__empty-link" :disabled="loading" @click="retryLoad">{{ $t('retry') }}</button>
 +          </p>
 +        </section>
 +
@@ -22922,7 +23548,7 @@ index d7afd61..c98d7dc 100644
 +      <!-- Inside .mass-editor-page on purpose: the --mass-* and
 +           --cfg-* variables are scoped to it, and the fixed pills
 +           rendered transparent when this bar sat outside it. -->
-+      <div v-if="!loading && !noBotsFound" class="mass-editor__applybar">
++      <div v-if="!loading && !loadError && !noBotsFound" class="mass-editor__applybar">
 +        <button type="button" class="mass-editor__back" @click="scrollToCard('mass-editor-bots')">
 +          {{ $t('back') }}
 +        </button>
@@ -22948,7 +23574,7 @@ index d7afd61..c98d7dc 100644
    import { mapGetters } from 'vuex';
    import MassEditorSteps from '../components/MassEditor/Steps.vue';
    import MassEditorBots from '../components/MassEditor/Bots.vue';
-@@ -77,9 +106,16 @@
+@@ -77,9 +111,16 @@
    import MassEditorSelect from '../components/MassEditor/Select.vue';
    import fetchConfigSchema from '../utils/fetchConfigSchema';
    import loadParameterDescriptions from '../utils/loadParameterDescriptions';
@@ -22965,7 +23591,7 @@ index d7afd61..c98d7dc 100644
    export default {
      name: 'MassEditor',
      metaInfo() {
-@@ -102,43 +138,79 @@
+@@ -102,43 +143,88 @@
          descriptions: {},
          categories: botCategories,
          config: {},
@@ -22976,6 +23602,8 @@ index d7afd61..c98d7dc 100644
 -        steps: ['bots', 'properties', 'values', 'check'],
 +        loadError: '',
 +        loadStarted: false,
++        loadAttempts: 0,
++        loadRetryTimer: null,
 +        saving: false,
 +        savingCount: 0,
 +        savedConfig: false,
@@ -23035,6 +23663,10 @@ index d7afd61..c98d7dc 100644
 -          this.loading = false;
 -        } else if (this.loading) {
 +          if (!this.loadStarted) this.loading = false;
++        } else if (this.loadError) {
++          // Bounded backoff/manual retry own recovery now; the
++          // 2.5s bots poll must not hammer a failing load.
++          this.noBotsFound = false;
 +        } else if (this.loadStarted) {
 +          this.noBotsFound = false;
 +        } else {
@@ -23046,6 +23678,9 @@ index d7afd61..c98d7dc 100644
 +      selectedBots() {
 +        this.syncGamesPickerBot();
 +      },
++    },
++    beforeDestroy() {
++      if (this.loadRetryTimer) clearTimeout(this.loadRetryTimer);
      },
      methods: {
        sortDefault() {
@@ -23055,15 +23690,30 @@ index d7afd61..c98d7dc 100644
          return function(a, b) {
            return a.name - b.name;
          };
-@@ -160,18 +232,44 @@
+@@ -160,18 +246,59 @@
            return 1;
          };
        },
 +      retryLoad() {
++        if (this.loadRetryTimer) clearTimeout(this.loadRetryTimer);
++        this.loadRetryTimer = null;
++        this.loadAttempts = 0;
 +        this.loadError = '';
 +        this.loadStarted = false;
 +        this.loading = true;
 +        this.loadBotConfig();
++      },
++      scheduleLoadRetry() {
++        // At most three automatic retries with backoff, then the
++        // error stays up for a manual retry.
++        if (this.loadAttempts > 3) return;
++        const delay = [5000, 10000, 20000][this.loadAttempts - 1] || 20000;
++        this.loadRetryTimer = setTimeout(() => {
++          this.loadRetryTimer = null;
++          this.loadError = '';
++          this.loading = true;
++          this.loadBotConfig();
++        }, delay);
 +      },
        async loadBotConfig() {
 -        const firstBot = this.bots[Object.keys(this.bots)[0]];
@@ -23101,22 +23751,24 @@ index d7afd61..c98d7dc 100644
 +            loadParameterDescriptions(this.version, this.$i18n.locale),
 +          ]);
 +        } catch (err) {
-+          // A failed schema/config load used to leave the spinner
-+          // (or an unhandled rejection) with no way back.
 +          this.loadStarted = false;
 +          this.loading = false;
++          this.loadAttempts += 1;
 +          this.loadError = err.message;
++          this.scheduleLoadRetry();
 +          return;
 +        }
  
          Object.keys(model).forEach(key => {
            if (key.startsWith('s_')) delete model[key.substr(2)];
-@@ -193,9 +291,20 @@
+@@ -193,9 +320,22 @@
            return { description, ...fields[key], ...(extendedFields[key] || []) };
          });
  
 +        this.syncGamesPickerBot();
          this.noBotsFound = false;
++        this.loadAttempts = 0;
++        this.loadError = '';
          this.loading = false;
        },
 +      // The idle-games picker searches through one bot (playable
@@ -23132,7 +23784,7 @@ index d7afd61..c98d7dc 100644
        updateSelectedBots(bot) {
          const selectedBotNames = this.selectedBots.map(bot => bot.name);
          if (selectedBotNames.includes(bot.name)) {
-@@ -204,76 +313,134 @@
+@@ -204,76 +344,134 @@
            this.selectedBots.push(bot);
          }
        },
@@ -24093,52 +24745,77 @@ index 0000000..8f6dd36
 +    }
 +  }
 +</style>
-diff --git a/src/views/ASFConfig.vue b/src/views/XRFConfig.vue
-similarity index 57%
-rename from src/views/ASFConfig.vue
-rename to src/views/XRFConfig.vue
-index 621304f..86fb51c 100644
---- a/src/views/ASFConfig.vue
+diff --git a/src/views/XRFConfig.vue b/src/views/XRFConfig.vue
+new file mode 100644
+index 0000000..77968d2
+--- /dev/null
 +++ b/src/views/XRFConfig.vue
-@@ -8,16 +8,18 @@
-       </template>
-       <template v-else>
-         <ConfigEditor
+@@ -0,0 +1,271 @@
++<template>
++  <main class="main-container main-container--fullheight">
++    <div class="container">
++      <template v-if="loading">
++        <h3 class="subtitle">
++          <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
++        </h3>
++      </template>
++      <template v-else-if="loadError">
++        <p class="subtitle">{{ $t('config-load-error') }}: {{ loadError }}</p>
++        <div class="form-item">
++          <div class="form-item__buttons form-item__buttons--center">
++            <button class="button button--confirm" @click="loadConfig">{{ $t('retry') }}</button>
++          </div>
++        </div>
++      </template>
++      <template v-else>
++        <ConfigEditor
 +          ref="editor"
-           :fields="fields"
-           :model="model"
-           :categories="displayCategories ? categories : null"
-           :descriptions="descriptions"
-           :deleteDefaultValues="false"
++          :fields="fields"
++          :model="model"
++          :categories="displayCategories ? categories : null"
++          :descriptions="descriptions"
++          :deleteDefaultValues="false"
 +          idPrefix="xrf"
-         ></ConfigEditor>
- 
--        <div class="form-item">
++          @change="dirty = true"
++        ></ConfigEditor>
++
 +        <div class="form-item form-item--download-config">
-           <div class="form-item__buttons">
--            <button class="button button--confirm" @click="onSave">
++          <div class="form-item__buttons">
 +            <button v-if="!embedded" class="button button--confirm" @click="onSave">
-               <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
-               <span v-else>{{ $t('save') }}</span>
-             </button>
-@@ -40,19 +42,34 @@
-   import { downloadConfig } from '../utils/download';
-   import { asfCategories } from '../utils/configCategories';
-   import isSameConfig from '../utils/isSameConfig';
++              <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
++              <span v-else>{{ $t('save') }}</span>
++            </button>
++
++            <button class="button button--link pull-right" :disabled="!isLoaded" @click="onDownload">
++              {{ $t('download-raw-config') }}
++            </button>
++          </div>
++        </div>
++      </template>
++    </div>
++  </main>
++</template>
++
++<script>
++  import { mapGetters } from 'vuex';
++  import ConfigEditor from '../components/Config/Editor.vue';
++  import loadParameterDescriptions from '../utils/loadParameterDescriptions';
++  import fetchConfigSchema from '../utils/fetchConfigSchema';
++  import { downloadConfig } from '../utils/download';
++  import { asfCategories } from '../utils/configCategories';
++  import isSameConfig from '../utils/isSameConfig';
 +  import { stashDraft, takeDraft, clearDraft } from '../utils/configDraft';
 +  import stripNumericUint64Twins from '../utils/uint64';
- 
-   export default {
--    name: 'ASFConfig',
++
++  export default {
 +    name: 'XRFConfig',
-     metaInfo() {
++    metaInfo() {
 +      if (this.embedded) return {};
-       return {
--        title: this.$t('asf-config'),
++      return {
 +        title: this.$t('xrf-config'),
-       };
-     },
-     components: { ConfigEditor },
++      };
++    },
++    components: { ConfigEditor },
 +    beforeRouteLeave(to, from, next) {
 +      // The hash helper replaces this page; keep unsaved edits.
 +      if (to.name === 'password-hash') this.stashUnsavedDraft();
@@ -24150,91 +24827,129 @@ index 621304f..86fb51c 100644
 +        default: false,
 +      },
 +    },
-     data() {
-       return {
-         loading: false,
-         saving: false,
++    data() {
++      return {
++        loading: false,
++        saving: false,
++        loadError: '',
++        isLoaded: false,
++        loadedSnapshot: null,
++        dirty: false,
 +        loadSequence: 0,
-         fields: [],
-         model: {},
-         descriptions: {},
-@@ -61,7 +78,7 @@
-     },
-     computed: {
-       ...mapGetters({
--        version: 'asf/version',
++        fields: [],
++        model: {},
++        descriptions: {},
++        categories: asfCategories,
++      };
++    },
++    computed: {
++      ...mapGetters({
 +        version: 'xrf/version',
-         displayCategories: 'settings/displayCategories',
-       }),
-     },
-@@ -69,15 +86,20 @@
-       $route: {
-         immediate: true,
-         async handler() {
--          if (this.$route.name !== 'asf-config') return;
++        displayCategories: 'settings/displayCategories',
++      }),
++    },
++    watch: {
++      $route: {
++        immediate: true,
++        async handler() {
 +          if (!['xrf-config', 'config'].includes(this.$route.name)) return;
-           await this.loadConfig();
-         },
-       },
-     },
-     methods: {
--      async loadConfig() {
-+      stashUnsavedDraft() {
-         if (this.loading) return;
--
++          await this.loadConfig();
++        },
++      },
++    },
++    methods: {
++      hasUnsavedChanges() {
++        if (!this.isLoaded) return false;
 +        if (this.$refs.editor) this.$refs.editor.flushPending();
-+        stashDraft('global', this.model);
++        return this.dirty;
++      },
++      stashUnsavedDraft() {
++        if (this.loading || !this.isLoaded) return;
++        if (this.hasUnsavedChanges()) stashDraft('global', this.model);
++        else clearDraft('global');
 +      },
 +      async loadConfig() {
 +        this.loadSequence += 1;
 +        const sequence = this.loadSequence;
-         this.loading = true;
- 
-         try {
-@@ -86,8 +108,8 @@
-             { body: fields },
-             descriptions,
-           ] = await Promise.all([
--            this.$http.get('asf'),
--            fetchConfigSchema('ArchiSteamFarm.Storage.GlobalConfig'),
++        this.loading = true;
++        this.loadError = '';
++        this.isLoaded = false;
++        this.loadedSnapshot = null;
++        this.dirty = false;
++        this.model = {};
++        this.fields = [];
++
++        try {
++          const [
++            { GlobalConfig: model },
++            { body: fields },
++            descriptions,
++          ] = await Promise.all([
 +            this.$http.get('xrf'),
 +            fetchConfigSchema('XRF.Storage.GlobalConfig'),
-             loadParameterDescriptions(this.version, this.$i18n.locale),
-           ]);
- 
-@@ -95,9 +117,13 @@
-             if (key.startsWith('s_')) delete model[key.substr(2)];
-           });
- 
++            loadParameterDescriptions(this.version, this.$i18n.locale),
++          ]);
++
++          Object.keys(model).forEach(key => {
++            if (key.startsWith('s_')) delete model[key.substr(2)];
++          });
++
 +          if (sequence !== this.loadSequence) return;
-           this.model = model;
- 
--          // if we got routed to asf-config with params, we propably
++          this.model = model;
++          this.loadedSnapshot = JSON.stringify(model);
++
 +          const draft = takeDraft('global');
 +          if (draft) this.model = { ...this.model, ...draft };
 +
 +          // if we got routed to xrf-config with params, we propably
-           // came from PasswordHash.vue and want to set ipc data from params
-           if (Object.keys(this.$route.params).length !== 0) {
-             // only set the values if they exist in the params
-@@ -125,49 +151,79 @@
-           // Sort the config properties alphabetically to make them easier to find when not using config categories
-           if (!this.displayCategories) this.fields = this.fields.sort((a, b) => a.paramName.localeCompare(b.paramName));
-         } catch (err) {
--          this.$error(err.message);
-+          if (sequence === this.loadSequence) this.$error(err.message);
-         } finally {
--          this.loading = false;
++          // came from PasswordHash.vue and want to set ipc data from params
++          if (Object.keys(this.$route.params).length !== 0) {
++            // only set the values if they exist in the params
++            if (typeof this.$route.params.ipcPassword !== 'undefined') {
++              this.model.IPCPassword = this.$route.params.ipcPassword;
++            }
++            if (typeof this.$route.params.ipcPasswordFormat !== 'undefined') {
++              this.model.IPCPasswordFormat = this.$route.params.ipcPasswordFormat;
++            }
++          }
++
++          this.dirty = !isSameConfig(this.model, JSON.parse(this.loadedSnapshot));
++
++          const extendedFields = {
++            IPCPassword: { placeholder: this.$t('keep-unchanged') },
++            LicenseID: { placeholder: this.$t('keep-unchanged') },
++          };
++
++          this.fields = Object.keys(fields).map(key => {
++            const description = (!descriptions[key])
++              ? this.$t('description-not-found')
++              : descriptions[key].replace(/<a href="/g, '<a target="_blank" rel="noreferrer noopener" href="');
++
++            return { description, ...fields[key], ...(extendedFields[key] || []) };
++          });
++
++          // Sort the config properties alphabetically to make them easier to find when not using config categories
++          if (!this.displayCategories) this.fields = this.fields.sort((a, b) => a.paramName.localeCompare(b.paramName));
++          this.isLoaded = true;
++        } catch (err) {
++          if (sequence === this.loadSequence) {
++            this.model = {};
++            this.fields = [];
++            this.isLoaded = false;
++            this.loadedSnapshot = null;
++            this.loadError = err.message;
++            this.$error(err.message);
++          }
++        } finally {
 +          if (sequence === this.loadSequence) this.loading = false;
-         }
-       },
++        }
++      },
 +      // Returns 'saved', 'unchanged' or 'failed'. Callers (the merged
 +      // Config page) must not treat a failure as "unchanged": that
 +      // used to save the UI settings, reload, and silently discard
 +      // the XRF edits that had just failed.
-       async onSave() {
--        if (this.saving) return;
-+        if (this.saving || this.loading) return 'failed';
++      async onSave() {
++        if (this.saving || this.loading || !this.isLoaded) return 'failed';
 +
 +        if (this.$refs.editor && !this.$refs.editor.flushPending()) {
 +          this.$error(this.$t('config-invalid-values'));
@@ -24248,32 +24963,24 @@ index 621304f..86fb51c 100644
 +          return 'failed';
 +        }
 +
-         this.saving = true;
- 
-         try {
-           // fetch current ASF config
--          const { GlobalConfig: oldConfig } = await this.$http.get('asf');
++        this.saving = true;
++
++        try {
++          // fetch current ASF config
 +          const { GlobalConfig: oldConfig } = await this.$http.get('xrf');
- 
-           // we do not want to save identical config
--          if (isSameConfig(this.model, oldConfig)) {
++
++          // we do not want to save identical config
 +          if (isSameConfig(stripNumericUint64Twins(this.model), oldConfig)) {
-             this.$info(this.$t('config-no-changes'));
-             this.$info(this.$t('config-not-saved'));
--            return;
++            clearDraft('global');
++            this.loadedSnapshot = JSON.stringify(this.model);
++            this.dirty = false;
++            this.$info(this.$t('config-no-changes'));
++            this.$info(this.$t('config-not-saved'));
 +            return 'unchanged';
-           }
- 
--          // check if LicenseID is valid guid
--          if (this.model.LicenseID) {
--            const pattern = new RegExp(/^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$/);
--            const isValid = pattern.test(this.model.LicenseID);
++          }
++
 +          const model = stripNumericUint64Twins(this.model);
- 
--            if (!isValid) {
--              this.$error(this.$t('config-invalid-license'));
--              this.$info(this.$t('config-not-saved'));
--              return;
++
 +          // LicenseID is a hidden field (never rendered), so an
 +          // invalid value already in the config file cannot be
 +          // corrected from this page and must not block every save
@@ -24281,7 +24988,7 @@ index 621304f..86fb51c 100644
 +          // (the server regenerates/ignores it) instead of failing.
 +          // A changed-but-invalid value is still reported.
 +          if (model.LicenseID) {
-+            const pattern = new RegExp(/^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$/);
++            const pattern = /^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$/;
 +            if (!pattern.test(model.LicenseID)) {
 +              if (model.LicenseID === oldConfig.LicenseID) {
 +                delete model.LicenseID;
@@ -24290,63 +24997,67 @@ index 621304f..86fb51c 100644
 +                this.$info(this.$t('config-not-saved'));
 +                return 'failed';
 +              }
-             }
-           }
- 
--          await this.$http.post('asf', { globalConfig: this.model });
++            }
++          }
++
 +          await this.$http.post('xrf', { globalConfig: model });
 +          clearDraft('global');
-           this.$info(this.$t('restart-initiated'));
-           this.$router.push({ name: 'setup', params: { restart: true } });
++          this.loadedSnapshot = JSON.stringify(this.model);
++          this.dirty = false;
++          this.$info(this.$t('restart-initiated'));
++          this.$router.push({ name: 'setup', params: { restart: true } });
 +          return 'saved';
-         } catch (err) {
-           this.$error(err.message);
++        } catch (err) {
++          this.$error(err.message);
 +          this.$info(this.$t('config-not-saved'));
 +          return 'failed';
-         } finally {
-           this.saving = false;
-         }
-       },
-       onDownload() {
--        downloadConfig(this.model, 'ASF');
++        } finally {
++          this.saving = false;
++        }
++      },
++      onDownload() {
++        if (!this.isLoaded) return;
 +        downloadConfig(this.model, 'XRF');
-       },
-     },
-   };
++      },
++    },
++  };
++</script>
 diff --git a/src/views/modals/Bot.vue b/src/views/modals/Bot.vue
-index 15878f1..0c4a526 100644
+index 15878f1..7458a06 100644
 --- a/src/views/modals/Bot.vue
 +++ b/src/views/modals/Bot.vue
-@@ -18,19 +18,20 @@
+@@ -17,20 +17,20 @@
+         </div>
          <p class="bot-profile__status">{{ bot.statusText }}</p>
        </div>
++    </div>
  
 -      <div class="bot-profile__actions">
-+    </div>
-+
-+    <div class="bot-profile__actions">
-         <BotLink v-tooltip="$t('bot-fav-buttons-config')" icon="wrench" :link="{ name: 'bot-config', params: { bot: bot.name } }"></BotLink>
-         <BotLink v-tooltip="$t('bot-fav-buttons-bgr')" icon="key" :link="{ name: 'bot-bgr', params: { bot: bot.name } }"></BotLink>
+-        <BotLink v-tooltip="$t('bot-fav-buttons-config')" icon="wrench" :link="{ name: 'bot-config', params: { bot: bot.name } }"></BotLink>
+-        <BotLink v-tooltip="$t('bot-fav-buttons-bgr')" icon="key" :link="{ name: 'bot-bgr', params: { bot: bot.name } }"></BotLink>
 -        <BotLink v-tooltip="$t('bot-fav-buttons-2fa')" icon="lock" :link="{ name: 'bot-2fa', params: { bot: bot.name } }"></BotLink>
++    <div class="bot-profile__actions">
++      <BotLink v-tooltip="$t('bot-fav-buttons-config')" icon="wrench" :link="{ name: 'bot-config', params: { bot: bot.name } }"></BotLink>
++      <BotLink v-tooltip="$t('bot-fav-buttons-bgr')" icon="key" :link="{ name: 'bot-bgr', params: { bot: bot.name } }"></BotLink>
  
 -        <BotAction v-if="bot.paused && bot.active" v-tooltip="$t('bot-title-resume', { bot: bot.name })" icon="play" @click="resume"></BotAction>
 -        <BotAction v-if="!bot.paused && bot.active" v-tooltip="$t('bot-title-pause', { bot: bot.name })" icon="pause" @click="pause"></BotAction>
-+        <BotAction v-if="bot.paused && bot.lifecycleRunning && !lifecycleTransitional" v-tooltip="$t('bot-title-resume', { bot: bot.name })" icon="play" @click="resume"></BotAction>
-+        <BotAction v-if="!bot.paused && bot.lifecycleRunning && !lifecycleTransitional" v-tooltip="$t('bot-title-pause', { bot: bot.name })" icon="pause" @click="pause"></BotAction>
++      <BotAction v-if="bot.paused && bot.lifecycleRunning && !lifecycleTransitional" v-tooltip="$t('bot-title-resume', { bot: bot.name })" icon="play" @click="resume"></BotAction>
++      <BotAction v-if="!bot.paused && bot.lifecycleRunning && !lifecycleTransitional" v-tooltip="$t('bot-title-pause', { bot: bot.name })" icon="pause" @click="pause"></BotAction>
  
 -        <BotAction v-if="!bot.active" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="power-off" @click="start"></BotAction>
 -        <BotAction v-if="bot.active" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="power-off" @click="stop"></BotAction>
-+        <BotAction v-if="lifecycleTransitional" v-tooltip="bot.statusText" icon="spinner" spin disabled></BotAction>
-+        <BotAction v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="rocket" @click="start"></BotAction>
-+        <BotAction v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="hand" @click="stop"></BotAction>
++      <BotAction v-if="lifecycleTransitional" v-tooltip="bot.statusText" icon="spinner" spin disabled></BotAction>
++      <BotAction v-else-if="bot.lifecycleStopped" v-tooltip="$t('bot-title-start', { bot: bot.name })" icon="rocket" @click="start"></BotAction>
++      <BotAction v-else-if="bot.lifecycleRunning" v-tooltip="$t('bot-title-stop', { bot: bot.name })" icon="hand" @click="stop"></BotAction>
  
 -        <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="pull-right"></BotLink>
 -      </div>
-+        <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="bot-profile__delete"></BotLink>
++      <BotLink v-tooltip="$t('bot-title-delete', { bot: bot.name })" icon="trash" :link="{ name: 'bot-delete', params: { bot: bot.name } }" class="bot-profile__delete"></BotLink>
      </div>
  
      <div class="bot-farming-info">
-@@ -51,6 +52,7 @@
+@@ -51,6 +51,7 @@
    import BotFarmingInfo from '../../components/Bot/FarmingInfo.vue';
    import BotGames from '../../components/Bot/Games.vue';
    import BotLink from '../../components/Bot/Link.vue';
@@ -24354,7 +25065,7 @@ index 15878f1..0c4a526 100644
    import getUserInputType from '../../utils/getUserInputType';
  
    export default {
-@@ -58,9 +60,10 @@
+@@ -58,9 +59,10 @@
      components: {
        BotAction, BotFarmingInfo, BotGames, BotLink,
      },
@@ -24366,60 +25077,86 @@ index 15878f1..0c4a526 100644
        }),
        bot() {
          return this.$store.getters['bots/bot'](this.$route.params.bot);
-@@ -94,14 +97,27 @@
-         return this.$store.dispatch('bots/updateBot', { name: this.bot.name, ...params });
+@@ -83,38 +85,65 @@
+       if (!this.bot) this.$router.replace({ name: 'bots' });
+     },
+     methods: {
+-      async action(name, params = {}) {
++      // Every action captures the bot it was started on. The arrow
++      // keys can switch the route while a request is in flight;
++      // re-reading this.bot after the await applied the optimistic
++      // paused/resumed state (and the refresh) to the wrong bot.
++      async action(botName, name, params = {}) {
+         try {
+-          return await this.$http.botAction(this.bot.name, name, params);
++          return await this.$http.botAction(botName, name, params);
+         } catch (err) {
+           this.$error(err.message);
+         }
+       },
+-      async update(params = {}) {
+-        return this.$store.dispatch('bots/updateBot', { name: this.bot.name, ...params });
++      async update(botName, params = {}) {
++        return this.$store.dispatch('bots/updateBot', { name: botName, ...params });
        },
        async pause() {
 -        await this.action('pause', { permanent: true });
+-        await this.update({ paused: true });
++        const botName = this.bot.name;
 +        // Only flip the local state when the server accepted the
 +        // pause; a failed request used to leave the bot showing
 +        // paused (optimistic state with no rollback).
-+        const result = await this.action('pause', { permanent: true });
++        const result = await this.action(botName, 'pause', { permanent: true });
 +        if (result === undefined) {
-+          await this.update();
++          await this.update(botName);
 +          return;
 +        }
-         await this.update({ paused: true });
++        await this.update(botName, { paused: true });
        },
        async resume() {
 -        await this.action('resume');
-+        const result = await this.action('resume');
+-        await this.update({ paused: false });
++        const botName = this.bot.name;
++        const result = await this.action(botName, 'resume');
 +        if (result === undefined) {
-+          await this.update();
++          await this.update(botName);
 +          return;
 +        }
-         await this.update({ paused: false });
++        await this.update(botName, { paused: false });
        },
        async start() {
 +        if (this.lifecycleTransitional) return;
++        const botName = this.bot.name;
 +
          const inputType = getUserInputType(this.bot.requiredInput);
  
          if (this.isRunningHeadless && inputType !== 'None') {
-@@ -109,12 +125,18 @@
+-          this.$router.push({ name: 'bot-input', params: { bot: this.bot.name, type: inputType } });
++          this.$router.push({ name: 'bot-input', params: { bot: botName, type: inputType } });
            return;
          }
  
 -        await this.action('start');
 -        await this.update({ active: true });
-+        this.beginPending('running');
-+        const result = await this.action('start');
-+        await this.update();
-+        this.finishPending(result !== undefined);
++        this.beginPending('running', botName);
++        const result = await this.action(botName, 'start');
++        await this.update(botName);
++        this.finishPending(result !== undefined, botName);
        },
        async stop() {
 -        await this.action('stop');
 -        await this.update({ active: false });
 +        if (this.lifecycleTransitional) return;
++        const botName = this.bot.name;
 +
-+        this.beginPending('stopped');
-+        const result = await this.action('stop');
-+        await this.update();
-+        this.finishPending(result !== undefined);
++        this.beginPending('stopped', botName);
++        const result = await this.action(botName, 'stop');
++        await this.update(botName);
++        this.finishPending(result !== undefined, botName);
        },
      },
    };
-@@ -122,23 +144,22 @@
+@@ -122,23 +151,22 @@
  
  <style lang="scss">
    .bot-profile {
@@ -24450,7 +25187,7 @@ index 15878f1..0c4a526 100644
      width: 100%;
    }
  
-@@ -147,22 +168,28 @@
+@@ -147,22 +175,28 @@
    }
  
    .bot-profile__info {
@@ -24482,7 +25219,7 @@ index 15878f1..0c4a526 100644
    }
  
    .bot-profile__name,
-@@ -174,26 +201,31 @@
+@@ -174,26 +208,31 @@
      width: 100%;
    }
  
@@ -24874,9 +25611,18 @@ index a6a055c..0000000
 -  }
 -</style>
 diff --git a/src/views/modals/BotBGR.vue b/src/views/modals/BotBGR.vue
-index 6f74261..90dbfe3 100644
+index 6f74261..e46a568 100644
 --- a/src/views/modals/BotBGR.vue
 +++ b/src/views/modals/BotBGR.vue
+@@ -21,7 +21,7 @@
+     </div>
+ 
+     <keep-alive>
+-      <BgrInput v-if="state === 'input'" @check="onCheck"></BgrInput>
++      <BgrInput v-if="state === 'input'" ref="bgrInput" @check="onCheck"></BgrInput>
+       <BgrCheck v-if="state === 'check'" :keys="keys" :title="$t('bgr-check', { n: foundKeysCount })" :bot="bot" :confirming="confirming" @confirm="onConfirm" @cancel="onCancel"></BgrCheck>
+       <BgrReset v-if="state === 'reset'" :title="$t('bgr-reset')" :resetting="resetting" @reset="onReset" @cancel="onCancel"></BgrReset>
+       <BgrSummary v-if="state === 'summary'" :keys="summaryKeys" :title="$t('bgr-summary-success', { n: addedKeysCount })" @back="$parent.back()"></BgrSummary>
 @@ -48,6 +48,7 @@
          loading: true,
          confirming: false,
@@ -24885,7 +25631,7 @@ index 6f74261..90dbfe3 100644
          state: 'input',
          unusedKeys: {},
          usedKeys: {},
-@@ -75,11 +76,23 @@
+@@ -75,11 +76,30 @@
          immediate: true,
          async handler() {
            if (!this.bot) return;
@@ -24900,6 +25646,13 @@ index 6f74261..90dbfe3 100644
 -          this.usedKeys = UsedKeys;
 -          this.loading = false;
 +          this.state = 'input';
++          this.keys = {};
++          this.summaryKeys = {};
++          // Pasted keys belong to the previous bot: never carry
++          // them across a switch.
++          this.$nextTick(() => {
++            if (this.$refs.bgrInput) this.$refs.bgrInput.userInput = '';
++          });
 +          try {
 +            const { UnusedKeys, UsedKeys } = await this.loadBGR(botName);
 +            if (sequence !== this.loadSequence) return;
@@ -24913,12 +25666,17 @@ index 6f74261..90dbfe3 100644
          },
        },
      },
-@@ -87,20 +100,25 @@
+@@ -87,20 +107,30 @@
        if (!this.bot) this.$router.replace({ name: 'bots' });
      },
      methods: {
 -      async loadBGR() {
 -        return (await this.$http.get(`bot/${this.bot.name}/gamesToRedeemInBackground`))[this.bot.name];
++      hasUnsavedChanges() {
++        if (['check', 'reset'].includes(this.state)) return true;
++        const input = this.$refs.bgrInput;
++        return !!(input && input.userInput && input.userInput.trim());
++      },
 +      async loadBGR(botName) {
 +        return (await this.$http.get(`bot/${encodeURIComponent(botName)}/gamesToRedeemInBackground`))[botName];
        },
@@ -24943,7 +25701,7 @@ index 6f74261..90dbfe3 100644
          } finally {
            this.confirming = false;
          }
-@@ -112,12 +130,17 @@
+@@ -112,12 +142,17 @@
          this.state = 'reset';
        },
        async onReset() {
@@ -24963,10 +25721,10 @@ index 6f74261..90dbfe3 100644
            this.resetting = false;
            this.state = 'input';
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..bcda75a 100644
+index 35922a2..6c08b0b 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
-@@ -1,30 +1,49 @@
+@@ -1,30 +1,59 @@
  <template>
    <main v-if="bot" class="main-container main-container--bot-config">
 -    <h2 v-tooltip="bot.name" class="title">{{ bot.viewableName }}</h2>
@@ -24985,6 +25743,15 @@ index 35922a2..bcda75a 100644
        <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
      </h3>
  
++    <div v-else-if="loadError" class="container">
++      <p class="subtitle">{{ $t('config-load-error') }}: {{ loadError }}</p>
++      <div class="form-item">
++        <div class="form-item__buttons form-item__buttons--center">
++          <button class="button button--confirm" @click="loadConfig">{{ $t('retry') }}</button>
++        </div>
++      </div>
++    </div>
++
      <div v-else class="container">
 +      <ConfigTabs v-if="displayCategories" :tabs="tabs"></ConfigTabs>
 +
@@ -24995,19 +25762,20 @@ index 35922a2..bcda75a 100644
          :categories="displayCategories ? categories : null"
          :deleteDefaultValues="false"
 +        idPrefix="bot"
++        @change="dirty = true"
        ></ConfigEditor>
  
 -      <div class="form-item">
 +      <div class="form-item form-item--sticky-actions">
          <div class="form-item__buttons">
 -          <button class="button button--confirm" @click="onSave">
-+          <button class="button button--confirm" :disabled="loading || saving" @click="onSave">
++          <button class="button button--confirm" :disabled="loading || saving || !isLoaded" @click="onSave">
              <FontAwesomeIcon v-if="saving" icon="spinner" spin></FontAwesomeIcon>
              <span v-else>{{ $t('save') }}</span>
            </button>
            <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-copy', params: { bot: bot.name } }">
 -            <button class="button button--confirm" @click="navigate">{{ $t('bot-copy') }}</button>
-+            <button class="button button--ghost" @click="navigate">{{ $t('bot-copy') }}</button>
++            <button class="button button--ghost" :disabled="!isLoaded" @click="isLoaded && navigate()">{{ $t('bot-copy') }}</button>
            </router-link>
 +        </div>
 +      </div>
@@ -25017,11 +25785,11 @@ index 35922a2..bcda75a 100644
 +           Copy bot float/stick (user request 2026-12-12) -->
 +      <div class="form-item form-item--download-config">
 +        <div class="form-item__buttons">
-+          <button class="button button--link" @click="onDownload">
++          <button class="button button--link" :disabled="!isLoaded" @click="onDownload">
              {{ $t('download-raw-config') }}
            </button>
          </div>
-@@ -36,19 +55,35 @@
+@@ -36,19 +65,42 @@
  <script>
    import { mapGetters } from 'vuex';
    import ConfigEditor from '../../components/Config/Editor.vue';
@@ -25045,8 +25813,12 @@ index 35922a2..bcda75a 100644
 +      // so returning restores them instead of reloading the saved
 +      // config over the top of them.
 +      if (to.name === 'password-encrypt' && this.loadedBotName) {
-+        if (this.$refs.editor) this.$refs.editor.flushPending();
-+        stashDraft(`bot:${this.loadedBotName}`, this.model);
++        // Only a dirty model is stashed: an unchanged draft would
++        // still hold the bot's secrets for no reason.
++        if (this.hasUnsavedChanges()) stashDraft(`bot:${this.loadedBotName}`, this.model);
++        else clearDraft(`bot:${this.loadedBotName}`);
++      } else if (this.loadedBotName) {
++        clearDraft(`bot:${this.loadedBotName}`);
 +      }
 +      next();
 +    },
@@ -25054,12 +25826,15 @@ index 35922a2..bcda75a 100644
        return {
          loading: false,
          saving: false,
++        loadError: '',
++        loadedSnapshot: null,
++        dirty: false,
 +        loadSequence: 0,
 +        loadedBotName: null,
          fields: [],
          model: {},
          categories: botCategories,
-@@ -56,13 +91,28 @@
+@@ -56,13 +108,31 @@
      },
      computed: {
        ...mapGetters({
@@ -25071,6 +25846,9 @@ index 35922a2..bcda75a 100644
        bot() {
          return this.$store.getters['bots/bot'](this.$route.params.bot);
        },
++      isLoaded() {
++        return !this.loading && !this.loadError && !!this.bot && this.loadedBotName === this.bot.name;
++      },
 +      // Pill-tabs for the cards the editor actually renders (same
 +      // non-empty rule as the editor), scrolling to each card.
 +      tabs() {
@@ -25089,7 +25867,7 @@ index 35922a2..bcda75a 100644
      },
      watch: {
        $route: {
-@@ -78,27 +128,39 @@
+@@ -78,26 +148,47 @@
      },
      methods: {
        async loadConfig() {
@@ -25105,6 +25883,14 @@ index 35922a2..bcda75a 100644
 +        const sequence = this.loadSequence;
          this.loading = true;
 +        this.loadedBotName = null;
++        // Clear the previous bot's model up front: a failed load
++        // used to leave it on screen under the new bot's name,
++        // and Download happily saved the wrong bot's config.
++        this.loadError = '';
++        this.loadedSnapshot = null;
++        this.dirty = false;
++        this.model = {};
++        this.fields = [];
  
          try {
            const [
@@ -25127,35 +25913,52 @@ index 35922a2..bcda75a 100644
            });
  
            this.model = model;
- 
++          this.loadedSnapshot = JSON.stringify(model);
++
 +          const draft = takeDraft(`bot:${botName}`);
 +          if (draft) this.model = { ...this.model, ...draft };
-+
+ 
            // if we got routed to bot-config with params, we propably
            // came from PasswordEncrypt.vue and want to set password data from params
-           if (Object.keys(this.$route.params).length !== 0) {
-@@ -112,7 +174,7 @@
+@@ -111,8 +202,12 @@
+             }
            }
  
++          // A restored draft / encrypt result is unsaved by
++          // definition; an untouched load is not.
++          this.dirty = !isSameConfig(this.model, JSON.parse(this.loadedSnapshot));
++
            const extendedFields = {
 -            GamesPlayedWhileIdle: { botName: this.bot.name },
 +            GamesPlayedWhileIdle: { botName },
              SteamLogin: { placeholder: this.$t('keep-unchanged') },
              SteamPassword: { placeholder: this.$t('keep-unchanged') },
              SteamParentalCode: { placeholder: this.$t('keep-unchanged') },
-@@ -128,34 +190,63 @@
+@@ -128,34 +223,79 @@
  
            // Sort the config properties alphabetically to make them easier to find when not using config categories
            if (!this.displayCategories) this.fields = this.fields.sort((a, b) => a.paramName.localeCompare(b.paramName));
 +          this.loadedBotName = botName;
          } catch (err) {
 -          this.$error(err.message);
-+          if (sequence === this.loadSequence) this.$error(err.message);
++          if (sequence === this.loadSequence) {
++            this.model = {};
++            this.fields = [];
++            this.loadedBotName = null;
++            this.loadedSnapshot = null;
++            this.loadError = err.message;
++            this.$error(err.message);
++          }
          } finally {
 -          this.loading = false;
 +          if (sequence === this.loadSequence) this.loading = false;
          }
        },
++      hasUnsavedChanges() {
++        if (!this.isLoaded) return false;
++        if (this.$refs.editor) this.$refs.editor.flushPending();
++        return this.dirty;
++      },
        async onSave() {
 -        if (this.saving) return;
 +        if (this.saving || this.loading) return;
@@ -25163,19 +25966,19 @@ index 35922a2..bcda75a 100644
 +        // route moved on while the save was being prepared.
 +        const botName = this.loadedBotName;
 +        if (!botName || !this.bot || this.bot.name !== botName) return;
-+
-+        if (this.$refs.editor && !this.$refs.editor.flushPending()) {
-+          this.$error(this.$t('config-invalid-values'));
-+          return;
-+        }
  
 -        if (this.model.Name === 'ASF') {
 -          this.$error(this.$t('bot-create-name-asf'));
-+        if (this.$refs.editor && !this.$refs.editor.isValid) {
++        if (this.$refs.editor && !this.$refs.editor.flushPending()) {
 +          this.$error(this.$t('config-invalid-values'));
            return;
          }
  
++        if (this.$refs.editor && !this.$refs.editor.isValid) {
++          this.$error(this.$t('config-invalid-values'));
++          return;
++        }
++
 +        if (this.model.Name && this.model.Name !== botName) {
 +          const nameError = botNameError(this.model.Name);
 +          if (nameError === 'reserved') {
@@ -25205,6 +26008,8 @@ index 35922a2..bcda75a 100644
 +          if (isSameConfig(model, oldConfig)) {
              this.$info(this.$t('config-no-changes'));
 +            clearDraft(`bot:${botName}`);
++            this.loadedSnapshot = JSON.stringify(this.model);
++            this.dirty = false;
              return;
            }
  
@@ -25212,11 +26017,23 @@ index 35922a2..bcda75a 100644
 -          this.$parent.back();
 +          await this.$http.post(`bot/${encodeURIComponent(botName)}`, { botConfig: model });
 +          clearDraft(`bot:${botName}`);
++          this.loadedSnapshot = JSON.stringify(this.model);
++          this.dirty = false;
 +          if (this.bot && this.bot.name === botName) this.$parent.back();
          } catch (err) {
            this.$error(err.message);
          } finally {
-@@ -173,4 +264,15 @@
+@@ -163,7 +303,8 @@
+         }
+       },
+       async onDownload() {
+-        downloadConfig(this.model, this.bot.name);
++        if (!this.isLoaded) return;
++        downloadConfig(this.model, this.loadedBotName);
+       },
+     },
+   };
+@@ -173,4 +314,15 @@
    .main-container--bot-config {
      max-width: 1000px;
    }
@@ -25233,7 +26050,7 @@ index 35922a2..bcda75a 100644
 +  }
  </style>
 diff --git a/src/views/modals/BotCopy.vue b/src/views/modals/BotCopy.vue
-index 45d2298..3cc0c30 100644
+index 45d2298..de471db 100644
 --- a/src/views/modals/BotCopy.vue
 +++ b/src/views/modals/BotCopy.vue
 @@ -2,18 +2,54 @@
@@ -25355,7 +26172,7 @@ index 45d2298..3cc0c30 100644
          },
        },
      },
-@@ -92,36 +135,47 @@
+@@ -92,36 +135,57 @@
        async onCreate() {
          if (this.creating) return;
  
@@ -25390,17 +26207,27 @@ index 45d2298..3cc0c30 100644
 +        }
 +        if (nameError) {
 +          this.$error(this.$t('bot-create-name-invalid'));
-           return;
-         }
- 
--        if (botExists(this.bots, this.model.Name)) {
--          this.$error(this.$t('bot-create-name-exist', { name: this.model.Name }));
++          return;
++        }
++
 +        if (botExists(this.bots, name)) {
 +          this.$error(this.$t('bot-create-name-exist', { name }));
            return;
          }
  
+-        if (botExists(this.bots, this.model.Name)) {
+-          this.$error(this.$t('bot-create-name-exist', { name: this.model.Name }));
++        if (!config.SteamLogin || !`${config.SteamLogin}`.trim()) {
++          this.$error(this.$t('bot-create-login'));
+           return;
+         }
+ 
 -        this.creating = true;
++        if (!config.SteamPassword) {
++          this.$error(this.$t('bot-create-password'));
++          return;
++        }
++
 +        this.beginCreation(name);
  
          try {
@@ -25418,7 +26245,7 @@ index 45d2298..3cc0c30 100644
          }
        },
      },
-@@ -137,4 +191,22 @@
+@@ -137,4 +201,22 @@
      text-align: center;
      margin-bottom: 2em;
    }
@@ -25755,10 +26582,10 @@ index 2e00f9c..9649a3b 100644
 +
  </style>
 diff --git a/src/views/modals/BotDelete.vue b/src/views/modals/BotDelete.vue
-index 68356fb..db8b0da 100644
+index 68356fb..5d3005e 100644
 --- a/src/views/modals/BotDelete.vue
 +++ b/src/views/modals/BotDelete.vue
-@@ -2,11 +2,11 @@
+@@ -2,16 +2,16 @@
    <main v-if="bot" class="main-container main-container--bot-profile">
      <h2 v-tooltip="bot.name" class="title">{{ $t('confirmation-title') }}</h2>
  
@@ -25772,6 +26599,12 @@ index 68356fb..db8b0da 100644
          <input id="input" v-model="confirmationText" class="form-item__input" type="text" autocomplete="off">
        </div>
  
+       <div class="form-item__buttons form-item__buttons--center">
+-        <button class="button button--cancel" :disabled="!confirmed" @click="onDelete">
++        <button class="button button--cancel" :disabled="!confirmed || deleting" @click="onDelete">
+           <FontAwesomeIcon v-if="deleting" icon="spinner" spin></FontAwesomeIcon>
+           <span v-else>{{ $t('delete') }}</span>
+         </button>
 @@ -26,6 +26,7 @@
  
  <script>
@@ -25792,17 +26625,28 @@ index 68356fb..db8b0da 100644
        confirmed() {
          return this.confirmationText === this.bot.viewableName;
        },
-@@ -51,7 +57,7 @@
+@@ -48,13 +54,17 @@
+     },
+     methods: {
+       async onDelete() {
++        if (this.deleting || !this.confirmed) return;
++        const botName = this.bot.name;
          this.deleting = true;
  
          try {
 -          await this.$http.del(`bot/${this.bot.name}`);
-+          await this.$http.del(`bot/${encodeURIComponent(this.bot.name)}`);
++          await this.$http.del(`bot/${encodeURIComponent(botName)}`);
            await delay(1000);
-           await this.$store.dispatch('bots/updateBot', { name: this.bot.name });
+-          await this.$store.dispatch('bots/updateBot', { name: this.bot.name });
++          await this.$store.dispatch('bots/updateBot', { name: botName });
            this.$router.push({ name: 'bots' });
++        } catch (err) {
++          this.$error(err.message);
+         } finally {
+           this.deleting = false;
+         }
 diff --git a/src/views/modals/BotInput.vue b/src/views/modals/BotInput.vue
-index e9997da..4b55452 100644
+index e9997da..3b01179 100644
 --- a/src/views/modals/BotInput.vue
 +++ b/src/views/modals/BotInput.vue
 @@ -10,7 +10,7 @@
@@ -25814,20 +26658,45 @@ index e9997da..4b55452 100644
              <FontAwesomeIcon v-if="inputHidden" icon="eye" size="lg"></FontAwesomeIcon>
              <FontAwesomeIcon v-else icon="eye-slash" size="lg"></FontAwesomeIcon>
            </button>
-@@ -87,7 +87,7 @@
+@@ -84,12 +84,14 @@
+         }
+ 
+         this.submitting = true;
++        const botName = this.bot.name;
++        const { requiredInput } = this.bot;
  
          try {
-           const inputType = getUserInputType(this.bot.requiredInput);
+-          const inputType = getUserInputType(this.bot.requiredInput);
 -          if (inputType === this.$route.params.type) await this.$http.post(`bot/${this.bot.name}/input`, { type: this.bot.requiredInput, value: this.code });
-+          if (inputType === this.$route.params.type) await this.$http.post(`bot/${encodeURIComponent(this.bot.name)}/input`, { type: this.bot.requiredInput, value: this.code });
-           await this.$http.botAction(this.bot.name, 'start');
-           await this.$store.dispatch('bots/updateBot', { name: this.bot.name, active: true });
+-          await this.$http.botAction(this.bot.name, 'start');
+-          await this.$store.dispatch('bots/updateBot', { name: this.bot.name, active: true });
++          const inputType = getUserInputType(requiredInput);
++          if (inputType === this.$route.params.type) await this.$http.post(`bot/${encodeURIComponent(botName)}/input`, { type: requiredInput, value: this.code });
++          await this.$http.botAction(botName, 'start');
++          await this.$store.dispatch('bots/updateBot', { name: botName, active: true });
  
+           this.$router.back();
+         } catch (err) {
 diff --git a/src/views/modals/PasswordEncrypt.vue b/src/views/modals/PasswordEncrypt.vue
-index e313c2f..2803a8c 100644
+index e313c2f..c7116e1 100644
 --- a/src/views/modals/PasswordEncrypt.vue
 +++ b/src/views/modals/PasswordEncrypt.vue
-@@ -13,6 +13,7 @@
+@@ -7,12 +7,22 @@
+         <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
+       </h3>
+     </template>
++    <template v-else-if="loadError">
++      <p class="subtitle">{{ $t('config-load-error') }}: {{ loadError }}</p>
++      <div class="form-item">
++        <div class="form-item__buttons form-item__buttons--center">
++          <button class="button button--confirm" @click="load">{{ $t('retry') }}</button>
++          <button class="button" @click="$router.back()">{{ $t('cancel') }}</button>
++        </div>
++      </div>
++    </template>
+     <template v-else>
+       <div class="form-item">
+         <ConfigEditor
            :fields="fields"
            :model="config"
            :deleteDefaultValues="false"
@@ -25835,7 +26704,7 @@ index e313c2f..2803a8c 100644
          ></ConfigEditor>
  
          <div class="form-item__code">
-@@ -21,7 +22,7 @@
+@@ -21,7 +31,7 @@
              <input id="password" v-model="password" class="form-item__input" type="password" autocomplete="new-password" @keydown.enter="savePassword">
            </div>
            <div class="form-item__buttons form-item__buttons--column">
@@ -25844,7 +26713,14 @@ index e313c2f..2803a8c 100644
                <FontAwesomeIcon v-if="inputHidden" icon="eye" size="lg"></FontAwesomeIcon>
                <FontAwesomeIcon v-else icon="eye-slash" size="lg"></FontAwesomeIcon>
              </button>
-@@ -66,7 +67,7 @@
+@@ -60,13 +70,14 @@
+         inputHidden: true,
+         config: {},
+         loading: true,
++        loadError: '',
+         fields: [],
+         saving: false,
+       };
      },
      computed: {
        ...mapGetters({
@@ -25853,18 +26729,76 @@ index e313c2f..2803a8c 100644
        }),
        label() {
          return this.$route.params.label;
-@@ -90,8 +91,8 @@
-         { [this.bot.name]: { BotConfig: model } },
-         descriptions,
-       ] = await Promise.all([
+@@ -83,32 +94,44 @@
+       },
+     },
+     async created() {
+-      if (!this.label || !this.bot) this.$router.replace({ name: 'bots' });
+-
+-      const [
+-        { body: fields },
+-        { [this.bot.name]: { BotConfig: model } },
+-        descriptions,
+-      ] = await Promise.all([
 -        fetchConfigSchema('ArchiSteamFarm.Steam.Storage.BotConfig'),
 -        this.$http.get(`bot/${this.bot.name}`),
-+        fetchConfigSchema('XRF.Steam.Storage.BotConfig'),
-+        this.$http.get(`bot/${encodeURIComponent(this.bot.name)}`),
-         loadParameterDescriptions(this.version, this.$i18n.locale),
-       ]);
- 
-@@ -121,7 +122,7 @@
+-        loadParameterDescriptions(this.version, this.$i18n.locale),
+-      ]);
+-
+-      Object.keys(model).forEach(key => {
+-        if (key.startsWith('s_')) delete model[key.substr(2)];
+-      });
+-
+-      this.config = { [this.key]: model[this.key] };
+-
+-      const description = (!descriptions[this.key])
+-        ? this.$t('description-not-found')
+-        : descriptions[this.key].replace(/<a href="/g, '<a target="_blank" rel="noreferrer noopener" href="');
+-      this.fields = [{ description, ...fields[this.key] }];
+-
+-      this.loading = false;
++      if (!this.label || !this.bot) {
++        this.$router.replace({ name: 'bots' });
++        return;
++      }
++      await this.load();
+     },
+     methods: {
++      async load() {
++        this.loading = true;
++        this.loadError = '';
++        try {
++          const botName = this.bot.name;
++          const [
++            { body: fields },
++            { [botName]: { BotConfig: model } },
++            descriptions,
++          ] = await Promise.all([
++            fetchConfigSchema('XRF.Steam.Storage.BotConfig'),
++            this.$http.get(`bot/${encodeURIComponent(botName)}`),
++            loadParameterDescriptions(this.version, this.$i18n.locale),
++          ]);
++
++          Object.keys(model).forEach(key => {
++            if (key.startsWith('s_')) delete model[key.substr(2)];
++          });
++
++          this.config = { [this.key]: model[this.key] };
++
++          const description = (!descriptions[this.key])
++            ? this.$t('description-not-found')
++            : descriptions[this.key].replace(/<a href="/g, '<a target="_blank" rel="noreferrer noopener" href="');
++          this.fields = [{ description, ...fields[this.key] }];
++        } catch (err) {
++          this.loadError = err.message;
++        } finally {
++          this.loading = false;
++        }
++      },
+       switchInputType() {
+         this.inputHidden = !this.inputHidden;
+         const field = document.getElementById('password');
+@@ -121,15 +144,17 @@
          this.saving = true;
  
          try {
@@ -25873,11 +26807,37 @@ index e313c2f..2803a8c 100644
              CryptoMethod: this.config[this.key],
              StringToEncrypt: this.password,
            });
+ 
+-          const params = { steamPassword, passwordFormat: this.config[this.key] };
++          const params = { bot: this.bot.name, steamPassword, passwordFormat: this.config[this.key] };
+ 
+           this.$info(this.$t('encrypt-success'));
+           this.$router.push({ name: 'bot-config', params });
++        } catch (err) {
++          this.$error(err.message);
+         } finally {
+           this.saving = false;
+         }
 diff --git a/src/views/modals/PasswordHash.vue b/src/views/modals/PasswordHash.vue
-index 39fc55d..eb4319d 100644
+index 39fc55d..4ecdf0b 100644
 --- a/src/views/modals/PasswordHash.vue
 +++ b/src/views/modals/PasswordHash.vue
-@@ -13,6 +13,7 @@
+@@ -7,12 +7,22 @@
+         <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
+       </h3>
+     </template>
++    <template v-else-if="loadError">
++      <p class="subtitle">{{ $t('config-load-error') }}: {{ loadError }}</p>
++      <div class="form-item">
++        <div class="form-item__buttons form-item__buttons--center">
++          <button class="button button--confirm" @click="load">{{ $t('retry') }}</button>
++          <button class="button" @click="$router.back()">{{ $t('cancel') }}</button>
++        </div>
++      </div>
++    </template>
+     <template v-else>
+       <div class="form-item">
+         <ConfigEditor
            :fields="fields"
            :model="config"
            :deleteDefaultValues="false"
@@ -25885,7 +26845,7 @@ index 39fc55d..eb4319d 100644
          ></ConfigEditor>
  
          <div class="form-item__code">
-@@ -21,7 +22,7 @@
+@@ -21,7 +31,7 @@
              <input id="hash" v-model="hash" class="form-item__input" type="password" autocomplete="new-password" @keydown.enter="savePassword">
            </div>
            <div class="form-item__buttons form-item__buttons--column">
@@ -25894,7 +26854,14 @@ index 39fc55d..eb4319d 100644
                <FontAwesomeIcon v-if="inputHidden" icon="eye" size="lg"></FontAwesomeIcon>
                <FontAwesomeIcon v-else icon="eye-slash" size="lg"></FontAwesomeIcon>
              </button>
-@@ -66,7 +67,7 @@
+@@ -60,13 +70,14 @@
+         inputHidden: true,
+         config: {},
+         loading: true,
++        loadError: '',
+         fields: [],
+         saving: false,
+       };
      },
      computed: {
        ...mapGetters({
@@ -25903,26 +26870,68 @@ index 39fc55d..eb4319d 100644
        }),
        label() {
          return this.$route.params.label;
-@@ -79,15 +80,15 @@
+@@ -79,28 +90,40 @@
        },
      },
      async created() {
 -      if (!this.label) this.$router.replace({ name: 'asf-config' });
-+      if (!this.label) this.$router.replace({ name: 'config' });
- 
-       const [
-         { GlobalConfig: model },
-         { body: fields },
-         descriptions,
-       ] = await Promise.all([
+-
+-      const [
+-        { GlobalConfig: model },
+-        { body: fields },
+-        descriptions,
+-      ] = await Promise.all([
 -        this.$http.get('asf'),
 -        fetchConfigSchema('ArchiSteamFarm.Storage.GlobalConfig'),
-+        this.$http.get('xrf'),
-+        fetchConfigSchema('XRF.Storage.GlobalConfig'),
-         loadParameterDescriptions(this.version, this.$i18n.locale),
-       ]);
- 
-@@ -113,7 +114,7 @@
+-        loadParameterDescriptions(this.version, this.$i18n.locale),
+-      ]);
+-
+-      this.config = { [this.key]: model[this.key] };
+-
+-      const description = (!descriptions[this.key])
+-        ? this.$t('description-not-found')
+-        : descriptions[this.key].replace(/<a href="/g, '<a target="_blank" rel="noreferrer noopener" href="');
+-      this.fields = [{ description, ...fields[this.key] }];
+-
+-      this.loading = false;
++      if (!this.label) {
++        this.$router.replace({ name: 'config' });
++        return;
++      }
++      await this.load();
+     },
+     methods: {
++      async load() {
++        this.loading = true;
++        this.loadError = '';
++        try {
++          const [
++            { GlobalConfig: model },
++            { body: fields },
++            descriptions,
++          ] = await Promise.all([
++            this.$http.get('xrf'),
++            fetchConfigSchema('XRF.Storage.GlobalConfig'),
++            loadParameterDescriptions(this.version, this.$i18n.locale),
++          ]);
++
++          this.config = { [this.key]: model[this.key] };
++
++          const description = (!descriptions[this.key])
++            ? this.$t('description-not-found')
++            : descriptions[this.key].replace(/<a href="/g, '<a target="_blank" rel="noreferrer noopener" href="');
++          this.fields = [{ description, ...fields[this.key] }];
++        } catch (err) {
++          // A failed load used to spin forever with no way out.
++          this.loadError = err.message;
++        } finally {
++          this.loading = false;
++        }
++      },
+       switchInputType() {
+         this.inputHidden = !this.inputHidden;
+         const field = document.getElementById('hash');
+@@ -113,7 +136,7 @@
          this.saving = true;
  
          try {
@@ -25931,12 +26940,14 @@ index 39fc55d..eb4319d 100644
              HashingMethod: this.config[this.key],
              StringToHash: this.hash,
            });
-@@ -121,7 +122,7 @@
+@@ -121,7 +144,9 @@
            const params = { ipcPassword, ipcPasswordFormat: this.config[this.key] };
  
            this.$info(this.$t('hash-success'));
 -          this.$router.push({ name: 'asf-config', params });
 +          this.$router.push({ name: 'config', params });
++        } catch (err) {
++          this.$error(err.message);
          } finally {
            this.saving = false;
          }
