@@ -392,6 +392,13 @@ pub struct AppState {
     pub auth_memo_key: std::sync::Arc<[u8; 32]>,
     /// Pending first-message WS auth connections (cap 32).
     pub pending_ws_auth: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Bounds concurrent EXPENSIVE hashed-password verifications
+    /// (PBKDF2/SCrypt): without it, a parallel guessing flood runs
+    /// one KDF per connection on the blocking pool — CPU
+    /// amplification — and every guess is verified before the
+    /// failed-auth ban can accumulate. Memo hits and the plain
+    /// format never take a permit.
+    pub auth_verify_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 /// Failed-auth counters kept at most (see note_failed_auth).
@@ -431,6 +438,11 @@ impl AppState {
                 key
             }),
             pending_ws_auth: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            // Two concurrent KDF verifications: enough for the
+            // panel's own first login (later polls hit the memo),
+            // small enough that a guessing flood cannot saturate
+            // the host. Excess attempts queue briefly, then shed.
+            auth_verify_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 
@@ -817,31 +829,45 @@ async fn bot_delete(State(state): State<AppState>, Path(bot_names): Path<String>
 async fn bot_pause(
     State(state): State<AppState>,
     Path(bot_names): Path<String>,
-    body: Option<Json<serde_json::Value>>,
+    body: axum::body::Bytes,
 ) -> Envelope {
     // ASF's BotPauseRequest; XRF-ui posts camelCase keys, ASF's own
-    // clients PascalCase — accept both, defaulting to a plain pause.
-    let parsed = body.map(|Json(v)| {
-        let flag = v
-            .get("Permanent")
-            .or_else(|| v.get("permanent"))
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        let secs = match v
-            .get("ResumeInSeconds")
-            .or_else(|| v.get("resumeInSeconds"))
-        {
-            None => Some(0),
-            Some(x) => x.as_u64().and_then(|n| u32::try_from(n).ok()),
+    // clients PascalCase — accept both. An EMPTY body is a plain
+    // pause, but a malformed one is an error (audit-4): the old
+    // Option<Json<_>> extractor turned unparseable JSON, non-object
+    // bodies and wrong-typed fields into a silent plain pause, so a
+    // client asking for a permanent/timed pause got a different
+    // pause than it asked for, with a success envelope.
+    let (permanent, resume_in_seconds) = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        (false, 0)
+    } else {
+        let value: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return fail("Invalid pause request body!"),
         };
-        secs.map(|secs| (flag, secs))
-    });
-    let (permanent, resume_in_seconds) = match parsed {
-        None => (false, 0),
-        Some(Some(pair)) => pair,
-        // Out-of-range values are an error, never a silent wrap to
-        // a different pause duration.
-        Some(None) => return fail("\"ResumeInSeconds\" is invalid!"),
+        let Some(obj) = value.as_object() else {
+            return fail("Invalid pause request body!");
+        };
+        let permanent = match obj.get("Permanent").or_else(|| obj.get("permanent")) {
+            None => false,
+            Some(x) => match x.as_bool() {
+                Some(flag) => flag,
+                None => return fail("\"Permanent\" is invalid!"),
+            },
+        };
+        let resume_in_seconds = match obj
+            .get("ResumeInSeconds")
+            .or_else(|| obj.get("resumeInSeconds"))
+        {
+            None => 0,
+            // Out-of-range values are an error, never a silent wrap
+            // to a different pause duration.
+            Some(x) => match x.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                Some(secs) => secs,
+                None => return fail("\"ResumeInSeconds\" is invalid!"),
+            },
+        };
+        (permanent, resume_in_seconds)
     };
     bot_action_blocking(&state, &bot_names, move |handler, name| {
         handler.pause_bot(name, permanent, resume_in_seconds)
@@ -2095,6 +2121,26 @@ fn format_nlog_line(epoch_secs: u64, line: &str) -> String {
     format!("{year:04}-{month:02}-{day:02} {time}|XRFarm|Info|XRFarm|{message}")
 }
 
+/// RAII release of one pending-WS-auth slot (see the auth
+/// middleware, which increments the counter before deferring an
+/// unauthenticated log upgrade to first-message auth).
+struct PendingWsGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for PendingWsGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Response-extension marker: the handler took ownership of the
+/// pending slot via [`PendingWsGuard`], so the middleware must not
+/// release it. Without the marker (the upgrade extractor rejected
+/// the request before the handler ever ran — a malformed upgrade),
+/// the middleware releases the slot itself; that path used to leak
+/// the counter, and 32 malformed unauthenticated upgrades wedged
+/// the log stream at 503 forever.
+#[derive(Clone)]
+struct PendingWsGuardOwns;
+
 /// GET /Api/NLog (websocket) — ASF's live log stream: backlog first,
 /// then every new line as it is logged.
 async fn nlog_ws(
@@ -2102,18 +2148,18 @@ async fn nlog_ws(
     pending: Option<axum::Extension<PendingWsAuth>>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |mut socket| async move {
+    // Create the guard HERE, before on_upgrade: if the upgrade
+    // never completes, the closure (and the guard inside it) is
+    // dropped and the slot released, instead of leaking.
+    let guard = pending
+        .as_ref()
+        .map(|_| PendingWsGuard(state.pending_ws_auth.clone()));
+    let mut response = ws.on_upgrade(move |mut socket| async move {
         use axum::extract::ws::Message;
+        let mut guard = guard;
         // First-message password auth for deferred upgrades: 5 s to
         // authenticate, failures count toward the ban, close 4401.
         if let Some(axum::Extension(pending)) = pending {
-            struct PendingGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-            impl Drop for PendingGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
-            let _guard = PendingGuard(state.pending_ws_auth.clone());
             let first =
                 tokio::time::timeout(std::time::Duration::from_secs(5), socket.recv()).await;
             let candidate = match first {
@@ -2121,19 +2167,24 @@ async fn nlog_ws(
                 _ => None,
             };
             let stored = state.ipc_password_snapshot();
-            let valid = match candidate {
-                Some(candidate) => {
-                    stored
+            let outcome = match candidate {
+                Some(candidate)
+                    if stored
                         .password
                         .as_deref()
                         .filter(|p| !p.is_empty())
-                        .is_some()
-                        && verify_ipc_password(&state, &stored, &candidate).await
+                        .is_some() =>
+                {
+                    verify_ipc_password(&state, &stored, &candidate, &pending.ip).await
                 }
-                None => false,
+                _ => AuthOutcome::Invalid,
             };
-            if !valid {
-                state.note_failed_auth(&pending.ip);
+            if outcome != AuthOutcome::Valid {
+                // A shed attempt was never checked: close without
+                // counting it toward the ban.
+                if outcome == AuthOutcome::Invalid {
+                    state.note_failed_auth(&pending.ip);
+                }
                 let _ = socket
                     .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                         code: 4401,
@@ -2144,6 +2195,9 @@ async fn nlog_ws(
             }
             state.clear_failed_auth(&pending.ip);
         }
+        // Authenticated (or never pending): the slot counts only
+        // unauthenticated waits, not established log streams.
+        drop(guard.take());
         let mut last_seq = state.handler.log_entries_page(1, 0).0;
         let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(30));
         ping_tick.tick().await;
@@ -2197,7 +2251,9 @@ async fn nlog_ws(
                 }
             }
         }
-    })
+    });
+    response.extensions_mut().insert(PendingWsGuardOwns);
+    response
 }
 
 async fn swagger_get(
@@ -2520,15 +2576,51 @@ struct PendingWsAuth {
     ip: String,
 }
 
+/// Outcome of one IPC password verification. `Shed` is load
+/// shedding, not a wrong password: the attempt was never checked,
+/// so it must not count toward the failed-auth ban (a correct
+/// password shed during an attacker's flood would otherwise ban
+/// the owner), and the caller answers 429 so clients retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthOutcome {
+    Valid,
+    Invalid,
+    Shed,
+}
+
 /// Verify a presented IPC password (#9): plain format constant-time;
 /// hashed formats memoized by keyed digest for 15 min (cap 64,
 /// failures never memoized), verification on the blocking pool.
-async fn verify_ipc_password(state: &AppState, stored: &IpcPassword, candidate: &str) -> bool {
+/// The expensive KDF runs under a small semaphore (audit-4): a
+/// parallel guessing flood used to run one PBKDF2/SCrypt per
+/// connection — CPU amplification — with every guess verified
+/// before the 5-failure ban could accumulate. Now at most two
+/// KDFs run at once, queued attempts re-check the ban before
+/// spending CPU (so a banned IP's queued guesses never verify),
+/// and attempts that cannot get a permit promptly are shed.
+async fn verify_ipc_password(
+    state: &AppState,
+    stored: &IpcPassword,
+    candidate: &str,
+    ip: &str,
+) -> AuthOutcome {
     let Some(password) = stored.password.as_deref().filter(|p| !p.is_empty()) else {
-        return false;
+        return AuthOutcome::Invalid;
     };
+    // ASF: a banned IP stays banned even with the right password —
+    // enforced here too, not only in the middleware, so a WS
+    // first-message attempt deferred before the ban accrued (or a
+    // memo hit) cannot slip past it.
+    if state.is_banned(ip) {
+        return AuthOutcome::Invalid;
+    }
     if stored.format == 0 {
-        return xrf_config::crypto::constant_time_eq(candidate.as_bytes(), password.as_bytes());
+        return if xrf_config::crypto::constant_time_eq(candidate.as_bytes(), password.as_bytes())
+        {
+            AuthOutcome::Valid
+        } else {
+            AuthOutcome::Invalid
+        };
     }
     let domain = format!("ipc-auth:{}:{}", stored.format, password);
     let digest = xrf_config::crypto::keyed_digest(&*state.auth_memo_key, &domain, candidate);
@@ -2537,7 +2629,37 @@ async fn verify_ipc_password(state: &AppState, stored: &IpcPassword, candidate: 
         let now = std::time::Instant::now();
         memo.retain(|_, expiry| *expiry > now);
         if memo.contains_key(&digest) {
-            return true;
+            return AuthOutcome::Valid;
+        }
+    }
+    // Bound the KDF concurrency BEFORE spending CPU. The queue wait
+    // is short: the panel's legitimate first login queues behind at
+    // most a couple of verifications, while a flood's tail is shed
+    // instead of piling up unbounded blocking-pool work.
+    let _permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.auth_verify_semaphore.acquire(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => return AuthOutcome::Shed,
+    };
+    // Ban accounting under parallelism: failures recorded while
+    // this attempt queued may have banned the IP already. A banned
+    // IP gets no KDF work at all, however many guesses it queued.
+    if state.is_banned(ip) {
+        return AuthOutcome::Invalid;
+    }
+    // A twin attempt may have verified (and memoized) this exact
+    // candidate while we queued.
+    {
+        let memo = state.auth_memo.lock_recover();
+        if memo
+            .get(&digest)
+            .is_some_and(|expiry| *expiry > std::time::Instant::now())
+        {
+            return AuthOutcome::Valid;
         }
     }
     let format = stored.format;
@@ -2560,8 +2682,10 @@ async fn verify_ipc_password(state: &AppState, stored: &IpcPassword, candidate: 
             }
         }
         memo.insert(digest, now + std::time::Duration::from_secs(15 * 60));
+        AuthOutcome::Valid
+    } else {
+        AuthOutcome::Invalid
     }
-    valid
 }
 
 /// Parse a first-message WS auth frame: raw password text, or JSON
@@ -2673,11 +2797,11 @@ async fn require_authentication(
                 .into_response();
         }
         let provided = headers.get("Authentication").and_then(|v| v.to_str().ok());
-        let valid = match provided {
-            Some(candidate) => verify_ipc_password(&state, &stored, candidate).await,
-            None => false,
+        let outcome = match provided {
+            Some(candidate) => verify_ipc_password(&state, &stored, candidate, &ip).await,
+            None => AuthOutcome::Invalid,
         };
-        if !valid {
+        if outcome != AuthOutcome::Valid {
             // Log WS: defer unauthenticated upgrades to first-message
             // auth (origin + ban already checked above; query-password
             // removed). Pending cap 32.
@@ -2701,7 +2825,33 @@ async fn require_authentication(
                 }
                 let mut request = request;
                 request.extensions_mut().insert(PendingWsAuth { ip });
-                return next.run(request).await;
+                let response = next.run(request).await;
+                // Malformed upgrade (missing/invalid Sec-WebSocket-*
+                // headers): the extractor rejected it before the
+                // handler could take the guard, so release the slot
+                // here. The handler marks its response when its
+                // guard owns the release (audit-4 leak: 32 malformed
+                // upgrades used to wedge the counter at the cap).
+                if response.status() != StatusCode::SWITCHING_PROTOCOLS
+                    && response.extensions().get::<PendingWsGuardOwns>().is_none()
+                {
+                    state
+                        .pending_ws_auth
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                return response;
+            }
+            if outcome == AuthOutcome::Shed {
+                // Never checked, so not a failure: no ban accounting,
+                // and a retryable status instead of a misleading 401.
+                let body = ApiResponse::<serde_json::Value>::fail(
+                    "Too many authentication attempts in progress; retry shortly.",
+                );
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+                )
+                    .into_response();
             }
             state.note_failed_auth(&ip);
             let body = ApiResponse::<serde_json::Value>::fail("Unauthorized");
@@ -2940,6 +3090,7 @@ fn not_found() -> Envelope {
 /// before comparison — replacing only `%20` made such passwords
 /// permanently unable to open the live log). Invalid escapes pass
 /// through literally.
+#[cfg(test)]
 fn percent_decode(value: &str) -> String {
     fn hex(b: u8) -> Option<u8> {
         match b {
@@ -2976,6 +3127,71 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Validate a static-file request path into a relative path that
+/// cannot escape the www directory on ANY platform (audit-4). The
+/// old check split on '/' and rejected ".." only: on Windows,
+/// `..\config\Bot.json`, `C:\...`, drive-relative `C:Bot.json`,
+/// UNC `\\host\share`, alternate-data-stream `file:stream`, and
+/// trailing-dot/space segments (`.. `, which Windows strips to
+/// `..`) all walked straight out of www, and percent-encoded
+/// forms (`%2e%2e%5c`) were never decoded before the check. Panel
+/// assets never need a backslash, a colon, or a dot-segment, so
+/// all of those are rejected outright rather than normalized.
+fn safe_static_relative(raw: &str) -> Option<std::path::PathBuf> {
+    // Percent-decode first so encoded separators/dots are judged
+    // in their decoded form (`+` stays a literal plus in a path).
+    let bytes = raw.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if decoded.contains('\\') || decoded.contains('\0') {
+        return None;
+    }
+    let mut relative = std::path::PathBuf::new();
+    for segment in decoded.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        // Drive letters, drive-relative paths and ADS colons.
+        if segment.contains(':') {
+            return None;
+        }
+        // ".." itself, plus the forms Windows collapses into it by
+        // stripping trailing dots/spaces (".. ", "...", ". .").
+        let stripped = segment.trim_end_matches(['.', ' ']);
+        if segment == ".." || (stripped.is_empty() && segment != ".") {
+            return None;
+        }
+        if segment == "." {
+            continue;
+        }
+        relative.push(segment);
+    }
+    if relative.as_os_str().is_empty() {
+        relative.push("index.html");
+    }
+    Some(relative)
+}
+
 /// Serve XRF-ui (SPA): real files when they exist, `index.html` for
 /// client-side routes, ASF's JSON 404 envelope when no UI is installed.
 async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
@@ -2984,29 +3200,37 @@ async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
         return not_found().into_response();
     };
     let raw = uri.path().trim_start_matches('/');
-    let raw = if raw.is_empty() { "index.html" } else { raw };
     // Never serve anything outside the www directory.
-    if raw.split('/').any(|part| part == "..") {
+    let Some(relative) = safe_static_relative(raw) else {
         return fail("Bad path").into_response();
-    }
+    };
     // Unknown API routes are a JSON 404, never the SPA: the fallback
     // below exists for client-side panel routes only. (A mistyped or
     // unimplemented /Api/* path answering 200 text/html breaks JSON
     // clients and contradicts the 404 contract in the crate docs.)
-    if raw
-        .split('/')
+    if relative
+        .components()
         .next()
-        .is_some_and(|part| part.eq_ignore_ascii_case("api"))
+        .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case("api"))
     {
         return not_found().into_response();
     }
-    let mut file = dir.join(raw);
+    let mut file = dir.join(&relative);
     if !file.is_file() {
         // SPA fallback: extensionless paths are client-side routes.
-        if std::path::Path::new(raw).extension().is_none() {
+        if relative.extension().is_none() {
             file = dir.join("index.html");
         } else {
             return not_found().into_response();
+        }
+    }
+    // Belt and braces: a symlink inside www must not serve files
+    // outside it either.
+    if let (Ok(canonical_dir), Ok(canonical_file)) =
+        (dir.canonicalize(), file.canonicalize())
+    {
+        if !canonical_file.starts_with(&canonical_dir) {
+            return fail("Bad path").into_response();
         }
     }
     match xrf_config::read_capped(&file, 32 * 1024 * 1024) {
@@ -3579,6 +3803,7 @@ mod tests {
         /// same post-hashing form the real handler reports.
         global_password: Mutex<Option<(Option<String>, u8)>>,
         save_global_fails: Mutex<bool>,
+        pauses: Mutex<Vec<(String, bool, u32)>>,
     }
 
     impl FakeApi {
@@ -3589,6 +3814,7 @@ mod tests {
                 bgr: Mutex::new(Vec::new()),
                 global_password: Mutex::new(None),
                 save_global_fails: Mutex::new(false),
+                pauses: Mutex::new(Vec::new()),
             }
         }
     }
@@ -3625,6 +3851,17 @@ mod tests {
         }
         fn execute_command(&self, command: &str) -> Result<String, String> {
             Ok(format!("executed: {command}"))
+        }
+        fn pause_bot(
+            &self,
+            name: &str,
+            permanent: bool,
+            resume_in_seconds: u32,
+        ) -> Result<bool, String> {
+            self.pauses
+                .lock_recover()
+                .push((name.to_owned(), permanent, resume_in_seconds));
+            Ok(true)
         }
         fn upsert_bot(&self, name: &str, _config: serde_json::Value) -> Result<bool, String> {
             self.running.lock_recover().insert(name.to_owned(), true);
@@ -3725,6 +3962,141 @@ mod tests {
             .uri(uri)
             .body(Body::empty())
             .unwrap()
+    }
+
+    #[test]
+    fn safe_static_relative_rejects_windows_traversal() {
+        // Audit-4: the old '/'-only ".." check let every Windows
+        // separator/drive form walk out of www.
+        for bad in [
+            "../config/bot1.json",
+            "..\\config\\bot1.json",
+            "assets\\..\\..\\config\\bot1.json",
+            "%2e%2e%5cconfig%5cbot1.json",
+            "%2e%2e/config/bot1.json",
+            "C:/config/bot1.json",
+            "C:\\config\\bot1.json",
+            "C:bot1.json",
+            "\\\\host\\share\\bot1.json",
+            "index.html:stream",
+            ".. /config/bot1.json",
+            ".../config/bot1.json",
+            "assets/%2e%2e%2fbot1.json",
+        ] {
+            assert!(safe_static_relative(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            safe_static_relative("assets/app.js").unwrap(),
+            std::path::PathBuf::from("assets/app.js")
+        );
+        assert_eq!(
+            safe_static_relative("").unwrap(),
+            std::path::PathBuf::from("index.html")
+        );
+        assert_eq!(
+            safe_static_relative("./assets/./app.js").unwrap(),
+            std::path::PathBuf::from("assets/app.js")
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_malformed_body_is_an_error_not_a_plain_pause() {
+        let api = Arc::new(FakeApi::with_bots(&["bot1"]));
+        let app = router(AppState::new(api.clone()));
+        for body in ["{oops", "[]", "\"permanent\"", "{\"Permanent\":\"yes\"}", "{\"ResumeInSeconds\":-5}"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/Api/Bot/bot1/Pause")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let (_, json) = call(app.clone(), request).await;
+            assert_eq!(json["Success"], false, "{body}");
+        }
+        assert!(api.pauses.lock_recover().is_empty());
+        // Empty body stays a plain pause; a well-formed body is honored.
+        let request = Request::builder()
+            .method("POST")
+            .uri("/Api/Bot/bot1/Pause")
+            .body(Body::empty())
+            .unwrap();
+        let (_, json) = call(app.clone(), request).await;
+        assert_eq!(json["Success"], true);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/Api/Bot/bot1/Pause")
+            .header("content-type", "application/json")
+            .body(Body::from("{\"permanent\":true,\"resumeInSeconds\":60}"))
+            .unwrap();
+        let (_, json) = call(app.clone(), request).await;
+        assert_eq!(json["Success"], true);
+        assert_eq!(
+            *api.pauses.lock_recover(),
+            vec![
+                ("bot1".to_owned(), false, 0),
+                ("bot1".to_owned(), true, 60)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_ws_upgrades_do_not_leak_pending_slots() {
+        // Audit-4: 32 malformed unauthenticated upgrades (no
+        // Sec-WebSocket-Key/Version, so the extractor rejects them
+        // before the handler runs) wedged pending_ws_auth at the
+        // cap and the log stream answered 503 forever.
+        let state = test_state().with_ipc_password(Some("secret".into()));
+        let pending = state.pending_ws_auth.clone();
+        let app = router(state);
+        for attempt in 0..40 {
+            let request = Request::builder()
+                .method("GET")
+                .uri("/Api/NLog")
+                .header("host", "localhost:1242")
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .body(Body::empty())
+                .unwrap();
+            let (status, _) = call(app.clone(), request).await;
+            assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "attempt {attempt}");
+            assert_eq!(
+                pending.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "attempt {attempt} leaked a pending slot"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hashed_verify_sheds_under_load_and_banned_ips_get_no_kdf() {
+        let hashed = xrf_config::crypto::hash(
+            xrf_config::e_hashing_method::PBKDF2,
+            "correct horse",
+        );
+        let state = test_state()
+            .with_ipc_password(Some(hashed))
+            .with_ipc_password_format(xrf_config::e_hashing_method::PBKDF2);
+        let stored = state.ipc_password_snapshot();
+        // Banned IP: refused before any KDF, even with the password.
+        for _ in 0..5 {
+            state.note_failed_auth("203.0.113.9");
+        }
+        assert_eq!(
+            verify_ipc_password(&state, &stored, "correct horse", "203.0.113.9").await,
+            AuthOutcome::Invalid
+        );
+        // Both KDF permits held: a further guess is shed (not
+        // verified, not a ban-counting failure).
+        let _permits = state
+            .auth_verify_semaphore
+            .acquire_many(2)
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_ipc_password(&state, &stored, "guess", "198.51.100.4").await,
+            AuthOutcome::Shed
+        );
+        assert!(!state.is_banned("198.51.100.4"));
     }
 
     // -- Endpoint tests -----------------------------------------------------

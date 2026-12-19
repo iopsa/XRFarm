@@ -287,6 +287,10 @@ fn insert_persona_hash(
 struct GuardAuthenticator {
     email_code: Option<String>,
     device_code: Option<String>,
+    /// Fresh maFile code source (audit-4): generated at the moment
+    /// Steam asks, never pre-armed to expire in a slot. A manually
+    /// submitted/preset `device_code` still wins over the source.
+    device_code_source: Option<crate::TwoFactorCodeSource>,
     code_file: Option<PathBuf>,
     /// Code submitted while the logon is already waiting (ASF's IPC
     /// Input endpoint writes here via the client's setters).
@@ -397,8 +401,37 @@ impl IAuthenticator for GuardAuthenticator {
                 self.remember_code(code);
                 return Ok(code.clone());
             }
-            // The precomputed code was rejected: fall through and wait
-            // for a submitted one instead of resubmitting it verbatim.
+            // The preset code was rejected: fall through to the
+            // fresh source / submitted-code wait instead of
+            // resubmitting it verbatim.
+        }
+        if let Some(source) = &self.device_code_source {
+            // Generate NOW, at the moment of use (audit-4): the
+            // code's 30-second window starts when Steam asks, not
+            // when the bot was armed before connecting.
+            if let Some(code) = source() {
+                if Some(code.as_str()) != banned.as_deref() {
+                    self.remember_code(&code);
+                    return Ok(code);
+                }
+                // The just-rejected code is still the current
+                // window's code (rejection at a window boundary, or
+                // clock skew): wait for the next window and mint
+                // that one instead of resubmitting the banned value
+                // or parking the logon on manual input.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let wait = 30 - (now % 30) + 1;
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                if let Some(code) = source() {
+                    if Some(code.as_str()) != banned.as_deref() {
+                        self.remember_code(&code);
+                        return Ok(code);
+                    }
+                }
+            }
         }
         // No code source: wait for one to be submitted (IPC Input) or
         // dropped into the code file, like the e-mail path below, and
@@ -461,7 +494,7 @@ impl IAuthenticator for GuardAuthenticator {
             .lock_some()
             .map(|slot| slot.as_ref().is_some_and(|c| !c.trim().is_empty()))
             .unwrap_or(false);
-        if self.device_code.is_some() || code_waiting {
+        if self.device_code.is_some() || self.device_code_source.is_some() || code_waiting {
             return Ok(false);
         }
         // Accept the device confirmation so the user can approve the
@@ -512,6 +545,37 @@ fn escalating_backoff(failures: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// One Tokio runtime shared by every bot in the process. Each
+/// bot used to build its own multi-thread runtime (a worker pool
+/// sized to the CPU count, per bot), so five bots meant five
+/// pools of mostly-idle threads. Sharing is safe here: bots only
+/// `block_on` bounded operations and run their callback pump as a
+/// task; the pump is aborted and generation-superseded on logoff
+/// and on every logon, so no bot depends on runtime drop to stop
+/// its tasks. The runtime therefore lives for the process
+/// lifetime, which matches the app (bots come and go, the process
+/// does not). Worker count is capped: the workload is waiting on
+/// CM sockets and timers, not CPU.
+fn shared_runtime() -> Result<Arc<tokio::runtime::Runtime>, LogOnError> {
+    static SHARED: Mutex<Option<Arc<tokio::runtime::Runtime>>> = Mutex::new(None);
+    let mut slot = SHARED.lock_recover();
+    if let Some(runtime) = slot.as_ref() {
+        return Ok(Arc::clone(runtime));
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name("xrf-steam")
+        .enable_all()
+        .build()
+        .map_err(|e| LogOnError::Network(e.to_string()))?;
+    let runtime = Arc::new(runtime);
+    *slot = Some(Arc::clone(&runtime));
+    Ok(runtime)
+}
+
 pub struct SteamKitClient {
     runtime: Option<Arc<tokio::runtime::Runtime>>,
     client: Arc<SkClient>,
@@ -523,6 +587,10 @@ pub struct SteamKitClient {
     connected: bool,
     auth_code: Option<String>,
     two_factor_code: Option<String>,
+    /// Fresh maFile code source for the next logon (audit-4): the
+    /// authenticator generates at the moment Steam asks, so the
+    /// 30-second TOTP window cannot expire in a pre-armed slot.
+    two_factor_source: Option<crate::TwoFactorCodeSource>,
     refresh_token: Option<String>,
     /// The last presented stored refresh token was rejected by
     /// Steam (see LogOnError::TokenRejected).
@@ -595,10 +663,7 @@ pub struct SteamKitClient {
 
 impl SteamKitClient {
     pub fn new() -> Result<Self, LogOnError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| LogOnError::Network(e.to_string()))?;
+        let runtime = shared_runtime()?;
         let client = SkClient::new();
         let user = client
             .get_required_handler::<SteamUser>()
@@ -607,7 +672,7 @@ impl SteamKitClient {
             .get_required_handler::<SteamFriends>()
             .map_err(|e| LogOnError::Other(e.to_string()))?;
         Ok(Self {
-            runtime: Some(Arc::new(runtime)),
+            runtime: Some(runtime),
             client,
             user,
             friends,
@@ -617,6 +682,7 @@ impl SteamKitClient {
             connected: false,
             auth_code: None,
             two_factor_code: None,
+            two_factor_source: None,
             refresh_token: None,
             token_rejected: false,
             tokens: Arc::new(Mutex::new(None)),
@@ -1322,6 +1388,10 @@ impl SteamClient for SteamKitClient {
         self.two_factor_code = code;
     }
 
+    fn set_two_factor_code_source(&mut self, source: Option<crate::TwoFactorCodeSource>) {
+        self.two_factor_source = source;
+    }
+
     fn set_persona(&mut self, status: i32, flags: i32) {
         self.persona_status = status;
         self.persona_flags = flags;
@@ -1348,12 +1418,33 @@ impl SteamClient for SteamKitClient {
     }
 
     fn access_token(&self) -> Option<String> {
-        if let Some(token) = self.web_access.lock_some().and_then(|w| w.clone()) {
+        // Audit-4: the cached token used to be returned forever.
+        // Steam access tokens are JWTs with a finite `exp` (about a
+        // day), so a long-lived bot's web session silently died at
+        // expiry and never recovered until relogon. An expired
+        // cached token is dropped and reminted below, on demand.
+        let fresh_cached = |client: &Self| -> Option<String> {
+            let token = client.web_access.lock_some().and_then(|w| w.clone())?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if crate::web::access_token_expired(&token, now) {
+                let mut slot = client.web_access.lock_recover();
+                if slot.as_deref() == Some(token.as_str()) {
+                    *slot = None;
+                }
+                None
+            } else {
+                Some(token)
+            }
+        };
+        if let Some(token) = fresh_cached(self) {
             return Some(token);
         }
         // #10: remint on demand (deduped, escalating backoff
         // 120 s cap 15 min, 30 s timeout) when the logon-time mint
-        // failed or the token was cleared.
+        // failed, the token was cleared, or it expired.
         if !self.connected {
             return None;
         }
@@ -1372,7 +1463,7 @@ impl SteamClient for SteamKitClient {
             let (lock, condvar) = &*self.remint_gate;
             let mut state = lock.lock_recover();
             loop {
-                if let Some(token) = self.web_access.lock_some().and_then(|w| w.clone()) {
+                if let Some(token) = fresh_cached(self) {
                     return Some(token);
                 }
                 if state
@@ -1388,7 +1479,7 @@ impl SteamClient for SteamKitClient {
                         .unwrap_or_else(|e| e.into_inner());
                     state = guard;
                     if timeout.timed_out() {
-                        return self.web_access.lock_some().and_then(|w| w.clone());
+                        return fresh_cached(self);
                     }
                     continue;
                 }
@@ -1416,6 +1507,17 @@ impl SteamClient for SteamKitClient {
             })
         })
         .flatten();
+        // A freshly minted token that is already expired (clock
+        // skew, a Steam-side oddity) must not be cached and handed
+        // out, and must not remint in a tight loop: it counts as a
+        // failed mint for the backoff below.
+        let minted = minted.filter(|(access, _)| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            !crate::web::access_token_expired(access, now)
+        });
         let result = match minted {
             Some((access, new_refresh)) => {
                 {
@@ -1706,6 +1808,7 @@ impl SteamClient for SteamKitClient {
         let authenticator = Arc::new(GuardAuthenticator {
             email_code: submitted_code.clone().or_else(|| self.auth_code.clone()),
             device_code: submitted_code.or_else(|| self.two_factor_code.clone()),
+            device_code_source: self.two_factor_source.clone(),
             manual_code: Arc::clone(&self.manual_code),
             last_code: Mutex::new(None),
             awaiting: Arc::clone(&self.awaiting),
@@ -1753,8 +1856,15 @@ impl SteamClient for SteamKitClient {
                 let pump_gen = Arc::clone(&pump_generation);
                 let pump = tokio::spawn(async move {
                     while pump_is_current(generation, &pump_gen) {
+                        // Event-driven wait: run_wait_all_callbacks
+                        // returns as soon as a callback arrives, so
+                        // the timeout only bounds how often an idle
+                        // pump re-checks its generation (abort
+                        // interrupts the wait immediately). 500 ms
+                        // cuts idle wakeups fivefold per bot with
+                        // no callback latency change.
                         pump_client
-                            .run_wait_all_callbacks(Duration::from_millis(100))
+                            .run_wait_all_callbacks(Duration::from_millis(500))
                             .await;
                     }
                 });
@@ -2153,6 +2263,7 @@ impl SteamClient for SteamKitClient {
             }
             self.auth_code = None;
             self.two_factor_code = None;
+            self.two_factor_source = None;
         }
         let logged = match result {
             Ok(logged) => logged,
@@ -2678,6 +2789,7 @@ mod guard_authenticator_tests {
         GuardAuthenticator {
             email_code: None,
             device_code,
+            device_code_source: None,
             code_file: None,
             manual_code: Arc::new(Mutex::new(manual)),
             last_code: Mutex::new(None),
@@ -2713,6 +2825,26 @@ mod guard_authenticator_tests {
     fn device_confirmation_declined_with_preset_device_code() {
         let auth = authenticator(Some("AB3DE".into()), None);
         assert!(!run(auth.accept_device_confirmation()).unwrap());
+    }
+
+    #[test]
+    fn device_code_source_generates_at_use_and_declines_confirmation() {
+        // Audit-4: the maFile code must be minted when Steam asks,
+        // not armed before logon to expire in the slot. The source
+        // counts its calls: nothing is generated at setup or at
+        // the confirmation decision, exactly one fresh code at use.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut auth = authenticator(None, None);
+        auth.device_code_source = Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Some("FRESH".to_owned())
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!run(auth.accept_device_confirmation()).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(run(auth.get_device_code(false)).unwrap(), "FRESH");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

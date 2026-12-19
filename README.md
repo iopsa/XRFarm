@@ -101,6 +101,16 @@ You need: a computer or server that stays on, and a Steam account.
    local-only. Removing the password likewise returns the panel to
    local-only access.
 
+   The panel itself speaks plain HTTP — XRFarm does not terminate TLS.
+   On your own LAN that is usually fine, but never expose port 1242
+   directly to the internet: put it behind a reverse proxy that
+   terminates HTTPS (and forwards to `127.0.0.1:1242`), or reach it
+   through an SSH tunnel / VPN. With a reverse proxy on the same
+   machine you can keep the password set (required for the panel to
+   answer non-localhost connections at all) and let the proxy be the
+   only public entry point; firewall port 1242 so only the proxy can
+   reach it.
+
 6. **Add your first bot.** Go to **Bots → Create new bot** and fill in:
    - **Name** — any name you like, e.g. `MyBot`
    - **SteamLogin** — the account's Steam username

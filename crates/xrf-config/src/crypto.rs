@@ -251,6 +251,14 @@ pub fn parental_code_matches(
 /// ASF's `ArchiCryptoHelper.RecoverSteamParentalCode`: brute-force the
 /// 4-digit PIN space (0000-9999) against the parental hash, in parallel
 /// like ASF's `AsParallel` scan.
+///
+/// Concurrent recoveries of the SAME (hash, salt, method) are
+/// deduped process-wide (audit-4): the scan is 10,000 KDF
+/// evaluations, and two bots on one account (or two callers racing
+/// one bot) used to each run the full brute-force. The first
+/// caller scans; the others wait for and share its result.
+/// Completed results stay cached (bounded) for the process life:
+/// a parental hash does not change its PIN.
 pub fn recover_parental_code(
     password_hash: &[u8],
     salt: &[u8],
@@ -259,6 +267,54 @@ pub fn recover_parental_code(
     if password_hash.is_empty() || password_hash.len() > 255 {
         return None;
     }
+    type Slot = std::sync::Arc<(
+        Mutex<Option<Option<String>>>,
+        std::sync::Condvar,
+    )>;
+    type Key = (Vec<u8>, Vec<u8>, EHashingMethod);
+    static RECOVERIES: Mutex<Option<std::collections::HashMap<Key, Slot>>> = Mutex::new(None);
+    let key: Key = (password_hash.to_vec(), salt.to_vec(), method);
+    let (slot, is_scanner) = {
+        let mut map = RECOVERIES.lock_recover();
+        let map = map.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(slot) = map.get(&key) {
+            (std::sync::Arc::clone(slot), false)
+        } else {
+            // Bound the completed-result cache: evict finished
+            // entries (never an in-flight scan) past 32 keys.
+            if map.len() >= 32 {
+                map.retain(|_, slot| slot.0.lock_recover().is_none());
+            }
+            let slot: Slot = std::sync::Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+            map.insert(key, std::sync::Arc::clone(&slot));
+            (slot, true)
+        }
+    };
+    if !is_scanner {
+        let (lock, condvar) = &*slot;
+        let mut state = lock.lock_recover();
+        while state.is_none() {
+            state = condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        return state.clone().flatten();
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        recover_parental_code_scan(password_hash, salt, method)
+    }))
+    .unwrap_or(None);
+    {
+        let (lock, condvar) = &*slot;
+        *lock.lock_recover() = Some(result.clone());
+        condvar.notify_all();
+    }
+    result
+}
+
+fn recover_parental_code_scan(
+    password_hash: &[u8],
+    salt: &[u8],
+    method: EHashingMethod,
+) -> Option<String> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -363,6 +419,26 @@ mod tests {
             recover_parental_code(&[], &salt, e_hashing_method::PBKDF2),
             None
         );
+    }
+
+    #[test]
+    fn concurrent_parental_recovery_is_deduped() {
+        // Audit-4: concurrent recoveries of the same hash share
+        // one brute-force scan instead of each running their own.
+        let salt = b"dedup-salt".to_vec();
+        let stored = hash_parental(e_hashing_method::PBKDF2, b"0007", &salt, 32);
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let stored = stored.clone();
+                let salt = salt.clone();
+                std::thread::spawn(move || {
+                    recover_parental_code(&stored, &salt, e_hashing_method::PBKDF2)
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap().as_deref(), Some("0007"));
+        }
     }
 
     #[test]

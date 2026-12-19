@@ -251,7 +251,12 @@ struct BotHandle {
     /// avatar): the skeleton answer for a busy bot reports these
     /// instead of a hard offline, which made healthy bots flicker
     /// Offline in the panel whenever they were momentarily busy.
-    last_known: Mutex<(bool, Option<u64>, Option<String>)>,
+    last_known: Mutex<(bool, Option<u64>, Option<String>, Option<(i64, i32)>, bool)>,
+    /// Cached GamesToRedeemInBackgroundCount keyed by the .db
+    /// file stamp (mtime + length): details polling used to read
+    /// and parse the whole bot database on every poll just for
+    /// this count. Invalidated on every save_db.
+    bgr_count_cache: Mutex<Option<(std::time::SystemTime, u64, usize)>>,
     /// Lifecycle state plus an operation generation: a start or stop
     /// that finishes after a newer operation began must not overwrite
     /// the newer operation state.
@@ -323,6 +328,73 @@ fn peer_trade_token(steam_id: u64) -> Option<String> {
     }
 }
 
+/// The `json_tradeoffer` document for one chunk of a loot/transfer/
+/// completed-sets offer. Steam's schema is from the SENDER's point
+/// of view: `me.assets` are the items the sender gives (the ones
+/// selected from the sender's own inventory) and `them.assets` are
+/// items requested FROM the recipient. Putting the sender's items
+/// under `them` (the audit-4 severe) asked the recipient to hand
+/// over assets it does not own, so every such offer was refused —
+/// or, for asset IDs that happened to exist on the other side,
+/// would have requested the wrong items entirely. These paths only
+/// ever give, never request, so `them.assets` stays empty.
+fn build_trade_offer(chunk: &[(u64, u32)]) -> serde_json::Value {
+    let assets: Vec<serde_json::Value> = chunk
+        .iter()
+        .map(|(asset_id, amount)| {
+            serde_json::json!({
+                "appid": 753, "contextid": "6", "amount": amount,
+                "assetid": asset_id
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "newversion": true, "version": 4,
+        "me": { "assets": assets, "currency": [], "ready": false },
+        "them": { "assets": [], "currency": [], "ready": false }
+    })
+}
+
+/// The Referer a browser submitting the new-offer form would send:
+/// the offer page for this partner, addressed by account ID (the
+/// SteamID64 minus the individual-account base), carrying the trade
+/// token when the offer does.
+/// ASF's `WalletBalance` (a decimal amount) and `WalletCurrency`
+/// from the client's (cents, currency code) wallet report. Unknown
+/// wallet reports 0/0, as ASF does before Steam reports one. The
+/// amount is built as an exact decimal string, never via f64.
+fn wallet_json(wallet: Option<(i64, i32)>) -> (serde_json::Value, serde_json::Value) {
+    match wallet {
+        Some((cents, currency)) => {
+            let sign = if cents < 0 { "-" } else { "" };
+            let abs = cents.unsigned_abs();
+            let text = format!("{sign}{}.{:02}", abs / 100, abs % 100);
+            let balance = text
+                .parse::<serde_json::Number>()
+                .map(serde_json::Value::Number)
+                .unwrap_or_else(|_| serde_json::json!(0));
+            (balance, serde_json::json!(currency))
+        }
+        None => (serde_json::json!(0), serde_json::json!(0)),
+    }
+}
+
+fn trade_offer_referer(dest_id: u64, dest_token: Option<&str>) -> String {
+    const INDIVIDUAL_BASE: u64 = 76_561_197_960_265_728;
+    match dest_id.checked_sub(INDIVIDUAL_BASE) {
+        Some(account_id) if account_id > 0 && account_id <= u64::from(u32::MAX) => {
+            let mut url =
+                format!("https://steamcommunity.com/tradeoffer/new/?partner={account_id}");
+            if let Some(token) = dest_token.filter(|t| !t.is_empty()) {
+                url.push_str("&token=");
+                url.push_str(token);
+            }
+            url
+        }
+        _ => "https://steamcommunity.com/tradeoffer/new/".to_owned(),
+    }
+}
+
 impl BotHandle {
     fn fake_in(
         name: String,
@@ -345,7 +417,8 @@ impl BotHandle {
             awaiting_probe: Mutex::new(None),
             guard_rejections_probe: None,
             manual_code: None,
-            last_known: Mutex::new((false, None, None)),
+            last_known: Mutex::new((false, None, None, None, false)),
+            bgr_count_cache: Mutex::new(None),
             lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
@@ -390,7 +463,8 @@ impl BotHandle {
             awaiting_probe: Mutex::new(Some(awaiting_probe)),
             guard_rejections_probe: Some(guard_rejections_probe),
             manual_code: Some(manual_code),
-            last_known: Mutex::new((false, None, None)),
+            last_known: Mutex::new((false, None, None, None, false)),
+            bgr_count_cache: Mutex::new(None),
             lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
@@ -570,15 +644,79 @@ impl BotHandle {
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock_recover().begin_discovery(),
         };
-        let outcome = match &self.inner {
-            Inner::Fake(_) => xrf_core::Bot::<FakeSteamClient>::scrape_discovery(&job),
-            #[cfg(feature = "steamkit")]
-            Inner::Live(_) => xrf_core::Bot::<xrf_steam::SteamKitClient>::scrape_discovery(&job),
-        };
+        let outcome = self.scrape_discovery(&job);
         match &self.inner {
             Inner::Fake(bot) => bot.lock_recover().finish_discovery(outcome),
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock_recover().finish_discovery(outcome),
+        }
+    }
+
+    /// The lock-free, panic-guarded badge scrape for a job snapshot.
+    fn scrape_discovery(
+        &self,
+        job: &xrf_core::DiscoveryJob,
+    ) -> xrf_core::DiscoveryOutcome {
+        match &self.inner {
+            Inner::Fake(_) => {
+                xrf_core::Bot::<FakeSteamClient>::scrape_discovery_guarded(job)
+            }
+            #[cfg(feature = "steamkit")]
+            Inner::Live(_) => {
+                xrf_core::Bot::<xrf_steam::SteamKitClient>::scrape_discovery_guarded(job)
+            }
+        }
+    }
+
+    /// Start the core bot with the initial badge discovery scraped
+    /// WITHOUT the bot mutex (audit-4), like the periodic path:
+    /// begin_start (lock, logon) -> scrape (lock-free) ->
+    /// finish_start_discovery (lock). The start still completes
+    /// only after discovery, so callers see the same outcome; the
+    /// panel just stays responsive during the badge walk.
+    fn start_core(&self) -> Result<(), String> {
+        let job = match &self.inner {
+            Inner::Fake(bot) => bot
+                .lock_recover()
+                .begin_start()
+                .map_err(|e| format!("{e:?}"))?,
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot
+                .lock_recover()
+                .begin_start()
+                .map_err(|e| format!("{e:?}"))?,
+        };
+        if let Some(job) = job {
+            let outcome = self.scrape_discovery(&job);
+            match &self.inner {
+                Inner::Fake(bot) => {
+                    bot.lock_recover().finish_start_discovery(outcome);
+                }
+                #[cfg(feature = "steamkit")]
+                Inner::Live(bot) => {
+                    bot.lock_recover().finish_start_discovery(outcome);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// RESET with the badge walk outside the bot mutex (audit-4).
+    fn reset_core(&self) {
+        let job = match &self.inner {
+            Inner::Fake(bot) => bot.lock_recover().begin_reset(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock_recover().begin_reset(),
+        };
+        let outcome = self.scrape_discovery(&job);
+        match &self.inner {
+            Inner::Fake(bot) => {
+                bot.lock_recover().finish_reset_discovery(outcome);
+            }
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => {
+                bot.lock_recover().finish_reset_discovery(outcome);
+            }
         }
     }
 
@@ -650,21 +788,8 @@ impl BotHandle {
         let mut offer_ids: Vec<String> = Vec::new();
         let mut total: u32 = 0;
         for chunk in items.chunks(xrf_core::trading::MAX_ITEMS_PER_TRADE as usize) {
-            let assets: Vec<serde_json::Value> = chunk
-                .iter()
-                .map(|(asset_id, amount)| {
-                    serde_json::json!({
-                        "appid": 753, "contextid": "6", "amount": amount,
-                        "assetid": asset_id
-                    })
-                })
-                .collect();
             total += chunk.iter().map(|(_, amount)| amount).sum::<u32>();
-            let offer = serde_json::json!({
-                "newversion": true, "version": 4,
-                "me": { "assets": [], "currency": [], "ready": false },
-                "them": { "assets": assets, "currency": [], "ready": false }
-            });
+            let offer = build_trade_offer(chunk);
             let mut params = vec![
                 ("sessionid".to_owned(), session.session_id().to_owned()),
                 ("serverid".to_owned(), "1".to_owned()),
@@ -679,8 +804,16 @@ impl BotHandle {
                     serde_json::json!({ "trade_offer_access_token": token }).to_string(),
                 ));
             }
-            let (status, body) =
-                session.post_form("https://steamcommunity.com/tradeoffer/new/send", &params)?;
+            // Steam Community rejects trade-offer creation POSTs
+            // without a Referer naming the new-offer page (the same
+            // page a browser would have submitted from), like the
+            // accept endpoint already handled in web.rs.
+            let referer = trade_offer_referer(dest_id, dest_token.as_deref());
+            let (status, body) = session.post_form_with_referer(
+                "https://steamcommunity.com/tradeoffer/new/send",
+                &params,
+                &referer,
+            )?;
             if status != 200 {
                 return Err(format!("Trade offer failed with HTTP {status}."));
             }
@@ -1455,6 +1588,8 @@ impl BotHandle {
             u8,
             bool,
             u32,
+            Option<(i64, i32)>,
+            bool,
         );
         let snapshot: Option<Snapshot> = match &self.inner {
             Inner::Fake(bot) => bot.try_lock().ok().map(|mut b| {
@@ -1470,6 +1605,8 @@ impl BotHandle {
                     b.awaiting_input(),
                     b.playing_blocked(),
                     b.playing_blocked_app_id(),
+                    b.wallet(),
+                    b.badge_rate_limited(),
                 )
             }),
             #[cfg(feature = "steamkit")]
@@ -1486,6 +1623,8 @@ impl BotHandle {
                     b.awaiting_input(),
                     b.playing_blocked(),
                     b.playing_blocked_app_id(),
+                    b.wallet(),
+                    b.badge_rate_limited(),
                 )
             }),
         };
@@ -1504,11 +1643,12 @@ impl BotHandle {
     /// from the bot's own file.
     fn details_skeleton(&self) -> serde_json::Value {
         let required_input = self.awaiting_input_probe();
-        let (online, steam_id, avatar_hash) = self
+        let (online, steam_id, avatar_hash, wallet, badge_rate_limited) = self
             .last_known
             .lock_some()
             .map(|lk| lk.clone())
-            .unwrap_or((false, None, None));
+            .unwrap_or((false, None, None, None, false));
+        let (wallet_balance, wallet_currency) = wallet_json(wallet);
         let config_json = xrf_config::read_string_capped(
             &self.config_dir.join(format!("{}.json", self.name)),
             xrf_config::MAX_CONFIG_FILE_BYTES,
@@ -1526,13 +1666,15 @@ impl BotHandle {
                 "Paused": *self.paused.lock_recover(),
                 "TimeRemaining": "00:00:00"
             },
-            "GamesToRedeemInBackgroundCount": self.load_db().games_to_redeem_in_background.len(),
+            "GamesToRedeemInBackgroundCount": self.bgr_count(),
             "HasMobileAuthenticator": self.ma.lock_recover().is_some(),
             "IsConnectedAndLoggedOn": online,
             "IsPlayingPossible": true,
             "PlayingBlocked": false,
             "PlayingBlockedAppID": 0,
             "PlayingBlockedGameName": "",
+            "BadgeRateLimited": badge_rate_limited,
+            "BadgeDiscoveryBlockedUntil": self.badge_blocked_until(badge_rate_limited),
             "PublicIP": null,
             "s_SteamID": steam_id.map(|id| id.to_string()),
             "AccountFlags": 0,
@@ -1546,9 +1688,12 @@ impl BotHandle {
             "Nickname": null,
             "QrChallengeURL": null,
             "SteamID": steam_id.unwrap_or(0),
-            "WalletBalance": 0,
+            "WalletBalance": wallet_balance,
+            // No delayed-balance source exists in the client; ASF
+            // reports the pending part separately, we honestly
+            // report none rather than inventing a split.
             "WalletBalanceDelayed": 0,
-            "WalletCurrency": 0
+            "WalletCurrency": wallet_currency
         })
     }
 
@@ -1565,6 +1710,8 @@ impl BotHandle {
             u8,
             bool,
             u32,
+            Option<(i64, i32)>,
+            bool,
         ),
     ) -> serde_json::Value {
         let (
@@ -1578,7 +1725,10 @@ impl BotHandle {
             required_input,
             playing_blocked,
             playing_blocked_app_id,
+            wallet,
+            badge_rate_limited,
         ) = snapshot;
+        let (wallet_balance, wallet_currency) = wallet_json(wallet);
         // Games the bot is playing right now (its idle/manual
         // selection when not farming): XRF-ui displays farming games
         // from CurrentGamesFarming, but an idling bot otherwise
@@ -1733,7 +1883,13 @@ impl BotHandle {
         };
         {
             let mut lk = self.last_known.lock_recover();
-            *lk = (online, steam_id, avatar_hash.clone());
+            *lk = (
+                online,
+                steam_id,
+                avatar_hash.clone(),
+                wallet,
+                badge_rate_limited,
+            );
         }
         let current: Vec<&xrf_core::FarmGame> = games
             .iter()
@@ -1770,7 +1926,7 @@ impl BotHandle {
                 "Paused": paused,
                 "TimeRemaining": time_remaining
             },
-            "GamesToRedeemInBackgroundCount": self.load_db().games_to_redeem_in_background.len(),
+            "GamesToRedeemInBackgroundCount": self.bgr_count(),
             "HasMobileAuthenticator": self.ma.lock_recover().is_some(),
             "IsConnectedAndLoggedOn": online,
             // ASF's IsPlayingPossible: false while the user plays
@@ -1779,6 +1935,13 @@ impl BotHandle {
             "PlayingBlocked": playing_blocked,
             "PlayingBlockedAppID": playing_blocked_app_id,
             "PlayingBlockedGameName": playing_blocked_game_name,
+            // Honest 429 posture: Steam throttled badge discovery
+            // and the next attempt is adaptively delayed (see
+            // xrf-core discovery_delay_minutes); the panel can
+            // show "rate-limited until ..." instead of a bot that
+            // silently idles. Epoch seconds, null when not blocked.
+            "BadgeRateLimited": badge_rate_limited,
+            "BadgeDiscoveryBlockedUntil": self.badge_blocked_until(badge_rate_limited),
             "PublicIP": null,
             "s_SteamID": steam_id.map(|id| id.to_string()),
             "AccountFlags": 0,
@@ -1799,9 +1962,13 @@ impl BotHandle {
             "Nickname": null,
             "QrChallengeURL": null,
             "SteamID": steam_id.unwrap_or(0),
-            "WalletBalance": 0,
+            // The real balance Steam reported (audit-4: this was
+            // hardcoded 0, so the panel always showed an empty
+            // wallet). Delayed stays 0: no source reports a
+            // pending split.
+            "WalletBalance": wallet_balance,
             "WalletBalanceDelayed": 0,
-            "WalletCurrency": 0
+            "WalletCurrency": wallet_currency
         })
     }
 
@@ -1841,19 +2008,30 @@ impl BotHandle {
             .lock_recover()
             .as_ref()
             .map(|ma| ma.shared_secret.clone());
-        let Some(secret) = secret.as_deref() else {
-            return;
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Some(_code) = xrf_core::ma::generate_token_for_time(&secret, now) {
-            match &self.inner {
-                Inner::Fake(_) => {}
-                #[cfg(feature = "steamkit")]
-                Inner::Live(bot) => bot.lock_recover().set_two_factor_code(Some(_code)),
-            }
+        // Audit-4: install a fresh-code SOURCE, not a precomputed
+        // code. The old arm generated the TOTP here, before CM
+        // connect and auth-session setup; a slow logon handed Steam
+        // a code whose 30-second window had already passed. The
+        // authenticator now generates at the moment Steam asks
+        // (and regenerates after a rejection). No maFile clears
+        // any previously armed source.
+        let source: Option<xrf_steam::TwoFactorCodeSource> = secret.map(|secret| {
+            let source: xrf_steam::TwoFactorCodeSource = Arc::new(move || {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if now == 0 {
+                    return None;
+                }
+                xrf_core::ma::generate_token_for_time(&secret, now)
+            });
+            source
+        });
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock_recover().set_two_factor_code_source(source),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock_recover().set_two_factor_code_source(source),
         }
     }
 
@@ -1911,6 +2089,49 @@ impl BotHandle {
         self.db_lock.lock_recover()
     }
 
+    /// Epoch seconds when the next badge discovery is due while
+    /// rate-limited (from the handle discovery countdown), or
+    /// null. Approximate to the farming loop's one-minute tick.
+    fn badge_blocked_until(&self, rate_limited: bool) -> Option<u64> {
+        if !rate_limited {
+            return None;
+        }
+        let next_in = self
+            .discovery_schedule
+            .lock_some()
+            .and_then(|schedule| schedule.as_ref().map(|s| s.next_in_secs))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Some(now + next_in)
+    }
+
+    /// GamesToRedeemInBackgroundCount without re-reading the bot
+    /// database on every details poll: the count is cached
+    /// against the .db file stamp and re-read only when the file
+    /// changes (save_db also invalidates explicitly, covering
+    /// same-mtime rewrites).
+    fn bgr_count(&self) -> usize {
+        let path = self.config_dir.join(format!("{}.db", self.name));
+        let stamp = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+        if let Some((mtime, len)) = stamp {
+            if let Some((cached_mtime, cached_len, count)) = *self.bgr_count_cache.lock_recover()
+            {
+                if cached_mtime == mtime && cached_len == len {
+                    return count;
+                }
+            }
+        }
+        let count = self.load_db().games_to_redeem_in_background.len();
+        if let Some((mtime, len)) = stamp {
+            *self.bgr_count_cache.lock_recover() = Some((mtime, len, count));
+        }
+        count
+    }
+
     fn load_db(&self) -> xrf_config::database::BotDatabase {
         let path = self.config_dir.join(format!("{}.db", self.name));
         match xrf_config::database::BotDatabase::load(&path) {
@@ -1955,8 +2176,13 @@ impl BotHandle {
                 ));
             }
         }
-        db.save(&path)
-            .map_err(|e| format!("Couldn't save the bot database: {e}"))
+        let saved = db
+            .save(&path)
+            .map_err(|e| format!("Couldn't save the bot database: {e}"));
+        if saved.is_ok() {
+            *self.bgr_count_cache.lock_recover() = None;
+        }
+        saved
     }
 
     /// The bot's Steam Community inventory (app 753, context 6),
@@ -2093,6 +2319,13 @@ impl BotHandle {
     fn import_authenticator(&self, value: &serde_json::Value) -> Result<bool, String> {
         let ma = ma_data_from_json(value)
             .ok_or_else(|| "Invalid mobile authenticator (missing shared_secret).".to_string())?;
+        // Account binding (audit-4): a maFile naming a different
+        // account than this bot's login/SteamID is refused before
+        // anything is stored or activated.
+        let login = self.config_snapshot().steam_login;
+        if let Some(error) = ma_binding_error(&ma, login.as_deref(), self.steam_id()) {
+            return Err(error);
+        }
         if self.is_retired() {
             return Err(format!("Bot {} was replaced or deleted.", self.name));
         }
@@ -2113,6 +2346,9 @@ impl BotHandle {
         }
         let path = self.config_dir.join(format!("{}.maFile", self.name));
         let _ = std::fs::remove_file(path);
+        // Disarm the fresh-code source too: a removed maFile must
+        // not keep minting codes for the next logon.
+        self.arm_mafile_code();
         Ok(format!(
             "Mobile authenticator removed from bot {}.",
             self.name
@@ -2433,11 +2669,7 @@ impl BotHandle {
         // A panic in the logon path must settle the lifecycle, not
         // leave the panel showing Starting forever.
         let start_outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.inner {
-                Inner::Fake(bot) => bot.lock_recover().start().map_err(|e| format!("{e:?}")),
-                #[cfg(feature = "steamkit")]
-                Inner::Live(bot) => bot.lock_recover().start().map_err(|e| format!("{e:?}")),
-            }));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.start_core()));
         let result: Result<(), String> = match start_outcome {
             Ok(result) => result,
             Err(_) => Err("the start attempt panicked".to_owned()),
@@ -2897,7 +3129,6 @@ fn redeem_switches(
     preferences: xrf_config::ERedeemingPreferences,
 ) -> RedeemSwitches {
     use xrf_config::e_redeeming_preferences as p;
-    use xrf_config::MutexExt as _;
     let has = |names: &[&str]| {
         flags
             .iter()
@@ -3104,6 +3335,28 @@ fn bgr_outcome(details: Option<i64>, wallet: Option<WalletOutcome>) -> BgrOutcom
     }
 }
 
+/// Mask a product key for display (audit-4): redeem responses are
+/// logged and streamed to the panel log, so the full key must not
+/// be echoed back even to the authenticated caller who supplied
+/// it. The first group stays visible so the user can tell which
+/// key a line refers to; the rest is hidden.
+fn mask_product_key(key: &str) -> String {
+    let key = key.trim();
+    if key.chars().count() <= 8 {
+        return "****".to_owned();
+    }
+    match key.split_once('-') {
+        Some((first, rest)) if !first.is_empty() => {
+            let groups = rest.matches('-').count() + 1;
+            format!("{first}{}", "-*****".repeat(groups))
+        }
+        _ => {
+            let head: String = key.chars().take(4).collect();
+            format!("{head}****")
+        }
+    }
+}
+
 /// Dedup preserving first-occurrence order (#11/#13).
 fn dedup_order<T: Clone + Eq + std::hash::Hash>(items: &[T]) -> Vec<T> {
     let mut seen = std::collections::HashSet::new();
@@ -3216,14 +3469,20 @@ impl BotHandle {
                 std::thread::sleep(std::time::Duration::from_millis(400));
             }
             let (details, text, _) = redeem_one_key(&session, key, switches.assume_wallet);
-            lines.push(format!("{key} | {text}"));
+            // Masked: this reply is logged/streamed, the full key
+            // must not ride along (audit-4).
+            lines.push(format!("{} | {text}", mask_product_key(key)));
             if details == Some(53) {
                 let unattempted = &keys[index + 1..];
                 if !unattempted.is_empty() {
                     lines.push(format!(
                         "Stopped after rate limit (result 53); {} key(s) not attempted: {}",
                         unattempted.len(),
-                        unattempted.join(", ")
+                        unattempted
+                            .iter()
+                            .map(|k| mask_product_key(k))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
                 break;
@@ -3463,6 +3722,23 @@ impl BotHandle {
         // file and old memory, with an honest error.
         let name_lock = bot_name_lock(&self.name);
         let _name_guard = name_lock.lock_recover();
+        // Duplicate SteamLogin guard (audit-4) for the INPUT path
+        // too, held across the file write below like upsert.
+        let _claim_guard = if property.eq_ignore_ascii_case("steamlogin")
+            && self.config_snapshot().enabled
+        {
+            let guard = STEAM_LOGIN_CLAIM_LOCK.lock_recover();
+            if let Some(owner) =
+                duplicate_steam_login_owner(&self.config_dir, &self.name, value)
+            {
+                return Err(format!(
+                    "SteamLogin {value} is already used by bot {owner}; two bots cannot share one Steam account."
+                ));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let apply = |cfg: &mut xrf_config::BotConfig| -> Result<(), String> {
             match property.to_ascii_lowercase().as_str() {
                 "steampassword" => {
@@ -3752,10 +4028,19 @@ impl CmdBotApi for BotHandle {
     fn handle(&self, cmd: &xrf_commands::Command) -> Result<String, String> {
         match cmd {
             xrf_commands::Command::Owns { query, .. } => {
-                let games = match &self.inner {
-                    Inner::Fake(bot) => bot.lock_recover().owned_games(),
-                    #[cfg(feature = "steamkit")]
-                    Inner::Live(bot) => bot.lock_recover().owned_games(),
+                // Audit-4: owned_games() can run the full PICS
+                // license expansion (network waits); it used to do
+                // so under the bot mutex, stalling the panel for
+                // this bot. The picker net snapshots the shared
+                // client state under a brief lock and expands
+                // lock-free, exactly like the games picker.
+                let games = match self.picker_net() {
+                    Some(net) => net.owned_games(),
+                    None => match &self.inner {
+                        Inner::Fake(bot) => bot.lock_recover().owned_games(),
+                        #[cfg(feature = "steamkit")]
+                        Inner::Live(bot) => bot.lock_recover().owned_games(),
+                    },
                 };
                 if games.is_empty() {
                     return Ok(format!(
@@ -3880,11 +4165,7 @@ impl CmdBotApi for BotHandle {
                 ))
             }
             xrf_commands::Command::Reset { .. } => {
-                match &self.inner {
-                    Inner::Fake(bot) => bot.lock_recover().reset_farming(),
-                    #[cfg(feature = "steamkit")]
-                    Inner::Live(bot) => bot.lock_recover().reset_farming(),
-                }
+                self.reset_core();
                 Ok(format!("Bot {} farming state has been reset.", self.name))
             }
             xrf_commands::Command::Stats { .. } => {
@@ -4728,6 +5009,61 @@ fn bot_name_lock(name: &str) -> Arc<Mutex<()>> {
     lock
 }
 
+/// Serializes the duplicate-SteamLogin check with the config file
+/// write that claims the login (audit-4): two concurrent saves
+/// under different bot names must not both pass the check before
+/// either file lands. Held only across check+write, never across
+/// a logon or creation gate.
+static STEAM_LOGIN_CLAIM_LOCK: Mutex<()> = Mutex::new(());
+
+/// The other ENABLED bot already using `login` (case-insensitive),
+/// by stored config, when one exists. Two enabled bots on one
+/// Steam account fight over the single playing session and log
+/// each other off (LoggedInElsewhere), so enabling a duplicate
+/// SteamLogin is refused at save time instead of discovered at
+/// runtime. A disabled duplicate stays allowed: the panel copy
+/// flow parks a copy under a new name before its login is edited,
+/// and only enabling it (login still duplicated) is harmful.
+fn duplicate_steam_login_owner(
+    config_dir: &Path,
+    self_name: &str,
+    login: &str,
+) -> Option<String> {
+    let login = login.trim();
+    if login.is_empty() {
+        return None;
+    }
+    let entries = std::fs::read_dir(config_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.eq_ignore_ascii_case(self_name)
+            || stem.eq_ignore_ascii_case("XRF")
+            || stem.eq_ignore_ascii_case("AppID")
+            || stem.ends_with(".tokens")
+        {
+            continue;
+        }
+        if let Some(cfg) = stored_bot_config(config_dir, stem) {
+            if cfg.enabled
+                && cfg
+                    .steam_login
+                    .as_deref()
+                    .map(|l| l.trim().eq_ignore_ascii_case(login))
+                    .unwrap_or(false)
+            {
+                return Some(stem.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Placeholder returned in place of secret config values in API
 /// responses. The panel config editor round-trips the whole model,
 /// so on save this exact value means "keep the existing secret";
@@ -4842,7 +5178,15 @@ impl IpcBots {
         // loader before reaching this point. Decrypting again here
         // turned a posted plain password into None whenever
         // PasswordFormat was not PlainText.
-        let ma = load_ma_data(&self.config_dir, name);
+        let ma = load_ma_data(&self.config_dir, name).filter(|ma| {
+            match ma_binding_error(ma, cfg.steam_login.as_deref(), None) {
+                Some(error) => {
+                    elog(&format!("Bot {name}: ignoring stored maFile: {error}"));
+                    false
+                }
+                None => true,
+            }
+        });
         let _tokens_path = self.config_dir.join(format!("{name}.tokens.json"));
         let handle = if self.live {
             #[cfg(feature = "steamkit")]
@@ -5230,8 +5574,27 @@ impl IpcBotApi for IpcBots {
         let outcome = {
             let name_lock = bot_name_lock(name);
             let _name_guard = name_lock.lock_recover();
-            xrf_config::atomic_write(&self.config_dir.join(format!("{name}.json")), &save_text)
+            // Duplicate SteamLogin guard (audit-4), checked under
+            // the claim lock together with the write that claims
+            // the login, so concurrent saves cannot both pass.
+            // Nothing is written on refusal.
+            {
+                let _claim_guard = STEAM_LOGIN_CLAIM_LOCK.lock_recover();
+                if let Some(login) = cfg.steam_login.as_deref().filter(|_| cfg.enabled) {
+                    if let Some(owner) =
+                        duplicate_steam_login_owner(&self.config_dir, name, login)
+                    {
+                        return Err(format!(
+                            "SteamLogin {login} is already used by bot {owner}; two bots cannot share one Steam account."
+                        ));
+                    }
+                }
+                xrf_config::atomic_write(
+                    &self.config_dir.join(format!("{name}.json")),
+                    &save_text,
+                )
                 .map_err(|e| format!("Couldn't save the config for {name}: {e}"))?;
+            }
             // A brand-new bot (no handle registered under this name) is
             // gated on its first logon, per the user's request: the create
             // call must not report success for a bot that never connects.
@@ -5707,6 +6070,17 @@ impl IpcBotApi for IpcBots {
         // written.
         let _save_guard = self.global_config_lock.lock_recover();
         let mut config = config;
+        // Audit-4 lockout guard: internal bookkeeping flags must
+        // never be accepted from the posted JSON. The stored-form
+        // marker used to travel IN-BAND in this object, so posting
+        // it directly with a plain IPCPassword and a hashed
+        // IPCPasswordFormat stored the password unhashed — and no
+        // presented password could ever verify against it, locking
+        // the owner out of the panel. Strip any such keys; the
+        // marker is a local variable below.
+        if let Some(obj) = config.as_object_mut() {
+            obj.retain(|key, _| !key.starts_with("__xrf"));
+        }
         let ipc_password_was_masked = is_masked(config.get("IPCPassword"));
         // Masked secrets keep the stored values (see MASKED_SECRET).
         if GLOBAL_SECRET_FIELDS
@@ -5763,24 +6137,12 @@ impl IpcBotApi for IpcBots {
                     }
                 }
             }
-            // The substituted IPCPassword is already in stored
-            // (hashed) form: mark it so the hashing step below
-            // does not hash the hash.
-            if ipc_password_was_masked {
-                // Handled after parsing via stored-form flag below.
-                if let Some(obj) = config.as_object_mut() {
-                    obj.insert(
-                        "__xrf_ipc_password_stored_form".into(),
-                        serde_json::Value::Bool(true),
-                    );
-                }
-            }
         }
-        let ipc_password_stored_form = config
-            .as_object_mut()
-            .and_then(|obj| obj.remove("__xrf_ipc_password_stored_form"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        // The substituted IPCPassword (masked post) is already in
+        // stored (hashed) form: the hashing step below must not
+        // hash the hash. A local flag only — never in-band in the
+        // posted JSON (see the lockout guard above).
+        let ipc_password_stored_form = ipc_password_was_masked;
         let text = serde_json::to_string(&config).map_err(|e| e.to_string())?;
         let mut parsed = xrf_config::GlobalConfig::from_json(&text)
             .map_err(|e| format!("Invalid global config: {e}"))?;
@@ -6155,7 +6517,44 @@ struct MaData {
     shared_secret: String,
     identity_secret: Option<String>,
     device_id: Option<String>,
+    /// The account the maFile belongs to, when it says so
+    /// (`account_name` in the standard maFile layout): used to
+    /// refuse attaching another account's authenticator to a bot
+    /// (audit-4), whose codes/confirmations would be wrong and
+    /// whose identity secret would sign for the wrong account.
+    account_name: Option<String>,
+    /// The account's SteamID64 when the maFile carries one
+    /// (`steamid`, or the session block's `SteamID`).
+    steam_id: Option<u64>,
     raw: serde_json::Value,
+}
+
+/// Why this maFile does not belong to a bot with the given login /
+/// known SteamID, when the maFile itself names a different
+/// account. Unknown on either side is not a mismatch: minimal
+/// maFiles without account fields, and bots whose login/SteamID
+/// is not known yet, keep working as before.
+fn ma_binding_error(
+    ma: &MaData,
+    login: Option<&str>,
+    steam_id: Option<u64>,
+) -> Option<String> {
+    if let (Some(ma_account), Some(login)) = (&ma.account_name, login) {
+        let login = login.trim();
+        if !login.is_empty() && !ma_account.eq_ignore_ascii_case(login) {
+            return Some(format!(
+                "This maFile belongs to account {ma_account}, not to this bot's SteamLogin {login}; refusing to attach another account's authenticator."
+            ));
+        }
+    }
+    if let (Some(ma_id), Some(steam_id)) = (ma.steam_id, steam_id) {
+        if ma_id != 0 && steam_id != 0 && ma_id != steam_id {
+            return Some(format!(
+                "This maFile belongs to SteamID {ma_id}, not to this bot's SteamID {steam_id}; refusing to attach another account's authenticator."
+            ));
+        }
+    }
+    None
 }
 
 fn ma_data_from_json(value: &serde_json::Value) -> Option<MaData> {
@@ -6172,10 +6571,30 @@ fn ma_data_from_json(value: &serde_json::Value) -> Option<MaData> {
     };
     let identity_secret = get_secret("identity_secret");
     let device_id = get_secret("device_id");
+    let account_name = get_secret("account_name");
+    let parse_id = |v: Option<&serde_json::Value>| -> Option<u64> {
+        v.and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        .filter(|id| *id != 0)
+    };
+    let steam_id = parse_id(value.get("steamid"))
+        .or_else(|| parse_id(value.get("SteamID")))
+        .or_else(|| {
+            value
+                .get("session")
+                .or_else(|| value.get("Session"))
+                .and_then(|session| {
+                    parse_id(session.get("SteamID")).or_else(|| parse_id(session.get("steamid")))
+                })
+        });
     Some(MaData {
         shared_secret: shared,
         identity_secret,
         device_id,
+        account_name,
+        steam_id,
         raw: value.clone(),
     })
 }
@@ -6267,9 +6686,30 @@ fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
 
 // ---------------------------------------------------------------------------
 
+/// `--version`/`--help` answer and exit before anything starts.
+/// Without this, `xrfarm --version` (the natural smoke test after a
+/// build) booted the whole app — IPC, bots and all — and hung
+/// forever instead of printing a version (found stuck on serperku
+/// since 2026-12-13).
+fn early_exit_text(args: &[String]) -> Option<String> {
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        return Some(format!("XinuRustyFarm {VERSION}"));
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Some(format!(
+            "XinuRustyFarm {VERSION}\n\nUsage: xrfarm [--live] [--config <dir>] [--dry-run] [--once] [--guard-code <code>]\n  --live          connect bots to Steam (default: dry-run posture)\n  --config <dir>  config directory (default: ./config)\n  --dry-run       never connect, even with --live\n  --once          start, report status, exit\n  --version       print version and exit"
+        ));
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(text) = early_exit_text(&args) {
+        println!("{text}");
+        return;
+    }
     let config_dir = arg_value(&args, "--config")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("config"));
@@ -6466,7 +6906,15 @@ async fn main() {
                 cfg.steam_password = xrf_config::crypto::decrypt(cfg.password_format, &stored);
             }
         }
-        let ma = load_ma_data(&config_dir, &name);
+        let ma = load_ma_data(&config_dir, &name).filter(|ma| {
+            match ma_binding_error(ma, cfg.steam_login.as_deref(), None) {
+                Some(error) => {
+                    eprintln!("Bot {name}: ignoring stored maFile: {error}");
+                    false
+                }
+                None => true,
+            }
+        });
         let _tokens_path = config_dir.join(format!("{name}.tokens.json"));
         let handle = if live {
             #[cfg(feature = "steamkit")]
@@ -6626,7 +7074,8 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        discovery_offset_secs, ensure_config_dir, redeem_switches, BotHandle, DiscoverySchedule,
+        discovery_offset_secs, early_exit_text, ensure_config_dir, redeem_switches, BotHandle,
+        DiscoverySchedule, VERSION,
         LifecycleState,
     };
     use std::path::PathBuf;
@@ -6636,6 +7085,102 @@ mod tests {
 
     fn flags(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn version_and_help_exit_early() {
+        let v = early_exit_text(&["xrfarm".into(), "--version".into()]).unwrap();
+        assert!(v.contains(VERSION));
+        assert!(early_exit_text(&["xrfarm".into(), "--help".into()])
+            .unwrap()
+            .contains("Usage:"));
+        assert!(early_exit_text(&["xrfarm".into(), "--live".into()]).is_none());
+    }
+
+    #[test]
+    fn trade_offer_gives_sender_items_from_me_not_them() {
+        // Audit-4 severe: loot/transfer/completed-sets put the
+        // SENDER's selected items under `them`, asking the
+        // recipient for assets it does not own. `me` gives, `them`
+        // is requested from the recipient — these paths only give.
+        let offer = crate::build_trade_offer(&[(111, 1), (222, 3)]);
+        let me = offer["me"]["assets"].as_array().unwrap();
+        assert_eq!(me.len(), 2);
+        assert_eq!(me[0]["assetid"], 111);
+        assert_eq!(me[0]["appid"], 753);
+        assert_eq!(me[0]["contextid"], "6");
+        assert_eq!(me[1]["assetid"], 222);
+        assert_eq!(me[1]["amount"], 3);
+        assert_eq!(offer["them"]["assets"].as_array().unwrap().len(), 0);
+        assert_eq!(offer["newversion"], true);
+        assert_eq!(offer["version"], 4);
+    }
+
+    #[test]
+    fn trade_offer_referer_names_partner_account_id() {
+        // 76561198000000000 - individual base = 39734272.
+        assert_eq!(
+            crate::trade_offer_referer(76_561_198_000_000_000, None),
+            "https://steamcommunity.com/tradeoffer/new/?partner=39734272"
+        );
+        assert_eq!(
+            crate::trade_offer_referer(76_561_198_000_000_000, Some("tok123")),
+            "https://steamcommunity.com/tradeoffer/new/?partner=39734272&token=tok123"
+        );
+        // A non-individual ID still gets a same-site referer.
+        assert_eq!(
+            crate::trade_offer_referer(12345, None),
+            "https://steamcommunity.com/tradeoffer/new/"
+        );
+    }
+
+    #[test]
+    fn wallet_json_reports_real_balance_and_currency() {
+        // Audit-4 minor: details hardcoded WalletBalance 0.
+        let (balance, currency) = crate::wallet_json(Some((1234, 1)));
+        assert_eq!(balance, serde_json::json!(12.34));
+        assert_eq!(currency, serde_json::json!(1));
+        let (balance, _) = crate::wallet_json(Some((5, 3)));
+        assert_eq!(balance.to_string(), "0.05");
+        let (balance, currency) = crate::wallet_json(None);
+        assert_eq!(balance, serde_json::json!(0));
+        assert_eq!(currency, serde_json::json!(0));
+    }
+
+    #[test]
+    fn product_keys_are_masked_for_display() {
+        assert_eq!(
+            crate::mask_product_key("ABCDE-FGHIJ-KLMNO"),
+            "ABCDE-*****-*****"
+        );
+        assert_eq!(crate::mask_product_key("ABCDEFGH1234"), "ABCD****");
+        assert_eq!(crate::mask_product_key("SHORT"), "****");
+        assert!(!crate::mask_product_key("ABCDE-FGHIJ-KLMNO").contains("FGHIJ"));
+    }
+
+    #[test]
+    fn mafile_binding_rejects_other_accounts() {
+        let ma = crate::ma_data_from_json(&serde_json::json!({
+            "shared_secret": "c2VjcmV0",
+            "account_name": "alice",
+            "session": { "SteamID": 76561198000000000u64 }
+        }))
+        .unwrap();
+        assert!(crate::ma_binding_error(&ma, Some("alice"), None).is_none());
+        assert!(crate::ma_binding_error(&ma, Some("ALICE"), None).is_none());
+        assert!(crate::ma_binding_error(&ma, Some("bob"), None).is_some());
+        assert!(
+            crate::ma_binding_error(&ma, None, Some(76561198000000001)).is_some()
+        );
+        assert!(
+            crate::ma_binding_error(&ma, None, Some(76561198000000000)).is_none()
+        );
+        // Minimal maFile without account fields binds to anything.
+        let bare = crate::ma_data_from_json(&serde_json::json!({
+            "shared_secret": "c2VjcmV0"
+        }))
+        .unwrap();
+        assert!(crate::ma_binding_error(&bare, Some("bob"), Some(1)).is_none());
     }
 
     #[test]
@@ -7552,6 +8097,92 @@ mod tests {
                 "IPCPasswordFormat": 1
             }))
             .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_enabled_steam_login_is_refused() {
+        use xrf_ipc::BotApi as _;
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-duplicate-login-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("First.json"),
+            r#"{ "Enabled": true, "SteamLogin": "shared_account" }"#,
+        )
+        .unwrap();
+        let ipc = ipc_bots(dir.clone(), Vec::new());
+        // Enabling a second bot on the same account (any casing)
+        // is refused and writes nothing.
+        let result = ipc.upsert_bot(
+            "Second",
+            serde_json::json!({
+                "Enabled": true,
+                "SteamLogin": "SHARED_ACCOUNT",
+                "SteamPassword": "pw"
+            }),
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert!(!dir.join("Second.json").exists());
+        // A disabled copy may park the login until it is edited.
+        ipc.upsert_bot(
+            "Second",
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "shared_account",
+                "SteamPassword": "pw"
+            }),
+        )
+        .unwrap();
+        assert!(dir.join("Second.json").exists());
+        // Enabling that copy without changing the login is refused
+        // and the stored config stays disabled.
+        let result = ipc.upsert_bot(
+            "Second",
+            serde_json::json!({
+                "Enabled": true,
+                "SteamLogin": "shared_account",
+                "SteamPassword": "pw"
+            }),
+        );
+        assert!(result.is_err(), "{result:?}");
+        let stored = std::fs::read_to_string(dir.join("Second.json")).unwrap();
+        assert!(stored.contains("\"Enabled\": false"), "{stored}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posted_internal_flag_cannot_store_plain_ipc_password() {
+        use xrf_ipc::BotApi as _;
+        // Audit-4 lockout: posting the internal stored-form flag
+        // with a plain password and a hashed format used to store
+        // the password unhashed, after which nothing could verify.
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-global-flag-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipc = ipc_bots(dir.clone(), Vec::new());
+        ipc.update_global_config(serde_json::json!({
+            "IPCPassword": "panel-pw",
+            "IPCPasswordFormat": 2,
+            "__xrf_ipc_password_stored_form": true
+        }))
+        .unwrap();
+        let stored = std::fs::read_to_string(dir.join("XRF.json")).unwrap();
+        assert!(!stored.contains("panel-pw"), "stored plain: {stored}");
+        assert!(!stored.contains("__xrf"), "{stored}");
+        let (password, format) = ipc.stored_ipc_password().unwrap();
+        assert_eq!(format, 2);
+        assert!(xrf_config::crypto::verify_hash(
+            2,
+            "panel-pw",
+            password.as_deref().unwrap()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

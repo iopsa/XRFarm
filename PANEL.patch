@@ -112,10 +112,10 @@ index 9bd88fb..98695f9 100644
        "version": "1.2.0",
        "resolved": "https://registry.npmjs.org/hyperdyperid/-/hyperdyperid-1.2.0.tgz",
 diff --git a/package.json b/package.json
-index 4c4e826..896d90a 100644
+index 4c4e826..e601363 100644
 --- a/package.json
 +++ b/package.json
-@@ -1,12 +1,13 @@
+@@ -1,15 +1,18 @@
  {
 -  "name": "asf-ui",
 +  "name": "xrf-ui",
@@ -130,8 +130,14 @@ index 4c4e826..896d90a 100644
 +    "test:mass-editor": "node scripts/checkMassEditorLoad.js",
      "build": "webpack --config webpack/config.prod.js",
      "build:analyze": "webpack --config webpack/config.analyze.js",
-     "deploy": "webpack --config webpack/config.deploy.js"
-@@ -41,14 +42,12 @@
+-    "deploy": "webpack --config webpack/config.deploy.js"
++    "deploy": "webpack --config webpack/config.deploy.js",
++    "test:panel-audit4": "node scripts/checkPanelAudit4.js",
++    "test": "npm run test:mass-editor && npm run test:panel-audit4"
+   },
+   "private": true,
+   "devDependencies": {
+@@ -41,14 +44,12 @@
    },
    "dependencies": {
      "@fortawesome/fontawesome-svg-core": "6.7.2",
@@ -205,6 +211,313 @@ index 0000000..8f9350f
 +    process.exit(1);
 +  }
 +  console.log('PASS Mass Editor loads with preloaded bots and no further poll change');
++}
++
++main().catch(err => {
++  console.error(err);
++  process.exit(1);
++});
+diff --git a/scripts/checkPanelAudit4.js b/scripts/checkPanelAudit4.js
+new file mode 100644
+index 0000000..acfc661
+--- /dev/null
++++ b/scripts/checkPanelAudit4.js
+@@ -0,0 +1,301 @@
++// Regression checks for the audit-4 panel batch:
++// - deep-link race: BotConfig/BotCopy/BotBGR created before the
++//   first bots poll must load when the bot arrives;
++// - BGR identity: a failed load after an arrow switch must clear
++//   the previous bot's key counts and Reset must not delete the
++//   new bot's keys; Escape steps back from BGR confirm states;
++// - Modal Escape: an open dropdown/confirm owns the press, the
++//   modal (and unsaved edits) survive;
++// - terminal masking: encrypt/hash (and !-prefixed forms) are
++//   masked like redeem, so secrets stay out of echo/history;
++// - render caps: BGR keys and log scroll-up window stay bounded.
++const fs = require('fs');
++const path = require('path');
++const Vue = require('vue');
++
++Vue.config.productionTip = false;
++Vue.config.devtools = false;
++
++let failures = 0;
++function check(label, condition) {
++  if (condition) console.log(`PASS ${label}`);
++  else {
++    failures += 1;
++    console.error(`FAIL ${label}`);
++  }
++}
++
++function loadComponent(relativePath, stubs) {
++  const source = fs.readFileSync(path.join(__dirname, '..', relativePath), 'utf8');
++  const script = source.match(/<script>([\s\S]*?)<\/script>/)[1]
++    .replace(/^.*import .*$/gm, '')
++    .replace('export default', 'module.exports =');
++  const moduleShim = { exports: {} };
++  // eslint-disable-next-line no-new-func
++  new Function('module', 'Vue', `${stubs}\n${script}`)(moduleShim, Vue);
++  const component = moduleShim.exports;
++  component.render = h => h('div');
++  return component;
++}
++
++function readSource(relativePath) {
++  return fs.readFileSync(path.join(__dirname, '..', relativePath), 'utf8');
++}
++
++const tick = () => new Promise(resolve => { setTimeout(resolve, 30); });
++
++// Shared reactive store stand-in: bots arrive after mount, like
++// the first poll landing after a deep link.
++const storeState = Vue.observable({ bots: {} });
++Vue.prototype.$store = {
++  getters: {
++    'bots/bot': name => storeState.bots[name],
++    'bots/loaded': true,
++  },
++  dispatch: async () => {},
++};
++Vue.prototype.$t = key => key;
++Vue.prototype.$i18n = { locale: 'en' };
++Vue.prototype.$error = () => {};
++Vue.prototype.$info = () => {};
++Vue.prototype.$success = () => {};
++const route = Vue.observable({
++  params: { bot: 'Friday' }, meta: { modal: true }, name: 'bot-config', path: '/bots/Friday/config',
++});
++Vue.prototype.$route = route;
++const routerPushes = [];
++Vue.prototype.$router = { push: target => routerPushes.push(target), replace: () => {} };
++
++const botModalStub = 'const botModal = { computed: { botsLoaded() { return true; } }, methods: { checkBotExists() {} } };';
++
++async function testBotConfigDeepLink() {
++  storeState.bots = {};
++  route.params.bot = 'Friday';
++  const BotConfig = loadComponent('src/views/modals/BotConfig.vue', `
++    const mapGetters = () => ({ version: () => '0.0.0', displayCategories: () => false, bots: () => [] });
++    const ConfigEditor = {}; const ConfigTabs = {};
++    const fetchConfigSchema = async () => ({ body: {} });
++    const loadParameterDescriptions = async () => ({});
++    const downloadConfig = () => {};
++    const botCategories = []; const categorySlug = name => name;
++    const isSameConfig = () => true;
++    const botNameError = () => null;
++    const stashDraft = () => {}; const takeDraft = () => null; const clearDraft = () => {};
++    const stripNumericUint64Twins = config => config;
++    ${botModalStub}
++  `);
++  Vue.prototype.$http = { get: async () => ({ Friday: { BotConfig: { Enabled: true } } }) };
++  const page = new (Vue.extend(BotConfig))().$mount();
++  await tick();
++  check('BotConfig waits without bot', page.loadedBotName === null && !page.loading);
++  storeState.bots = { Friday: { name: 'Friday', config: {} } };
++  await tick();
++  check('BotConfig loads when bot arrives after mount', page.loadedBotName === 'Friday' && page.model.Enabled === true);
++  page.$destroy();
++}
++
++async function testBotCopyDeepLink() {
++  storeState.bots = {};
++  route.params.bot = 'Friday';
++  const BotCopy = loadComponent('src/views/modals/BotCopy.vue', `
++    const mapGetters = () => ({ displayCategories: () => false, bots: () => [] });
++    const ConfigEditor = {};
++    const botExists = () => false;
++    const botNameError = () => null;
++    const botCreation = { data: () => ({ creating: false }), methods: {} };
++    const parameterDescriptions = { SteamLogin: '', SteamPassword: '' };
++    const newBotCategories = [];
++    const stripNumericUint64Twins = config => config;
++    ${botModalStub}
++  `);
++  const page = new (Vue.extend(BotCopy))().$mount();
++  await tick();
++  check('BotCopy waits without bot', page.sourceBotName === null);
++  storeState.bots = { Friday: { name: 'Friday', config: { Name: 'Friday', SteamLogin: 'login', Enabled: true } } };
++  await tick();
++  check(
++    'BotCopy loads source when bot arrives after mount',
++    page.sourceBotName === 'Friday' && page.model.SteamLogin === 'login' && !page.model.Name,
++  );
++  page.$destroy();
++}
++
++async function testBotBgrIdentity() {
++  storeState.bots = {};
++  route.params.bot = 'Friday';
++  const deleted = [];
++  const BotBgr = loadComponent('src/views/modals/BotBGR.vue', `
++    const BgrCheck = {}; const BgrInput = {}; const BgrReset = {};
++    const BgrStatus = {}; const BgrSummary = {};
++    ${botModalStub}
++  `);
++  Vue.prototype.$http = {
++    get: async url => {
++      if (url.includes('Friday')) return { Friday: { UnusedKeys: { 'AAAAA-BBBBB-CCCCC': 'Game' }, UsedKeys: {} } };
++      throw new Error('load failed');
++    },
++    del: async url => { deleted.push(url); },
++    post: async () => ({}),
++  };
++  const page = new (Vue.extend(BotBgr))().$mount();
++  await tick();
++  storeState.bots = {
++    Friday: { name: 'Friday', bgrCount: 1 },
++    Monday: { name: 'Monday', bgrCount: 0 },
++  };
++  await tick();
++  check(
++    'BotBGR loads when bot arrives after mount',
++    page.loadedBotName === 'Friday' && Object.keys(page.unusedKeys).length === 1,
++  );
++
++  // Arrow-switch to Monday; its load fails. Friday's counts must
++  // not stay on screen, and Reset must not delete Monday's keys.
++  route.params.bot = 'Monday';
++  await tick();
++  check(
++    'BotBGR clears stale counts after failed switch load',
++    page.loadedBotName === null && Object.keys(page.unusedKeys).length === 0 && !page.isLoadedForBot,
++  );
++  page.showReset();
++  check('BotBGR Reset unreachable without identity', page.state === 'input');
++  await page.onReset();
++  check('BotBGR Reset deletes nothing without identity', deleted.length === 0);
++
++  page.state = 'reset';
++  check('BotBGR Escape steps back from confirm', page.onEscape() === true && page.state === 'input');
++  check('BotBGR Escape unhandled at input', page.onEscape() === false);
++  page.$destroy();
++}
++
++function testModalEscape() {
++  let openLayer = null;
++  global.document = {
++    addEventListener: () => {},
++    removeEventListener: () => {},
++    querySelector: () => openLayer,
++    activeElement: { tagName: 'BUTTON' },
++  };
++  const Modal = loadComponent('src/components/App/Modal.vue', `
++    const mapGetters = () => ({ bots: () => [] });
++    const clearAllDrafts = () => {};
++  `);
++  route.meta = { modal: true, closeRoute: 'bots' };
++  const page = new (Vue.extend(Modal))().$mount();
++  routerPushes.length = 0;
++
++  openLayer = {};
++  page.onEscape({});
++  check('Modal Escape leaves modal open while dropdown/confirm open', routerPushes.length === 0);
++
++  openLayer = null;
++  page.$refs.modal = { onEscape: () => true };
++  page.onEscape({});
++  check('Modal Escape lets child sub-state step back first', routerPushes.length === 0);
++
++  page.$refs.modal = { onEscape: () => false };
++  page.onEscape({});
++  check('Modal Escape still closes with nothing layered', routerPushes.length === 1);
++  page.$destroy();
++  delete global.document;
++}
++
++function testSensitiveCommands() {
++  const source = readSource('src/utils/sensitiveCommand.js')
++    .replace(/export function/g, 'function');
++  const moduleShim = { exports: {} };
++  // eslint-disable-next-line no-new-func
++  new Function('module', `${source}\nmodule.exports = { isSensitiveCommand, maskCommand };`)(moduleShim);
++  const { isSensitiveCommand, maskCommand } = moduleShim.exports;
++  check('encrypt masked', maskCommand('encrypt hunter2') === 'encrypt ••••••');
++  check('hash masked', maskCommand('hash hunter2') === 'hash ••••••');
++  check('redeem masked', maskCommand('redeem Friday AAAAA-BBBBB-CCCCC') === 'redeem ••••••');
++  check('!-prefixed redeem masked', isSensitiveCommand('!redeem Friday AAAAA-BBBBB-CCCCC'));
++  check('input masked', isSensitiveCommand('input Friday SteamGuard 12345'));
++  check('status untouched', maskCommand('status Friday') === 'status Friday' && !isSensitiveCommand('status Friday'));
++  const commands = readSource('src/views/Commands.vue');
++  check(
++    'Commands history+echo use sensitive mask',
++    commands.includes("from '../utils/sensitiveCommand'")
++    && commands.includes('isSensitiveCommand(el)')
++    && commands.includes('maskCommand(commandToExecute)'),
++  );
++}
++
++async function testRenderCaps() {
++  const Keys = loadComponent('src/components/BGR/Keys.vue', '');
++  const keys = {};
++  for (let i = 0; i < 250; i += 1) keys[`KEY-${i}`] = `Game ${i}`;
++  const page = new (Vue.extend(Keys))({ propsData: { keys } }).$mount();
++  check('BGR keys render capped at 100', page.visibleEntries.length === 100 && page.totalKeys === 250);
++  page.$destroy();
++
++  global.window = { __BASE_URL__: 'http://localhost/' };
++  global.WebSocket = class { close() { this.closed = true; } };
++  const Log = loadComponent('src/components/XRF/Log.vue', `
++    const mapGetters = () => ({
++      password: () => '', count: () => 100,
++      logInformation: () => 0, logTimestamp: () => 'timeOnlyLocale',
++    });
++    const downloadLog = () => ({ downloaded: 0 });
++  `);
++  const log = new (Vue.extend(Log))().$mount();
++  log.log = Array.from({ length: 2000 }, (_, i) => ({ id: i, message: { text: `${i}` } }));
++  log.renderStart = 1000;
++  log.renderEnd = 1700;
++  log.$refs.terminal = { scrollHeight: 40000, scrollTop: 0, clientHeight: 500 };
++  log.expandWindowUp();
++  check('Log scroll-up window stays capped', log.renderEnd - log.renderStart <= 700 && log.renderStart === 700);
++  log.$destroy();
++  delete global.window;
++  delete global.WebSocket;
++}
++
++function testSourceGuards() {
++  ['src/views/modals/BotConfig.vue', 'src/views/modals/BotCopy.vue', 'src/views/modals/BotBGR.vue']
++    .forEach(file => {
++      const source = readSource(file);
++      check(`${file} immediate botName watcher`, source.includes('botName: {') && source.includes('immediate: true'));
++    });
++  const container = readSource('src/style/_container.scss');
++  check(
++    'BotCopy buttons static below content',
++    container.includes('.main-container--bot-copy .container:has(.config-editor) > .form-item {\n\tmargin-top: 1.4rem;')
++    && !container.includes('.main-container--bot-copy .container:has(.config-editor) > .form-item {\n\tbottom: 1rem;'),
++  );
++  const mass = readSource('src/style/_mass-editor.scss');
++  check('Mass chips wrap inside box', mass.includes('flex-wrap: wrap') && mass.includes('.multiselect__tags-wrap'));
++  const card = readSource('src/components/Bot/Card.vue');
++  check('Card stagger capped', card.includes('min(calc(var(--i, 0) * 70ms), 840ms)'));
++  const botModel = readSource('src/models/Bot.js');
++  const botModalView = readSource('src/views/modals/Bot.vue');
++  check(
++    'Badge discovery blocked rendered in bot details',
++    botModel.includes('data.BadgeRateLimited')
++    && botModel.includes('data.BadgeDiscoveryBlockedUntil')
++    && botModel.includes('Badge discovery blocked until')
++    && botModalView.includes('bot.badgeDiscoveryText'),
++  );
++  const bans = readSource('src/views/XRFBans.vue');
++  check('Bans render capped', bans.includes('visibleBannedIps') && bans.includes('slice(0, this.visibleLimit)'));
++}
++
++async function main() {
++  await testBotConfigDeepLink();
++  await testBotCopyDeepLink();
++  await testBotBgrIdentity();
++  testModalEscape();
++  testSensitiveCommands();
++  await testRenderCaps();
++  testSourceGuards();
++  if (failures) {
++    console.error(`${failures} check(s) failed`);
++    process.exit(1);
++  }
++  console.log('All panel audit-4 checks passed');
 +}
 +
 +main().catch(err => {
@@ -2118,7 +2431,7 @@ index 4f27b44..1dff3c3 100644
    }
  </style>
 diff --git a/src/components/App/Modal.vue b/src/components/App/Modal.vue
-index 6036a5d..902174a 100644
+index 6036a5d..947fd87 100644
 --- a/src/components/App/Modal.vue
 +++ b/src/components/App/Modal.vue
 @@ -1,11 +1,11 @@
@@ -2158,7 +2471,7 @@ index 6036a5d..902174a 100644
      computed: {
        ...mapGetters({
          bots: 'bots/bots',
-@@ -30,41 +39,113 @@
+@@ -30,41 +39,135 @@
          return !!this.$route.meta.arrows && this.bots.length > 1;
        },
      },
@@ -2207,9 +2520,14 @@ index 6036a5d..902174a 100644
          this.$router.push({ name: this.$route.meta.closeRoute });
        },
 +      onKeyDown(event) {
++        if (!this.isShown) return;
++        if (event.key === 'Escape') {
++          this.onEscape(event);
++          return;
++        }
 +        // Focus trap: Tab cycles inside the modal instead of
 +        // wandering into the page behind it.
-+        if (!this.isShown || event.key !== 'Tab') return;
++        if (event.key !== 'Tab') return;
 +        const root = this.$refs.modalRoot;
 +        if (!root) return;
 +        const focusable = [...root.querySelectorAll(focusableSelector)]
@@ -2228,6 +2546,24 @@ index 6036a5d..902174a 100644
        back() {
          this.$router.push(this.$route.path.slice(0, this.$route.path.lastIndexOf('/')));
        },
++      onEscape(event) {
++        if (event.ctrlKey || event.metaKey || event.altKey) return;
++        // Escape closes only the topmost layer. An open dropdown
++        // or confirmation owns this press: EnumDropdown stops the
++        // keydown from reaching here, vue-multiselect closes on
++        // keyup (still --active now), and the brand confirmation
++        // handles its own keydown after this listener. Closing
++        // the modal here used to discard unsaved edits when the
++        // user only meant to dismiss the dropdown/confirm.
++        if (document.querySelector('.enum-dropdown--open, .multiselect--active, .brand__confirm')) return;
++        // A child sub-state (e.g. BGR check/reset confirm) steps
++        // back instead of the modal closing under it.
++        const child = this.$refs.modal;
++        if (child && typeof child.onEscape === 'function' && child.onEscape()) return;
++        const active = document.activeElement;
++        const inTextField = active && ['TEXTAREA', 'INPUT', 'SELECT'].includes(active.tagName);
++        if (!inTextField) this.close();
++      },
        onKeyPress(event) {
          // Ignore key presses when the modal is not visible
          if (!this.isShown) return;
@@ -2237,13 +2573,14 @@ index 6036a5d..902174a 100644
 -        if (document.activeElement.tagName === 'TEXTAREA') return;
 -        if (document.activeElement.tagName === 'INPUT') return;
 +        const active = document.activeElement;
-+        const inTextField = active && ['TEXTAREA', 'INPUT', 'SELECT'].includes(active.tagName);
  
++        // Escape is handled on keydown (onEscape): on keyup the
++        // dropdown/confirm layer had already closed, so the modal
++        // could no longer tell the press was meant for it.
          switch (event.key) {
-           case 'Escape':
+-          case 'Escape':
 -            this.close();
-+            if (!inTextField) this.close();
-             break;
+-            break;
            case 'ArrowRight':
 -            this.next('right');
 -            break;
@@ -2282,7 +2619,7 @@ index 6036a5d..902174a 100644
          let targetIndex = currentIndex + ((direction === 'left') ? -1 : 1);
  
          if (targetIndex > this.bots.length - 1) targetIndex = 0;
-@@ -90,7 +171,7 @@
+@@ -90,7 +193,7 @@
    }
  
    .modal__background {
@@ -2291,7 +2628,7 @@ index 6036a5d..902174a 100644
      bottom: 0;
      left: 0;
      position: fixed;
-@@ -101,18 +182,18 @@
+@@ -101,18 +204,18 @@
  
    .modal__body {
      position: relative;
@@ -2314,7 +2651,7 @@ index 6036a5d..902174a 100644
      position: relative;
      z-index: 21;
  
-@@ -123,13 +204,33 @@
+@@ -123,13 +226,33 @@
      }
    }
  
@@ -2352,7 +2689,7 @@ index 6036a5d..902174a 100644
    }
  
    .modal-enter, .modal-leave-to {
-@@ -139,12 +240,14 @@
+@@ -139,12 +262,14 @@
  
      .modal__body {
        opacity: 0;
@@ -2800,6 +3137,69 @@ index 4304594..2ef8580 100644
 +    display: none;
    }
  </style>
+diff --git a/src/components/BGR/Keys.vue b/src/components/BGR/Keys.vue
+index d970b75..f30ef82 100644
+--- a/src/components/BGR/Keys.vue
++++ b/src/components/BGR/Keys.vue
+@@ -7,21 +7,44 @@
+         <th>Game</th>
+         <th>Key</th>
+       </tr>
+-      <tr v-for="(name, key) in keys" :key="key" class="key">
++      <tr v-for="[key, name] in visibleEntries" :key="key" class="key">
+         <td>{{ name }}</td>
+         <td>{{ key }}</td>
+       </tr>
+     </table>
++
++    <button v-if="totalKeys > visibleLimit" type="button" class="button bgr__keys-more" @click="visibleLimit += 500">
++      {{ $t('mass-editor-more', { n: totalKeys - visibleLimit }) }}
++    </button>
+   </div>
+ </template>
+ 
+ <script>
++  // A bot can hold thousands of queued/used keys; rendering every
++  // row at once froze the modal. Cap the first render and expand
++  // on demand (confirm/copy still act on the full set).
++  const MAX_VISIBLE_KEYS = 100;
++
+   export default {
+     name: 'BgrKeys',
+     props: { keys: Object },
++    data() {
++      return { visibleLimit: MAX_VISIBLE_KEYS };
++    },
+     computed: {
++      totalKeys() {
++        return Object.keys(this.keys).length;
++      },
+       noKeys() {
+-        return Object.keys(this.keys).length === 0;
++        return this.totalKeys === 0;
++      },
++      visibleEntries() {
++        return Object.entries(this.keys).slice(0, this.visibleLimit);
++      },
++    },
++    watch: {
++      keys() {
++        this.visibleLimit = MAX_VISIBLE_KEYS;
+       },
+     },
+   };
+@@ -33,6 +56,11 @@
+     text-align: center;
+   }
+ 
++  .bgr__keys-more {
++    display: block;
++    margin: 0.8em auto 0;
++  }
++
+   .bgr__table {
+     min-width: 100%;
+     text-align: center;
 diff --git a/src/components/Bot/Action.vue b/src/components/Bot/Action.vue
 index 873a459..b42d35e 100644
 --- a/src/components/Bot/Action.vue
@@ -2886,7 +3286,7 @@ index 873a459..b42d35e 100644
    }
  </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..76872cc 100644
+index a5425fc..e99fd4f 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
 @@ -1,105 +1,29 @@
@@ -3007,7 +3407,7 @@ index a5425fc..76872cc 100644
        },
      },
    };
-@@ -107,28 +31,102 @@
+@@ -107,28 +31,103 @@
  
  <style lang="scss" scoped>
    .bot {
@@ -3034,7 +3434,8 @@ index a5425fc..76872cc 100644
 +       card spotlight's fixed-attachment gradient coordinates. */
 +    top: 0;
 +    transition: top 0.28s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.28s;
-+    animation-delay: calc(var(--i, 0) * 70ms);
++    /* Capped: at 100 bots the last card waited ~7s invisible. */
++    animation-delay: min(calc(var(--i, 0) * 70ms), 840ms);
 +  }
 +
 +  /* Hover lift + press (user-approved polish preview 2026-12-13) */
@@ -3120,7 +3521,7 @@ index a5425fc..76872cc 100644
      overflow: hidden;
    }
  
-@@ -140,34 +138,69 @@
+@@ -140,34 +139,69 @@
    }
  
    .bot__status-property--name {
@@ -3818,10 +4219,10 @@ index f0fd337..5940bcb 100644
 -</style>
 diff --git a/src/components/Config/Fields/EnumDropdown.vue b/src/components/Config/Fields/EnumDropdown.vue
 new file mode 100644
-index 0000000..2c5cdf0
+index 0000000..e5e5be2
 --- /dev/null
 +++ b/src/components/Config/Fields/EnumDropdown.vue
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,324 @@
 +<template>
 +  <div class="enum-dropdown" :class="{ 'enum-dropdown--open': open }">
 +    <button
@@ -3975,6 +4376,9 @@ index 0000000..2c5cdf0
 +          case 'Escape':
 +            if (this.open) {
 +              event.preventDefault();
++              // Keep the press from reaching the modal's Escape
++              // handler: it was meant for this dropdown only.
++              event.stopPropagation();
 +              this.close(true);
 +            }
 +            break;
@@ -4004,6 +4408,7 @@ index 0000000..2c5cdf0
 +            break;
 +          case 'Escape':
 +            event.preventDefault();
++            event.stopPropagation();
 +            this.close(true);
 +            break;
 +          case 'Tab':
@@ -7721,10 +8126,10 @@ index 0000000..4b60236
 +</style>
 diff --git a/src/components/XRF/Log.vue b/src/components/XRF/Log.vue
 new file mode 100644
-index 0000000..baabd07
+index 0000000..95fbb50
 --- /dev/null
 +++ b/src/components/XRF/Log.vue
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,499 @@
 +<template>
 +  <div class="terminal-container">
 +    <div class="form-item">
@@ -7994,6 +8399,17 @@ index 0000000..baabd07
 +        const previousHeight = terminal ? terminal.scrollHeight : 0;
 +        const previousTop = terminal ? terminal.scrollTop : 0;
 +        this.renderStart = Math.max(0, this.renderStart - WINDOW_STEP);
++        // Cap the window: repeated scroll-up used to grow it to
++        // the whole 2000-line log (expandWindowDown already trims
++        // the top). Trim the bottom only when the reader is
++        // nowhere near it; the bottom spacer keeps the scrollbar
++        // span, and scrolling back down re-expands.
++        if (this.renderEnd - this.renderStart > WINDOW_MAX && terminal) {
++          const renderedBottom = terminal.scrollHeight - this.bottomSpacerHeight;
++          if (terminal.scrollTop + terminal.clientHeight < renderedBottom - 1000) {
++            this.renderEnd = this.renderStart + WINDOW_STEP;
++          }
++        }
 +        // Keep the reader on the same line: the added rows and the
 +        // shrunken spacer change the height by a measured delta.
 +        this.$nextTick(() => {
@@ -18750,7 +19166,7 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..0076df3 100644
+index a23a71d..86a8948 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
 @@ -12,6 +12,14 @@ export const BotStatus = {
@@ -18768,7 +19184,7 @@ index a23a71d..0076df3 100644
      this.name = data.BotName;
      this.nickname = data.Nickname;
      this.steamid = data.s_SteamID;
-@@ -20,20 +28,46 @@ export class Bot {
+@@ -20,20 +28,52 @@ export class Bot {
      this.walletBalance = data.WalletBalance;
      this.walletBalanceDelayed = data.WalletBalanceDelayed;
      this.walletCurrency = data.WalletCurrency;
@@ -18790,6 +19206,12 @@ index a23a71d..0076df3 100644
 +    this.playingBlocked = data.PlayingBlocked || false;
 +    this.playingBlockedAppID = data.PlayingBlockedAppID || 0;
 +    this.playingBlockedGameName = data.PlayingBlockedGameName || '';
++
++    // Badge discovery throttled by Steam (HTTP 429): the server
++    // reports the flag plus the epoch second the next discovery is
++    // due. Older servers without the fields read as not blocked.
++    this.badgeRateLimited = data.BadgeRateLimited || false;
++    this.badgeDiscoveryBlockedUntil = data.BadgeDiscoveryBlockedUntil || null;
  
      this.paused = data.CardsFarmer.Paused;
      this.gamesToFarm = data.CardsFarmer.GamesToFarm;
@@ -18816,7 +19238,7 @@ index a23a71d..0076df3 100644
      if (!this.active) return BotStatus.DISABLED;
      if (!this.isConnected) return BotStatus.OFFLINE;
      if (this.paused || this.timeRemaining === '00:00:00') return BotStatus.ONLINE;
-@@ -42,10 +76,26 @@ export class Bot {
+@@ -42,15 +82,47 @@ export class Bot {
    }
  
    get statusText() {
@@ -18845,7 +19267,28 @@ index a23a71d..0076df3 100644
      if (this.status === 'disabled' && this.requiredInput !== 0) return Vue.i18n.translate('bot-status-input');
  
      return statusText;
-@@ -128,6 +178,6 @@ export class Bot {
+   }
+ 
++  // Honest badge-discovery state for the bot details view: null
++  // when discovery is not throttled, otherwise when it resumes
++  // (server estimate, local time) or a plain rate-limited note
++  // when the server sent no deadline.
++  get badgeDiscoveryText() {
++    if (!this.badgeRateLimited) return null;
++    const until = Number(this.badgeDiscoveryBlockedUntil);
++    if (Number.isFinite(until) && until > 0) {
++      const when = new Date(until * 1000);
++      if (!Number.isNaN(when.getTime())) {
++        return `Badge discovery blocked until ${when.toLocaleString(Vue.i18n.locale)}`;
++      }
++    }
++    return 'Badge discovery rate-limited (HTTP 429)';
++  }
++
+   get avatarURL() {
+     if (!this.avatarHash) return (window.__BASE_PATH__) ? `${window.__BASE_PATH__}images/defaultAvatar.jpg` : '/images/defaultAvatar.jpg';
+     return `https://avatars.akamai.steamstatic.com/${this.avatarHash}_full.jpg`;
+@@ -128,6 +200,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
@@ -20774,7 +21217,7 @@ index 0000000..3d514aa
 +	}
 +}
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..bd156db 100644
+index 1ce4eb8..9cd1036 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,15 +1,19 @@
@@ -20818,7 +21261,7 @@ index 1ce4eb8..bd156db 100644
  
  	&:last-child {
  		margin-bottom: 0;
-@@ -40,3 +42,146 @@
+@@ -40,3 +42,140 @@
  	box-sizing: border-box;
  	height: 100%;
  }
@@ -20906,20 +21349,14 @@ index 1ce4eb8..bd156db 100644
 +	}
 +}
 +
-+/* Bot copy modal: like bot config, the action buttons stick
-+   inside the card instead of floating fixed at the viewport bottom,
-+   detached from the modal (and over the mobile nav/pills). */
-+.main-container--bot-copy .container:has(.config-editor) > .form-item {
-+	bottom: 1rem;
-+	position: sticky;
-+	z-index: 200;
-+}
-+
-+/* Bot create modal: the slim form is short, so its Create/Cancel
-+   row stays in normal flow below the note with a clear gap.
++/* Bot create/copy modals: both slim forms are short (three
++   fields), so the action row stays in normal flow below the
++   last field/note with a clear gap, same spacing rhythm.
 +   Sticky positioning made the buttons float up over the note
-+   text on shorter/mobile viewports (user report 2026-12-19). */
-+.main-container--bot-create .container:has(.config-editor) > .form-item {
++   (create, user report 2026-12-19) and over the last field
++   (copy) on shorter viewports. */
++.main-container--bot-create .container:has(.config-editor) > .form-item,
++.main-container--bot-copy .container:has(.config-editor) > .form-item {
 +	margin-top: 1.4rem;
 +	position: static;
 +}
@@ -21217,10 +21654,10 @@ index 0807289..0fa050f 100644
 +}
 diff --git a/src/style/_mass-editor.scss b/src/style/_mass-editor.scss
 new file mode 100644
-index 0000000..02b129e
+index 0000000..45f0c75
 --- /dev/null
 +++ b/src/style/_mass-editor.scss
-@@ -0,0 +1,817 @@
+@@ -0,0 +1,843 @@
 +/* Mass Editor "Modern cards" redesign (user-approved preview
 +   2026-12-12): one scrolling page, stepper pill on top, four
 +   stacked cards (Bots / Properties / Values / Check) in the same
@@ -21710,9 +22147,30 @@ index 0000000..02b129e
 +	background: var(--cfg-field);
 +	border: 1.5px solid transparent;
 +	border-radius: 12px;
++	/* Chips wrap inside the box at any width: the shared
++	   multiselect partial pins a fixed 30/33px height on
++	   laptop-sized viewports, so two chip rows overflowed the
++	   box; height:auto + wrapping lets it grow instead. */
++	box-sizing: border-box;
++	flex-wrap: wrap;
++	height: auto;
 +	min-height: 2.9rem;
 +	padding: 0.5rem 2.6rem 0.5rem 0.95rem;
++	row-gap: 0.15rem;
 +	transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
++}
++
++/* Let the chips themselves be the flex items so they wrap;
++   the library wrapper span would otherwise refuse to shrink
++   and push the row past the card edge. */
++.mass-editor-page .multiselect__tags-wrap {
++	display: contents;
++}
++
++.mass-editor-page .multiselect__tags > .multiselect__input {
++	flex: 1 1 8rem;
++	min-width: 0;
++	width: auto;
 +}
 +
 +.mass-editor-page .multiselect--active .multiselect__tags {
@@ -21731,10 +22189,15 @@ index 0000000..02b129e
 +.mass-editor-page .multiselect__tag {
 +	background: var(--mass-ink);
 +	border-radius: 999px;
++	box-sizing: border-box;
 +	color: var(--mass-on-ink);
 +	font-size: 0.82rem;
 +	font-weight: 600;
 +	margin: 0.15rem 0.45rem 0.15rem 0;
++	/* A long property name on a narrow phone wraps inside its
++	   chip instead of widening the box. */
++	max-width: 100%;
++	overflow-wrap: anywhere;
 +	padding: 0.42rem 1.9rem 0.42rem 0.95rem;
 +}
 +
@@ -23486,6 +23949,34 @@ index 0000000..dd9f4a4
 +  if (/^\/(setup|welcome)([/?#]|$)/.test(target)) return null;
 +  return target;
 +}
+diff --git a/src/utils/sensitiveCommand.js b/src/utils/sensitiveCommand.js
+new file mode 100644
+index 0000000..0bdeaa8
+--- /dev/null
++++ b/src/utils/sensitiveCommand.js
+@@ -0,0 +1,22 @@
++// Commands whose arguments are secrets (Guard codes, passwords,
++// game keys): never kept in terminal history, and masked in the
++// terminal echo. Every redeem form, aliases included: r and r^
++// leaked the key into the echo and the history while
++// redeem/redeem^ were masked. encrypt/hash take a plaintext
++// password as their argument; the server implements them even
++// though they are deliberately unlisted on the Commands page,
++// and they leaked the same way.
++const sensitiveCommands = ['input', 'redeem', 'redeem^', 'r', 'r^', 'encrypt', 'hash'];
++
++export function isSensitiveCommand(command) {
++  // A leading '!' is the chat-style command prefix; it must not
++  // smuggle a secret past the mask.
++  const name = command.trim().replace(/^!/, '').split(/\s+/)[0].toLowerCase();
++  return sensitiveCommands.includes(name);
++}
++
++export function maskCommand(command) {
++  if (!isSensitiveCommand(command)) return command;
++  const parts = command.trim().split(/\s+/);
++  return `${parts[0]} ••••••`;
++}
 diff --git a/src/utils/storage.js b/src/utils/storage.js
 index 433792c..cc6a082 100644
 --- a/src/utils/storage.js
@@ -24374,7 +24865,7 @@ index 48d515c..b5e7fd5 100644
    }
  </style>
 diff --git a/src/views/Commands.vue b/src/views/Commands.vue
-index 45901f5..ac01bb1 100644
+index 45901f5..0f59828 100644
 --- a/src/views/Commands.vue
 +++ b/src/views/Commands.vue
 @@ -10,7 +10,7 @@
@@ -24386,7 +24877,7 @@ index 45901f5..ac01bb1 100644
              @input="command = $event.target.value"
              @keydown.enter="sendCommand"
              @keydown.tab.prevent="autocomplete"
-@@ -31,9 +31,27 @@
+@@ -31,9 +31,15 @@
  <script>
    import { mapGetters } from 'vuex';
    import * as storage from '../utils/storage';
@@ -24395,28 +24886,16 @@ index 45901f5..ac01bb1 100644
    import getSelectedText from '../utils/getSelectedText';
 -  import createVirtualDOM from '../utils/createVirtualDOM';
 +  import commandsList from '../utils/commandsList';
++  import { isSensitiveCommand, maskCommand } from '../utils/sensitiveCommand';
 +
-+  // Commands whose arguments are secrets (Guard codes, passwords,
-+  // game keys): never kept in history, and masked in the terminal
-+  // echo. History itself is memory-only now - it used to persist
-+  // every command, codes and keys included, in localStorage.
-+  // Every redeem form, aliases included: r and r^ leaked the key
-+  // into the echo and the history while redeem/redeem^ were masked.
-+  const sensitiveCommands = ['input', 'redeem', 'redeem^', 'r', 'r^'];
-+
-+  function isSensitiveCommand(command) {
-+    return sensitiveCommands.includes(command.trim().split(/\s+/)[0].toLowerCase());
-+  }
-+
-+  function maskCommand(command) {
-+    if (!isSensitiveCommand(command)) return command;
-+    const parts = command.trim().split(/\s+/);
-+    return `${parts[0]} ••••••`;
-+  }
++  // History itself is memory-only now - it used to persist every
++  // command, codes and keys included, in localStorage. Sensitive
++  // commands (see utils/sensitiveCommand) are never added to it
++  // and are masked in the echo.
  
    class CommandsCache {
      constructor(maxLength) {
-@@ -50,23 +68,21 @@
+@@ -50,23 +56,21 @@
      }
  
      add(el) {
@@ -24446,7 +24925,7 @@ index 45901f5..ac01bb1 100644
      }
  
      clear() {
-@@ -79,7 +95,7 @@
+@@ -79,7 +83,7 @@
      name: 'Commands',
      metaInfo() {
        return {
@@ -24455,7 +24934,7 @@ index 45901f5..ac01bb1 100644
        };
      },
      data() {
-@@ -88,18 +104,18 @@
+@@ -88,18 +92,18 @@
          log: [],
          commandHistory: new CommandsCache(20),
          commandHistoryIndex: -1,
@@ -24477,7 +24956,7 @@ index 45901f5..ac01bb1 100644
            { command: 'oa', description: this.$t('terminal-command-oa') },
            { command: 'r', description: this.$t('terminal-command-r') },
            { command: 'r^', description: this.$t('terminal-command-r-mode') },
-@@ -189,9 +205,10 @@
+@@ -189,9 +193,10 @@
          switch (this.currentParameter.toLowerCase()) {
            case '[bot]':
            case '[bots]':
@@ -24489,7 +24968,7 @@ index 45901f5..ac01bb1 100644
  
              // eslint-disable-next-line no-case-declarations
              const suggestedBot = [...this.$store.getters['bots/bots'].map(bot => bot.name), ...botGroups]
-@@ -209,7 +226,7 @@
+@@ -209,7 +214,7 @@
                  .find(name => name.toLowerCase().startsWith(this.currentParameterValue.toLowerCase()));
              }
  
@@ -24498,7 +24977,7 @@ index 45901f5..ac01bb1 100644
                return ['FD', 'FF', 'FKMD', 'SD', 'SF', 'SI', 'SKMG', 'V']
                  .find(name => name.toLowerCase().startsWith(this.currentParameterValue.toLowerCase()));
              }
-@@ -240,9 +257,8 @@
+@@ -240,9 +245,8 @@
          });
        },
      },
@@ -24509,7 +24988,7 @@ index 45901f5..ac01bb1 100644
      },
      mounted() {
        this.log.push({ type: 'in', time: this.getTimestamp(), message: this.$t('commands-default') });
-@@ -260,8 +276,9 @@
+@@ -260,8 +264,9 @@
  
          const response = { type: 'in', time: '...', message: '...' };
  
@@ -24520,7 +24999,7 @@ index 45901f5..ac01bb1 100644
  
          try {
            const result = await this.executeCommand(commandToExecute);
-@@ -311,9 +328,9 @@
+@@ -311,9 +316,9 @@
  
            this.command = [...splitCommand.slice(0, -1), [...splitCurrentParameter.slice(0, -1), this.suggestedParameterValue].join(',')].join(' ');
          } else if (this.command === 'oa') {
@@ -24532,7 +25011,7 @@ index 45901f5..ac01bb1 100644
          } else if (this.command === 'r') {
            this.command = 'redeem';
          } else if (this.command === 'r^') {
-@@ -368,34 +385,6 @@
+@@ -368,34 +373,6 @@
          this.removeBeforeCursor();
          this.jumpToStart();
        },
@@ -25907,10 +26386,10 @@ index 2d52b17..4977f2b 100644
      },
 diff --git a/src/views/XRFBans.vue b/src/views/XRFBans.vue
 new file mode 100644
-index 0000000..8f6dd36
+index 0000000..edf3591
 --- /dev/null
 +++ b/src/views/XRFBans.vue
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,250 @@
 +<template>
 +  <main class="main-container" :class="{ 'main-container--fullheight': !embedded, 'xrf-bans-embedded': embedded }">
 +    <div class="container xrf-bans-card">
@@ -25941,7 +26420,7 @@ index 0000000..8f6dd36
 +      </div>
 +
 +      <div v-else class="xrf-bans">
-+        <div v-for="bannedIp in bannedIps" :key="bannedIp" class="ban">
++        <div v-for="bannedIp in visibleBannedIps" :key="bannedIp" class="ban">
 +          <p class="ban__ip">{{ bannedIp }}</p>
 +          <div class="ban__buttons">
 +            <button v-tooltip="$t('xrf-bans-copy')" type="button" class="ban__button" :aria-label="$t('xrf-bans-copy')" @click="copyIp(bannedIp)">
@@ -25953,6 +26432,9 @@ index 0000000..8f6dd36
 +            </button>
 +          </div>
 +        </div>
++        <button v-if="bannedIps.length > visibleLimit" type="button" class="button xrf-bans__more" @click="visibleLimit += 100">
++          {{ $t('mass-editor-more', { n: bannedIps.length - visibleLimit }) }}
++        </button>
 +      </div>
 +    </div>
 +  </main>
@@ -25978,7 +26460,16 @@ index 0000000..8f6dd36
 +        removing: false,
 +        removingAll: false,
 +        bannedIps: [],
++        // A long ban list rendered every pill (with tooltips) at
++        // once; cap the first render, expand on demand. Remove-all
++        // still acts on the full list.
++        visibleLimit: 100,
 +      };
++    },
++    computed: {
++      visibleBannedIps() {
++        return this.bannedIps.slice(0, this.visibleLimit);
++      },
 +    },
 +    created() {
 +      this.refresh();
@@ -26098,6 +26589,10 @@ index 0000000..8f6dd36
 +    height: 38px;
 +    justify-content: center;
 +    width: 38px;
++  }
++
++  .xrf-bans__more {
++    justify-self: center;
 +  }
 +
 +  .xrf-bans {
@@ -26423,7 +26918,7 @@ index 0000000..77968d2
 +  };
 +</script>
 diff --git a/src/views/modals/Bot.vue b/src/views/modals/Bot.vue
-index 15878f1..6f044c2 100644
+index 15878f1..cfa85b5 100644
 --- a/src/views/modals/Bot.vue
 +++ b/src/views/modals/Bot.vue
 @@ -3,9 +3,9 @@
@@ -26438,9 +26933,11 @@ index 15878f1..6f044c2 100644
        </div>
  
        <div class="bot-profile__meta">
-@@ -17,20 +17,20 @@
+@@ -16,21 +16,22 @@
+           <div v-if="bot.walletInfo" class="bot-profile__wallet pull-right">{{ bot.walletInfo }}</div>
          </div>
          <p class="bot-profile__status">{{ bot.statusText }}</p>
++        <p v-if="bot.badgeDiscoveryText" class="bot-profile__badge-blocked">{{ bot.badgeDiscoveryText }}</p>
        </div>
 +    </div>
  
@@ -26469,7 +26966,7 @@ index 15878f1..6f044c2 100644
      </div>
  
      <div class="bot-farming-info">
-@@ -45,12 +45,13 @@
+@@ -45,12 +46,13 @@
  
  <script>
    import { mapGetters } from 'vuex';
@@ -26485,7 +26982,7 @@ index 15878f1..6f044c2 100644
    import getUserInputType from '../../utils/getUserInputType';
  
    export default {
-@@ -58,17 +59,17 @@
+@@ -58,17 +60,17 @@
      components: {
        BotAction, BotFarmingInfo, BotGames, BotLink,
      },
@@ -26506,7 +27003,7 @@ index 15878f1..6f044c2 100644
        },
        gamesRemaining() {
          if (this.bot.status !== 'farming') return '-';
-@@ -79,42 +80,66 @@
+@@ -79,42 +81,66 @@
          return this.bot.cardsRemaining;
        },
      },
@@ -26589,7 +27086,7 @@ index 15878f1..6f044c2 100644
        },
      },
    };
-@@ -122,23 +147,22 @@
+@@ -122,23 +148,22 @@
  
  <style lang="scss">
    .bot-profile {
@@ -26620,7 +27117,7 @@ index 15878f1..6f044c2 100644
      width: 100%;
    }
  
-@@ -147,22 +171,28 @@
+@@ -147,22 +172,34 @@
    }
  
    .bot-profile__info {
@@ -26649,10 +27146,16 @@ index 15878f1..6f044c2 100644
 +    color: var(--color-text-secondary);
 +    font-size: 0.85em;
 +    margin: 0.15em 0 0;
++  }
++
++  .bot-profile__badge-blocked {
++    color: var(--color-text-secondary);
++    font-size: 0.8em;
++    margin: 0.15em 0 0;
    }
  
    .bot-profile__name,
-@@ -174,26 +204,31 @@
+@@ -174,26 +211,31 @@
      width: 100%;
    }
  
@@ -27044,9 +27547,18 @@ index a6a055c..0000000
 -  }
 -</style>
 diff --git a/src/views/modals/BotBGR.vue b/src/views/modals/BotBGR.vue
-index 6f74261..7f315a7 100644
+index 6f74261..730458e 100644
 --- a/src/views/modals/BotBGR.vue
 +++ b/src/views/modals/BotBGR.vue
+@@ -6,7 +6,7 @@
+       <FontAwesomeIcon icon="spinner" size="lg" spin></FontAwesomeIcon>
+     </h3>
+ 
+-    <BgrStatus v-if="!loading && state === 'input'" :usedKeys="usedKeys" :unusedKeys="unusedKeys" @reset="showReset" @show-unused="state = 'unusedKeys'" @show-used="state = 'usedKeys'"></BgrStatus>
++    <BgrStatus v-if="!loading && isLoadedForBot && state === 'input'" :usedKeys="usedKeys" :unusedKeys="unusedKeys" @reset="showReset" @show-unused="state = 'unusedKeys'" @show-used="state = 'usedKeys'"></BgrStatus>
+ 
+     <div v-if="!loading && state === 'input' && bot.bgrCount !== 0" class="bgr__info">
+       <div v-if="bot.isConnected" class="bgr__info-icon">
 @@ -21,7 +21,7 @@
      </div>
  
@@ -27056,7 +27568,7 @@ index 6f74261..7f315a7 100644
        <BgrCheck v-if="state === 'check'" :keys="keys" :title="$t('bgr-check', { n: foundKeysCount })" :bot="bot" :confirming="confirming" @confirm="onConfirm" @cancel="onCancel"></BgrCheck>
        <BgrReset v-if="state === 'reset'" :title="$t('bgr-reset')" :resetting="resetting" @reset="onReset" @cancel="onCancel"></BgrReset>
        <BgrSummary v-if="state === 'summary'" :keys="summaryKeys" :title="$t('bgr-summary-success', { n: addedKeysCount })" @back="$parent.back()"></BgrSummary>
-@@ -37,17 +37,20 @@
+@@ -37,17 +37,22 @@
    import BgrReset from '../../components/BGR/Reset.vue';
    import BgrStatus from '../../components/BGR/Status.vue';
    import BgrSummary from '../../components/BGR/Summary.vue';
@@ -27074,16 +27586,42 @@ index 6f74261..7f315a7 100644
          confirming: false,
          resetting: false,
 +        loadSequence: 0,
++        loadedBotName: null,
++        checkedBotName: null,
          state: 'input',
          unusedKeys: {},
          usedKeys: {},
-@@ -75,32 +78,58 @@
+@@ -59,6 +64,12 @@
+       bot() {
+         return this.$store.getters['bots/bot'](this.$route.params.bot);
+       },
++      botName() {
++        return this.bot ? this.bot.name : null;
++      },
++      isLoadedForBot() {
++        return !!this.bot && this.loadedBotName === this.bot.name;
++      },
+       foundKeysCount() {
+         return Object.keys(this.keys).length;
+       },
+@@ -71,36 +82,91 @@
+       },
+     },
+     watch: {
+-      $route: {
++      // Watch the bot name, not the route: a deep link/refresh can
++      // create this modal before the first bots poll lands, and a
++      // route watcher that returned early then never fired again
++      // (spinner forever). The name only changes on a real switch,
++      // so polls replacing the bot object never reload.
++      botName: {
          immediate: true,
-         async handler() {
-           if (!this.bot) return;
+-        async handler() {
+-          if (!this.bot) return;
++        async handler(botName) {
++          if (!botName) return;
 +          // Arrows can switch bots mid-load: discard stale results
 +          // so one bot's keys never show (or confirm) under another.
-+          const botName = this.bot.name;
 +          this.loadSequence += 1;
 +          const sequence = this.loadSequence;
            this.loading = true;
@@ -27094,6 +27632,13 @@ index 6f74261..7f315a7 100644
 +          this.state = 'input';
 +          this.keys = {};
 +          this.summaryKeys = {};
++          this.checkedBotName = null;
++          // Clear the previous bot's keys up front: after a switch
++          // whose load then failed, the stale counts stayed on
++          // screen and Reset deleted the NEW bot's keys.
++          this.unusedKeys = {};
++          this.usedKeys = {};
++          this.loadedBotName = null;
 +          // Pasted keys belong to the previous bot: never carry
 +          // them across a switch.
 +          this.$nextTick(() => {
@@ -27101,11 +27646,17 @@ index 6f74261..7f315a7 100644
 +          });
 +          try {
 +            const { UnusedKeys, UsedKeys } = await this.loadBGR(botName);
-+            if (sequence !== this.loadSequence) return;
-+            this.unusedKeys = UnusedKeys;
-+            this.usedKeys = UsedKeys;
++            if (sequence !== this.loadSequence || this.botName !== botName) return;
++            this.unusedKeys = UnusedKeys || {};
++            this.usedKeys = UsedKeys || {};
++            this.loadedBotName = botName;
 +          } catch (err) {
-+            if (sequence === this.loadSequence) this.$error(err.message);
++            if (sequence === this.loadSequence) {
++              this.unusedKeys = {};
++              this.usedKeys = {};
++              this.loadedBotName = null;
++              this.$error(err.message);
++            }
 +          } finally {
 +            if (sequence === this.loadSequence) this.loading = false;
 +          }
@@ -27123,15 +27674,27 @@ index 6f74261..7f315a7 100644
 +        const input = this.$refs.bgrInput;
 +        return !!(input && input.userInput && input.userInput.trim());
 +      },
++      // Escape steps back from a confirm/summary sub-state to the
++      // input instead of closing the whole modal (Modal asks the
++      // child first). Returns true when handled.
++      onEscape() {
++        if (this.state === 'input') return false;
++        if (this.confirming || this.resetting) return true;
++        this.state = 'input';
++        return true;
++      },
 +      async loadBGR(botName) {
 +        return (await this.$http.get(`bot/${encodeURIComponent(botName)}/gamesToRedeemInBackground`))[botName];
        },
        onCheck(keys) {
          this.keys = keys;
++        this.checkedBotName = this.botName;
          this.state = 'check';
        },
        async onConfirm() {
 +        if (this.confirming || !this.bot) return;
++        // Confirm only the keys checked for this bot.
++        if (this.checkedBotName !== this.bot.name) return;
 +        const botName = this.bot.name;
          this.confirming = true;
  
@@ -27147,11 +27710,17 @@ index 6f74261..7f315a7 100644
          } finally {
            this.confirming = false;
          }
-@@ -112,12 +141,17 @@
+@@ -109,15 +175,23 @@
+         this.state = 'input';
+       },
+       showReset() {
++        // Reset is only reachable from counts loaded for this bot.
++        if (!this.isLoadedForBot) return;
          this.state = 'reset';
        },
        async onReset() {
 +        if (this.resetting || !this.bot) return;
++        if (!this.isLoadedForBot) return;
 +        const botName = this.bot.name;
          this.resetting = true;
  
@@ -27167,7 +27736,7 @@ index 6f74261..7f315a7 100644
            this.resetting = false;
            this.state = 'input';
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..dd513a9 100644
+index 35922a2..79b31c8 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
 @@ -1,30 +1,59 @@
@@ -27282,7 +27851,7 @@ index 35922a2..dd513a9 100644
          fields: [],
          model: {},
          categories: botCategories,
-@@ -56,13 +110,31 @@
+@@ -56,48 +110,94 @@
      },
      computed: {
        ...mapGetters({
@@ -27294,6 +27863,9 @@ index 35922a2..dd513a9 100644
        bot() {
          return this.$store.getters['bots/bot'](this.$route.params.bot);
        },
++      botName() {
++        return this.bot ? this.bot.name : null;
++      },
 +      isLoaded() {
 +        return !this.loading && !this.loadError && !!this.bot && this.loadedBotName === this.bot.name;
 +      },
@@ -27314,8 +27886,20 @@ index 35922a2..dd513a9 100644
 +      },
      },
      watch: {
-       $route: {
-@@ -73,31 +145,49 @@
+-      $route: {
++      // Watch the bot name, not the route: a deep link/refresh can
++      // create this modal before the first bots poll lands, and a
++      // route watcher that returned early then never fired again
++      // (the modal sat empty). The name also only changes on a
++      // real bot switch, so polls replacing the bot object never
++      // reload over unsaved edits.
++      botName: {
+         immediate: true,
+-        async handler() {
+-          if (!this.bot) return;
++        async handler(botName) {
++          if (!botName) return;
+           await this.loadConfig();
          },
        },
      },
@@ -27331,6 +27915,7 @@ index 35922a2..dd513a9 100644
 +        // and discard stale results: the old early-return kept bot
 +        // A's model on screen under bot B, and Save then posted
 +        // A's config onto B.
++        if (!this.bot) return;
 +        const botName = this.bot.name;
 +        this.loadSequence += 1;
 +        const sequence = this.loadSequence;
@@ -27373,7 +27958,7 @@ index 35922a2..dd513a9 100644
  
            // if we got routed to bot-config with params, we propably
            // came from PasswordEncrypt.vue and want to set password data from params
-@@ -111,8 +201,12 @@
+@@ -111,8 +211,12 @@
              }
            }
  
@@ -27387,7 +27972,7 @@ index 35922a2..dd513a9 100644
              SteamLogin: { placeholder: this.$t('keep-unchanged') },
              SteamPassword: { placeholder: this.$t('keep-unchanged') },
              SteamParentalCode: { placeholder: this.$t('keep-unchanged') },
-@@ -128,34 +222,79 @@
+@@ -128,34 +232,79 @@
  
            // Sort the config properties alphabetically to make them easier to find when not using config categories
            if (!this.displayCategories) this.fields = this.fields.sort((a, b) => a.paramName.localeCompare(b.paramName));
@@ -27419,19 +28004,19 @@ index 35922a2..dd513a9 100644
 +        // route moved on while the save was being prepared.
 +        const botName = this.loadedBotName;
 +        if (!botName || !this.bot || this.bot.name !== botName) return;
++
++        if (this.$refs.editor && !this.$refs.editor.flushPending()) {
++          this.$error(this.$t('config-invalid-values'));
++          return;
++        }
  
 -        if (this.model.Name === 'ASF') {
 -          this.$error(this.$t('bot-create-name-asf'));
-+        if (this.$refs.editor && !this.$refs.editor.flushPending()) {
++        if (this.$refs.editor && !this.$refs.editor.isValid) {
 +          this.$error(this.$t('config-invalid-values'));
            return;
          }
  
-+        if (this.$refs.editor && !this.$refs.editor.isValid) {
-+          this.$error(this.$t('config-invalid-values'));
-+          return;
-+        }
-+
 +        if (this.model.Name && this.model.Name !== botName) {
 +          const nameError = botNameError(this.model.Name);
 +          if (nameError === 'reserved') {
@@ -27476,7 +28061,7 @@ index 35922a2..dd513a9 100644
          } catch (err) {
            this.$error(err.message);
          } finally {
-@@ -163,7 +302,8 @@
+@@ -163,7 +312,8 @@
          }
        },
        async onDownload() {
@@ -27486,7 +28071,7 @@ index 35922a2..dd513a9 100644
        },
      },
    };
-@@ -173,4 +313,15 @@
+@@ -173,4 +323,15 @@
    .main-container--bot-config {
      max-width: 1000px;
    }
@@ -27503,10 +28088,10 @@ index 35922a2..dd513a9 100644
 +  }
  </style>
 diff --git a/src/views/modals/BotCopy.vue b/src/views/modals/BotCopy.vue
-index 45d2298..3c0aa17 100644
+index 45d2298..6a59d76 100644
 --- a/src/views/modals/BotCopy.vue
 +++ b/src/views/modals/BotCopy.vue
-@@ -2,18 +2,54 @@
+@@ -2,20 +2,56 @@
    <main v-if="bot" class="main-container main-container--bot-copy">
      <h2 class="title">{{ $t('bot-new') }}</h2>
  
@@ -27516,10 +28101,10 @@ index 45d2298..3c0aa17 100644
 +      <div class="bot-create-progress__spinner">
 +        <FontAwesomeIcon icon="spinner" size="3x" spin></FontAwesomeIcon>
 +      </div>
-+
-+      <p class="bot-create-progress__status">{{ statusText }}</p>
  
 -      <ConfigEditor :fields="fields" :model="model" :categories="displayCategories ? categories : null"></ConfigEditor>
++      <p class="bot-create-progress__status">{{ statusText }}</p>
++
 +      <div class="form-item">
 +        <label class="form-item__label" for="guard-code">{{ $t('bot-create-code-label') }}</label>
 +        <input id="guard-code" v-model="guardCode" class="form-item__input" type="text" autocomplete="one-time-code" @keyup.enter="submitCode">
@@ -27565,8 +28150,11 @@ index 45d2298..3c0aa17 100644
 +          <button class="button button--confirm" @click="onCreate">{{ $t('create') }}</button>
 +
            <router-link v-slot="{ navigate }" custom :to="{ name: 'bot-config', params: { bot: bot.name } }">
-             <button class="button button--cancel pull-right" @click="navigate">{{ $t('cancel') }}</button>
+-            <button class="button button--cancel pull-right" @click="navigate">{{ $t('cancel') }}</button>
++            <button class="button button--cancel" @click="navigate">{{ $t('cancel') }}</button>
            </router-link>
+         </div>
+       </div>
 @@ -26,14 +62,18 @@
  <script>
    import { mapGetters } from 'vuex';
@@ -27588,7 +28176,7 @@ index 45d2298..3c0aa17 100644
      data() {
        const fields = [
          {
-@@ -48,20 +88,18 @@
+@@ -48,23 +88,22 @@
            param: 'SteamLogin',
            paramName: 'SteamLogin',
            type: 'string',
@@ -27611,11 +28199,33 @@ index 45d2298..3c0aa17 100644
          categories: newBotCategories,
          fields,
          model: {},
-@@ -81,47 +119,71 @@
++        sourceBotName: null,
+       };
+     },
+     computed: {
+@@ -75,53 +114,88 @@
+       bot() {
+         return this.$store.getters['bots/bot'](this.$route.params.bot);
+       },
++      botName() {
++        return this.bot ? this.bot.name : null;
++      },
+     },
+     watch: {
+-      $route: {
++      // Watch the bot name, not the route: a deep link/refresh can
++      // create this modal before the first bots poll lands, and a
++      // route watcher that returned early then never fired again
++      // (the form stayed empty). The name only changes on a real
++      // source switch, so polls never overwrite edits.
++      botName: {
          immediate: true,
-         async handler() {
-           if (!this.bot) return;
+-        async handler() {
+-          if (!this.bot) return;
 -          this.model = this.bot.config;
++        handler(botName) {
++          if (!botName || !this.bot) return;
++          this.sourceBotName = botName;
 +          // Deep copy: assigning the source bot's config object by
 +          // reference made every edit in this form mutate the source
 +          // bot's stored config (and Name/Login/Password overwrote it).
@@ -27632,6 +28242,8 @@ index 45d2298..3c0aa17 100644
      methods: {
        async onCreate() {
          if (this.creating) return;
++        // Only create from the source this form was loaded for.
++        if (!this.bot || this.sourceBotName !== this.bot.name) return;
  
 -        // Remove name property from config - Ugly but works
 -        const config = JSON.parse(JSON.stringify(this.model));
@@ -27702,7 +28314,7 @@ index 45d2298..3c0aa17 100644
          }
        },
      },
-@@ -137,4 +199,22 @@
+@@ -137,4 +211,22 @@
      text-align: center;
      margin-bottom: 2em;
    }

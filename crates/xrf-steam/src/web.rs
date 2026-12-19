@@ -27,6 +27,144 @@ pub fn badge_scrape_turnstile() -> std::sync::MutexGuard<'static, ()> {
     TURNSTILE.lock_recover()
 }
 
+/// The `exp` claim (Unix seconds) of a Steam access token, which
+/// is a JWT: header.payload.signature, payload base64url JSON.
+/// `None` for anything that does not parse as such — an opaque or
+/// malformed token is treated as non-expiring by the caller rather
+/// than reminted in a loop.
+pub fn access_token_expiry(token: &str) -> Option<u64> {
+    let payload = token.split('.').nth(1)?;
+    // base64url decode without padding.
+    let mut value: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut decoded: Vec<u8> = Vec::with_capacity(payload.len() * 3 / 4);
+    for byte in payload.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a' + 26),
+            b'0'..=b'9' => u32::from(byte - b'0' + 52),
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        value = (value << 6) | digit;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push((value >> bits) as u8);
+        }
+    }
+    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    claims.get("exp")?.as_u64()
+}
+
+/// True when the token's JWT expiry has passed (or is within a
+/// minute of passing, so a request started now does not ride a
+/// token that dies mid-flight). Tokens without a parseable `exp`
+/// are never "expired" here.
+pub fn access_token_expired(token: &str, now_secs: u64) -> bool {
+    access_token_expiry(token).is_some_and(|exp| exp <= now_secs.saturating_add(60))
+}
+
+/// Seconds east of UTC for the `timezoneOffset` cookie Steam uses
+/// to render dates. Was hardcoded to 25200 (UTC+7, the original
+/// operator's zone), which misreported every other install's
+/// local time to Steam. Resolution order: the
+/// `XRF_TIMEZONE_OFFSET_SECS` environment override (seconds east
+/// of UTC, e.g. 25200 or -18000), then the system zone from
+/// `/etc/localtime` (TZif), then UTC. Cached: the zone does not
+/// change under a running process in any way worth re-reading
+/// the file for on every request.
+pub fn local_timezone_offset_secs() -> i32 {
+    static OFFSET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        if let Ok(raw) = std::env::var("XRF_TIMEZONE_OFFSET_SECS") {
+            if let Ok(secs) = raw.trim().parse::<i32>() {
+                return secs.clamp(-14 * 3600, 14 * 3600);
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        std::fs::read("/etc/localtime")
+            .ok()
+            .and_then(|bytes| tzif_offset_at(&bytes, now))
+            .unwrap_or(0)
+    })
+}
+
+/// UTC offset (seconds east) in effect at `epoch` per a TZif file
+/// (the `/etc/localtime` format), or `None` for anything that
+/// does not parse. Handles TZif v1 and the v2+ 64-bit block.
+fn tzif_offset_at(bytes: &[u8], epoch: i64) -> Option<i32> {
+    fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+    fn be_i32(bytes: &[u8], at: usize) -> Option<i32> {
+        Some(i32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+    // One header (44 bytes) + data block; returns the offset and
+    // the block length so a v2 file can skip its v1 block.
+    fn block(bytes: &[u8], epoch: i64, wide: bool) -> Option<(Option<i32>, usize)> {
+        if bytes.get(0..4)? != b"TZif" {
+            return None;
+        }
+        let isutcnt = be_u32(bytes, 20)? as usize;
+        let isstdcnt = be_u32(bytes, 24)? as usize;
+        let leapcnt = be_u32(bytes, 28)? as usize;
+        let timecnt = be_u32(bytes, 32)? as usize;
+        let typecnt = be_u32(bytes, 36)? as usize;
+        let charcnt = be_u32(bytes, 40)? as usize;
+        if typecnt == 0 {
+            return None;
+        }
+        let time_size = if wide { 8 } else { 4 };
+        let leap_size = if wide { 12 } else { 8 };
+        let times_at = 44;
+        let types_at = times_at + timecnt * time_size;
+        let ttinfo_at = types_at + timecnt;
+        let total = ttinfo_at + typecnt * 6 + charcnt + leapcnt * leap_size + isstdcnt + isutcnt;
+        if bytes.len() < total {
+            return None;
+        }
+        let offset_of =
+            |index: usize| -> Option<i32> { be_i32(bytes, ttinfo_at + index.min(typecnt - 1) * 6) };
+        // Last transition at or before epoch governs; before the
+        // first transition, use the first non-DST type (the TZif
+        // convention), else type 0.
+        let mut chosen: Option<usize> = None;
+        for i in 0..timecnt {
+            let at = times_at + i * time_size;
+            let when = if wide {
+                i64::from_be_bytes(bytes.get(at..at + 8)?.try_into().ok()?)
+            } else {
+                i64::from(be_i32(bytes, at)?)
+            };
+            if when <= epoch {
+                chosen = Some(*bytes.get(types_at + i)? as usize);
+            } else {
+                break;
+            }
+        }
+        let index = match chosen {
+            Some(index) => index,
+            None => (0..typecnt)
+                .find(|&i| bytes.get(ttinfo_at + i * 6 + 4) == Some(&0))
+                .unwrap_or(0),
+        };
+        Some((offset_of(index), total))
+    }
+    let version = *bytes.get(4)?;
+    if version == 0 {
+        return block(bytes, epoch, false)?.0;
+    }
+    // v2+: skip the v1 block, read the 64-bit block after it.
+    let (_, v1_len) = block(bytes, epoch, false)?;
+    block(bytes.get(v1_len..)?, epoch, true)?.0
+}
+
 struct WebSessionInner {
     steam_id: u64,
     access_token: String,
@@ -38,6 +176,10 @@ struct WebSessionInner {
     parental_unlocked: std::sync::atomic::AtomicBool,
     /// Completed-sets badge rescrape 429 backoff deadline (#1).
     badge_backoff_until: Mutex<Option<std::time::Instant>>,
+    /// Consecutive rescrape 429s since the last success: each one
+    /// doubles the latched backoff (cap 6 h), mirroring the
+    /// discovery-side adaptive wait in xrf-core.
+    badge_backoff_streak: Mutex<u32>,
 }
 
 /// A logged-in Steam web session for one account. Cheap to clone:
@@ -170,6 +312,7 @@ impl WebSession {
             proxy: None,
             parental_unlocked: std::sync::atomic::AtomicBool::new(false),
             badge_backoff_until: Mutex::new(None),
+            badge_backoff_streak: Mutex::new(0),
         })
     }
 
@@ -238,6 +381,7 @@ impl WebSession {
             proxy: proxy.cloned(),
             parental_unlocked: std::sync::atomic::AtomicBool::new(false),
             badge_backoff_until: Mutex::new(None),
+            badge_backoff_streak: Mutex::new(0),
         });
         pool.lock_recover()
             .insert(key, std::sync::Arc::downgrade(&session.inner));
@@ -266,7 +410,7 @@ impl WebSession {
             ),
             format!("sessionid={}", self.inner.session_id),
             "Steam_Language=english".to_owned(),
-            "timezoneOffset=25200,0".to_owned(),
+            format!("timezoneOffset={},0", local_timezone_offset_secs()),
         ];
         {
             let cookies = self.inner.cookies.lock_recover();
@@ -346,9 +490,21 @@ impl WebSession {
                 break (status, body);
             };
             if status == 429 {
-                let delay = u64::from(min_delay_after_block_minutes.max(1)) * 60;
-                *self.inner.badge_backoff_until.lock_recover() =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(delay));
+                // Adaptive: consecutive 429s double the latched
+                // wait from the MinFarmingDelayAfterBlock base,
+                // capped at 6 h, instead of re-hitting a throttling
+                // endpoint at a fixed cadence forever.
+                let streak = {
+                    let mut streak = self.inner.badge_backoff_streak.lock_recover();
+                    *streak = streak.saturating_add(1).min(16);
+                    *streak
+                };
+                let base_minutes = u64::from(min_delay_after_block_minutes.max(1));
+                let delay_minutes =
+                    (base_minutes << streak.saturating_sub(1).min(4)).min(360.max(base_minutes));
+                *self.inner.badge_backoff_until.lock_recover() = Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs(delay_minutes * 60),
+                );
                 return None;
             }
             if status != 200 {
@@ -362,6 +518,7 @@ impl WebSession {
             page += 1;
         }
         *self.inner.badge_backoff_until.lock_recover() = None;
+        *self.inner.badge_backoff_streak.lock_recover() = 0;
         Some(result)
     }
 
@@ -1182,6 +1339,31 @@ mod tests {
     }
 
     #[test]
+    fn tzif_offset_reads_transitions() {
+        // Synthetic TZif v1: type 0 = UTC+7 standard, type 1 =
+        // UTC+8 DST; one transition to type 1 at epoch 1_000_000.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"TZif");
+        bytes.push(0); // version 1
+        bytes.extend_from_slice(&[0u8; 15]);
+        for count in [0u32, 0, 0, 1, 2, 4] {
+            bytes.extend_from_slice(&count.to_be_bytes());
+        }
+        bytes.extend_from_slice(&1_000_000i32.to_be_bytes()); // transition
+        bytes.push(1); // -> type 1
+        bytes.extend_from_slice(&25200i32.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0]); // std, abbr index
+        bytes.extend_from_slice(&28800i32.to_be_bytes());
+        bytes.extend_from_slice(&[1, 0]); // dst, abbr index
+        bytes.extend_from_slice(b"WIB\0");
+        assert_eq!(tzif_offset_at(&bytes, 0), Some(25200));
+        assert_eq!(tzif_offset_at(&bytes, 999_999), Some(25200));
+        assert_eq!(tzif_offset_at(&bytes, 1_000_000), Some(28800));
+        assert_eq!(tzif_offset_at(b"not a tzif", 0), None);
+        assert_eq!(tzif_offset_at(&bytes[..20], 0), None);
+    }
+
+    #[test]
     fn logged_in_detection() {
         assert!(WebSession::looks_logged_in(
             "<div class='badge_row_inner'></div>"
@@ -1220,6 +1402,24 @@ mod tests {
         assert_eq!(receive.rarity, 0);
         // Empty/absent lists parse to no offers, not an error.
         assert!(parse_trade_offers(r#"{"response":{}}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn access_token_expiry_reads_jwt_exp() {
+        // Payload {"exp":2000000000,"sub":"1"} base64url, no padding.
+        let token = "header.eyJleHAiOjIwMDAwMDAwMDAsInN1YiI6IjEifQ.signature";
+        assert_eq!(access_token_expiry(token), Some(2_000_000_000));
+        assert!(!access_token_expired(token, 1_900_000_000));
+        // Within the 60 s safety margin counts as expired.
+        assert!(access_token_expired(token, 2_000_000_000 - 30));
+        assert!(access_token_expired(token, 2_000_000_001));
+        let old = "header.eyJleHAiOjEwMDAwMDAwMDAsInN1YiI6IjEifQ.signature";
+        assert!(access_token_expired(old, 1_900_000_000));
+        // Opaque/malformed tokens never read as expired (no remint loop).
+        for opaque in ["", "not-a-jwt", "a.!!!.c", "a.e30.c"] {
+            assert_eq!(access_token_expiry(opaque), None, "{opaque}");
+            assert!(!access_token_expired(opaque, u64::MAX - 120), "{opaque}");
+        }
     }
 
     #[test]

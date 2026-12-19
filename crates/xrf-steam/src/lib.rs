@@ -95,6 +95,15 @@ impl PickerNet {
     }
 }
 
+/// A source that mints a FRESH mobile-authenticator code on each
+/// call (audit-4): a maFile TOTP code lives 30 seconds, so arming
+/// a precomputed code string before logon could hand Steam an
+/// expired code by the time the auth session actually asked for
+/// it (CM connect + session setup in between). The authenticator
+/// calls this at the moment of use instead.
+pub type TwoFactorCodeSource =
+    std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 pub trait SteamClient {
     fn log_on(&mut self, login: &str, password: &str) -> Result<LoggedOn, LogOnError>;
 
@@ -105,6 +114,14 @@ pub trait SteamClient {
     /// Mobile-authenticator 2FA code for the next logon attempt.
     /// Default: unsupported and ignored (fake client).
     fn set_two_factor_code(&mut self, _code: Option<String>) {}
+
+    /// A fresh-code source for the next logon attempt (see
+    /// [`TwoFactorCodeSource`]): preferred over a precomputed
+    /// [`Self::set_two_factor_code`] value, which may expire
+    /// before the auth session asks. A manually submitted code
+    /// still takes precedence over the source. Default:
+    /// unsupported and ignored (fake client).
+    fn set_two_factor_code_source(&mut self, _source: Option<TwoFactorCodeSource>) {}
 
     /// Refresh token from an earlier auth session; when set, logon skips the
     /// password + Guard flow entirely. Default: unsupported (fake client).

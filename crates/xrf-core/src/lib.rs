@@ -92,17 +92,32 @@ fn badge_429_wait_secs(retry_after_secs: Option<u64>, attempt: u32) -> u64 {
 /// the long block delay rather than re-hitting the limiter one
 /// FarmingDelay later. The block delay never makes discovery MORE
 /// frequent than the normal cadence, even if configured lower.
+/// Ceiling for the adaptive post-429 discovery wait: even a bot
+/// Steam keeps throttling (Tuesday's persistent 429s) retries a
+/// few times a day, so recovery is noticed the same day, while
+/// the scrape load on an already-throttling endpoint drops to a
+/// trickle instead of one full badge walk every block delay.
+pub const MAX_DISCOVERY_DELAY_AFTER_BLOCK_MINUTES: u64 = 360;
+
 pub fn discovery_delay_minutes(
     rate_limited: bool,
     farming_delay_minutes: u8,
     min_delay_after_block_minutes: u8,
+    consecutive_rate_limits: u32,
 ) -> u64 {
     let normal = u64::from(farming_delay_minutes.max(1));
-    if rate_limited {
-        normal.max(u64::from(min_delay_after_block_minutes))
-    } else {
-        normal
+    if !rate_limited {
+        return normal;
     }
+    // MinFarmingDelayAfterBlock is the base wait for the first
+    // rate-limited discovery; each consecutive 429 doubles it
+    // (60 -> 120 -> 240 -> 360 cap at the default base), so a
+    // persistently throttled account backs off instead of
+    // re-hitting the limiter at a fixed cadence forever. The wait
+    // never drops below the configured base or the normal cadence.
+    let base = normal.max(u64::from(min_delay_after_block_minutes));
+    let doublings = consecutive_rate_limits.saturating_sub(1).min(4);
+    (base << doublings).min(MAX_DISCOVERY_DELAY_AFTER_BLOCK_MINUTES.max(base))
 }
 
 /// Anti-flap cooldown after Steam reports the playing session
@@ -238,7 +253,16 @@ pub struct Bot<C: SteamClient> {
     /// Backoff for failed friend/group invite actions, keyed by
     /// (0 = friend, 1 = group, id) so the two id spaces never mix.
     invite_backoff: ItemRetryBackoff<(u8, u64)>,
-    parental_cache: std::sync::Mutex<Option<ParentalResolution>>,
+    /// (generation, cached resolution): reset bumps the generation
+    /// so a resolution still brute-forcing for the old session
+    /// cannot store its stale result over the reset.
+    parental_cache: std::sync::Mutex<(u64, Option<ParentalResolution>)>,
+    /// Dedupes concurrent parental resolutions (audit-4): the
+    /// check-then-resolve used to let every concurrent caller run
+    /// its own 10,000-PIN brute-force against the parental hash.
+    /// One caller resolves under this lock; the rest wait and then
+    /// read the cached result.
+    parental_resolve_lock: std::sync::Mutex<()>,
     /// An invalid-WebProxy error was already logged for this handle:
     /// web_session() is called on loop ticks, and the same visible
     /// error must not spam the log every minute.
@@ -307,7 +331,8 @@ impl<C: SteamClient> Bot<C> {
             farming_delay_minutes: 15,
             min_farming_delay_after_block_minutes: 60,
             invite_backoff: ItemRetryBackoff::new(),
-            parental_cache: std::sync::Mutex::new(None),
+            parental_cache: std::sync::Mutex::new((0, None)),
+            parental_resolve_lock: std::sync::Mutex::new(()),
             proxy_error_logged: std::sync::atomic::AtomicBool::new(false),
             discovery_generation: 0,
         }
@@ -321,6 +346,16 @@ impl<C: SteamClient> Bot<C> {
     /// Forward a mobile-authenticator code to the client for the next logon.
     pub fn set_two_factor_code(&mut self, code: Option<String>) {
         self.client.set_two_factor_code(code);
+    }
+
+    /// Forward a fresh-code source (maFile) to the client: the
+    /// code is generated when the auth session asks, not armed
+    /// ahead of time to expire in the slot (audit-4).
+    pub fn set_two_factor_code_source(
+        &mut self,
+        source: Option<xrf_steam::TwoFactorCodeSource>,
+    ) {
+        self.client.set_two_factor_code_source(source);
     }
 
     /// Forward a stored refresh token; logon then skips password + Guard.
@@ -429,11 +464,29 @@ impl<C: SteamClient> Bot<C> {
     /// hash type leaves the account active with no code (ASF logs the
     /// same and asks the user).
     pub fn parental_resolution(&self) -> ParentalResolution {
-        if let Some(resolution) = self.parental_cache.lock_recover().clone() {
+        if let Some(resolution) = self.parental_cache.lock_recover().1.clone() {
             return resolution;
         }
+        // One resolver at a time (audit-4 dedup): concurrent
+        // callers wait here instead of each brute-forcing the PIN
+        // space, then read the winner's cached result.
+        let _resolve_guard = self.parental_resolve_lock.lock_recover();
+        let generation = {
+            let cache = self.parental_cache.lock_recover();
+            if let Some(resolution) = &cache.1 {
+                return resolution.clone();
+            }
+            cache.0
+        };
         let resolution = self.resolve_parental();
-        *self.parental_cache.lock_recover() = Some(resolution.clone());
+        {
+            let mut cache = self.parental_cache.lock_recover();
+            // A reset during the brute-force (new session, new
+            // code) invalidates this result: do not store it.
+            if cache.0 == generation {
+                cache.1 = Some(resolution.clone());
+            }
+        }
         resolution
     }
 
@@ -482,7 +535,9 @@ impl<C: SteamClient> Bot<C> {
     /// Forget the cached parental resolution (after the user supplies a
     /// new `SteamParentalCode` through INPUT, so it gets re-validated).
     pub fn reset_parental_cache(&self) {
-        *self.parental_cache.lock_recover() = None;
+        let mut cache = self.parental_cache.lock_recover();
+        cache.0 = cache.0.wrapping_add(1);
+        cache.1 = None;
     }
 
     /// Guest passes Steam listed as redeemable (ASF's OnGuestPassList
@@ -718,6 +773,7 @@ impl<C: SteamClient> Bot<C> {
             self.farming.rate_limited(),
             self.farming_delay_minutes,
             self.min_farming_delay_after_block_minutes,
+            self.farming.rate_limit_streak(),
         )
     }
 
@@ -823,30 +879,42 @@ impl<C: SteamClient> Bot<C> {
     /// (HTTP 429, retries exhausted) puts the bot in the idle
     /// posture instead.
     pub fn refresh_farming(&mut self) -> bool {
-        // Defense in depth: a panic anywhere in discovery (a parser
-        // slicing surprise on a changed Steam page, say) must fail
-        // this discovery, never kill the farming loop thread that
-        // called it — a dead loop silently stops reconnects, trades
-        // and every later discovery for the process lifetime.
+        let job = self.begin_discovery();
+        let outcome = Self::scrape_discovery_guarded(&job);
+        self.finish_discovery(outcome)
+    }
+
+    /// [`Self::scrape_discovery`] with the panic guard every
+    /// discovery path needs: a panic anywhere in the scrape (a
+    /// parser slicing surprise on a changed Steam page, say) must
+    /// fail this discovery, never kill the thread that called it —
+    /// a dead farming loop silently stops reconnects, trades and
+    /// every later discovery for the process lifetime.
+    pub fn scrape_discovery_guarded(job: &DiscoveryJob) -> DiscoveryOutcome {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.refresh_farming_inner()
+            Self::scrape_discovery(job)
         })) {
-            Ok(done) => done,
+            Ok(outcome) => outcome,
             Err(_) => {
                 eprintln!(
                     "badge discovery for {} panicked; treating it as a failed discovery",
-                    self.name
+                    job.name
                 );
-                self.note_badge_failure(BadgeFailureKind::Other, "discovery panicked");
-                false
+                DiscoveryOutcome {
+                    generation: job.generation,
+                    result: Err((
+                        BadgeFailureKind::Other,
+                        "discovery panicked".to_owned(),
+                    )),
+                }
             }
         }
     }
 
     /// The serialized badge-page walk itself: fetch pages until an
     /// empty/repeated page (at most 100), returning the raw games or
-    /// the failure kind + reason. Runs under BADGE_SCRAPE_LOCK (see
-    /// refresh_farming_inner); everything else discovery does —
+    /// the failure kind + reason. Runs under the badge-scrape
+    /// turnstile (see scrape_discovery); everything else discovery does —
     /// session creation, failure handling, cache save, play
     /// selection — runs outside that lock.
     fn scrape_badge_pages(
@@ -1043,12 +1111,6 @@ impl<C: SteamClient> Bot<C> {
         true
     }
 
-    fn refresh_farming_inner(&mut self) -> bool {
-        let job = self.begin_discovery();
-        let outcome = Self::scrape_discovery(&job);
-        self.finish_discovery(outcome)
-    }
-
     /// Periodic farming engine tick (called by the app's farming loop):
     /// accrues played time onto the current games, enforces
     /// MaxFarmingTime, and re-evaluates the solo/batch selection.
@@ -1105,7 +1167,25 @@ impl<C: SteamClient> Bot<C> {
         self.apply_play_selection();
     }
 
+    /// Start and run the initial badge discovery inline. Callers
+    /// holding the bot mutex across this call should prefer the
+    /// split form ([`Self::begin_start`] -> lock-free scrape ->
+    /// [`Self::finish_start_discovery`]) so the badge walk does not
+    /// stall the panel behind the mutex (audit-4), exactly like
+    /// the periodic discovery already does.
     pub fn start(&mut self) -> Result<(), BotError> {
+        if let Some(job) = self.begin_start()? {
+            let outcome = Self::scrape_discovery_guarded(&job);
+            self.finish_start_discovery(outcome);
+        }
+        Ok(())
+    }
+
+    /// The logon half of start: everything up to (but not
+    /// including) the initial badge discovery, whose job snapshot
+    /// is returned for a lock-free scrape. `Ok(None)` when the bot
+    /// was already live and nothing needs discovering.
+    pub fn begin_start(&mut self) -> Result<Option<DiscoveryJob>, BotError> {
         if !self.config.enabled {
             // A disabled bot never starts, whatever state a stale
             // session left behind.
@@ -1128,7 +1208,7 @@ impl<C: SteamClient> Bot<C> {
         if (self.state == BotState::Online || self.state == BotState::Farming)
             && !self.connection_lost()
         {
-            return Ok(());
+            return Ok(None);
         }
         // Per-session state from any previous logon is stale now:
         // the parental resolution belongs to the old session's
@@ -1202,12 +1282,29 @@ impl<C: SteamClient> Bot<C> {
         if self.client.parental_settings().is_some() {
             let _ = self.parental_resolution();
         }
-        // Badge discovery first (real card data). When it fails, the
-        // failure is logged with its reason and the play selection
-        // below falls back to the owned-games queue.
-        let _ = self.refresh_farming();
-        self.apply_play_selection();
-        Ok(())
+        // Badge discovery first (real card data) — as a job for the
+        // caller to scrape WITHOUT the bot mutex, like the periodic
+        // path. finish_start_discovery applies the outcome and the
+        // play selection (owned-games fallback on failure).
+        Ok(Some(self.begin_discovery()))
+    }
+
+    /// Apply the initial discovery outcome after a split start:
+    /// the play selection runs whatever the outcome (a failed
+    /// discovery falls back to the owned-games queue / idle, a
+    /// paused bot idles), unless the outcome is stale — a newer
+    /// operation (stop, config save, another discovery) owns the
+    /// bot then and its own selection stands.
+    pub fn finish_start_discovery(&mut self, outcome: DiscoveryOutcome) -> bool {
+        let stale = outcome.generation != self.discovery_generation;
+        let done = self.finish_discovery(outcome);
+        if !stale
+            && (!done || self.paused)
+            && matches!(self.state, BotState::Online | BotState::Farming)
+        {
+            self.apply_play_selection();
+        }
+        done
     }
 
     /// Decide what Steam sees this bot playing, ASF-style: a paused bot (or
@@ -1523,12 +1620,35 @@ impl<C: SteamClient> Bot<C> {
 
     /// ASF's RESET: drop the current farming queue and rediscover.
     pub fn reset_farming(&mut self) {
+        let job = self.begin_reset();
+        let outcome = Self::scrape_discovery_guarded(&job);
+        self.finish_reset_discovery(outcome);
+    }
+
+    /// The reset half that needs the bot: drop the queue and
+    /// snapshot a discovery job for a lock-free scrape (audit-4:
+    /// RESET used to run the whole badge walk under the bot mutex).
+    pub fn begin_reset(&mut self) -> DiscoveryJob {
         self.manual_games = None;
         self.farming = CardsFarmer::default();
-        let _ = self.refresh_farming();
-        if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
+        self.begin_discovery()
+    }
+
+    /// Apply a reset discovery outcome: on failure the play
+    /// selection still runs (fallback/idle); on success
+    /// finish_discovery already applied it. Stale outcomes (a
+    /// newer operation intervened) change nothing.
+    pub fn finish_reset_discovery(&mut self, outcome: DiscoveryOutcome) -> bool {
+        let stale = outcome.generation != self.discovery_generation;
+        let done = self.finish_discovery(outcome);
+        if !stale
+            && !done
+            && matches!(self.state, BotState::Online | BotState::Farming)
+            && !self.paused
+        {
             self.apply_play_selection();
         }
+        done
     }
 
     pub fn stop(&mut self) {
@@ -1590,6 +1710,13 @@ pub struct CardsFarmer {
     /// it). Tracked so the posture is announced once per transition
     /// into it, not on every play evaluation.
     rate_limit_idle: bool,
+    /// Consecutive rate-limited discoveries since the last
+    /// successful one. Drives the adaptive post-block wait (see
+    /// `discovery_delay_minutes`). Deliberately NOT cleared by
+    /// `reset_fallback`: a relogon must not reset the backoff and
+    /// send a persistently throttled account straight back at the
+    /// limiter at the base cadence.
+    rate_limit_streak: u32,
     fallback: Vec<u32>,
     fallback_resolved: bool,
     /// Start of the current 32-game fallback window. Without badge
@@ -1616,6 +1743,7 @@ impl CardsFarmer {
         // the rate-limited one: normal FarmingDelay cadence resumes
         // instead of the long post-block wait.
         self.last_failure = None;
+        self.rate_limit_streak = 0;
     }
 
     /// Record a completed-but-failed badge discovery for this
@@ -1624,9 +1752,15 @@ impl CardsFarmer {
     /// posture.
     fn note_discovery_failure(&mut self, kind: BadgeFailureKind) {
         self.last_failure = Some(kind);
-        if kind != BadgeFailureKind::RateLimited {
+        if kind == BadgeFailureKind::RateLimited {
+            self.rate_limit_streak = self.rate_limit_streak.saturating_add(1).min(16);
+        } else {
             self.rate_limit_idle = false;
         }
+    }
+
+    fn rate_limit_streak(&self) -> u32 {
+        self.rate_limit_streak
     }
 
     fn discovery_failed(&self) -> bool {
@@ -1822,15 +1956,24 @@ mod tests {
     #[test]
     fn discovery_delay_uses_block_delay_only_while_rate_limited() {
         // Normal cadence when the last discovery was not throttled.
-        assert_eq!(discovery_delay_minutes(false, 15, 60), 15);
+        assert_eq!(discovery_delay_minutes(false, 15, 60, 0), 15);
         // Rate-limited: MinFarmingDelayAfterBlock governs.
-        assert_eq!(discovery_delay_minutes(true, 15, 60), 60);
+        assert_eq!(discovery_delay_minutes(true, 15, 60, 1), 60);
         // A block delay configured below the normal cadence never
         // makes discovery more frequent than normal.
-        assert_eq!(discovery_delay_minutes(true, 15, 5), 15);
-        assert_eq!(discovery_delay_minutes(true, 15, 0), 15);
+        assert_eq!(discovery_delay_minutes(true, 15, 5, 1), 15);
+        assert_eq!(discovery_delay_minutes(true, 15, 0, 1), 15);
         // Degenerate FarmingDelay still waits at least a minute.
-        assert_eq!(discovery_delay_minutes(false, 0, 60), 1);
+        assert_eq!(discovery_delay_minutes(false, 0, 60, 0), 1);
+        // Consecutive 429s double the block wait up to the cap:
+        // a persistently throttled bot backs off instead of
+        // scraping at a fixed hourly cadence forever.
+        assert_eq!(discovery_delay_minutes(true, 15, 60, 2), 120);
+        assert_eq!(discovery_delay_minutes(true, 15, 60, 3), 240);
+        assert_eq!(discovery_delay_minutes(true, 15, 60, 4), 360);
+        assert_eq!(discovery_delay_minutes(true, 15, 60, 16), 360);
+        // A base above the cap is honored, never shortened.
+        assert_eq!(discovery_delay_minutes(true, 15, 255, 1), 255);
     }
 
     #[test]
@@ -1844,6 +1987,15 @@ mod tests {
             .note_discovery_failure(BadgeFailureKind::RateLimited);
         assert!(bot.badge_rate_limited());
         assert_eq!(bot.next_discovery_delay_minutes(), 60);
+        // A second consecutive 429 doubles the wait, and a session
+        // reset (relogon) does not reset the streak.
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
+        assert_eq!(bot.next_discovery_delay_minutes(), 120);
+        bot.farming.reset_fallback();
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
+        assert_eq!(bot.next_discovery_delay_minutes(), 240);
         // The next successful discovery clears the block wait.
         bot.farming.set_badge_games(Vec::new());
         assert!(!bot.badge_rate_limited());
