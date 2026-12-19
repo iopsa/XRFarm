@@ -761,6 +761,11 @@ impl<C: SteamClient> Bot<C> {
     ) -> Result<Vec<crate::cards::FarmGame>, (BadgeFailureKind, String)> {
         let mut games = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
+        // Every badge AppID seen on any page, drops or not: this is
+        // what distinguishes the end of the list from a page that
+        // merely holds no games with drops left.
+        let mut seen_badges = std::collections::BTreeSet::new();
+        let mut idless_pages = 0u32;
         let mut wait_budget_secs = BADGE_429_TOTAL_WAIT_BUDGET_SECS;
         for page in 1..=100u32 {
             if page > 1 {
@@ -788,17 +793,44 @@ impl<C: SteamClient> Bot<C> {
                 ));
             }
             let rows_on_page = body.matches("badge_row_inner").count();
-            let mut added = 0usize;
             for game in crate::cards::parse_badge_page(&body) {
                 if seen.insert(game.app_id) {
                     games.push(game);
-                    added += 1;
                 }
             }
-            // End of the list: an empty page, or a page that adds nothing
-            // new (Steam serves page 1 again past the end in some flows).
-            if rows_on_page == 0 || added == 0 {
+            let page_badge_ids = crate::cards::badge_page_app_ids(&body);
+            let mut new_badges = 0usize;
+            for app_id in &page_badge_ids {
+                if seen_badges.insert(*app_id) {
+                    new_badges += 1;
+                }
+            }
+            // End of the list: an empty page, or a page whose badges
+            // were all seen before (Steam serves page 1 again past
+            // the end in some flows). A page of exhausted badges —
+            // rows present, none with drops left — is NOT the end:
+            // stopping there (the old `added == 0` rule) meant games
+            // on later pages never farmed. The 100-page cap and the
+            // 429 pacing/retry budget above still bound the walk.
+            if rows_on_page == 0 {
                 break;
+            }
+            if new_badges == 0 {
+                // Rows but no new badge AppIDs: either a repeated
+                // page (ids present, all seen — the end) or a page
+                // of non-game badges with no dialog ids at all
+                // (mid-list; keep going, but bound consecutive such
+                // pages so a pathological response cannot walk the
+                // full 100 pages every discovery).
+                if !page_badge_ids.is_empty() {
+                    break;
+                }
+                idless_pages += 1;
+                if idless_pages > 3 {
+                    break;
+                }
+            } else {
+                idless_pages = 0;
             }
         }
         Ok(games)
@@ -921,6 +953,14 @@ impl<C: SteamClient> Bot<C> {
         let hours = elapsed.as_secs_f32() / 3600.0;
         let played = self.played_games.clone();
         self.farming.add_hours(&played, hours);
+        // Blind-fallback rotation: move the 32-game window on
+        // schedule so games past the first window farm too.
+        if self.farming.advance_fallback(elapsed) {
+            eprintln!(
+                "fallback farming for {}: rotating to the next owned-games window",
+                self.name
+            );
+        }
         self.apply_play_selection();
     }
 
@@ -1390,8 +1430,20 @@ pub struct CardsFarmer {
     rate_limit_idle: bool,
     fallback: Vec<u32>,
     fallback_resolved: bool,
+    /// Start of the current 32-game fallback window. Without badge
+    /// data nothing marks a fallback game done, so the window
+    /// rotates through the owned list (see `advance_fallback`)
+    /// instead of idling the first 32 games forever while the rest
+    /// never farm.
+    fallback_offset: usize,
+    /// Farming time accumulated toward the next window rotation.
+    fallback_elapsed: std::time::Duration,
     farmed_total: std::time::Duration,
 }
+
+/// How long one fallback window farms before rotating to the next
+/// 32 owned games.
+const FALLBACK_ROTATION: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 impl CardsFarmer {
     fn set_badge_games(&mut self, games: Vec<FarmGame>) {
@@ -1438,7 +1490,29 @@ impl CardsFarmer {
     fn begin_fallback(&mut self, owned_app_ids: &[u32]) -> bool {
         self.fallback = owned_app_ids.to_vec();
         self.fallback_resolved = true;
+        self.fallback_offset = 0;
+        self.fallback_elapsed = std::time::Duration::ZERO;
         !self.fallback.is_empty()
+    }
+
+    /// Accrue fallback farming time; every FALLBACK_ROTATION the
+    /// window advances by 32 games (wrapping), so a large library
+    /// is farmed in turn. Returns true when the window moved and
+    /// the play selection should be re-applied.
+    fn advance_fallback(&mut self, elapsed: std::time::Duration) -> bool {
+        if self.badge_data || self.fallback.len() <= 32 {
+            return false;
+        }
+        self.fallback_elapsed += elapsed;
+        if self.fallback_elapsed < FALLBACK_ROTATION {
+            return false;
+        }
+        self.fallback_elapsed = std::time::Duration::ZERO;
+        self.fallback_offset += 32;
+        if self.fallback_offset >= self.fallback.len() {
+            self.fallback_offset = 0;
+        }
+        true
     }
 
     fn fallback_resolved(&self) -> bool {
@@ -1455,12 +1529,20 @@ impl CardsFarmer {
     fn reset_fallback(&mut self) {
         self.fallback.clear();
         self.fallback_resolved = false;
+        self.fallback_offset = 0;
+        self.fallback_elapsed = std::time::Duration::ZERO;
         self.last_failure = None;
         self.rate_limit_idle = false;
     }
 
     fn current_apps(&self) -> Vec<u32> {
-        self.fallback.iter().take(32).copied().collect()
+        if self.fallback.is_empty() {
+            return Vec::new();
+        }
+        // The offset can outlive a shrinking queue (on_game_done);
+        // wrap instead of returning an empty window.
+        let offset = self.fallback_offset % self.fallback.len();
+        self.fallback.iter().skip(offset).take(32).copied().collect()
     }
 
     /// ASF's farming selection: with a card-drop hour threshold, games at
@@ -1683,6 +1765,29 @@ mod tests {
         bot.start().unwrap();
         bot.stop();
         assert_eq!(bot.state, BotState::Stopped);
+    }
+
+    #[test]
+    fn fallback_window_rotates_through_the_owned_list() {
+        let mut farmer = CardsFarmer::default();
+        let owned: Vec<u32> = (1..=70).collect();
+        assert!(farmer.begin_fallback(&owned));
+        assert_eq!(farmer.current_apps(), (1..=32).collect::<Vec<_>>());
+        // Not yet: rotation needs a full interval of farming time.
+        assert!(!farmer.advance_fallback(std::time::Duration::from_secs(60)));
+        assert_eq!(farmer.current_apps().first(), Some(&1));
+        assert!(farmer.advance_fallback(FALLBACK_ROTATION));
+        assert_eq!(farmer.current_apps(), (33..=64).collect::<Vec<_>>());
+        assert!(farmer.advance_fallback(FALLBACK_ROTATION));
+        assert_eq!(farmer.current_apps(), (65..=70).collect::<Vec<_>>());
+        // Wraps back to the start.
+        assert!(farmer.advance_fallback(FALLBACK_ROTATION));
+        assert_eq!(farmer.current_apps().first(), Some(&1));
+        // A queue that fits in one window never rotates.
+        let mut small = CardsFarmer::default();
+        assert!(small.begin_fallback(&[10, 20]));
+        assert!(!small.advance_fallback(FALLBACK_ROTATION * 2));
+        assert_eq!(small.current_apps(), vec![10, 20]);
     }
 
     #[test]

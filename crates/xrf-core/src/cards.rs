@@ -92,6 +92,35 @@ fn first_number(text: &str) -> Option<f32> {
     }
 }
 
+/// The AppID of one badge block (the card_drop_info_dialog element
+/// id), whether or not the game still has card drops.
+fn badge_block_app_id(block: &str) -> Option<u32> {
+    let dialog = block.find("card_drop_info_dialog")?;
+    let id_pos = block[dialog..].find("id=\"")?;
+    let id_start = dialog + id_pos + 4;
+    let id_end = block[id_start..].find('"')?;
+    let id_text = &block[id_start..id_start + id_end];
+    let parts: Vec<&str> = id_text.split('_').collect();
+    let app_id = if parts.len() >= 5 {
+        parts[4].parse::<u32>().ok()
+    } else {
+        parts.iter().rev().find_map(|p| p.parse::<u32>().ok())
+    };
+    app_id.filter(|id| *id > 0)
+}
+
+/// Every badge AppID on one badges page, including games with no
+/// drops left. Badge discovery pages through the whole list and
+/// uses this to tell "a page of exhausted badges" (keep going —
+/// later pages may still hold drops) apart from "Steam served an
+/// earlier page again past the end" (stop).
+pub fn badge_page_app_ids(html: &str) -> Vec<u32> {
+    html.split("badge_row_inner")
+        .skip(1)
+        .filter_map(badge_block_app_id)
+        .collect()
+}
+
 /// Parse one badges page (`/my/badges/?l=english&p=N`) into the games
 /// that still have card drops, in page order.
 pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
@@ -99,19 +128,7 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
     // Each badge block starts with the badge_row_inner div; the first
     // split segment is the page preamble.
     for block in html.split("badge_row_inner").skip(1) {
-        // AppID: id attribute of the card_drop_info_dialog element.
-        let Some(dialog) = block.find("card_drop_info_dialog") else { continue };
-        let Some(id_pos) = block[dialog..].find("id=\"") else { continue };
-        let id_start = dialog + id_pos + 4;
-        let Some(id_end) = block[id_start..].find('"') else { continue };
-        let id_text = &block[id_start..id_start + id_end];
-        let parts: Vec<&str> = id_text.split('_').collect();
-        let app_id = if parts.len() >= 5 {
-            parts[4].parse::<u32>().ok()
-        } else {
-            parts.iter().rev().find_map(|p| p.parse::<u32>().ok())
-        };
-        let Some(app_id) = app_id.filter(|id| *id > 0) else { continue };
+        let Some(app_id) = badge_block_app_id(block) else { continue };
 
         // Cards remaining: digits inside progress_info_bold (absent = 0).
         let cards_remaining = element_text(block, "progress_info_bold")
@@ -276,6 +293,16 @@ mod tests {
         assert_eq!(games[0].app_id, 440);
         assert_eq!(games[0].cards_remaining, 2);
         assert_eq!(games[0].name, "Team Fortress 2");
+    }
+
+    #[test]
+    fn badge_page_app_ids_include_exhausted_games() {
+        // Discovery pagination keys on this: a page whose games all
+        // exhausted their drops still reports its badge AppIDs, so
+        // the walk continues to later pages instead of stopping.
+        assert_eq!(badge_page_app_ids(PAGE), vec![730, 570]);
+        assert_eq!(parse_badge_page(PAGE).len(), 1);
+        assert!(badge_page_app_ids("<html>no badges</html>").is_empty());
     }
 
     #[test]
