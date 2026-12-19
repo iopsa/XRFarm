@@ -3932,16 +3932,47 @@ fn run_transfer_family(
     let find = |name: &str| {
         handles.iter().find(|h| h.name.eq_ignore_ascii_case(name))
     };
-    let sources = |target: &str, dest: &Arc<BotHandle>| -> Vec<Arc<BotHandle>> {
-        if target.eq_ignore_ascii_case("XRF") {
-            handles
-                .iter()
-                .filter(|h| !h.name.eq_ignore_ascii_case(&dest.name))
-                .cloned()
-                .collect()
-        } else {
-            find(target).into_iter().cloned().collect()
+    // Comma-separated source lists (ASF fan-out): each name
+    // resolves independently — XRF means every bot except the
+    // destination, a known bot runs (gated per bot in `run`), and
+    // an unknown name answers bot-not-found in place instead of
+    // the whole command silently doing nothing (the old single
+    // lookup of "bot1,bot2" matched no bot and replied empty).
+    // Repeated names run once.
+    let sources = |target: &str,
+                   dest: &Arc<BotHandle>|
+     -> Vec<Result<Arc<BotHandle>, String>> {
+        let mut out: Vec<Result<Arc<BotHandle>, String>> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for part in target.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if part.eq_ignore_ascii_case("XRF") {
+                for h in handles
+                    .iter()
+                    .filter(|h| !h.name.eq_ignore_ascii_case(&dest.name))
+                {
+                    if !seen.iter().any(|n| n.eq_ignore_ascii_case(&h.name)) {
+                        seen.push(h.name.clone());
+                        out.push(Ok(h.clone()));
+                    }
+                }
+            } else if seen.iter().any(|n| n.eq_ignore_ascii_case(part)) {
+                continue;
+            } else {
+                seen.push(part.to_owned());
+                match find(part) {
+                    Some(h) => out.push(Ok(h.clone())),
+                    None => out.push(Err(format!(
+                        "<XRF> Couldn't find any bot named {part}!"
+                    ))),
+                }
+            }
         }
+        if out.is_empty() {
+            out.push(Err(format!(
+                "<XRF> Couldn't find any bot named {target}!"
+            )));
+        }
+        out
     };
     let run = |source: &BotHandle,
                dest: &BotHandle,
@@ -3974,9 +4005,12 @@ fn run_transfer_family(
             };
             let lines: Vec<String> = sources(target, dest)
                 .iter()
-                .map(|s| {
-                    let types = s.config_snapshot().transferable_types;
-                    run(s, dest, &types, None)
+                .map(|s| match s {
+                    Ok(s) => {
+                        let types = s.config_snapshot().transferable_types;
+                        run(s, dest, &types, None)
+                    }
+                    Err(message) => message.clone(),
                 })
                 .collect();
             Some(lines.join("\n"))
@@ -4004,9 +4038,12 @@ fn run_transfer_family(
             let exclude = *variant == '%';
             let lines: Vec<String> = sources(target, dest)
                 .iter()
-                .map(|s| {
-                    let types = s.config_snapshot().transferable_types;
-                    run(s, dest, &types, Some((&apps, exclude)))
+                .map(|s| match s {
+                    Ok(s) => {
+                        let types = s.config_snapshot().transferable_types;
+                        run(s, dest, &types, Some((&apps, exclude)))
+                    }
+                    Err(message) => message.clone(),
                 })
                 .collect();
             Some(lines.join("\n"))
@@ -4042,14 +4079,19 @@ fn run_transfer_family(
             };
             let lines: Vec<String> = sources(target, dest)
                 .iter()
-                .map(|s| {
-                    let types = s.config_snapshot().lootable_types;
-                    run(
-                        s,
-                        dest,
-                        &types,
-                        filter.as_ref().map(|(apps, exclude)| (apps.as_slice(), *exclude)),
-                    )
+                .map(|s| match s {
+                    Ok(s) => {
+                        let types = s.config_snapshot().lootable_types;
+                        run(
+                            s,
+                            dest,
+                            &types,
+                            filter
+                                .as_ref()
+                                .map(|(apps, exclude)| (apps.as_slice(), *exclude)),
+                        )
+                    }
+                    Err(message) => message.clone(),
                 })
                 .collect();
             Some(lines.join("\n"))
@@ -6722,9 +6764,17 @@ mod tests {
         // Below FamilySharing on the receiving bot: total silence,
         // like the dispatcher, even if mastered elsewhere.
         let loot_xrf_stranger = run(0, "loot XRF", NONE, &|_| MASTER);
-        // Comma targets stay fail-safe: no source resolves, nothing
-        // is sent, even for the Owner.
+        // Comma targets fan out per bot with the same per-source
+        // Master gate; unknown names answer bot-not-found in place
+        // instead of the whole command silently doing nothing.
         let loot_comma_owner = crate::run_command(&handles, "loot LootAlpha,LootBeta").unwrap();
+        let loot_comma_master_alpha =
+            run(0, "loot LootAlpha,LootBeta", FAMILY_SHARING, &master_alpha);
+        let loot_comma_unknown =
+            crate::run_command(&handles, "loot LootAlpha,NoSuchBot").unwrap();
+        let loot_unknown = crate::run_command(&handles, "loot NoSuchBot").unwrap();
+        let transfer_comma_unknown =
+            crate::run_command(&handles, "transfer NoSuchBot,LootBeta LootDest").unwrap();
         *crate::STEAM_OWNER_ID.lock().unwrap() = previous_owner;
         let allowed_alpha = "<LootAlpha> Bot is not logged on (no web session).";
         let allowed_beta = "<LootBeta> Bot is not logged on (no web session).";
@@ -6747,7 +6797,20 @@ mod tests {
             format!("{allowed_alpha}\n<LootBeta> Access denied!")
         );
         assert_eq!(loot_xrf_stranger, "");
-        assert_eq!(loot_comma_owner, "");
+        assert_eq!(loot_comma_owner, format!("{allowed_alpha}\n{allowed_beta}"));
+        assert_eq!(
+            loot_comma_master_alpha,
+            format!("{allowed_alpha}\n<LootBeta> Access denied!")
+        );
+        assert_eq!(
+            loot_comma_unknown,
+            format!("{allowed_alpha}\n<XRF> Couldn't find any bot named NoSuchBot!")
+        );
+        assert_eq!(loot_unknown, "<XRF> Couldn't find any bot named NoSuchBot!");
+        assert_eq!(
+            transfer_comma_unknown,
+            format!("<XRF> Couldn't find any bot named NoSuchBot!\n{allowed_beta}")
+        );
         let _ = dest.stop_inner();
         let _ = std::fs::remove_dir_all(&dir_dest);
         let _ = std::fs::remove_dir_all(&dir_alpha);
