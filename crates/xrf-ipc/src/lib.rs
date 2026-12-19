@@ -392,6 +392,11 @@ pub struct AppState {
     pub auth_memo_key: std::sync::Arc<[u8; 32]>,
     /// Pending first-message WS auth connections (cap 32).
     pub pending_ws_auth: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Established + pending log WS streams (audit-5 cap): pending
+    /// auth was capped, but authenticated streams were not, so one
+    /// client could open unbounded sockets each polling the log
+    /// ring every second.
+    pub active_ws_streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Bounds concurrent EXPENSIVE hashed-password verifications
     /// (PBKDF2/SCrypt): without it, a parallel guessing flood runs
     /// one KDF per connection on the blocking pool — CPU
@@ -438,6 +443,7 @@ impl AppState {
                 key
             }),
             pending_ws_auth: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            active_ws_streams: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             // Two concurrent KDF verifications: enough for the
             // panel's own first login (later polls hit the memo),
             // small enough that a guessing flood cannot saturate
@@ -503,9 +509,12 @@ impl AppState {
         if from_proxy {
             if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
                 if let Some(last) = xff.rsplit(',').next() {
-                    let ip = last.trim();
-                    if !ip.is_empty() {
-                        return ip.to_owned();
+                    // Audit-5: only a real IP may key the ban map.
+                    // A proxy that forwards (not appends) XFF, or a
+                    // malformed header, otherwise mints unbounded
+                    // distinct non-IP ban keys / dodges the ban.
+                    if let Ok(ip) = last.trim().parse::<std::net::IpAddr>() {
+                        return ip.to_string();
                     }
                 }
             }
@@ -649,6 +658,22 @@ fn fail(message: impl Into<String>) -> Envelope {
     envelope(ApiResponse::<serde_json::Value>::fail(message))
 }
 
+/// Audit-5 multi-bot partial apply: when some bots applied and
+/// others failed, the envelope must say both. The old shape
+/// returned a bare failure on the first error, discarding the
+/// already-applied bots' results, so callers believed nothing
+/// happened while earlier bots had in fact changed state.
+fn partial_fail(message: String, result: serde_json::Value) -> Envelope {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "Success": false,
+            "Message": message,
+            "Result": result,
+        })),
+    )
+}
+
 /// Info object for GET /Api/ASF, mirroring ASF's `ASFResponse`
 /// (version / variant / can-update / memory usage).
 #[derive(Debug, Serialize)]
@@ -675,7 +700,7 @@ fn memory_usage_kb() -> u64 {
                 .nth(1)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            return resident_pages * 4;
+            return resident_pages.saturating_mul(4);
         }
     }
     0
@@ -798,14 +823,49 @@ async fn bot_post(
                         expanded.push(name.to_owned());
                     }
                 }
+                // Audit-5 XRF login guard: one config body applied
+                // to several bots (the XRF aggregate above all)
+                // must never carry a SteamLogin — it would stamp
+                // one account onto every bot, and the duplicate-
+                // login guard would only stop it midway, after the
+                // first bot's login had already been overwritten.
+                // Refuse before anything is applied.
+                if expanded.len() > 1 {
+                    let login = config
+                        .get("SteamLogin")
+                        .or_else(|| config.get("steamLogin"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    if login.is_some() {
+                        return fail(
+                            "SteamLogin cannot be applied to multiple bots at once; save each bot separately."
+                                .to_owned(),
+                        );
+                    }
+                }
+                let mut errors: Vec<String> = Vec::new();
                 for name in &expanded {
                     let name = name.as_str();
                     match state2.handler.upsert_bot(name, config.clone()) {
                         Ok(done) => {
                             results.insert(name.to_owned(), serde_json::Value::Bool(done));
                         }
-                        Err(e) => return fail(e),
+                        Err(e) => errors.push(format!("{name}: {e}")),
                     }
+                }
+                if !errors.is_empty() {
+                    if results.is_empty() {
+                        return fail(errors.join("; "));
+                    }
+                    return partial_fail(
+                        format!(
+                            "Applied to {} bot(s); failed for: {}",
+                            results.len(),
+                            errors.join("; ")
+                        ),
+                        serde_json::Value::Object(results),
+                    );
                 }
                 if results.is_empty() {
                     return fail(format!("Couldn't find any bot named {names}!"));
@@ -887,15 +947,32 @@ fn bot_action(
     match state.resolve_bots(bot_names) {
         Ok(names) => {
             let mut result = BTreeMap::new();
+            let mut errors: Vec<String> = Vec::new();
             for name in names {
                 match action(state.handler.as_ref(), &name) {
                     Ok(done) => {
                         result.insert(name, done);
                     }
-                    Err(message) => return fail(message),
+                    // Audit-5: keep going and report every bot;
+                    // stopping at the first error hid the bots
+                    // already applied (and skipped the rest).
+                    Err(message) => errors.push(format!("{name}: {message}")),
                 }
             }
-            ok(result)
+            if errors.is_empty() {
+                ok(result)
+            } else if result.is_empty() {
+                fail(errors.join("; "))
+            } else {
+                partial_fail(
+                    format!(
+                        "Applied to {} bot(s); failed for: {}",
+                        result.len(),
+                        errors.join("; ")
+                    ),
+                    serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
+                )
+            }
         }
         Err(message) => fail(message),
     }
@@ -991,7 +1068,7 @@ fn wiki_cache_insert(
     }
     cache.insert(page, (now, text));
     loop {
-        let bytes: usize = cache.values().map(|(_, t)| t.len()).sum();
+        let bytes: usize = cache.values().fold(0usize, |acc, (_, t)| acc.saturating_add(t.len()));
         if cache.len() <= MAX_WIKI_CACHE_ENTRIES && bytes <= MAX_WIKI_CACHE_BYTES {
             break;
         }
@@ -1186,10 +1263,13 @@ async fn nlog_file_get(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Envelope {
+    // Cap the page: the ring holds 500 lines, and an unbounded
+    // count only made the handler clone/format work for nothing.
     let count: usize = params
         .get("count")
         .and_then(|v| v.parse().ok())
-        .unwrap_or(100);
+        .unwrap_or(100)
+        .min(500);
     let last_at: u64 = params
         .get("lastAt")
         .and_then(|v| v.parse().ok())
@@ -1344,11 +1424,15 @@ async fn two_factor_token_get(
     State(state): State<AppState>,
     Path(bot_names): Path<String>,
 ) -> Envelope {
-    nested_envelope(&state, &bot_names, |handler, name| {
+    // Audit-5 async blocking: token generation reads the maFile
+    // through the handler; keep it off the runtime workers like
+    // the other TwoFactorAuthentication operations.
+    nested_envelope_blocking(&state, &bot_names, false, |handler, name| {
         handler
             .two_factor_token(name)
             .map(serde_json::Value::String)
     })
+    .await
 }
 
 async fn two_factor_confirmations_get(
@@ -1453,26 +1537,33 @@ async fn xrf_post(State(state): State<AppState>, Json(body): Json<serde_json::Va
         .get("GlobalConfig")
         .or_else(|| body.get("globalConfig"))
         .cloned();
-    // Hold across save + stored-password read + live swap (no
-    // await inside): concurrent saves serialize as whole units.
-    let _update_guard = state.global_config_update_lock.lock_recover();
-    match config {
-        Some(config) => match state.handler.update_global_config(config) {
-            Ok(done) => {
-                // The save authenticated under the old password;
-                // every request after it uses the saved one, no
-                // restart needed. A failed save changes nothing.
-                if done {
-                    if let Some((password, format)) = state.handler.stored_ipc_password() {
-                        state.set_ipc_password(password, format);
+    // Audit-5 async blocking: the save writes the config file and
+    // takes a std mutex a concurrent save may hold across its own
+    // file write — both park a runtime worker if run inline.
+    tokio::task::spawn_blocking(move || {
+        // Hold across save + stored-password read + live swap:
+        // concurrent saves serialize as whole units.
+        let _update_guard = state.global_config_update_lock.lock_recover();
+        match config {
+            Some(config) => match state.handler.update_global_config(config) {
+                Ok(done) => {
+                    // The save authenticated under the old password;
+                    // every request after it uses the saved one, no
+                    // restart needed. A failed save changes nothing.
+                    if done {
+                        if let Some((password, format)) = state.handler.stored_ipc_password() {
+                            state.set_ipc_password(password, format);
+                        }
                     }
+                    ok(done)
                 }
-                ok(done)
-            }
-            Err(message) => fail(message),
-        },
-        None => fail("\"GlobalConfig\" is empty!"),
-    }
+                Err(message) => fail(message),
+            },
+            None => fail("\"GlobalConfig\" is empty!"),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| fail("IPC global config task failed".to_owned()))
 }
 
 /// An ASF enum field given as a number or a friendly name.
@@ -1509,12 +1600,18 @@ async fn xrf_encrypt(Json(body): Json<serde_json::Value>) -> Envelope {
     let text = body
         .get("StringToEncrypt")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
     match method {
-        Some(method) => match xrf_config::crypto::encrypt(method, text) {
-            Some(out) => ok(out),
-            None => fail("Encryption failed for the given method."),
-        },
+        // Audit-5 async blocking: AES/KDF work off the workers.
+        Some(method) => tokio::task::spawn_blocking(move || {
+            match xrf_config::crypto::encrypt(method, &text) {
+                Some(out) => ok(out),
+                None => fail("Encryption failed for the given method."),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| fail("IPC encrypt task failed".to_owned())),
         None => fail("\"CryptoMethod\" is invalid!"),
     }
 }
@@ -1528,9 +1625,16 @@ async fn xrf_hash(Json(body): Json<serde_json::Value>) -> Envelope {
     let text = body
         .get("StringToHash")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
     match method {
-        Some(method) => ok(xrf_config::crypto::hash(method, text)),
+        // Audit-5 async blocking: SCrypt/PBKDF2 are deliberately
+        // expensive; a few parallel Hash calls parked every worker.
+        Some(method) => tokio::task::spawn_blocking(move || {
+            ok(xrf_config::crypto::hash(method, &text))
+        })
+        .await
+        .unwrap_or_else(|_| fail("IPC hash task failed".to_owned())),
         None => fail("\"HashingMethod\" is invalid!"),
     }
 }
@@ -1729,15 +1833,25 @@ async fn bot_inventory_get(
     tokio::task::spawn_blocking(move || match state2.resolve_bots(&bot_names) {
         Ok(names) => {
             let mut result = BTreeMap::new();
+            let mut errors: Vec<String> = Vec::new();
             for name in names {
                 match state2.handler.bot_inventory(&name) {
                     Ok(items) => {
                         result.insert(name, items);
                     }
-                    Err(message) => return fail(message),
+                    Err(message) => errors.push(format!("{name}: {message}")),
                 }
             }
-            ok(result)
+            if errors.is_empty() {
+                ok(result)
+            } else if result.is_empty() {
+                fail(errors.join("; "))
+            } else {
+                partial_fail(
+                    format!("Inventory failed for: {}", errors.join("; ")),
+                    serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
+                )
+            }
         }
         Err(message) => fail(message),
     })
@@ -1799,21 +1913,36 @@ async fn bot_games_search_get(
 }
 
 async fn bot_bgr_get(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
-    match state.resolve_bots(&bot_names) {
+    // Audit-5 async blocking: the queue lives in the bot database
+    // file; reading it must not park a runtime worker.
+    let state2 = state.clone();
+    tokio::task::spawn_blocking(move || match state2.resolve_bots(&bot_names) {
         Ok(names) => {
             let mut result = BTreeMap::new();
+            let mut errors: Vec<String> = Vec::new();
             for name in names {
-                match state.handler.games_to_redeem(&name) {
+                match state2.handler.games_to_redeem(&name) {
                     Ok(games) => {
                         result.insert(name, games);
                     }
-                    Err(message) => return fail(message),
+                    Err(message) => errors.push(format!("{name}: {message}")),
                 }
             }
-            ok(result)
+            if errors.is_empty() {
+                ok(result)
+            } else if result.is_empty() {
+                fail(errors.join("; "))
+            } else {
+                partial_fail(
+                    format!("Failed for: {}", errors.join("; ")),
+                    serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
+                )
+            }
         }
         Err(message) => fail(message),
-    }
+    })
+    .await
+    .unwrap_or_else(|_| fail("IPC action task failed".to_owned()))
 }
 
 async fn bot_bgr_post(
@@ -1850,15 +1979,17 @@ async fn bot_bgr_post(
             }
         }
     }
-    bot_action(&state, &bot_names, |handler, name| {
+    bot_action_blocking(&state, &bot_names, move |handler, name| {
         handler.set_games_to_redeem(name, games.clone())
     })
+    .await
 }
 
 async fn bot_bgr_delete(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
-    bot_action(&state, &bot_names, |handler, name| {
+    bot_action_blocking(&state, &bot_names, |handler, name| {
         handler.clear_games_to_redeem(name)
     })
+    .await
 }
 
 async fn bot_inventory_ctx_get(
@@ -2148,14 +2279,39 @@ async fn nlog_ws(
     pending: Option<axum::Extension<PendingWsAuth>>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
+    // Audit-5 stream cap: pending auth was capped at 32, but
+    // established streams were unbounded — each one polls the log
+    // ring every second for its whole lifetime.
+    use std::sync::atomic::Ordering;
+    if state.active_ws_streams.fetch_add(1, Ordering::SeqCst) >= MAX_WS_STREAMS {
+        state.active_ws_streams.fetch_sub(1, Ordering::SeqCst);
+        let body = ApiResponse::<serde_json::Value>::fail("Too many log connections.");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+        )
+            .into_response();
+    }
+    let stream_guard = PendingWsGuard(state.active_ws_streams.clone());
     // Create the guard HERE, before on_upgrade: if the upgrade
     // never completes, the closure (and the guard inside it) is
     // dropped and the slot released, instead of leaking.
     let guard = pending
         .as_ref()
         .map(|_| PendingWsGuard(state.pending_ws_auth.clone()));
+    // Audit-5 message/frame caps: axum/tungstenite defaults allow
+    // 64 MiB messages / 16 MiB frames, so 32 unauthenticated
+    // pending connections could each buffer tens of MiB before
+    // the first-message auth ever ran (and an authenticated
+    // client could do the same with ping frames). Auth and ping
+    // frames are tiny; cap both directions' buffering hard.
+    let ws = ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .max_write_buffer_size(64 * 1024);
     let mut response = ws.on_upgrade(move |mut socket| async move {
         use axum::extract::ws::Message;
+        let _stream_guard = stream_guard;
         let mut guard = guard;
         // First-message password auth for deferred upgrades: 5 s to
         // authenticate, failures count toward the ban, close 4401.
@@ -2185,12 +2341,14 @@ async fn nlog_ws(
                 if outcome == AuthOutcome::Invalid {
                     state.note_failed_auth(&pending.ip);
                 }
-                let _ = socket
-                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                let _ = tokio::time::timeout(
+                    WS_SEND_TIMEOUT,
+                    socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
                         code: 4401,
                         reason: "Unauthorized".into(),
-                    })))
-                    .await;
+                    }))),
+                )
+                .await;
                 return;
             }
             state.clear_failed_auth(&pending.ip);
@@ -2202,25 +2360,46 @@ async fn nlog_ws(
         let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(30));
         ping_tick.tick().await;
         loop {
-            let pending_entries = state.handler.log_entries_since(last_seq);
+            // Bounded batch per pass (audit-5 slow consumer): a
+            // client that stops reading used to park this task in
+            // send() forever holding the whole pending vec; now
+            // every send has a deadline and a slow consumer is
+            // disconnected instead of buffered.
+            let pending_entries: Vec<_> = state
+                .handler
+                .log_entries_since(last_seq)
+                .into_iter()
+                .take(MAX_WS_BATCH_ENTRIES)
+                .collect();
+            let batch_full = pending_entries.len() >= MAX_WS_BATCH_ENTRIES;
             for entry in &pending_entries {
                 let frame = serde_json::json!({
                     "Result": format_nlog_line(entry.1, &entry.2)
                 });
-                if socket
-                    .send(Message::Text(frame.to_string().into()))
-                    .await
-                    .is_err()
+                match tokio::time::timeout(
+                    WS_SEND_TIMEOUT,
+                    socket.send(Message::Text(frame.to_string().into())),
+                )
+                .await
                 {
-                    return;
+                    Ok(Ok(())) => last_seq = entry.0,
+                    _ => return,
                 }
-                last_seq = entry.0;
+            }
+            if batch_full {
+                continue;
             }
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                 _ = ping_tick.tick() => {
-                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        return;
+                    match tokio::time::timeout(
+                        WS_SEND_TIMEOUT,
+                        socket.send(Message::Ping(Vec::new().into())),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        _ => return,
                     }
                 }
                 incoming = socket.recv() => {
@@ -2237,13 +2416,16 @@ async fn nlog_ws(
                                             .map(|t| t.eq_ignore_ascii_case("ping"))
                                     })
                                     .unwrap_or(false);
-                            if is_ping
-                                && socket
-                                    .send(Message::Text("pong".into()))
-                                    .await
-                                    .is_err()
-                            {
-                                return;
+                            if is_ping {
+                                match tokio::time::timeout(
+                                    WS_SEND_TIMEOUT,
+                                    socket.send(Message::Text("pong".into())),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    _ => return,
+                                }
                             }
                         }
                         _ => {}
@@ -2256,9 +2438,16 @@ async fn nlog_ws(
     response
 }
 
+/// Audit-5 log-WS bounds (see `nlog_ws`).
+const MAX_WS_STREAMS: usize = 64;
+const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024;
+const MAX_WS_BATCH_ENTRIES: usize = 200;
+const WS_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn swagger_get(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    connect_info: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
 ) -> Json<serde_json::Value> {
     let mut document = swagger_document();
     document["info"]["version"] = serde_json::Value::String(state.version.clone());
@@ -2268,15 +2457,40 @@ async fn swagger_get(
     // ASF generates the spec per request with the address the client
     // actually used; XRF-ui takes its API base URL from `servers`, so a
     // baked-in 127.0.0.1 would send every browser to its own localhost.
+    // Audit-5: X-Forwarded-* is only trusted from the loopback
+    // reverse proxy (the same rule as client_ip / origin checks),
+    // and only in validated form — the old code reflected any
+    // caller's forwarded proto/host verbatim into `servers`, so a
+    // direct caller could mint a spec pointing the panel at an
+    // arbitrary origin (or break out of the URL entirely).
+    let remote = connect_info.map(|c| c.0.0);
+    let from_proxy = remote.map(|a| a.ip().is_loopback()).unwrap_or(false);
     let header = |name: &str| {
         headers
             .get(name)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
     };
-    let proto = header("x-forwarded-proto").unwrap_or_else(|| "http".into());
-    let host = header("x-forwarded-host")
-        .or_else(|| header("host"))
+    let proto = if from_proxy {
+        header("x-forwarded-proto")
+            .and_then(|v| {
+                v.rsplit(',').next().map(str::trim).map(str::to_ascii_lowercase)
+            })
+            .filter(|v| v == "http" || v == "https")
+            .unwrap_or_else(|| "http".into())
+    } else {
+        "http".into()
+    };
+    let forwarded_host = if from_proxy {
+        header("x-forwarded-host").and_then(|v| {
+            v.rsplit(',').next().map(str::trim).map(str::to_owned)
+        })
+    } else {
+        None
+    };
+    let host = forwarded_host
+        .filter(|h| parse_authority(h).is_some())
+        .or_else(|| header("host").filter(|h| parse_authority(h).is_some()))
         .unwrap_or_else(|| "127.0.0.1:1242".into());
     document["servers"] = serde_json::json!([{ "url": format!("{proto}://{host}") }]);
     Json(document)
@@ -2691,6 +2905,11 @@ async fn verify_ipc_password(
 /// Parse a first-message WS auth frame: raw password text, or JSON
 /// with a password/Authentication/auth field (panel 570a047).
 fn parse_ws_auth_message(text: &str) -> Option<String> {
+    // Defense in depth behind the WS message cap: a password
+    // frame is small; anything huge is not an auth attempt.
+    if text.len() > MAX_WS_MESSAGE_BYTES {
+        return None;
+    }
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -3233,13 +3452,14 @@ async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
             return fail("Bad path").into_response();
         }
     }
-    match xrf_config::read_capped(&file, 32 * 1024 * 1024) {
-        Ok(bytes) => (
-            [(axum::http::header::CONTENT_TYPE, content_type_for(&file))],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => not_found().into_response(),
+    // Audit-5 async blocking: panel assets are read from disk;
+    // a slow filesystem must not park a runtime worker.
+    let content_type = content_type_for(&file);
+    match tokio::task::spawn_blocking(move || xrf_config::read_capped(&file, 32 * 1024 * 1024))
+        .await
+    {
+        Ok(Ok(bytes)) => ([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response(),
+        _ => not_found().into_response(),
     }
 }
 
@@ -4556,6 +4776,90 @@ mod tests {
         let (status, _) = call(app, get_with_auth("/Api/XRF", Some("new-pass"))).await;
         assert_eq!(status, StatusCode::OK);
     }
+    #[test]
+    fn audit5_xff_must_be_a_real_ip() {
+        let mut headers = axum::http::HeaderMap::new();
+        let proxied: Option<std::net::SocketAddr> = Some("127.0.0.1:8080".parse().unwrap());
+        for bad in ["not-an-ip", "198.51.100.9:5000", "evil.example", ""] {
+            headers.insert("x-forwarded-for", bad.parse().unwrap());
+            assert_eq!(AppState::client_ip(&headers, proxied), "127.0.0.1", "{bad}");
+        }
+        headers.insert("x-forwarded-for", "2001:db8::1".parse().unwrap());
+        assert_eq!(AppState::client_ip(&headers, proxied), "2001:db8::1");
+    }
+
+    #[test]
+    fn audit5_ws_auth_message_is_capped() {
+        let huge = "x".repeat(MAX_WS_MESSAGE_BYTES + 1);
+        assert_eq!(parse_ws_auth_message(&huge), None);
+    }
+
+    #[test]
+    fn audit5_multi_bot_partial_apply_reports_both_halves() {
+        let state = test_state();
+        let envelope = bot_action(&state, "bot1,bot2", |_, name| {
+            if name == "bot1" {
+                Ok(true)
+            } else {
+                Err("boom".to_owned())
+            }
+        });
+        let json = envelope.1.0;
+        assert_eq!(json["Success"], false);
+        assert_eq!(json["Result"]["bot1"], true);
+        assert!(json["Message"].as_str().unwrap().contains("bot2: boom"));
+    }
+
+    #[tokio::test]
+    async fn audit5_xrf_aggregate_config_cannot_carry_steam_login() {
+        // One config body for all bots must not stamp one
+        // SteamLogin onto every bot (partial-apply hijack).
+        let app = router(test_state());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/Api/Bot/XRF")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"botConfig": {"SteamLogin": "victim", "Enabled": true}})
+                    .to_string(),
+            ))
+            .unwrap();
+        let (_, json) = call(app, request).await;
+        assert_eq!(json["Success"], false);
+        assert!(json["Message"]
+            .as_str()
+            .unwrap()
+            .contains("multiple bots"));
+    }
+
+    #[tokio::test]
+    async fn audit5_swagger_forwarded_headers_only_from_loopback_proxy() {
+        // Direct remote caller: forwarded proto/host are ignored.
+        let app = router(test_state());
+        let mut request = get("/swagger/XRF/swagger.json");
+        request
+            .headers_mut()
+            .insert("x-forwarded-host", "evil.example".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "203.0.113.7:5000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let (_, json) = call(app.clone(), request).await;
+        assert_eq!(json["servers"][0]["url"], "http://localhost:1242");
+        // Loopback proxy: validated forwarded values count.
+        let mut request = get("/swagger/XRF/swagger.json");
+        request
+            .headers_mut()
+            .insert("x-forwarded-host", "panel.example".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+        let (_, json) = call(app, request).await;
+        assert_eq!(json["servers"][0]["url"], "https://panel.example");
+    }
+
 }
 
 #[cfg(test)]

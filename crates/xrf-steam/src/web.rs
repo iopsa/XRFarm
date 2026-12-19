@@ -174,12 +174,54 @@ struct WebSessionInner {
     proxy: Option<ProxyConfig>,
     /// Parental unlock latched once per pooled session (#8).
     parental_unlocked: std::sync::atomic::AtomicBool,
-    /// Completed-sets badge rescrape 429 backoff deadline (#1).
-    badge_backoff_until: Mutex<Option<std::time::Instant>>,
-    /// Consecutive rescrape 429s since the last success: each one
-    /// doubles the latched backoff (cap 6 h), mirroring the
-    /// discovery-side adaptive wait in xrf-core.
-    badge_backoff_streak: Mutex<u32>,
+}
+
+/// Audit-5 Tuesday-429 latch, keyed by SteamID process-wide.
+/// The completed-sets rescrape backoff used to live on the pooled
+/// session, whose pool key includes the access-token hash: every
+/// token remint (daily) built a fresh session with no latch, and
+/// the farming discovery scrape never consulted it at all — so a
+/// persistently throttled account (Tuesday) kept getting badge
+/// walks from both paths at base cadence. One latch per account,
+/// shared by both scrapers, survives remints and handle swaps.
+fn badge_backoff_map(
+) -> &'static Mutex<std::collections::HashMap<u64, (std::time::Instant, u32)>> {
+    static MAP: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<u64, (std::time::Instant, u32)>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// When badge scraping for `steam_id` may resume, if latched.
+pub fn badge_backoff_until(steam_id: u64) -> Option<std::time::Instant> {
+    let map = badge_backoff_map().lock_recover();
+    map.get(&steam_id)
+        .map(|(until, _)| *until)
+        .filter(|until| *until > std::time::Instant::now())
+}
+
+/// Latch/extend the badge-scrape backoff after a 429: base
+/// `base_minutes`, doubling per consecutive 429, cap 6 h (never
+/// below the base). Returns the latched delay.
+pub fn note_badge_rate_limited(steam_id: u64, base_minutes: u8) -> std::time::Duration {
+    let mut map = badge_backoff_map().lock_recover();
+    // Bound the map: expired latches are dead weight.
+    let now = std::time::Instant::now();
+    map.retain(|_, (until, _)| *until > now);
+    let streak = map
+        .get(&steam_id)
+        .map(|(_, streak)| streak.saturating_add(1).min(16))
+        .unwrap_or(1);
+    let base = u64::from(base_minutes.max(1));
+    let delay_minutes = (base << streak.saturating_sub(1).min(4)).min(360.max(base));
+    let delay = std::time::Duration::from_secs(delay_minutes.saturating_mul(60));
+    map.insert(steam_id, (now + delay, streak));
+    delay
+}
+
+/// A successful badge scrape clears the account's latch/streak.
+pub fn clear_badge_backoff(steam_id: u64) {
+    badge_backoff_map().lock_recover().remove(&steam_id);
 }
 
 /// A logged-in Steam web session for one account. Cheap to clone:
@@ -311,8 +353,6 @@ impl WebSession {
             agent: build_agent(proxy),
             proxy: None,
             parental_unlocked: std::sync::atomic::AtomicBool::new(false),
-            badge_backoff_until: Mutex::new(None),
-            badge_backoff_streak: Mutex::new(0),
         })
     }
 
@@ -380,8 +420,6 @@ impl WebSession {
             agent: build_agent(agent_proxy),
             proxy: proxy.cloned(),
             parental_unlocked: std::sync::atomic::AtomicBool::new(false),
-            badge_backoff_until: Mutex::new(None),
-            badge_backoff_streak: Mutex::new(0),
         });
         pool.lock_recover()
             .insert(key, std::sync::Arc::downgrade(&session.inner));
@@ -466,10 +504,8 @@ impl WebSession {
         &self,
         min_delay_after_block_minutes: u8,
     ) -> Option<std::collections::BTreeSet<u32>> {
-        if let Some(until) = *self.inner.badge_backoff_until.lock_recover() {
-            if std::time::Instant::now() < until {
-                return None;
-            }
+        if badge_backoff_until(self.inner.steam_id).is_some() {
+            return None;
         }
         let mut result = std::collections::BTreeSet::new();
         let mut page = 1u32;
@@ -490,21 +526,7 @@ impl WebSession {
                 break (status, body);
             };
             if status == 429 {
-                // Adaptive: consecutive 429s double the latched
-                // wait from the MinFarmingDelayAfterBlock base,
-                // capped at 6 h, instead of re-hitting a throttling
-                // endpoint at a fixed cadence forever.
-                let streak = {
-                    let mut streak = self.inner.badge_backoff_streak.lock_recover();
-                    *streak = streak.saturating_add(1).min(16);
-                    *streak
-                };
-                let base_minutes = u64::from(min_delay_after_block_minutes.max(1));
-                let delay_minutes =
-                    (base_minutes << streak.saturating_sub(1).min(4)).min(360.max(base_minutes));
-                *self.inner.badge_backoff_until.lock_recover() = Some(
-                    std::time::Instant::now() + std::time::Duration::from_secs(delay_minutes * 60),
-                );
+                note_badge_rate_limited(self.inner.steam_id, min_delay_after_block_minutes);
                 return None;
             }
             if status != 200 {
@@ -517,8 +539,7 @@ impl WebSession {
             }
             page += 1;
         }
-        *self.inner.badge_backoff_until.lock_recover() = None;
-        *self.inner.badge_backoff_streak.lock_recover() = 0;
+        clear_badge_backoff(self.inner.steam_id);
         Some(result)
     }
 
@@ -701,7 +722,16 @@ impl WebSession {
         mut process: impl FnMut(serde_json::Value),
     ) -> Result<(), String> {
         let mut start: Option<String> = None;
-        for _page in 0..40 {
+        for page in 0..40 {
+            // Audit-5 inventory pacing: pages were fetched
+            // back-to-back (40 pages x 5000 items unspaced),
+            // tripping the same limiter the badge scrape paces
+            // against, and a 429 simply failed the whole walk.
+            // Pace like the badge scrape and retry one 429 per
+            // page honoring Retry-After (cap 120 s).
+            if page > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
             let mut url = format!(
                 "https://steamcommunity.com/inventory/{}/753/6?l=english&count=5000",
                 self.inner.steam_id
@@ -709,7 +739,18 @@ impl WebSession {
             if let Some(asset_id) = &start {
                 url.push_str(&format!("&start_assetid={asset_id}"));
             }
-            let (status, body) = self.get_capped(&url, MAX_INVENTORY_BODY_BYTES)?;
+            let mut retried = false;
+            let (status, body) = loop {
+                let (status, body, retry_after) =
+                    self.get_with_retry_after_capped(&url, MAX_INVENTORY_BODY_BYTES)?;
+                if status == 429 && !retried {
+                    retried = true;
+                    let wait = retry_after.unwrap_or(5).min(120);
+                    std::thread::sleep(std::time::Duration::from_secs(wait));
+                    continue;
+                }
+                break (status, body);
+            };
             if status != 200 {
                 return Err(format!("Inventory fetch failed with HTTP {status}"));
             }
@@ -1632,5 +1673,21 @@ mod badge_page_count_tests {
         // multi-byte character follows it.
         let body2 = format!("pagelink href=\"?p=4\" {}", "\u{20ac}".repeat(100));
         assert_eq!(badge_page_count(&body2), 4);
+    }
+
+    #[test]
+    fn audit5_badge_backoff_latch_is_per_account_and_doubles() {
+        let id = 76561198000000001;
+        super::clear_badge_backoff(id);
+        assert!(super::badge_backoff_until(id).is_none());
+        let first = super::note_badge_rate_limited(id, 60);
+        assert_eq!(first, std::time::Duration::from_secs(3600));
+        assert!(super::badge_backoff_until(id).is_some());
+        // Consecutive 429 doubles; a different account is free.
+        let second = super::note_badge_rate_limited(id, 60);
+        assert_eq!(second, std::time::Duration::from_secs(7200));
+        assert!(super::badge_backoff_until(id + 1).is_none());
+        super::clear_badge_backoff(id);
+        assert!(super::badge_backoff_until(id).is_none());
     }
 }

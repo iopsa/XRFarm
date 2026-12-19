@@ -104,6 +104,18 @@ impl PickerNet {
 pub type TwoFactorCodeSource =
     std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// Lock-free access-token source (audit-5): snapshot under the
+/// bot mutex, call outside it. The live client's `access_token`
+/// can remint over the network (30 s timeout); calling it under
+/// the bot mutex stalled every panel operation for that bot.
+pub type AccessTokenSource =
+    std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Lock-free owned-games fallback source (audit-5): resolves the
+/// games-only owned AppIDs without the bot mutex (PICS network).
+pub type OwnedFallbackSource =
+    std::sync::Arc<dyn Fn() -> Vec<u32> + Send + Sync>;
+
 pub trait SteamClient {
     fn log_on(&mut self, login: &str, password: &str) -> Result<LoggedOn, LogOnError>;
 
@@ -144,6 +156,18 @@ pub trait SteamClient {
     /// `Bot.AccessToken`): the backing credential of the web session.
     /// Default: none (fake client).
     fn access_token(&self) -> Option<String> {
+        None
+    }
+    /// Snapshot a lock-free token source. Default: the current
+    /// token value (cheap for the fake client); the live client
+    /// overrides so a remint never runs under the bot mutex.
+    fn access_token_source(&self) -> AccessTokenSource {
+        let token = self.access_token();
+        std::sync::Arc::new(move || token.clone())
+    }
+    /// Lock-free owned-fallback resolver, when the client can
+    /// offer one. Default: none (the caller snapshots cheaply).
+    fn owned_fallback_source(&self) -> Option<OwnedFallbackSource> {
         None
     }
     fn log_off(&mut self);

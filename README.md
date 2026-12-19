@@ -181,6 +181,12 @@ test build that never connects to Steam.
 
 Run the tests with `cargo test --workspace`.
 
+> **Note on the panel stack:** XRF-ui is built on Vue 2.7, which reached
+> end of life on 2023-12-31 and no longer receives security fixes. The
+> panel is a local admin interface — keep it behind a password and do not
+> expose it directly to the internet. A migration to a maintained
+> framework is future work, not yet scheduled.
+
 ## License and credits
 
 Xinu Rusty Farm is licensed under the [MIT License](LICENSE) —

@@ -733,6 +733,19 @@ impl SteamKitClient {
         block_on_fresh_thread(runtime, f);
     }
 
+    fn remint_context(&self) -> RemintContext {
+        RemintContext {
+            connected: self.connected,
+            state: Arc::clone(&self.state),
+            tokens: Arc::clone(&self.tokens),
+            refresh_token: self.refresh_token.clone(),
+            runtime: self.runtime.clone(),
+            remint_gate: Arc::clone(&self.remint_gate),
+            web_access: Arc::clone(&self.web_access),
+            client: Arc::clone(&self.client),
+        }
+    }
+
     /// Drop every piece of per-session state a previous logon left
     /// behind: licenses, named-games cache, web token, wallet,
     /// parental settings, pending friend/group invites, guest
@@ -1369,6 +1382,165 @@ fn pics_app_info_inner(
     Some(info)
 }
 
+/// Shared state a token remint needs, snapshot-able so the remint
+/// (network, up to the CM job timeout) runs WITHOUT the bot mutex
+/// (audit-5: it used to run inside `access_token()` under that
+/// mutex, stalling the panel for the bot on every expiry).
+struct RemintContext {
+    connected: bool,
+    state: Arc<Mutex<LogOnState>>,
+    tokens: Arc<Mutex<Option<SessionTokens>>>,
+    refresh_token: Option<String>,
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
+    remint_gate: RemintGate,
+    web_access: Arc<Mutex<Option<String>>>,
+    client: Arc<SkClient>,
+}
+
+fn mint_access_token(ctx: &RemintContext) -> Option<String> {
+    // Audit-4: the cached token used to be returned forever.
+    // Steam access tokens are JWTs with a finite `exp` (about a
+    // day), so a long-lived bot's web session silently died at
+    // expiry and never recovered until relogon. An expired
+    // cached token is dropped and reminted below, on demand.
+    let fresh_cached = |ctx: &RemintContext| -> Option<String> {
+        let token = ctx.web_access.lock_some().and_then(|w| w.clone())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if crate::web::access_token_expired(&token, now) {
+            let mut slot = ctx.web_access.lock_recover();
+            if slot.as_deref() == Some(token.as_str()) {
+                *slot = None;
+            }
+            None
+        } else {
+            Some(token)
+        }
+    };
+    if let Some(token) = fresh_cached(ctx) {
+        return Some(token);
+    }
+    // #10: remint on demand (deduped, escalating backoff
+    // 120 s cap 15 min, 30 s timeout) when the logon-time mint
+    // failed, the token was cleared, or it expired.
+    if !ctx.connected {
+        return None;
+    }
+    let steam_id = ctx.state.lock_some().and_then(|s| s.steam_id)?;
+    if steam_id == 0 {
+        return None;
+    }
+    let refresh = ctx
+        .tokens
+        .lock_some()
+        .and_then(|slot| slot.clone().map(|t| t.refresh_token))
+        .filter(|t| !t.is_empty())
+        .or_else(|| ctx.refresh_token.clone().filter(|t| !t.is_empty()))?;
+    let runtime = ctx.runtime.clone()?;
+    {
+        let (lock, condvar) = &*ctx.remint_gate;
+        let mut state = lock.lock_recover();
+        loop {
+            if let Some(token) = fresh_cached(ctx) {
+                return Some(token);
+            }
+            if state
+                .next_attempt
+                .map(|t| t > std::time::Instant::now())
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            if state.in_flight {
+                let (guard, timeout) = condvar
+                    .wait_timeout(state, Duration::from_secs(35))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                if timeout.timed_out() {
+                    return fresh_cached(ctx);
+                }
+                continue;
+            }
+            state.in_flight = true;
+            break;
+        }
+    }
+    let client = Arc::clone(&ctx.client);
+    let minted = block_on_fresh_thread(&runtime, move |runtime| {
+        runtime.block_on(async move {
+            let id = steamkit::types::steam_id::SteamID::from_id(steam_id);
+            match tokio::time::timeout(
+                CM_JOB_TIMEOUT,
+                client
+                    .authentication()
+                    .generate_access_token_for_app(id, &refresh, true),
+            )
+            .await
+            {
+                Ok(Ok(gen)) if !gen.access_token.is_empty() => {
+                    Some((gen.access_token, gen.refresh_token))
+                }
+                _ => None,
+            }
+        })
+    })
+    .flatten();
+    // A freshly minted token that is already expired (clock
+    // skew, a Steam-side oddity) must not be cached and handed
+    // out, and must not remint in a tight loop: it counts as a
+    // failed mint for the backoff below.
+    let minted = minted.filter(|(access, _)| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        !crate::web::access_token_expired(access, now)
+    });
+    let result = match minted {
+        Some((access, new_refresh)) => {
+            {
+                let mut w = ctx.web_access.lock_recover();
+                *w = Some(access.clone());
+            }
+            {
+                let mut slot = ctx.tokens.lock_recover();
+                let previous = slot.clone();
+                *slot = Some(SessionTokens {
+                    refresh_token: if new_refresh.is_empty() {
+                        previous
+                            .as_ref()
+                            .map(|p| p.refresh_token.clone())
+                            .unwrap_or_default()
+                    } else {
+                        new_refresh
+                    },
+                    access_token: access.clone(),
+                    new_guard_data: previous.and_then(|p| p.new_guard_data),
+                });
+            }
+            Some(access)
+        }
+        None => None,
+    };
+    {
+        let (lock, condvar) = &*ctx.remint_gate;
+        let mut state = lock.lock_recover();
+        state.in_flight = false;
+        if result.is_some() {
+            state.failures = 0;
+            state.next_attempt = None;
+        } else {
+            state.failures = state.failures.saturating_add(1);
+            state.next_attempt =
+                Some(std::time::Instant::now() + escalating_backoff(state.failures));
+        }
+        condvar.notify_all();
+    }
+    result
+}
+
 impl SteamClient for SteamKitClient {
     fn set_auth_code(&mut self, code: Option<String>) {
         // Also feed the in-flight slot: an Input submission during a
@@ -1418,147 +1590,19 @@ impl SteamClient for SteamKitClient {
     }
 
     fn access_token(&self) -> Option<String> {
-        // Audit-4: the cached token used to be returned forever.
-        // Steam access tokens are JWTs with a finite `exp` (about a
-        // day), so a long-lived bot's web session silently died at
-        // expiry and never recovered until relogon. An expired
-        // cached token is dropped and reminted below, on demand.
-        let fresh_cached = |client: &Self| -> Option<String> {
-            let token = client.web_access.lock_some().and_then(|w| w.clone())?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if crate::web::access_token_expired(&token, now) {
-                let mut slot = client.web_access.lock_recover();
-                if slot.as_deref() == Some(token.as_str()) {
-                    *slot = None;
-                }
-                None
-            } else {
-                Some(token)
-            }
-        };
-        if let Some(token) = fresh_cached(self) {
-            return Some(token);
-        }
-        // #10: remint on demand (deduped, escalating backoff
-        // 120 s cap 15 min, 30 s timeout) when the logon-time mint
-        // failed, the token was cleared, or it expired.
-        if !self.connected {
-            return None;
-        }
-        let steam_id = self.state.lock_some().and_then(|s| s.steam_id)?;
-        if steam_id == 0 {
-            return None;
-        }
-        let refresh = self
-            .tokens
-            .lock_some()
-            .and_then(|slot| slot.clone().map(|t| t.refresh_token))
-            .filter(|t| !t.is_empty())
-            .or_else(|| self.refresh_token.clone().filter(|t| !t.is_empty()))?;
-        let runtime = self.runtime.clone()?;
-        {
-            let (lock, condvar) = &*self.remint_gate;
-            let mut state = lock.lock_recover();
-            loop {
-                if let Some(token) = fresh_cached(self) {
-                    return Some(token);
-                }
-                if state
-                    .next_attempt
-                    .map(|t| t > std::time::Instant::now())
-                    .unwrap_or(false)
-                {
-                    return None;
-                }
-                if state.in_flight {
-                    let (guard, timeout) = condvar
-                        .wait_timeout(state, Duration::from_secs(35))
-                        .unwrap_or_else(|e| e.into_inner());
-                    state = guard;
-                    if timeout.timed_out() {
-                        return fresh_cached(self);
-                    }
-                    continue;
-                }
-                state.in_flight = true;
-                break;
-            }
-        }
-        let client = Arc::clone(&self.client);
-        let minted = block_on_fresh_thread(&runtime, move |runtime| {
-            runtime.block_on(async move {
-                let id = steamkit::types::steam_id::SteamID::from_id(steam_id);
-                match tokio::time::timeout(
-                    CM_JOB_TIMEOUT,
-                    client
-                        .authentication()
-                        .generate_access_token_for_app(id, &refresh, true),
-                )
-                .await
-                {
-                    Ok(Ok(gen)) if !gen.access_token.is_empty() => {
-                        Some((gen.access_token, gen.refresh_token))
-                    }
-                    _ => None,
-                }
-            })
-        })
-        .flatten();
-        // A freshly minted token that is already expired (clock
-        // skew, a Steam-side oddity) must not be cached and handed
-        // out, and must not remint in a tight loop: it counts as a
-        // failed mint for the backoff below.
-        let minted = minted.filter(|(access, _)| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            !crate::web::access_token_expired(access, now)
-        });
-        let result = match minted {
-            Some((access, new_refresh)) => {
-                {
-                    let mut w = self.web_access.lock_recover();
-                    *w = Some(access.clone());
-                }
-                {
-                    let mut slot = self.tokens.lock_recover();
-                    let previous = slot.clone();
-                    *slot = Some(SessionTokens {
-                        refresh_token: if new_refresh.is_empty() {
-                            previous
-                                .as_ref()
-                                .map(|p| p.refresh_token.clone())
-                                .unwrap_or_default()
-                        } else {
-                            new_refresh
-                        },
-                        access_token: access.clone(),
-                        new_guard_data: previous.and_then(|p| p.new_guard_data),
-                    });
-                }
-                Some(access)
-            }
-            None => None,
-        };
-        {
-            let (lock, condvar) = &*self.remint_gate;
-            let mut state = lock.lock_recover();
-            state.in_flight = false;
-            if result.is_some() {
-                state.failures = 0;
-                state.next_attempt = None;
-            } else {
-                state.failures = state.failures.saturating_add(1);
-                state.next_attempt =
-                    Some(std::time::Instant::now() + escalating_backoff(state.failures));
-            }
-            condvar.notify_all();
-        }
-        result
+        mint_access_token(&self.remint_context())
+    }
+
+    fn access_token_source(&self) -> crate::AccessTokenSource {
+        let ctx = self.remint_context();
+        std::sync::Arc::new(move || mint_access_token(&ctx))
+    }
+
+    fn owned_fallback_source(&self) -> Option<crate::OwnedFallbackSource> {
+        let net = self.picker_net()?;
+        Some(std::sync::Arc::new(move || {
+            net.owned_games().into_iter().map(|(id, _)| id).collect()
+        }))
     }
 
     fn log_on(&mut self, login: &str, password: &str) -> Result<LoggedOn, LogOnError> {

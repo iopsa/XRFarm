@@ -261,6 +261,10 @@ struct BotHandle {
     /// that finishes after a newer operation began must not overwrite
     /// the newer operation state.
     lifecycle: Mutex<(LifecycleState, u64)>,
+    /// (refresh, access) token pair last persisted to disk, so a
+    /// remint during the session is detected and persisted
+    /// (audit-5) without rewriting the database on every check.
+    persisted_tokens: Mutex<Option<(String, String)>>,
 }
 
 /// Weak registry of every live handle, so a bot can find a peer bot
@@ -420,6 +424,7 @@ impl BotHandle {
             last_known: Mutex::new((false, None, None, None, false)),
             bgr_count_cache: Mutex::new(None),
             lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
+            persisted_tokens: Mutex::new(None),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -466,6 +471,7 @@ impl BotHandle {
             last_known: Mutex::new((false, None, None, None, false)),
             bgr_count_cache: Mutex::new(None),
             lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
+            persisted_tokens: Mutex::new(None),
             config_dir,
             global_blacklist: Mutex::new(std::collections::BTreeSet::new()),
             farming_loop_started: std::sync::atomic::AtomicBool::new(false),
@@ -617,6 +623,9 @@ impl BotHandle {
     }
 
     fn farming_tick(&self, elapsed: std::time::Duration) {
+        // Catch token rotations from paths that never build a web
+        // session (audit-5); cheap when unchanged.
+        self.persist_session_tokens_if_changed();
         // ASF's OnFriendsList invite handling rides the same loop
         // (ASF reacts in the CM callback; we poll once a minute).
         let owner = *STEAM_OWNER_ID.lock_recover();
@@ -786,9 +795,13 @@ impl BotHandle {
             .web_session()
             .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
         let mut offer_ids: Vec<String> = Vec::new();
-        let mut total: u32 = 0;
+        let mut total: u64 = 0;
         for chunk in items.chunks(xrf_core::trading::MAX_ITEMS_PER_TRADE as usize) {
-            total += chunk.iter().map(|(_, amount)| amount).sum::<u32>();
+            total = total.saturating_add(
+                chunk
+                    .iter()
+                    .fold(0u64, |acc, (_, amount)| acc.saturating_add(u64::from(*amount))),
+            );
             let offer = build_trade_offer(chunk);
             let mut params = vec![
                 ("sessionid".to_owned(), session.session_id().to_owned()),
@@ -832,8 +845,27 @@ impl BotHandle {
                 .and_then(|v| v.as_bool())
                 == Some(true)
             {
-                if let Ok(offer_num) = offer_id.parse::<u64>() {
-                    let _ = self.handle_confirmations(true, Some(vec![offer_num]), Some(2));
+                // Audit-5 mobile confirmation honest: an offer
+                // Steam holds for mobile confirmation is NOT sent
+                // until confirmed. The old code ignored the
+                // confirmation result and reported "Sent" while
+                // the offer sat unconfirmed (no maFile, Steam
+                // refusal, confirmation not yet listed).
+                let confirmed = match offer_id.parse::<u64>() {
+                    Ok(offer_num) => {
+                        self.handle_confirmations(true, Some(vec![offer_num]), Some(2))
+                    }
+                    Err(_) => Err("Steam returned no usable trade offer ID.".to_owned()),
+                };
+                if let Err(e) = confirmed {
+                    return Err(format!(
+                        "Trade offer {offer_id} was created but NOT mobile-confirmed ({e}); it will not complete until confirmed in the Steam app.{}",
+                        if offer_ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Earlier offer(s) {} were sent.", offer_ids.join(", "))
+                        }
+                    ));
                 }
             }
             offer_ids.push(offer_id);
@@ -1235,7 +1267,21 @@ impl BotHandle {
                     Ok(needs_confirmation) => {
                         self.handled_trades.lock_recover().remove(&view.id);
                         if needs_confirmation {
-                            let _ = self.handle_confirmations(true, Some(vec![view.id]), Some(2));
+                            // Audit-5: never report an accepted
+                            // trade as done while its mobile
+                            // confirmation failed — log it plainly;
+                            // the offer stays active and a later
+                            // round retries.
+                            match self.handle_confirmations(true, Some(vec![view.id]), Some(2)) {
+                                Ok(_) => elog(&format!(
+                                    "Bot {}: trade {} accepted and mobile-confirmed.",
+                                    self.name, view.id
+                                )),
+                                Err(e) => elog(&format!(
+                                    "Bot {}: trade {} accepted but mobile confirmation FAILED ({e}); it needs confirmation in the Steam app.",
+                                    self.name, view.id
+                                )),
+                            }
                         }
                         if cfg.bot_behaviour
                             & xrf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
@@ -1910,7 +1956,11 @@ impl BotHandle {
             .iter()
             .map(|g| f64::from(g.cards_remaining) * 0.5)
             .sum();
-        let total_secs = ((boost + solo) * 3600.0) as u64;
+        let total_secs = if (boost + solo).is_finite() {
+            ((boost + solo) * 3600.0).min(86_400.0 * 365.0) as u64
+        } else {
+            0
+        };
         let time_remaining = format!(
             "{:02}:{:02}:{:02}",
             total_secs / 3600,
@@ -2040,15 +2090,6 @@ impl BotHandle {
             Inner::Fake(bot) => bot.lock_recover().steam_id(),
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock_recover().steam_id(),
-        }
-    }
-
-    #[cfg(feature = "steamkit")]
-    fn account_name(&self) -> Option<String> {
-        match &self.inner {
-            Inner::Fake(bot) => bot.lock_recover().account_name(),
-            #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock_recover().account_name(),
         }
     }
 
@@ -2280,18 +2321,41 @@ impl BotHandle {
         accepted_type: Option<i32>,
     ) -> Result<Vec<xrf_core::mobileconf::Confirmation>, String> {
         let (ma, session, identity) = self.confirmations_session()?;
-        let pending = self.confirmations()?;
-        let selected: Vec<_> = pending
-            .into_iter()
-            .filter(|c| {
-                creator_ids
-                    .as_ref()
-                    .map(|ids| ids.contains(&c.creator_id))
-                    .unwrap_or(true)
-                    && accepted_type.map(|ty| ty == c.conf_type).unwrap_or(true)
-            })
-            .collect();
+        // Audit-5: with an explicit creator filter, "none of the
+        // requested confirmations are listed" is not success.
+        // The confirmation can lag the trade accept by a few
+        // seconds, so retry the listing briefly; still absent is
+        // an honest error (the old code returned Ok(empty) and
+        // callers reported the trade confirmed).
+        let mut selected: Vec<xrf_core::mobileconf::Confirmation> = Vec::new();
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            let pending = self.confirmations()?;
+            selected = pending
+                .into_iter()
+                .filter(|c| {
+                    creator_ids
+                        .as_ref()
+                        .map(|ids| ids.contains(&c.creator_id))
+                        .unwrap_or(true)
+                        && accepted_type.map(|ty| ty == c.conf_type).unwrap_or(true)
+                })
+                .collect();
+            if !selected.is_empty() || creator_ids.is_none() {
+                break;
+            }
+        }
         if selected.is_empty() {
+            if let Some(ids) = &creator_ids {
+                if !ids.is_empty() {
+                    return Err(format!(
+                        "No pending mobile confirmation for creator(s) {} — Steam has not listed it (or it was already handled).",
+                        ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
             return Ok(selected);
         }
         let steam_id = session.steam_id();
@@ -2356,12 +2420,22 @@ impl BotHandle {
     }
 
     /// Steam web session for this bot (execution-plan item 1).
+    /// Audit-5: snapshot under the bot mutex, build outside it —
+    /// the build can remint a token (network), brute-force the
+    /// parental PIN (KDF) and unlock parental (HTTP), none of
+    /// which may stall the panel behind the bot mutex.
     fn web_session(&self) -> Option<xrf_steam::web::WebSession> {
-        let session = match &self.inner {
-            Inner::Fake(bot) => bot.lock_recover().web_session(),
+        let job = match &self.inner {
+            Inner::Fake(bot) => bot.lock_recover().web_session_job(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock_recover().web_session(),
+            Inner::Live(bot) => bot.lock_recover().web_session_job(),
         };
+        let session = job.build();
+        if session.is_some() {
+            // A remint during the build rotated the tokens:
+            // persist them now (audit-5), not only at start.
+            self.persist_session_tokens_if_changed();
+        }
         // ASF persists a parental code it validated/recovered itself
         // into the bot config (SetUserInput in OnLoggedOn); mirror that
         // so the code survives restarts in the config file.
@@ -2378,10 +2452,87 @@ impl BotHandle {
     /// The bot's resolved parental code, when family view is active and
     /// a code was determined (ASF's `ValidateSteamParental` outcome).
     fn parental_code(&self) -> Option<String> {
-        match &self.inner {
-            Inner::Fake(bot) => bot.lock_recover().parental_resolution().code,
+        // Snapshot the handle under the mutex; resolve outside.
+        let handle = match &self.inner {
+            Inner::Fake(bot) => bot.lock_recover().parental_handle(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock_recover().parental_resolution().code,
+            Inner::Live(bot) => bot.lock_recover().parental_handle(),
+        };
+        handle.resolution().code
+    }
+
+    /// Persist session tokens when they changed since the last
+    /// persist (audit-5 remint persist): a mid-session remint
+    /// rotates the refresh token, and the copy on disk — written
+    /// at start — may be invalidated by that rotation. A restart
+    /// then presented a dead token and forced a fresh Guard
+    /// logon. Cheap when unchanged (one try-lock + compare);
+    /// skipped while the bot mutex is busy.
+    fn persist_session_tokens_if_changed(&self) {
+        #[cfg(feature = "steamkit")]
+        {
+            if self.is_retired() {
+                return;
+            }
+            let Inner::Live(bot) = &self.inner else {
+                return;
+            };
+            let (tokens, account) = match bot.try_lock() {
+                Ok(bot) => (bot.session_tokens(), bot.account_name()),
+                Err(_) => return,
+            };
+            let Some(tokens) = tokens else { return };
+            if tokens.refresh_token.is_empty() {
+                return;
+            }
+            let pair = (tokens.refresh_token.clone(), tokens.access_token.clone());
+            {
+                let persisted = self.persisted_tokens.lock_recover();
+                if persisted.as_ref() == Some(&pair) {
+                    return;
+                }
+            }
+            let _db_guard = self.db_guard();
+            if self.is_retired() {
+                return;
+            }
+            // Re-check under the db lock: a concurrent persist of
+            // the same pair must not rewrite, and a newer pair
+            // must not be overwritten by this older snapshot.
+            {
+                let persisted = self.persisted_tokens.lock_recover();
+                if persisted.as_ref() == Some(&pair) {
+                    return;
+                }
+            }
+            let mut db = self.load_db();
+            if db.refresh_token.as_deref() == Some(pair.0.as_str())
+                && db.access_token.as_deref() == Some(pair.1.as_str())
+            {
+                *self.persisted_tokens.lock_recover() = Some(pair);
+                return;
+            }
+            if let Some(path) = &self.tokens_path {
+                let json = serde_json::json!({
+                    "refresh_token": tokens.refresh_token,
+                    "access_token": tokens.access_token,
+                    "new_guard_data": tokens.new_guard_data,
+                    "account": account,
+                });
+                let _ = xrf_config::atomic_write(path, &json.to_string());
+            }
+            db.refresh_token = Some(tokens.refresh_token.clone());
+            db.access_token = Some(tokens.access_token.clone());
+            if let Some(account) = &account {
+                db.refresh_token_account = Some(account.clone());
+            }
+            if self.save_db(&db).is_ok() {
+                *self.persisted_tokens.lock_recover() = Some(pair);
+                elog(&format!(
+                    "Bot {}: session tokens rotated; persisted the new pair.",
+                    self.name
+                ));
+            }
         }
     }
 
@@ -2741,7 +2892,14 @@ impl BotHandle {
                             db.refresh_token_account = Some(account.clone());
                         }
                     }
-                    let _ = self.save_db(&db);
+                    if self.save_db(&db).is_ok() {
+                        if let Some(tokens) = &tokens {
+                            *self.persisted_tokens.lock_recover() = Some((
+                                tokens.refresh_token.clone(),
+                                tokens.access_token.clone(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -4884,6 +5042,18 @@ fn elog(message: &str) {
         (tod % 3600) / 60,
         tod % 60
     );
+    // Audit-5: cap stored line length. Log messages can embed
+    // unbounded input (command replies, Steam errors); the ring
+    // and every WS frame must stay bounded.
+    let line = if line.len() > 8192 {
+        let mut end = 8192;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…[truncated]", &line[..end])
+    } else {
+        line
+    };
     let seq = LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let mut buffer = LOG_BUFFER.lock_recover();
     buffer.push_back((seq, secs, line));

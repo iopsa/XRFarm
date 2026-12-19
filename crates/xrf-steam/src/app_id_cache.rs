@@ -169,6 +169,13 @@ impl AppIdCache {
         if entry.fetched <= now && now - entry.fetched > STALE_AFTER_SECS {
             return None;
         }
+        // Audit-5: a stamp far in the future (corrupt file, clock
+        // set wrong at write time) counted as fresh forever, so
+        // the entry was never refetched. Small skew is tolerated;
+        // beyond a day it is stale like any old entry.
+        if entry.fetched > now.saturating_add(24 * 60 * 60) {
+            return None;
+        }
         Some(entry)
     }
 
@@ -265,12 +272,12 @@ impl AppIdCache {
             image,
             fetched: now,
         };
-        if self.entries.get(&id) != Some(&entry) {
-            let old_name = self
-                .entries
-                .get(&id)
-                .map(|e| e.name.clone())
-                .unwrap_or_default();
+        // The stamp is part of the entry, so a refetch that
+        // confirms an unchanged stale entry still stores (and
+        // persists) the new stamp instead of leaving it stale.
+        let old = self.entries.get(&id).cloned();
+        if old.as_ref() != Some(&entry) {
+            let old_name = old.map(|e| e.name).unwrap_or_default();
             let new_name = entry.name.clone();
             self.entries.insert(id, entry);
             self.index_name(id, &old_name, &new_name);
@@ -299,12 +306,21 @@ impl AppIdCache {
         });
         if entry.name != name {
             entry.name = name.to_owned();
-            entry.fetched = now;
-            self.dirty = true;
-        } else if now.saturating_sub(entry.fetched) > 24 * 60 * 60 {
-            entry.fetched = now;
+            // Audit-5: a badge name confirms the NAME only. It
+            // used to also bump `fetched`, so a regularly scraped
+            // bot kept every entry perpetually "fresh" and the
+            // type/image were never refetched after going stale.
+            // Only an untyped entry takes the stamp (its type is
+            // still missing, so missing_or_stale forces a fetch
+            // regardless); a typed entry keeps its PICS stamp and
+            // goes stale on schedule.
+            if entry.app_type.is_empty() {
+                entry.fetched = now;
+            }
             self.dirty = true;
         }
+        // Same name: no stamp bump at all (see above) — the old
+        // daily bump was the other half of the never-stale bug.
         self.index_name(id, &old_name, name);
         if is_new {
             self.evict_if_needed();
@@ -347,7 +363,13 @@ impl AppIdCache {
             entry.image = image;
             changed = true;
         }
-        if changed {
+        // Audit-5 stale refetch: store info confirming an
+        // unchanged stale entry must still move the stamp. The
+        // old code bumped only on change, so a stale entry whose
+        // name/type/image were all still correct stayed stale
+        // forever and the details poll refetched it from the
+        // store on every pass (8 parallel fetches per poll).
+        if changed || entry.fetched != now {
             entry.fetched = now;
             self.dirty = true;
         }
@@ -447,15 +469,25 @@ pub fn schedule_shared_save() {
         return;
     }
     std::thread::spawn(|| {
+        // Audit-5 saver retry: a failing write (disk full,
+        // read-only config dir) used to reschedule through the
+        // lost-wakeup guard every 2 s forever — a thread spawn +
+        // full-file serialize/write attempt twice a minute for
+        // the process lifetime. Retry with escalating backoff
+        // (2 s doubling to a 5 min cap) inside this saver instead;
+        // success or a clean snapshot ends it as before.
+        let mut delay = std::time::Duration::from_secs(2);
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(delay);
             let snapshot = shared().lock_recover().save_snapshot();
             match snapshot {
                 Some((path, entries)) => {
                     if !write_cache_file(&path, &entries) {
                         shared().lock_recover().dirty = true;
-                        break;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(300));
+                        continue;
                     }
+                    delay = std::time::Duration::from_secs(2);
                     if !shared().lock_recover().dirty {
                         break;
                     }
@@ -840,14 +872,16 @@ mod tests {
     }
 
     #[test]
-    fn note_name_keeps_type_and_refreshes_stamp() {
+    fn note_name_keeps_type_and_pics_stamp() {
         let mut cache = AppIdCache::default();
         cache.put(730, "Old Name".to_owned(), "Game".to_owned(), 100);
         cache.note_name(730, "New Name", 200);
         let entry = cache.fresh(730, 200).expect("entry");
         assert_eq!(entry.name, "New Name");
         assert_eq!(entry.app_type, "Game");
-        assert_eq!(entry.fetched, 200);
+        // Audit-5: the badge name does not refresh the PICS
+        // stamp, or typed entries would never go stale.
+        assert_eq!(entry.fetched, 100);
         // A badge name for an unknown app creates a type-less entry.
         cache.note_name(570, "Dota 2", 200);
         assert_eq!(cache.fresh(570, 200).map(|e| e.app_type.as_str()), Some(""));
@@ -1025,5 +1059,48 @@ mod audit3_tests {
         }
         assert!(cache.len() <= MAX_APP_ID_ENTRIES);
         assert!(cache.fresh(100, 100).is_none(), "oldest evicted");
+    }
+}
+
+#[cfg(test)]
+mod audit5_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_store_info_confirms_stale_entry() {
+        // Audit-5 stale refetch: confirming identical store data
+        // must move the stamp, else details polls refetch forever.
+        let mut cache = AppIdCache::default();
+        cache.put_store_info(730, "CS2".into(), "Game".into(), "img".into(), 1_000);
+        let later = 1_000 + STALE_AFTER_SECS + 10;
+        assert!(cache.fresh(730, later).is_none());
+        cache.put_store_info(730, "CS2".into(), "Game".into(), "img".into(), later);
+        assert!(cache.fresh(730, later).is_some());
+        assert!(cache.missing_or_stale(&[730], later).is_empty());
+    }
+
+    #[test]
+    fn badge_notes_do_not_keep_typed_entries_fresh_forever() {
+        let mut cache = AppIdCache::default();
+        cache.put(730, "CS2".into(), "Game".into(), 1_000);
+        // Daily badge scrapes noting the same (or a new) name must
+        // not defer the 30-day type refetch indefinitely.
+        for day in 1..40u64 {
+            cache.note_name(730, "CS2", 1_000 + day * 86_400);
+        }
+        assert_eq!(
+            cache.missing_or_stale(&[730], 1_000 + 40 * 86_400),
+            vec![730]
+        );
+    }
+
+    #[test]
+    fn far_future_stamp_is_stale_not_fresh_forever() {
+        let mut cache = AppIdCache::default();
+        cache.put(730, "CS2".into(), "Game".into(), 10_000_000_000);
+        assert!(cache.fresh(730, 1_000).is_none());
+        // Small clock skew still counts as fresh.
+        cache.put(570, "Dota".into(), "Game".into(), 2_000);
+        assert!(cache.fresh(570, 1_000).is_some());
     }
 }

@@ -253,20 +253,15 @@ pub struct Bot<C: SteamClient> {
     /// Backoff for failed friend/group invite actions, keyed by
     /// (0 = friend, 1 = group, id) so the two id spaces never mix.
     invite_backoff: ItemRetryBackoff<(u8, u64)>,
-    /// (generation, cached resolution): reset bumps the generation
-    /// so a resolution still brute-forcing for the old session
-    /// cannot store its stale result over the reset.
-    parental_cache: std::sync::Mutex<(u64, Option<ParentalResolution>)>,
-    /// Dedupes concurrent parental resolutions (audit-4): the
-    /// check-then-resolve used to let every concurrent caller run
-    /// its own 10,000-PIN brute-force against the parental hash.
-    /// One caller resolves under this lock; the rest wait and then
-    /// read the cached result.
-    parental_resolve_lock: std::sync::Mutex<()>,
+    /// Parental resolution state, shared so a snapshot handle can
+    /// resolve the PIN brute-force WITHOUT the bot mutex
+    /// (audit-5: the KDF scan ran under that mutex and stalled
+    /// every panel operation for the bot).
+    parental_shared: std::sync::Arc<ParentalShared>,
     /// An invalid-WebProxy error was already logged for this handle:
     /// web_session() is called on loop ticks, and the same visible
     /// error must not spam the log every minute.
-    proxy_error_logged: std::sync::atomic::AtomicBool,
+    proxy_error_logged: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Discovery generation (#2): bumped by begin/apply_config/stop;
     /// a scrape finishing with a stale generation is discarded.
     discovery_generation: u64,
@@ -282,6 +277,156 @@ pub struct ParentalResolution {
     pub code: Option<String>,
 }
 
+/// Shared parental-resolution cache/dedup (audit-4 dedup,
+/// audit-5 lock-free snapshot).
+#[derive(Default)]
+pub struct ParentalShared {
+    /// (generation, cached resolution): reset bumps the generation
+    /// so a resolution still brute-forcing for the old session
+    /// cannot store its stale result over the reset.
+    cache: std::sync::Mutex<(u64, Option<ParentalResolution>)>,
+    /// One resolver at a time; the rest wait and read the cache.
+    resolve_lock: std::sync::Mutex<()>,
+}
+
+/// A snapshot that can resolve parental state without the bot
+/// mutex: the shared cache plus the (cheap) inputs — Steam's
+/// parental settings and the configured code.
+#[derive(Clone)]
+pub struct ParentalHandle {
+    shared: std::sync::Arc<ParentalShared>,
+    settings: Option<xrf_steam::ParentalSettings>,
+    config_code: Option<String>,
+}
+
+impl ParentalHandle {
+    /// The cached resolution, if one has completed. Never runs
+    /// the KDF scan (panel polls use this).
+    pub fn cached(&self) -> Option<ParentalResolution> {
+        self.shared.cache.lock_recover().1.clone()
+    }
+
+    /// Resolve (deduped, cached): config code first, then ASF's
+    /// 4-digit PIN brute-force. Expensive — call WITHOUT the bot
+    /// mutex held.
+    pub fn resolution(&self) -> ParentalResolution {
+        if let Some(resolution) = self.cached() {
+            return resolution;
+        }
+        let _resolve_guard = self.shared.resolve_lock.lock_recover();
+        let generation = {
+            let cache = self.shared.cache.lock_recover();
+            if let Some(resolution) = &cache.1 {
+                return resolution.clone();
+            }
+            cache.0
+        };
+        let resolution = resolve_parental(self.settings.as_ref(), self.config_code.as_deref());
+        {
+            let mut cache = self.shared.cache.lock_recover();
+            if cache.0 == generation {
+                cache.1 = Some(resolution.clone());
+            }
+        }
+        resolution
+    }
+}
+
+/// ASF's `Bot.ValidateSteamParental` core over snapshot inputs.
+fn resolve_parental(
+    settings: Option<&xrf_steam::ParentalSettings>,
+    config_code: Option<&str>,
+) -> ParentalResolution {
+    let inactive = ParentalResolution {
+        active: false,
+        code: None,
+    };
+    let Some(settings) = settings else {
+        return inactive;
+    };
+    if !settings.is_enabled || settings.password_hash.is_empty() {
+        return inactive;
+    }
+    let method = match settings.hash_type {
+        4 => xrf_config::e_hashing_method::PBKDF2,
+        6 => xrf_config::e_hashing_method::S_CRYPT,
+        _ => {
+            return ParentalResolution {
+                active: true,
+                code: None,
+            }
+        }
+    };
+    if let Some(code) = config_code {
+        if xrf_config::crypto::parental_code_matches(
+            code,
+            &settings.password_hash,
+            &settings.salt,
+            method,
+        ) {
+            return ParentalResolution {
+                active: true,
+                code: Some(code.to_owned()),
+            };
+        }
+    }
+    let code = xrf_config::crypto::recover_parental_code(
+        &settings.password_hash,
+        &settings.salt,
+        method,
+    );
+    ParentalResolution { active: true, code }
+}
+
+/// Snapshot taken under the bot mutex for building a web session
+/// WITHOUT it (audit-5): the token source may remint over the
+/// network, the parental handle may brute-force the PIN (KDF),
+/// and the parental unlock is HTTP — none of that may run under
+/// the bot mutex.
+pub struct WebSessionJob {
+    name: String,
+    steam_id: Option<u64>,
+    token_source: xrf_steam::AccessTokenSource,
+    proxy: Option<xrf_steam::web::ProxyConfig>,
+    parental: ParentalHandle,
+    proxy_error_logged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WebSessionJob {
+    pub fn build(&self) -> Option<xrf_steam::web::WebSession> {
+        let steam_id = self.steam_id?;
+        let token = (self.token_source)()?;
+        let session =
+            match xrf_steam::web::WebSession::pooled(steam_id, token, self.proxy.as_ref()) {
+                Ok(session) => session,
+                Err(e) => {
+                    if !self
+                        .proxy_error_logged
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        eprintln!(
+                            "bot {}: {e} Web session refused; fix WebProxy in the bot config (traffic is NOT sent direct).",
+                            self.name
+                        );
+                    }
+                    return None;
+                }
+            };
+        let resolution = self.parental.resolution();
+        if resolution.active {
+            match &resolution.code {
+                Some(code) => {
+                    if !session.unlock_parental_once(code) {
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+        }
+        Some(session)
+    }
+}
+
 /// Snapshot taken under the bot mutex for a lock-free badge scrape
 /// (audit batch 3 #2): everything the network walk needs, nothing
 /// that requires holding the bot.
@@ -289,10 +434,22 @@ pub struct DiscoveryJob {
     pub generation: u64,
     name: String,
     steam_id: Option<u64>,
-    token: Option<String>,
+    /// Lock-free token source: a remint is network and must not
+    /// run under the bot mutex at snapshot time (audit-5).
+    token_source: xrf_steam::AccessTokenSource,
     proxy: Option<xrf_steam::web::ProxyConfig>,
     proxy_error: Option<String>,
-    parental: ParentalResolution,
+    /// Lock-free parental resolver: the PIN brute-force is KDF
+    /// work and must not run under the bot mutex (audit-5).
+    parental: ParentalHandle,
+    /// Lock-free owned-fallback resolver, run by the scrape only
+    /// when discovery fails ordinarily (audit-5: the PICS owned
+    /// expansion used to run under the bot mutex in
+    /// apply_play_selection). `None` when the client resolves
+    /// cheaply in-process (fake): `fallback_snapshot` carries it.
+    owned_fallback_source: Option<xrf_steam::OwnedFallbackSource>,
+    fallback_snapshot: Option<Vec<u32>>,
+    min_delay_after_block_minutes: u8,
 }
 
 /// Result of the lock-free scrape, applied under the bot mutex by
@@ -300,6 +457,9 @@ pub struct DiscoveryJob {
 pub struct DiscoveryOutcome {
     pub generation: u64,
     result: Result<(Vec<crate::cards::FarmGame>, bool), (BadgeFailureKind, String)>,
+    /// Owned-games fallback queue resolved lock-free by the
+    /// scrape when discovery failed ordinarily.
+    fallback_ids: Option<Vec<u32>>,
 }
 
 impl<C: SteamClient> Bot<C> {
@@ -331,9 +491,8 @@ impl<C: SteamClient> Bot<C> {
             farming_delay_minutes: 15,
             min_farming_delay_after_block_minutes: 60,
             invite_backoff: ItemRetryBackoff::new(),
-            parental_cache: std::sync::Mutex::new((0, None)),
-            parental_resolve_lock: std::sync::Mutex::new(()),
-            proxy_error_logged: std::sync::atomic::AtomicBool::new(false),
+            parental_shared: std::sync::Arc::new(ParentalShared::default()),
+            proxy_error_logged: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             discovery_generation: 0,
         }
     }
@@ -409,43 +568,29 @@ impl<C: SteamClient> Bot<C> {
             .and_then(|proxy| xrf_steam::web::validate_proxy(&proxy).err())
     }
 
+    /// Snapshot for building the web session without the bot
+    /// mutex (audit-5). Cheap: clones Arcs and config fields.
+    pub fn web_session_job(&self) -> WebSessionJob {
+        WebSessionJob {
+            name: self.name.clone(),
+            steam_id: self.steam_id,
+            token_source: self.client.access_token_source(),
+            proxy: self.proxy_config(),
+            parental: self.parental_handle(),
+            proxy_error_logged: std::sync::Arc::clone(&self.proxy_error_logged),
+        }
+    }
+
     /// A Steam web session for this bot (item 1 of the execution plan):
     /// built from the logon SteamID + the session access token, exactly
     /// like ASF's ArchiWebHandler.Init. `None` until the bot is logged on
     /// with a token-backed session. When family view is active, ASF's
     /// Init unlocks it with the parental code first — and fails without
     /// a code — so the same happens here.
+    /// Callers holding the bot mutex must use [`Self::web_session_job`]
+    /// and build after releasing it (audit-5).
     pub fn web_session(&self) -> Option<xrf_steam::web::WebSession> {
-        let steam_id = self.steam_id?;
-        let token = self.client.access_token()?;
-        let proxy = self.proxy_config();
-        let session = match xrf_steam::web::WebSession::pooled(steam_id, token, proxy.as_ref()) {
-            Ok(session) => session,
-            Err(e) => {
-                if !self
-                    .proxy_error_logged
-                    .swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
-                    eprintln!(
-                        "bot {}: {e} Web session refused; fix WebProxy in the bot config (traffic is NOT sent direct).",
-                        self.name
-                    );
-                }
-                return None;
-            }
-        };
-        let resolution = self.parental_resolution();
-        if resolution.active {
-            match &resolution.code {
-                Some(code) => {
-                    if !session.unlock_parental_once(code) {
-                        return None;
-                    }
-                }
-                None => return None,
-            }
-        }
-        Some(session)
+        self.web_session_job().build()
     }
 
     /// Read config fields without cloning the whole config (minor:
@@ -454,88 +599,28 @@ impl<C: SteamClient> Bot<C> {
         read(&self.config)
     }
 
-    /// ASF's `Bot.ValidateSteamParental`, resolved once per logon and
-    /// cached: parental is active when Steam's logon settings say the
-    /// account is enabled and carry a PIN hash. The code comes from
-    /// `SteamParentalCode` when it hashes to the stored value (ASF also
-    /// tries its database cache; ours is persisted back into the config
-    /// by the app layer, so the config covers that role), otherwise ASF
-    /// brute-force recovers the 4-digit PIN from the hash. An unknown
-    /// hash type leaves the account active with no code (ASF logs the
-    /// same and asks the user).
-    pub fn parental_resolution(&self) -> ParentalResolution {
-        if let Some(resolution) = self.parental_cache.lock_recover().1.clone() {
-            return resolution;
+    /// Snapshot handle for resolving parental state without the
+    /// bot mutex (audit-5).
+    pub fn parental_handle(&self) -> ParentalHandle {
+        ParentalHandle {
+            shared: std::sync::Arc::clone(&self.parental_shared),
+            settings: self.client.parental_settings(),
+            config_code: self.config.steam_parental_code.clone(),
         }
-        // One resolver at a time (audit-4 dedup): concurrent
-        // callers wait here instead of each brute-forcing the PIN
-        // space, then read the winner's cached result.
-        let _resolve_guard = self.parental_resolve_lock.lock_recover();
-        let generation = {
-            let cache = self.parental_cache.lock_recover();
-            if let Some(resolution) = &cache.1 {
-                return resolution.clone();
-            }
-            cache.0
-        };
-        let resolution = self.resolve_parental();
-        {
-            let mut cache = self.parental_cache.lock_recover();
-            // A reset during the brute-force (new session, new
-            // code) invalidates this result: do not store it.
-            if cache.0 == generation {
-                cache.1 = Some(resolution.clone());
-            }
-        }
-        resolution
     }
 
-    fn resolve_parental(&self) -> ParentalResolution {
-        let inactive = ParentalResolution {
-            active: false,
-            code: None,
-        };
-        let Some(settings) = self.client.parental_settings() else {
-            return inactive;
-        };
-        if !settings.is_enabled || settings.password_hash.is_empty() {
-            return inactive;
-        }
-        let method = match settings.hash_type {
-            4 => xrf_config::e_hashing_method::PBKDF2,
-            6 => xrf_config::e_hashing_method::S_CRYPT,
-            _ => {
-                return ParentalResolution {
-                    active: true,
-                    code: None,
-                }
-            }
-        };
-        if let Some(code) = &self.config.steam_parental_code {
-            if xrf_config::crypto::parental_code_matches(
-                code,
-                &settings.password_hash,
-                &settings.salt,
-                method,
-            ) {
-                return ParentalResolution {
-                    active: true,
-                    code: Some(code.clone()),
-                };
-            }
-        }
-        let code = xrf_config::crypto::recover_parental_code(
-            &settings.password_hash,
-            &settings.salt,
-            method,
-        );
-        ParentalResolution { active: true, code }
+    /// ASF's `Bot.ValidateSteamParental`, resolved once per logon and
+    /// cached. Expensive on first call (PIN brute-force): callers
+    /// holding the bot mutex must snapshot [`Self::parental_handle`]
+    /// and resolve after releasing it (audit-5).
+    pub fn parental_resolution(&self) -> ParentalResolution {
+        self.parental_handle().resolution()
     }
 
     /// Forget the cached parental resolution (after the user supplies a
     /// new `SteamParentalCode` through INPUT, so it gets re-validated).
     pub fn reset_parental_cache(&self) {
-        let mut cache = self.parental_cache.lock_recover();
+        let mut cache = self.parental_shared.cache.lock_recover();
         cache.0 = cache.0.wrapping_add(1);
         cache.1 = None;
     }
@@ -654,8 +739,11 @@ impl<C: SteamClient> Bot<C> {
         if waiting != 0 {
             return waiting;
         }
-        if self.client.parental_settings().is_some() {
-            let resolution = self.parental_resolution();
+        // Audit-5: never run the PIN brute-force from a status
+        // poll. Resolution is triggered on the start path and by
+        // web-session builds (both lock-free); until it lands,
+        // report no input rather than stall behind the KDF.
+        if let Some(resolution) = self.parental_shared.cache.lock_recover().1.clone() {
             if resolution.active && resolution.code.is_none() {
                 return 4; // EUserInputType::SteamParentalCode
             }
@@ -906,6 +994,7 @@ impl<C: SteamClient> Bot<C> {
                         BadgeFailureKind::Other,
                         "discovery panicked".to_owned(),
                     )),
+                    fallback_ids: None,
                 }
             }
         }
@@ -1010,14 +1099,29 @@ impl<C: SteamClient> Bot<C> {
     /// Begin a discovery under the bot mutex (#2): snapshot only.
     pub fn begin_discovery(&mut self) -> DiscoveryJob {
         self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        // Audit-5: snapshot only. Token remint (network), parental
+        // resolution (KDF) and owned-fallback expansion (PICS)
+        // all run in the lock-free scrape via these sources.
+        let owned_fallback_source = self.client.owned_fallback_source();
+        let fallback_snapshot = if owned_fallback_source.is_none() {
+            // Cheap in-process client (fake): snapshot now. The
+            // live client always offers the lock-free source.
+            let owned = self.client.owned_app_ids();
+            Some(self.client.game_app_ids(&owned))
+        } else {
+            None
+        };
         DiscoveryJob {
             generation: self.discovery_generation,
             name: self.name.clone(),
             steam_id: self.steam_id,
-            token: self.client.access_token(),
+            token_source: self.client.access_token_source(),
             proxy: self.proxy_config(),
             proxy_error: self.proxy_error(),
-            parental: self.parental_resolution(),
+            parental: self.parental_handle(),
+            owned_fallback_source,
+            fallback_snapshot,
+            min_delay_after_block_minutes: self.min_farming_delay_after_block_minutes,
         }
     }
 
@@ -1025,7 +1129,19 @@ impl<C: SteamClient> Bot<C> {
     /// turnstile-serialized badge walk. No bot mutex held.
     pub fn scrape_discovery(job: &DiscoveryJob) -> DiscoveryOutcome {
         let result = (|| {
-            let (Some(steam_id), Some(token)) = (job.steam_id, job.token.clone()) else {
+            // Audit-5 Tuesday latch: if a recent badge scrape for
+            // this account was 429ed (either path), do not walk
+            // the badges again until the latch expires — report
+            // the rate-limited posture without touching Steam.
+            if let Some(steam_id) = job.steam_id {
+                if xrf_steam::web::badge_backoff_until(steam_id).is_some() {
+                    return Err((
+                        BadgeFailureKind::RateLimited,
+                        "badge scrape deferred by the account 429 backoff latch".to_owned(),
+                    ));
+                }
+            }
+            let (Some(steam_id), Some(token)) = (job.steam_id, (job.token_source)()) else {
                 let reason = if let Some(error) = &job.proxy_error {
                     format!("{error} Web session refused (not sent direct)")
                 } else if job.steam_id.is_none() {
@@ -1043,8 +1159,9 @@ impl<C: SteamClient> Bot<C> {
                     format!("{e} Web session refused (not sent direct)"),
                 )
             })?;
-            if job.parental.active {
-                match &job.parental.code {
+            let parental = job.parental.resolution();
+            if parental.active {
+                match &parental.code {
                     Some(code) if session.unlock_parental_once(code) => {}
                     _ => {
                         return Err((
@@ -1055,11 +1172,50 @@ impl<C: SteamClient> Bot<C> {
                 }
             }
             let _turn = xrf_steam::web::badge_scrape_turnstile();
+            // Re-check the latch inside the turnstile: another
+            // bot/path may have latched this account while queued.
+            if xrf_steam::web::badge_backoff_until(steam_id).is_some() {
+                return Err((
+                    BadgeFailureKind::RateLimited,
+                    "badge scrape deferred by the account 429 backoff latch".to_owned(),
+                ));
+            }
             Self::scrape_badge_pages(&job.name, &session)
         })();
+        // Audit-5: latch/clear the shared account backoff from
+        // this outcome, and resolve the owned fallback lock-free
+        // on an ordinary failure (never on 429: idle posture).
+        let mut fallback_ids = None;
+        match &result {
+            Ok(_) => {
+                if let Some(steam_id) = job.steam_id {
+                    xrf_steam::web::clear_badge_backoff(steam_id);
+                }
+            }
+            Err((BadgeFailureKind::RateLimited, _)) => {
+                if let Some(steam_id) = job.steam_id {
+                    // Only latch on a real scrape 429; the deferred
+                    // path above already has a live latch and must
+                    // not extend it by re-noting.
+                    if xrf_steam::web::badge_backoff_until(steam_id).is_none() {
+                        xrf_steam::web::note_badge_rate_limited(
+                            steam_id,
+                            job.min_delay_after_block_minutes,
+                        );
+                    }
+                }
+            }
+            Err((BadgeFailureKind::Other, _)) => {
+                fallback_ids = Some(match &job.owned_fallback_source {
+                    Some(source) => source(),
+                    None => job.fallback_snapshot.clone().unwrap_or_default(),
+                });
+            }
+        }
         DiscoveryOutcome {
             generation: job.generation,
             result,
+            fallback_ids,
         }
     }
 
@@ -1076,6 +1232,16 @@ impl<C: SteamClient> Bot<C> {
         let (mut games, capped) = match outcome.result {
             Ok(result) => result,
             Err((kind, reason)) => {
+                // Fallback queue was resolved lock-free by the
+                // scrape (audit-5); arm it before the play
+                // selection runs inside note_badge_failure.
+                if kind == BadgeFailureKind::Other {
+                    if let Some(ids) = &outcome.fallback_ids {
+                        if !self.farming.fallback_resolved() {
+                            self.farming.begin_fallback(ids);
+                        }
+                    }
+                }
                 self.note_badge_failure(kind, &reason);
                 return false;
             }
@@ -1275,13 +1441,11 @@ impl<C: SteamClient> Bot<C> {
         self.farming.farmed_total = std::time::Duration::ZERO;
         self.max_farming_exhausted = false;
         self.farming.reset_fallback();
-        // Resolve parental state once, here on the start path: the
-        // resolution can brute-force a missing PIN (ASF's algorithm),
-        // and paying that inside a panel poll (details -> awaiting
-        // input) would stall the bot behind its mutex.
-        if self.client.parental_settings().is_some() {
-            let _ = self.parental_resolution();
-        }
+        // Parental resolution is NOT run here (audit-5): the PIN
+        // brute-force is KDF work and this runs under the bot
+        // mutex. The discovery scrape resolves it lock-free via
+        // the job's parental handle, which also populates the
+        // cache awaiting_input reads.
         // Badge discovery first (real card data) — as a job for the
         // caller to scrape WITHOUT the bot mutex, like the periodic
         // path. finish_start_discovery applies the outcome and the
@@ -1376,9 +1540,26 @@ impl<C: SteamClient> Bot<C> {
                     // license expansion also carries tools, SDKs,
                     // depots and Steam-internal apps, which must never
                     // be idled as if they were games.
-                    let owned = self.client.owned_app_ids();
-                    let games_only = self.client.game_app_ids(&owned);
-                    self.farming.begin_fallback(&games_only);
+                    // Audit-5: the owned expansion is PICS network
+                    // work and must not run under the bot mutex.
+                    // The scrape resolves it lock-free into the
+                    // outcome (finish_discovery arms it); reaching
+                    // here unresolved with a network client means
+                    // no scrape outcome has supplied it yet, so
+                    // idle this evaluation — the next discovery
+                    // outcome arms the fallback. A cheap in-process
+                    // client (no lock-free source offered) resolves
+                    // inline exactly as before.
+                    if self.client.owned_fallback_source().is_none() {
+                        let owned = self.client.owned_app_ids();
+                        let games_only = self.client.game_app_ids(&owned);
+                        self.farming.begin_fallback(&games_only);
+                    } else {
+                        eprintln!(
+                            "bot {}: owned-games fallback not resolved yet; idling until the next discovery",
+                            self.name
+                        );
+                    }
                 }
                 if !self.farming.rate_limited() && self.farming.has_fallback() {
                     let apps = self.farming.current_apps();
@@ -1630,7 +1811,12 @@ impl<C: SteamClient> Bot<C> {
     /// RESET used to run the whole badge walk under the bot mutex).
     pub fn begin_reset(&mut self) -> DiscoveryJob {
         self.manual_games = None;
+        // Audit-5 Tuesday: RESET must not reset the 429 streak —
+        // a persistently throttled account would go straight back
+        // to base-cadence badge walks.
+        let streak = self.farming.rate_limit_streak();
         self.farming = CardsFarmer::default();
+        self.farming.rate_limit_streak = streak;
         self.begin_discovery()
     }
 
@@ -2876,5 +3062,37 @@ mod tests {
             assert!(sent.is_empty(), "sent while occupied at logon: {sent:?}");
         }
         bot.stop();
+    }
+
+    #[test]
+    fn audit5_awaiting_input_never_runs_parental_kdf() {
+        use xrf_steam::ParentalSettings;
+        let mut client = FakeSteamClient::default();
+        client.set_parental_settings(Some(ParentalSettings {
+            is_enabled: true,
+            password_hash: vec![1, 2, 3],
+            salt: b"salt".to_vec(),
+            hash_type: 99,
+        }));
+        let bot = Bot::new("b", BotConfig::default(), client);
+        // Not resolved yet: a status poll must not trigger the
+        // resolution (KDF under the bot mutex in production).
+        assert_eq!(bot.awaiting_input(), 0);
+        let handle = bot.parental_handle();
+        assert!(handle.cached().is_none());
+        let resolution = handle.resolution();
+        assert!(resolution.active && resolution.code.is_none());
+        // Once resolved lock-free, the prompt appears.
+        assert_eq!(bot.awaiting_input(), 4);
+    }
+
+    #[test]
+    fn audit5_reset_preserves_rate_limit_streak() {
+        let mut bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
+        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        assert_eq!(bot.farming.rate_limit_streak(), 2);
+        let _job = bot.begin_reset();
+        assert_eq!(bot.farming.rate_limit_streak(), 2);
     }
 }

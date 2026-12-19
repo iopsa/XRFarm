@@ -216,6 +216,11 @@ pub fn hash_parental(
     salt: &[u8],
     out_len: usize,
 ) -> Vec<u8> {
+    // A zero/huge stored-hash length is malformed input, not a
+    // KDF job (pbkdf2/scrypt both reject empty output).
+    if out_len == 0 || out_len > 255 {
+        return Vec::new();
+    }
     match method {
         e_hashing_method::PBKDF2 => {
             let mut out = vec![0u8; out_len];
@@ -223,9 +228,18 @@ pub fn hash_parental(
             out
         }
         e_hashing_method::S_CRYPT => {
-            let params = scrypt::Params::new(13, 8, 1, out_len).expect("valid scrypt params");
+            // Audit-5 parental panic: out_len comes from Steam's
+            // stored hash length (attacker/corruption-controlled
+            // in the worst case); invalid params or a scrypt
+            // failure must yield no match, never panic the bot
+            // thread resolving parental state.
+            let Ok(params) = scrypt::Params::new(13, 8, 1, out_len) else {
+                return Vec::new();
+            };
             let mut out = vec![0u8; out_len];
-            scrypt::scrypt(password, salt, &params, &mut out).expect("scrypt");
+            if scrypt::scrypt(password, salt, &params, &mut out).is_err() {
+                return Vec::new();
+            }
             out
         }
         _ => Vec::new(),
@@ -240,7 +254,10 @@ pub fn parental_code_matches(
     salt: &[u8],
     method: EHashingMethod,
 ) -> bool {
-    !code.is_empty()
+    // Audit-5: an empty stored hash must never match (the KDF of
+    // length 0 is empty, and empty == empty).
+    !password_hash.is_empty()
+        && !code.is_empty()
         && code.bytes().all(|b| b.is_ascii_digit())
         && constant_time_eq(
             &hash_parental(method, code.as_bytes(), salt, password_hash.len()),
@@ -286,7 +303,7 @@ pub fn recover_parental_code(
                 map.retain(|_, slot| slot.0.lock_recover().is_none());
             }
             let slot: Slot = std::sync::Arc::new((Mutex::new(None), std::sync::Condvar::new()));
-            map.insert(key, std::sync::Arc::clone(&slot));
+            map.insert(key.clone(), std::sync::Arc::clone(&slot));
             (slot, true)
         }
     };
@@ -298,14 +315,30 @@ pub fn recover_parental_code(
         }
         return state.clone().flatten();
     }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         recover_parental_code_scan(password_hash, salt, method)
-    }))
-    .unwrap_or(None);
+    }));
+    let result = scanned.as_ref().ok().cloned().flatten();
     {
         let (lock, condvar) = &*slot;
         *lock.lock_recover() = Some(result.clone());
         condvar.notify_all();
+    }
+    if scanned.is_err() {
+        // Audit-5: a panicked scan (e.g. thread spawn failure)
+        // must not poison the cache with a permanent None — the
+        // PIN did not change, but the failure may be transient.
+        // Evict our slot so the next caller rescans; waiters
+        // already holding it still get the None above.
+        let mut map = RECOVERIES.lock_recover();
+        if let Some(map) = map.as_mut() {
+            if map
+                .get(&key)
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &slot))
+            {
+                map.remove(&key);
+            }
+        }
     }
     result
 }
@@ -419,6 +452,15 @@ mod tests {
             recover_parental_code(&[], &salt, e_hashing_method::PBKDF2),
             None
         );
+    }
+
+    #[test]
+    fn audit5_parental_malformed_hash_never_panics() {
+        for method in [e_hashing_method::PBKDF2, e_hashing_method::S_CRYPT] {
+            assert!(!parental_code_matches("0007", &[], b"salt", method));
+            assert!(!parental_code_matches("0007", &[0u8; 256], b"salt", method));
+            assert_eq!(recover_parental_code(&[0u8; 256], b"salt", method), None);
+        }
     }
 
     #[test]
