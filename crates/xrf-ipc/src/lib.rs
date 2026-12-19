@@ -18,9 +18,13 @@
 //!   deletion on DELETE — alongside the wider route set in [`routes`].
 //! - IPC password: ASF compares the `Authentication` header against the
 //!   configured IPC password and answers 401 on mismatch. When no password
-//!   is configured ASF additionally restricts callers to loopback/known
-//!   networks; this crate's open mode allows all callers (the embedding app
-//!   is responsible for binding to a safe address in that mode).
+//!   is configured the API is loopback-only: the embedding app binds
+//!   127.0.0.1 in that mode (see [`ipc_bind_addr`]) and the auth
+//!   middleware additionally refuses non-loopback peers and requests
+//!   carrying `X-Forwarded-For` (i.e. arriving through a reverse
+//!   proxy), so removing the password at runtime can never silently
+//!   expose an unauthenticated panel. Set an IPC password (and
+//!   restart) to reach the panel from other machines.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -409,17 +413,22 @@ impl AppState {
         true
     }
 
-    /// Client IP for ban bookkeeping: the first X-Forwarded-For entry
+    /// Client IP for ban bookkeeping: the LAST X-Forwarded-For entry
     /// when the direct peer is the local reverse proxy (loopback);
     /// otherwise the connection's remote address. Trusting the header
     /// from arbitrary peers would let a direct client rotate forged
     /// addresses to dodge the failed-auth ban, or frame another IP.
+    /// The last entry is the one the trusted proxy itself appended
+    /// (the peer it actually saw); earlier entries are whatever the
+    /// client claimed, so keying the ban on the first entry let a
+    /// proxied attacker rotate a forged first hop per attempt and
+    /// never accumulate failures.
     fn client_ip(headers: &HeaderMap, remote: Option<std::net::SocketAddr>) -> String {
         let from_proxy = remote.map(|a| a.ip().is_loopback()).unwrap_or(false);
         if from_proxy {
             if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-                if let Some(first) = xff.split(',').next() {
-                    let ip = first.trim();
+                if let Some(last) = xff.rsplit(',').next() {
+                    let ip = last.trim();
                     if !ip.is_empty() {
                         return ip.to_owned();
                     }
@@ -640,19 +649,38 @@ async fn bot_stop(State(state): State<AppState>, Path(bot_names): Path<String>) 
 
 /// POST /Api/Bot/{botNames}: with a `{ botConfig }` body this is ASF's
 /// create/update-bot call (ASF-ui's create & config dialogs); with no
-/// config body it starts the bot(s), as before.
+/// config body it starts the bot(s), as ASF does. A MALFORMED body —
+/// invalid JSON, a non-object document, or a `botConfig` that is
+/// present but not an object — is rejected before any side effect:
+/// it used to fall through to the start path, so a broken config
+/// save silently started the bot instead of reporting the error.
 async fn bot_post(
     State(state): State<AppState>,
     Path(bot_names): Path<String>,
-    body: Option<Json<serde_json::Value>>,
+    body: axum::body::Bytes,
 ) -> Envelope {
-    let config = body.and_then(|Json(v)| {
-        let obj = v.as_object()?;
-        obj.iter()
+    let config = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        let value: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(e) => return fail(format!("Invalid bot request body: {e}")),
+        };
+        let Some(obj) = value.as_object() else {
+            return fail("Invalid bot request body: expected a JSON object.".to_owned());
+        };
+        match obj
+            .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("botConfig"))
-            .map(|(_, v)| v.clone())
-            .filter(|v| v.is_object())
-    });
+            .map(|(_, v)| v)
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(config) if config.is_object() => Some(config.clone()),
+            Some(_) => {
+                return fail("Invalid bot request body: botConfig must be an object.".to_owned());
+            }
+        }
+    };
     match config {
         Some(config) => {
             // The creation gate waits for a first logon (up to 150 s):
@@ -1188,10 +1216,11 @@ async fn two_factor_confirmations_get(
 #[derive(Debug, Deserialize)]
 pub struct ConfirmationsRequest {
     // ASF's ASP.NET binding is case-insensitive and ASF-ui posts
-    // camelCase keys ({ accept: true }); serde must accept both, or
-    // `accept` silently defaults to false and an Accept click would
-    // decline every pending confirmation.
-    #[serde(rename = "Accept", alias = "accept", default)]
+    // camelCase keys ({ accept: true }); serde must accept both.
+    // `accept` is REQUIRED (no default): a body that omits it is
+    // malformed, and defaulting it to false would turn a broken
+    // request into "decline every pending confirmation".
+    #[serde(rename = "Accept", alias = "accept")]
     pub accept: bool,
     #[serde(rename = "AcceptedCreatorIDs", alias = "acceptedCreatorIDs", default)]
     pub accepted_creator_ids: Option<Vec<serde_json::Value>>,
@@ -1204,13 +1233,31 @@ async fn two_factor_confirmations_post(
     Path(bot_names): Path<String>,
     Json(request): Json<ConfirmationsRequest>,
 ) -> Envelope {
-    let creator_ids: Option<Vec<u64>> = request.accepted_creator_ids.map(|ids| {
-        ids.iter()
-            .filter_map(|v| {
-                v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-            })
-            .collect()
-    });
+    // Fail closed on a malformed creator list: dropping unparseable
+    // entries used to widen the request — an all-malformed list
+    // became an empty filter, which the handler treated as "all
+    // confirmations". Any entry that is not a creator ID rejects
+    // the whole request and nothing is handled.
+    let creator_ids: Option<Vec<u64>> = match request.accepted_creator_ids {
+        None => None,
+        Some(ids) => {
+            let mut parsed = Vec::with_capacity(ids.len());
+            for value in &ids {
+                match value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+                {
+                    Some(id) => parsed.push(id),
+                    None => {
+                        return fail(
+                            "Invalid AcceptedCreatorIDs: every entry must be a creator ID.".to_owned(),
+                        );
+                    }
+                }
+            }
+            Some(parsed)
+        }
+    };
     let accept = request.accept;
     let accepted_type = request.accepted_type;
     nested_envelope_blocking(&state, &bot_names, true, move |handler, name| {
@@ -1580,16 +1627,35 @@ async fn bot_bgr_post(
     Path(bot_names): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
-    let games: Vec<(String, String)> = body
+    // Validate before replacing the queue: a malformed body used to
+    // parse as an empty map and WIPE the queued keys. The shape is
+    // ASF's { GamesToRedeemInBackground: { key: gameName, ... } };
+    // anything else is an error and the stored queue is untouched.
+    // An explicit empty object still clears the queue, as ASF does.
+    let Some(map) = body
         .get("GamesToRedeemInBackground")
         .or_else(|| body.get("gamesToRedeemInBackground"))
         .and_then(|v| v.as_object())
-        .map(|map| {
-            map.iter()
-                .filter_map(|(k, v)| v.as_str().map(|name| (k.clone(), name.to_owned())))
-                .collect()
-        })
-        .unwrap_or_default();
+    else {
+        return fail(
+            "Invalid GamesToRedeemInBackground request: expected an object of key to game name."
+                .to_owned(),
+        );
+    };
+    let mut games: Vec<(String, String)> = Vec::with_capacity(map.len());
+    for (key, value) in map {
+        match value.as_str() {
+            Some(name) if !key.trim().is_empty() => {
+                games.push((key.clone(), name.to_owned()));
+            }
+            _ => {
+                return fail(
+                    "Invalid GamesToRedeemInBackground request: every key must be a product key with a game name."
+                        .to_owned(),
+                );
+            }
+        }
+    }
     bot_action(&state, &bot_names, |handler, name| {
         handler.set_games_to_redeem(name, games.clone())
     })
@@ -2105,9 +2171,37 @@ fn minimal_swagger_document() -> serde_json::Value {
     })
 }
 
+/// The address the IPC server binds for the given password state:
+/// all interfaces only when an IPC password protects the panel,
+/// loopback otherwise. A fresh install (no XRF.json, no password)
+/// therefore never exposes an unauthenticated panel to the network;
+/// the owner reaches it locally or through an SSH tunnel, sets a
+/// password, and restarts to expose it deliberately.
+pub fn ipc_bind_addr(has_password: bool) -> &'static str {
+    if has_password {
+        "0.0.0.0:1242"
+    } else {
+        "127.0.0.1:1242"
+    }
+}
+
+/// Whether an unauthenticated (open-mode) request may proceed: only
+/// a direct loopback peer with no `X-Forwarded-For` header. The
+/// header marks a request relayed by a reverse proxy — its real
+/// origin is not this machine even though the peer is — and a
+/// missing peer address (no ConnectInfo) fails closed.
+fn open_mode_allowed(headers: &HeaderMap, remote: Option<std::net::SocketAddr>) -> bool {
+    remote.map(|a| a.ip().is_loopback()).unwrap_or(false)
+        && !headers.contains_key("x-forwarded-for")
+}
+
 /// ASF's `ApiAuthenticationMiddleware`, reduced to the password check:
 /// when an IPC password is configured, `/Api/*` requires the
 /// `Authentication` header to match it, otherwise 401 + envelope.
+/// With no password configured the API answers loopback callers only
+/// (see [`open_mode_allowed`]): the bind address already enforces
+/// that at startup, and this guard covers the password being removed
+/// at runtime while the server still listens on all interfaces.
 async fn require_authentication(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2115,11 +2209,22 @@ async fn require_authentication(
     next: Next,
 ) -> Response {
     let stored = state.ipc_password_snapshot();
+    let remote = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    if stored.password.as_deref().filter(|p| !p.is_empty()).is_none()
+        && !open_mode_allowed(&headers, remote)
+    {
+        let body = ApiResponse::<serde_json::Value>::fail(
+            "Unauthorized: no IPC password is set, so the panel only answers local (loopback) requests. Set an IPC password to allow remote access.",
+        );
+        return (StatusCode::UNAUTHORIZED, Json(
+            serde_json::to_value(body).unwrap_or(serde_json::Value::Null),
+        ))
+            .into_response();
+    }
     if let Some(password) = stored.password.as_deref().filter(|p| !p.is_empty()) {
-        let remote = request
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|c| c.0);
         let ip = AppState::client_ip(&headers, remote);
         // ASF: a banned IP stays banned even with the right password.
         if state.is_banned(&ip) {
@@ -2557,6 +2662,38 @@ mod tests {
         assert_eq!(AppState::client_ip(&headers, direct), "203.0.113.7");
         let proxied: Option<std::net::SocketAddr> = Some("127.0.0.1:8080".parse().unwrap());
         assert_eq!(AppState::client_ip(&headers, proxied), "198.51.100.9");
+        // A client-supplied first hop is forgeable: the ban keys on
+        // the LAST entry, the one the trusted proxy appended, so
+        // rotating a forged first entry cannot dodge the ban.
+        headers.insert(
+            "x-forwarded-for",
+            "10.0.0.1, 198.51.100.9".parse().unwrap(),
+        );
+        assert_eq!(AppState::client_ip(&headers, proxied), "198.51.100.9");
+        headers.insert(
+            "x-forwarded-for",
+            "10.0.0.2, 198.51.100.9".parse().unwrap(),
+        );
+        assert_eq!(AppState::client_ip(&headers, proxied), "198.51.100.9");
+    }
+
+    #[test]
+    fn no_password_binds_loopback_and_open_mode_is_loopback_only() {
+        assert_eq!(ipc_bind_addr(false), "127.0.0.1:1242");
+        assert_eq!(ipc_bind_addr(true), "0.0.0.0:1242");
+        let headers = axum::http::HeaderMap::new();
+        let loopback: Option<std::net::SocketAddr> =
+            Some("127.0.0.1:5000".parse().unwrap());
+        let remote: Option<std::net::SocketAddr> =
+            Some("203.0.113.7:5000".parse().unwrap());
+        assert!(open_mode_allowed(&headers, loopback));
+        assert!(!open_mode_allowed(&headers, remote));
+        assert!(!open_mode_allowed(&headers, None));
+        // Relayed through a reverse proxy: peer is loopback but the
+        // real origin is not this machine.
+        let mut proxied = axum::http::HeaderMap::new();
+        proxied.insert("x-forwarded-for", "198.51.100.9".parse().unwrap());
+        assert!(!open_mode_allowed(&proxied, loopback));
     }
 
     #[test]
@@ -2731,6 +2868,7 @@ mod tests {
     struct FakeApi {
         running: Mutex<BTreeMap<String, bool>>,
         searches: Mutex<Vec<String>>,
+        bgr: Mutex<Vec<(String, String)>>,
         /// Stored IPC password after a global-config save, in the
         /// same post-hashing form the real handler reports.
         global_password: Mutex<Option<(Option<String>, u8)>>,
@@ -2742,6 +2880,7 @@ mod tests {
             Self {
                 running: Mutex::new(names.iter().map(|n| (n.to_string(), false)).collect()),
                 searches: Mutex::new(Vec::new()),
+                bgr: Mutex::new(Vec::new()),
                 global_password: Mutex::new(None),
                 save_global_fails: Mutex::new(false),
             }
@@ -2788,6 +2927,28 @@ mod tests {
                 None => Err(format!("Couldn't find any bot named {name}!")),
             }
         }
+        fn games_to_redeem(&self, _name: &str) -> Result<serde_json::Value, String> {
+            let map: serde_json::Map<String, serde_json::Value> = self
+                .bgr
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect();
+            Ok(serde_json::json!({ "UnusedKeys": map, "UsedKeys": {} }))
+        }
+        fn set_games_to_redeem(
+            &self,
+            _name: &str,
+            games: Vec<(String, String)>,
+        ) -> Result<bool, String> {
+            *self.bgr.lock().unwrap() = games;
+            Ok(true)
+        }
+        fn clear_games_to_redeem(&self, _name: &str) -> Result<bool, String> {
+            self.bgr.lock().unwrap().clear();
+            Ok(true)
+        }
         fn update_global_config(&self, config: serde_json::Value) -> Result<bool, String> {
             if *self.save_global_fails.lock().unwrap() {
                 return Err("save failed".into());
@@ -2821,7 +2982,19 @@ mod tests {
         AppState::new(Arc::new(FakeApi::with_bots(&["bot1", "bot2"]))).with_version("9.9.9-test")
     }
 
-    async fn call(app: Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+    async fn call(app: Router, mut request: Request<Body>) -> (StatusCode, serde_json::Value) {
+        // Production serve() always supplies ConnectInfo; the tests
+        // simulate a direct loopback caller (the open-mode panel)
+        // unless a test set its own peer address.
+        if request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_none()
+        {
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:5000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        }
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -2905,6 +3078,109 @@ mod tests {
 
         let (_, json) = call(app, get("/Api/Bot/bot3")).await;
         assert_eq!(json["Result"]["bot3"]["Running"], true);
+    }
+
+    #[tokio::test]
+    async fn malformed_bot_post_does_not_start_the_bot() {
+        let app = router(test_state());
+        for body in ["{not json", "[1,2]", "{\"botConfig\": \"nope\"}", "{\"botConfig\": 42}"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/Api/Bot/bot1")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let (_, json) = call(app.clone(), request).await;
+            assert_eq!(json["Success"], false, "{body}");
+            let (_, json) = call(app.clone(), get("/Api/Bot/bot1")).await;
+            assert_eq!(json["Result"]["bot1"]["Running"], false, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_bgr_post_does_not_wipe_the_queue() {
+        let app = router(test_state());
+        let post = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/Api/Bot/bot1/GamesToRedeemInBackground")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let (_, json) = call(
+            app.clone(),
+            post(serde_json::json!({
+                "gamesToRedeemInBackground": { "AAAAA-BBBBB-CCCCC": "Game" }
+            })),
+        )
+        .await;
+        assert_eq!(json["Success"], true, "{json}");
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({ "gamesToRedeemInBackground": "nope" }),
+            serde_json::json!({ "gamesToRedeemInBackground": { "KEY": 42 } }),
+            serde_json::json!({ "gamesToRedeemInBackground": { "": "Game" } }),
+        ] {
+            let (_, json) = call(app.clone(), post(body.clone())).await;
+            assert_eq!(json["Success"], false, "{body}");
+            let (_, json) = call(
+                app.clone(),
+                get("/Api/Bot/bot1/GamesToRedeemInBackground"),
+            )
+            .await;
+            assert_eq!(
+                json["Result"]["bot1"]["UnusedKeys"]["AAAAA-BBBBB-CCCCC"], "Game",
+                "queue wiped by {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_confirmations_request_handles_nothing() {
+        let app = router(test_state());
+        let post = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/Api/Bot/bot1/TwoFactorAuthentication/Confirmations")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        // Unparseable creator IDs reject the whole request instead
+        // of widening to every confirmation.
+        let (_, json) = call(
+            app.clone(),
+            post(serde_json::json!({ "accept": true, "acceptedCreatorIDs": ["bogus"] })),
+        )
+        .await;
+        assert_eq!(json["Success"], false, "{json}");
+        // Missing accept is malformed, not "decline all".
+        let (status, _) = call(app.clone(), post(serde_json::json!({}))).await;
+        assert_ne!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn open_mode_refuses_remote_and_proxied_callers() {
+        let app = router(test_state());
+        let mut remote = get("/Api/XRF");
+        remote.extensions_mut().insert(axum::extract::ConnectInfo(
+            "203.0.113.7:5000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let (status, _) = call(app.clone(), remote).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let proxied = Request::builder()
+            .method("GET")
+            .uri("/Api/XRF")
+            .header("x-forwarded-for", "198.51.100.9")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = call(app.clone(), proxied).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Direct loopback still works (SSH tunnel / local panel).
+        let (status, json) = call(app, get("/Api/XRF")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
     }
 
     #[tokio::test]

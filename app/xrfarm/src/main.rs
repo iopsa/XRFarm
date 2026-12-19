@@ -1900,8 +1900,11 @@ impl BotHandle {
     }
 
     /// Accept/decline pending confirmations (mobileconf multiajaxop).
-    /// With no creator filter, all pending confirmations are handled —
-    /// ASF's behaviour for 2FAOK/2FANO without arguments.
+    /// With no creator filter (`None`), all pending confirmations are
+    /// handled — ASF's behaviour for 2FAOK/2FANO without arguments.
+    /// An explicitly EMPTY filter handles none: it must never widen
+    /// to "all" (a malformed request that lost its creator IDs used
+    /// to accept/decline everything).
     fn handle_confirmations(
         &self,
         accept: bool,
@@ -1913,7 +1916,7 @@ impl BotHandle {
         let selected: Vec<_> = pending
             .into_iter()
             .filter(|c| {
-                creator_ids.as_ref().map(|ids| ids.is_empty() || ids.contains(&c.creator_id)).unwrap_or(true)
+                creator_ids.as_ref().map(|ids| ids.contains(&c.creator_id)).unwrap_or(true)
                     && accepted_type.map(|ty| ty == c.conf_type).unwrap_or(true)
             })
             .collect();
@@ -5362,15 +5365,35 @@ async fn main() {
             min_farming_delay_after_block: global.min_farming_delay_after_block,
         };
         let mut state = AppState::new(Arc::new(ipc)).with_version(VERSION);
+        // No IPC password = loopback only (audit 2026-12-19, severe):
+        // a fresh install must never expose an unauthenticated panel
+        // on all interfaces. The beginner flow is unaffected — an SSH
+        // tunnel reaches 127.0.0.1:1242 — and once a password is set
+        // and the process restarted, the panel binds all interfaces
+        // as before (the live reverse-proxied setup, password set,
+        // is unchanged). Removing the password at runtime is also
+        // covered: the IPC middleware then answers loopback only.
+        let has_password = global
+            .ipc_password
+            .as_deref()
+            .map(|pw| !pw.is_empty())
+            .unwrap_or(false);
         if let Some(pw) = global.ipc_password.clone() {
             state = state
                 .with_ipc_password(Some(pw))
                 .with_ipc_password_format(global.ipc_password_format);
             println!("IPC password protection: on");
         }
-        println!("IPC listening on 0.0.0.0:1242 (all interfaces, XRF's default port)");
+        let bind_addr = xrf_ipc::ipc_bind_addr(has_password);
+        if has_password {
+            println!("IPC listening on {bind_addr} (all interfaces, XRF's default port)");
+        } else {
+            println!(
+                "IPC listening on {bind_addr} (loopback only: no IPC password set). Set an IPC password in the panel and restart XRFarm to allow remote access."
+            );
+        }
         Some(tokio::spawn(async move {
-            if let Err(e) = xrf_ipc::serve("0.0.0.0:1242", state).await {
+            if let Err(e) = xrf_ipc::serve(bind_addr, state).await {
                 eprintln!("IPC server error: {e}");
             }
         }))
