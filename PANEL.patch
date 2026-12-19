@@ -22812,7 +22812,7 @@ index a6e3a40..67fbe8a 100644
    export default {
      name: 'Log',
 diff --git a/src/views/MassEditor.vue b/src/views/MassEditor.vue
-index d7afd61..bfff524 100644
+index d7afd61..c98d7dc 100644
 --- a/src/views/MassEditor.vue
 +++ b/src/views/MassEditor.vue
 @@ -1,74 +1,103 @@
@@ -23272,7 +23272,7 @@ index d7afd61..bfff524 100644
 +          // bot's own login/password/PIN alone", never overwrite
 +          // them with empty strings.
 +          ['SteamLogin', 'SteamPassword', 'SteamParentalCode'].forEach(field => {
-+            if (changes[field] === '' || changes[field] === null) delete changes[field];
++            if (changes[field] === '' || changes[field] === null || typeof changes[field] === 'undefined') delete changes[field];
 +          });
 +
 +          // we do not want to save identical config
