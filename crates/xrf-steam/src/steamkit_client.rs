@@ -962,7 +962,7 @@ fn pics_owned_app_ids(
                 .iter()
                 .map(|id| (*id, snapshot.get(id).map(|(n, _)| n.clone()).unwrap_or_default()))
                 .collect();
-            // Games only for the named list (XRF-UI's games
+            // Games only for the named list (XRF-ui's games
             // picker): PICS marks DLC/tools/soundtracks via
             // common/type; entries whose type could not be read
             // are kept so real games never vanish silently.

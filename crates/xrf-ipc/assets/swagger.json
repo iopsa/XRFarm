@@ -2408,7 +2408,7 @@
           "GitHub"
         ],
         "summary": "Fetches the most recent GitHub release of ASF project",
-        "description": "This is internal API being utilizied by our XRF-UI IPC frontend. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime",
+        "description": "This is internal API being utilizied by our XRF-ui IPC frontend. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime",
         "responses": {
           "200": {
             "description": "OK",
@@ -2480,7 +2480,7 @@
           "GitHub"
         ],
         "summary": "Fetches specific GitHub release of ASF project. Use \"latest\" for latest stable release",
-        "description": "This is internal API being utilizied by our XRF-UI IPC frontend. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime",
+        "description": "This is internal API being utilizied by our XRF-ui IPC frontend. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime",
         "parameters": [
           {
             "name": "version",
@@ -2562,7 +2562,7 @@
           "GitHub"
         ],
         "summary": "Fetches history of specific GitHub page from ASF project",
-        "description": "This is internal API being utilizied by our XRF-UI IPC frontend. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime",
+        "description": "This is internal API being utilizied by our XRF-ui IPC frontend. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime",
         "parameters": [
           {
             "name": "page",
@@ -2644,7 +2644,7 @@
           "GitHub"
         ],
         "summary": "Fetches specific GitHub page of ASF project",
-        "description": "This is internal API being utilizied by our XRF-UI IPC frontend. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime. Specifying revision is optional - when not specified, will fetch latest available. If specified revision is invalid, GitHub will automatically fetch the latest revision as well",
+        "description": "This is internal API being utilizied by our XRF-ui IPC frontend. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime. Specifying revision is optional - when not specified, will fetch latest available. If specified revision is invalid, GitHub will automatically fetch the latest revision as well",
         "parameters": [
           {
             "name": "page",

@@ -1,9 +1,9 @@
-//! ASF IPC: the HTTP API XRF-UI and external tools talk to
+//! ASF IPC: the HTTP API XRF-ui and external tools talk to
 //! (`ArchiSteamFarm/IPC/` in ASF, ASP.NET Core + Kestrel there, `axum` here).
 //!
 //! Compatibility contract (BLUEPRINT.md §3): routes, JSON field names and the
 //! `{ Success, Message, Result }` envelope stay ASF's, and `/swagger/ASF/
-//! swagger.json` must keep the metadata XRF-UI reads from it.
+//! swagger.json` must keep the metadata XRF-ui reads from it.
 //!
 //! Behaviour notes, checked against ASF's controllers
 //! (`IPC/Controllers/Api/*.cs`, `IPC/Integration/ApiAuthenticationMiddleware.cs`):
@@ -149,7 +149,7 @@ pub trait BotApi: Send + Sync {
     /// Execute an ASF command (without any leading command prefix) and
     /// return its reply text, as ASF's `/Api/Command` does.
     fn execute_command(&self, command: &str) -> Result<String, String>;
-    /// Full ASF `Bot` object for GET /Api/Bot/{botNames} (XRF-UI builds its
+    /// Full ASF `Bot` object for GET /Api/Bot/{botNames} (XRF-ui builds its
     /// dashboard from these fields). `None` = fall back to the minimal
     /// `{ BotName, Running }` status object.
     fn bot_details(&self, _name: &str) -> Option<serde_json::Value> {
@@ -172,13 +172,13 @@ pub trait BotApi: Send + Sync {
     }
     /// Create or replace a bot from a posted BotConfig JSON (ASF's
     /// POST /Api/Bot/{botNames} with a `{ botConfig }` body, used by
-    /// XRF-UI's create/edit dialogs). The bot starts if enabled.
+    /// XRF-ui's create/edit dialogs). The bot starts if enabled.
     fn upsert_bot(&self, _name: &str, _config: serde_json::Value) -> Result<bool, String> {
         Err("Bot creation is not supported by this IPC handler.".into())
     }
 
     /// Delete a bot: stop it and remove its config (ASF's
-    /// DELETE /Api/Bot/{botNames}, used by XRF-UI's delete dialog).
+    /// DELETE /Api/Bot/{botNames}, used by XRF-ui's delete dialog).
     fn delete_bot(&self, _name: &str) -> Result<bool, String> {
         Err("Bot deletion is not supported by this IPC handler.".into())
     }
@@ -260,7 +260,7 @@ pub trait BotApi: Send + Sync {
     fn bot_inventory(&self, _name: &str) -> Result<serde_json::Value, String> {
         Err("Inventory is not available for this bot.".into())
     }
-    /// Search the games the XRF-UI GamesPlayedWhileIdle picker may
+    /// Search the games the XRF-ui GamesPlayedWhileIdle picker may
     /// offer for one bot: owned matches plus any other Steam app
     /// that is actually playable (addable iff playable, ownership
     /// not required). Returns (AppID, name) pairs, at most 10, with
@@ -334,7 +334,7 @@ pub struct AppState {
     pub ipc_password: Arc<RwLock<IpcPassword>>,
     /// Version string reported by GET /Api/ASF.
     pub version: String,
-    /// ASF Storage endpoint backing map (XRF-UI keeps its settings here).
+    /// ASF Storage endpoint backing map (XRF-ui keeps its settings here).
     pub storage: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
     /// Failed-authentication counters per client IP (ASF's
     /// ApiAuthenticationMiddleware: 5 failures = banned, counters
@@ -531,7 +531,7 @@ impl AppState {
     /// error message when any requested bot is unknown.
     fn resolve_bots(&self, bot_names: &str) -> Result<Vec<String>, String> {
         // ASF resolves bot names case-insensitively (its IPC layer uses
-        // OrdinalIgnoreCase), and XRF-UI asks for `bot/asf` in lowercase.
+        // OrdinalIgnoreCase), and XRF-ui asks for `bot/asf` in lowercase.
         // Consult the handler live: bots can be created/deleted at runtime.
         let known = self.handler.bot_names();
         if bot_names.eq_ignore_ascii_case("XRF") {
@@ -657,7 +657,7 @@ async fn bot_stop(State(state): State<AppState>, Path(bot_names): Path<String>) 
 }
 
 /// POST /Api/Bot/{botNames}: with a `{ botConfig }` body this is ASF's
-/// create/update-bot call (XRF-UI's create & config dialogs); with no
+/// create/update-bot call (XRF-ui's create & config dialogs); with no
 /// config body it starts the bot(s), as ASF does. A MALFORMED body —
 /// invalid JSON, a non-object document, or a `botConfig` that is
 /// present but not an object — is rejected before any side effect:
@@ -730,7 +730,7 @@ async fn bot_pause(
     Path(bot_names): Path<String>,
     body: Option<Json<serde_json::Value>>,
 ) -> Envelope {
-    // ASF's BotPauseRequest; XRF-UI posts camelCase keys, ASF's own
+    // ASF's BotPauseRequest; XRF-ui posts camelCase keys, ASF's own
     // clients PascalCase — accept both, defaulting to a plain pause.
     let parsed = body.map(|Json(v)| {
         let flag = v
@@ -825,7 +825,7 @@ async fn command_post(
     .unwrap_or_else(|_| fail("IPC command task failed".to_owned()))
 }
 
-/// GET Api/WWW/GitHub/Release — XRF-UI compares our version against the
+/// GET Api/WWW/GitHub/Release — XRF-ui compares our version against the
 /// latest release to decide which wiki revision to read. Reporting our
 /// own version (truthful: this build is not ASF) makes the UI use the
 /// current wiki page, which is what we serve below.
@@ -918,7 +918,7 @@ fn fetch_text(url: &str) -> Result<String, String> {
 }
 
 /// GET Api/WWW/GitHub/Wiki/Page/{page} — ASF proxies the project's wiki
-/// page (the `markdown-body` fragment) for XRF-UI's parameter
+/// page (the `markdown-body` fragment) for XRF-ui's parameter
 /// descriptions. We fetch it live the same way and cache it in memory.
 async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
     if !valid_wiki_page(&page) {
@@ -945,7 +945,7 @@ async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
             // XinuRustyFarm has no remote-communication feature (no ASF group
             // auto-join, no public listing), and the user asked for it to
             // disappear from the bot menu entirely: strip the parameter's
-            // section from the Configuration page XRF-UI builds the
+            // section from the Configuration page XRF-ui builds the
             // config editor from.
             if page.eq_ignore_ascii_case("Configuration") {
                 fragment = strip_remote_communication(&fragment);
@@ -968,7 +968,7 @@ async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
 
 /// Remove the `RemoteCommunication` parameter from a rendered wiki
 /// Configuration fragment: its whole section (from the preceding <hr>
-/// to the next one) plus its lines in the example configs. XRF-UI builds
+/// to the next one) plus its lines in the example configs. XRF-ui builds
 /// the config editor's fields from these sections, so a stripped
 /// parameter simply does not appear in the menu.
 fn strip_remote_communication(fragment: &str) -> String {
@@ -1097,7 +1097,7 @@ async fn storage_get(State(state): State<AppState>, Path(key): Path<String>) -> 
     }
 }
 
-/// Authenticated storage bounds: XRF-UI keeps small settings here;
+/// Authenticated storage bounds: XRF-ui keeps small settings here;
 /// without caps an authenticated client could grow the map (and
 /// the process) without limit. Updating an existing key always
 /// works; only new keys past the cap are refused.
@@ -1167,7 +1167,7 @@ fn nested_envelope(
 
 /// Like `nested_envelope`, but the success Message carries the number
 /// of handled confirmations, as ASF's
-/// `FormatBotHandledConfirmations(count)` does — XRF-UI extracts that
+/// `FormatBotHandledConfirmations(count)` does — XRF-ui extracts that
 /// count from the message text.
 fn nested_envelope_counted(
     state: &AppState,
@@ -1244,7 +1244,7 @@ async fn two_factor_confirmations_get(
 /// (TwoFactorAuthenticationConfirmationsRequest).
 #[derive(Debug, Deserialize)]
 pub struct ConfirmationsRequest {
-    // ASF's ASP.NET binding is case-insensitive and XRF-UI posts
+    // ASF's ASP.NET binding is case-insensitive and XRF-ui posts
     // camelCase keys ({ accept: true }); serde must accept both.
     // `accept` is REQUIRED (no default): a body that omits it is
     // malformed, and defaulting it to false would turn a broken
@@ -1509,7 +1509,7 @@ async fn bot_input(
     Path(bot_names): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
-    // XRF-UI posts { type, value } in camelCase; ASF's binding accepts
+    // XRF-ui posts { type, value } in camelCase; ASF's binding accepts
     // any casing, so read both — PascalCase-only reads made every
     // panel-typed Guard code arrive as type 0 with an empty value.
     let input_type = match body.get("Type").or_else(|| body.get("type")) {
@@ -1949,7 +1949,7 @@ async fn github_wiki_history_get(Path(page): Path<String>) -> Envelope {
 
 /// Format a stored log line ("HH:MM:SS message", UTC) the way ASF's
 /// NLog layout streams it: "yyyy-MM-dd HH:MM:SS|process|level|logger|text".
-/// Lines that do not start with a time pass through unchanged (XRF-UI's
+/// Lines that do not start with a time pass through unchanged (XRF-ui's
 /// parser tolerates them as plain text).
 fn format_nlog_line(epoch_secs: u64, line: &str) -> String {
     let bytes = line.as_bytes();
@@ -2008,7 +2008,7 @@ async fn nlog_ws(
                 .cloned()
                 .collect();
             for entry in &pending {
-                // XRF-UI parses each frame as JSON and reads .Result, then
+                // XRF-ui parses each frame as JSON and reads .Result, then
                 // splits the line as time|process|level|logger|text — raw
                 // text frames make the Log page render nothing at all.
                 let frame = serde_json::json!({
@@ -2046,11 +2046,11 @@ async fn swagger_get(
 ) -> Json<serde_json::Value> {
     let mut document = swagger_document();
     document["info"]["version"] = serde_json::Value::String(state.version.clone());
-    // The served document is ASF's spec (XRF-UI reads its paths/schemas),
+    // The served document is ASF's spec (XRF-ui reads its paths/schemas),
     // but the product presenting it is XinuRustyFarm.
     document["info"]["title"] = serde_json::Value::String("XinuRustyFarm".into());
     // ASF generates the spec per request with the address the client
-    // actually used; XRF-UI takes its API base URL from `servers`, so a
+    // actually used; XRF-ui takes its API base URL from `servers`, so a
     // baked-in 127.0.0.1 would send every browser to its own localhost.
     let header = |name: &str| {
         headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
@@ -2062,7 +2062,7 @@ async fn swagger_get(
     document["servers"] = serde_json::json!([{ "url": format!("{proto}://{host}") }]);
     // XinuRustyFarm has no remote-communication feature (removed at the
     // user's request): drop the property from every schema in the
-    // served document. XRF-UI builds the bot config editor's fields
+    // served document. XRF-ui builds the bot config editor's fields
     // from the BotConfig schema inlined in the request bodies, so a
     // property that is not in the spec does not appear in the menu.
     strip_schema_property(&mut document, "RemoteCommunication");
@@ -2075,7 +2075,7 @@ async fn swagger_get(
     strip_schema_property(&mut document, "UserInterfaceMode");
     // XinuRustyFarm has no plugin system (removed at the user's
     // request, 2026-12-06): the Plugins operations are not served, so
-    // they must not appear in the document XRF-UI reads either.
+    // they must not appear in the document XRF-ui reads either.
     if let Some(paths) = document["paths"].as_object_mut() {
         paths.remove("/Api/Plugins");
         paths.remove("/Api/Plugins/Update");
@@ -2091,7 +2091,7 @@ async fn swagger_get(
 }
 
 /// Recursively remove `name` from every `properties` map in a JSON
-/// document (used to hide removed config properties from XRF-UI).
+/// document (used to hide removed config properties from XRF-ui).
 fn strip_schema_property(value: &mut serde_json::Value, name: &str) {
     match value {
         serde_json::Value::Object(map) => {
@@ -2117,7 +2117,7 @@ fn strip_schema_property(value: &mut serde_json::Value, name: &str) {
 }
 
 /// ASF's OpenAPI document (from ASF's own IPC, Apache-2.0), embedded so
-/// XRF-UI — which builds its entire API client from this spec — can drive
+/// XRF-ui — which builds its entire API client from this spec — can drive
 /// XinuRustyFarm exactly like ASF. Paths XinuRustyFarm has not implemented yet simply
 /// answer 404 until they land.
 pub fn swagger_document() -> serde_json::Value {
@@ -2465,7 +2465,7 @@ async fn require_authentication(
 
 /// Build the IPC router for `state`.
 pub fn router(state: AppState) -> Router {
-    // ASF's Kestrel routing is case-insensitive, and XRF-UI calls the API
+    // ASF's Kestrel routing is case-insensitive, and XRF-ui calls the API
     // in lowercase (`/api/asf`, `/api/bot/{name}/pause`, ...). Axum is
     // case-sensitive, so every route is registered in both casings.
     let api = Router::new()
@@ -2625,7 +2625,7 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Directory holding the XRF-UI static files, mirroring ASF serving its
+/// Directory holding the XRF-ui static files, mirroring ASF serving its
 /// bundled `www` folder at the IPC root (the UI itself prompts for the IPC
 /// password when the API answers 401, so static files are public by design).
 /// Resolution: `$ASF_WWW_DIR`, else `www` next to the executable, else `./www`.
@@ -2701,7 +2701,7 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Serve XRF-UI (SPA): real files when they exist, `index.html` for
+/// Serve XRF-ui (SPA): real files when they exist, `index.html` for
 /// client-side routes, ASF's JSON 404 envelope when no UI is installed.
 async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -2806,7 +2806,7 @@ mod tests {
 
     #[test]
     fn confirmations_request_accepts_asf_and_panel_casing() {
-        // XRF-UI posts { accept: true }; with PascalCase-only serde
+        // XRF-ui posts { accept: true }; with PascalCase-only serde
         // renames that silently parsed as accept = false, turning an
         // Accept click into a decline of every pending confirmation.
         let panel: ConfirmationsRequest =

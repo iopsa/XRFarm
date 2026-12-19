@@ -13,7 +13,7 @@ browser. No Steam client needs to be running, and it uses very little memory
 a Raspberry Pi.
 
 It is a from-scratch Rust rewrite inspired by
-[ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm), with XRF-UI, a web
+[ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm), with XRF-ui, a web
 interface based on ASF-ui. If you have used ASF before, XRFarm will feel
 familiar — but it is a single small program with no runtime to install.
 
@@ -178,7 +178,7 @@ Copyright (c) 2026 Viko.
 
 XRFarm is inspired by [ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm)
 (Apache-2.0), whose behaviour served as the specification for this rewrite; no
-ASF code is copied. The web panel, XRF-UI, is a fork of
+ASF code is copied. The web panel, XRF-ui, is a fork of
 [ASF-ui](https://github.com/JustArchiNET/ASF-ui), kept in this repository as
 `PANEL.patch`. Attributions for ASF-derived material are kept in the source
 where they appear.

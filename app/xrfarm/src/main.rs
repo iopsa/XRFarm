@@ -1336,7 +1336,7 @@ fn note_image_miss(
 }
 
 impl BotHandle {
-    /// ASF's full `Bot` object for the IPC (XRF-UI's dashboard data).
+    /// ASF's full `Bot` object for the IPC (XRF-ui's dashboard data).
     fn details(&self) -> serde_json::Value {
         // A logon holds the bot mutex for its whole duration — minutes
         // at a Guard wait. Blocking here would freeze the panel's bot
@@ -1438,7 +1438,7 @@ impl BotHandle {
             }
         };
         // Games the bot is playing right now (its idle/manual
-        // selection when not farming): XRF-UI displays farming games
+        // selection when not farming): XRF-ui displays farming games
         // from CurrentGamesFarming, but an idling bot otherwise
         // leaves its page blank even though Steam shows it in-game.
         // Names come from the persistent AppID cache; an app the
@@ -1638,7 +1638,7 @@ impl BotHandle {
             "GuardCodeRejected": self.guard_rejections_count(),
             "BotConfig": config_json,
             // ASF's KeepRunning means the bot instance is active (enabled
-            // and registered), not "currently connected": XRF-UI renders
+            // and registered), not "currently connected": XRF-ui renders
             // !KeepRunning as "Disabled" and KeepRunning + !connected as
             // "Offline", which is the distinction that matters there.
             "KeepRunning": config_json.get("Enabled").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -2535,7 +2535,7 @@ impl BotHandle {
         }
     }
 
-    /// Explicit user Start (IPC/XRF-UI Start, or the START command):
+    /// Explicit user Start (IPC/XRF-ui Start, or the START command):
     /// clears the marker, then starts like any other start.
     fn start_by_user(&self) -> Result<String, String> {
         self.set_stopped_by_user(false);
@@ -2548,7 +2548,7 @@ impl BotHandle {
         self.start_inner()
     }
 
-    /// Explicit user Stop (IPC/XRF-UI Stop, or the STOP command):
+    /// Explicit user Stop (IPC/XRF-ui Stop, or the STOP command):
     /// stops the bot, then records the marker so the bot stays down
     /// across process restarts until it is started again.
     fn stop_by_user(&self) -> Result<String, String> {
@@ -3447,7 +3447,7 @@ impl CmdBotApi for BotHandle {
                 };
                 let q = query.as_deref().map(str::trim).unwrap_or("");
                 if q.is_empty() || q.starts_with("regex/") {
-                    // XRF-UI's games picker asks for `owns <bot> regex/.` and
+                    // XRF-ui's games picker asks for `owns <bot> regex/.` and
                     // parses one "Owned already: app/<id> | <name>" line per
                     // game; a bare `owns` lists everything the same way.
                     return Ok(games.iter().map(|(id, name)| line(id, name)).collect::<Vec<_>>().join("\n"));
@@ -4875,7 +4875,7 @@ impl IpcBotApi for IpcBots {
         match outcome {
             UpsertOutcome::Gate(handle) => {
 
-            // Wait for the first logon outcome (the XRF-UI create dialog
+            // Wait for the first logon outcome (the XRF-ui create dialog
             // shows its spinner for exactly this wait). On failure or
             // timeout the creation is rolled back: a bot that could not
             // connect is not added.
