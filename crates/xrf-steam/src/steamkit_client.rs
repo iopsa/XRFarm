@@ -104,6 +104,97 @@ fn pump_is_current(generation: u64, current: &AtomicU64) -> bool {
     current.load(Ordering::SeqCst) == generation
 }
 
+/// Whether a state callback belongs to the CURRENT session.
+/// Callbacks carry no generation, but the queue is FIFO: anything
+/// a previous session queued is delivered by the next logon pump
+/// BEFORE that session ConnectedCallback, while connected_flag is
+/// still false (the same ordering note_disconnect relies on).
+/// Gating every state write on the flag therefore drops stale
+/// callbacks — a leftover PlayingSessionState, LicenseList,
+/// LoggedOn or invite list can no longer pollute the new session
+/// (the auto-pause race: a stale "blocked" verdict gated the fresh
+/// session, a stale LoggedOn could complete a logon that never
+/// happened). log_on additionally drains the queue and resets the
+/// flag before connecting, and log_off clears it before
+/// disconnecting, so late callbacks of a dying session drop too.
+fn callback_is_current(connected_flag: &AtomicBool) -> bool {
+    connected_flag.load(Ordering::SeqCst)
+}
+
+/// Bound for one CM job request (PICS, free licenses, token mint):
+/// the vendored jobs await their response callback with no
+/// deadline, so a CM that stops answering parked the calling bot
+/// thread — and with it the bot mutex — forever.
+const CM_JOB_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// WebSocket CM endpoints from a Steam Directory answer, in
+/// directory order (nearest cell first), deduplicated by host.
+fn select_websocket_servers(
+    records: Vec<steamkit::steam::discovery::server_record::ServerRecord>,
+) -> Vec<steamkit::steam::discovery::server_record::ServerRecord> {
+    use steamkit::networking::steam3::protocol_type::ProtocolTypes;
+    let mut seen = std::collections::BTreeSet::new();
+    records
+        .into_iter()
+        .filter(|record| record.protocol_types().has(ProtocolTypes::WEB_SOCKET))
+        .filter(|record| seen.insert(record.get_host()))
+        .collect()
+}
+
+/// The hardcoded fallback CM endpoints, used only when Steam
+/// Directory discovery fails or answers nothing usable — a single
+/// hardcoded endpoint used to be the ONLY route, so its outage
+/// (or a routing problem to that one host) took every bot down.
+fn cm_fallback_servers(
+) -> Vec<steamkit::steam::discovery::server_record::ServerRecord> {
+    ["cmp2-sea1.steamserver.net:443", "cmp1-sea1.steamserver.net:443"]
+        .iter()
+        .filter_map(|endpoint| {
+            steamkit::steam::discovery::server_record::ServerRecord::create_web_socket_server(
+                endpoint,
+            )
+            .ok()
+        })
+        .collect()
+}
+
+/// CM endpoints for one logon: the Steam Directory list (cached
+/// process-wide for an hour — five bots logging on together share
+/// one directory query), or the hardcoded fallbacks when discovery
+/// is unavailable. Never empty.
+async fn cm_servers(
+    client: &SkClient,
+) -> Vec<steamkit::steam::discovery::server_record::ServerRecord> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<
+        Mutex<Option<(std::time::Instant, Vec<steamkit::steam::discovery::server_record::ServerRecord>)>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(slot) = cache.lock() {
+        if let Some((fetched, servers)) = &*slot {
+            if fetched.elapsed() < Duration::from_secs(3600) && !servers.is_empty() {
+                return servers.clone();
+            }
+        }
+    }
+    let discovered = tokio::time::timeout(
+        Duration::from_secs(10),
+        steamkit::steam::webapi::steam_directory::SteamDirectory::load(client.configuration()),
+    )
+    .await
+    .ok()
+    .and_then(|result| result.ok())
+    .map(select_websocket_servers)
+    .unwrap_or_default();
+    if discovered.is_empty() {
+        return cm_fallback_servers();
+    }
+    if let Ok(mut slot) = cache.lock() {
+        *slot = Some((std::time::Instant::now(), discovered.clone()));
+    }
+    discovered
+}
+
 /// Pending async CM results keyed by correlation id (friend-added
 /// SteamID, guest-pass job id): the sender registers `None`, the
 /// response callback fills `Some(ok)`, the sender polls briefly.
@@ -746,9 +837,13 @@ fn pics_owned_app_ids(
             let apps = match SteamApps::new(&client) {
                 a => a,
             };
-            let tokens = apps
-                .pics_get_access_tokens_for_ids(&[], &packages)
+            let tokens = tokio::time::timeout(
+                    CM_JOB_TIMEOUT,
+                    apps.pics_get_access_tokens_for_ids(&[], &packages),
+                )
                 .await
+                .ok()
+                .and_then(|result| result.ok())
                 .map(|cb| cb.package_tokens().clone())
                 .unwrap_or_default();
             let requests: Vec<PICSRequest> = packages
@@ -756,7 +851,12 @@ fn pics_owned_app_ids(
                 .map(|id| PICSRequest::new(*id, tokens.get(id).copied().unwrap_or(0)))
                 .collect();
             let mut owned = std::collections::BTreeSet::new();
-            if let Ok(set) = apps.pics_get_product_info_for_ids(&[], &requests, false).await {
+            if let Ok(Ok(set)) = tokio::time::timeout(
+                CM_JOB_TIMEOUT,
+                apps.pics_get_product_info_for_ids(&[], &requests, false),
+            )
+            .await
+            {
                 for cb in set.results.unwrap_or_default() {
                     for info in cb.packages().values() {
                         for child in info.key_values().children() {
@@ -784,16 +884,25 @@ fn pics_owned_app_ids(
                 Err(_) => owned_ids.clone(),
             };
             if !to_fetch.is_empty() {
-                let app_tokens = apps
-                    .pics_get_access_tokens_for_ids(&to_fetch, &[])
+                let app_tokens = tokio::time::timeout(
+                        CM_JOB_TIMEOUT,
+                        apps.pics_get_access_tokens_for_ids(&to_fetch, &[]),
+                    )
                     .await
+                    .ok()
+                    .and_then(|result| result.ok())
                     .map(|cb| cb.app_tokens().clone())
                     .unwrap_or_default();
                 let app_requests: Vec<PICSRequest> = to_fetch
                     .iter()
                     .map(|id| PICSRequest::new(*id, app_tokens.get(id).copied().unwrap_or(0)))
                     .collect();
-                if let Ok(set) = apps.pics_get_product_info_for_ids(&app_requests, &[], false).await {
+                if let Ok(Ok(set)) = tokio::time::timeout(
+                CM_JOB_TIMEOUT,
+                apps.pics_get_product_info_for_ids(&app_requests, &[], false),
+            )
+            .await
+            {
                     let mut names: std::collections::HashMap<u32, String> =
                         std::collections::HashMap::new();
                     let mut types: std::collections::HashMap<u32, String> =
@@ -891,14 +1000,23 @@ fn pics_app_info(
         runtime.block_on(async move {
             use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
             let apps = SteamApps::new(&client);
-            let tokens = apps
-                .pics_get_access_tokens_for_ids(&[app_id], &[])
+            let tokens = tokio::time::timeout(
+                    CM_JOB_TIMEOUT,
+                    apps.pics_get_access_tokens_for_ids(&[app_id], &[]),
+                )
                 .await
+                .ok()
+                .and_then(|result| result.ok())
                 .map(|cb| cb.app_tokens().clone())
                 .unwrap_or_default();
             let request = PICSRequest::new(app_id, tokens.get(&app_id).copied().unwrap_or(0));
             let mut found: Option<(String, String)> = None;
-            if let Ok(set) = apps.pics_get_product_info_for_ids(&[request], &[], false).await {
+            if let Ok(Ok(set)) = tokio::time::timeout(
+                CM_JOB_TIMEOUT,
+                apps.pics_get_product_info_for_ids(&[request], &[], false),
+            )
+            .await
+            {
                 for cb in set.results.unwrap_or_default() {
                     for (id, info) in cb.apps() {
                         if *id != app_id {
@@ -1012,8 +1130,12 @@ impl SteamClient for SteamKitClient {
         );
         let licenses = Arc::clone(&self.licenses);
         let licenses_received = Arc::clone(&self.licenses_received);
+        let gate = Arc::clone(&self.connected_flag);
         self.client.subscribe::<steamkit::steam::handlers::steam_apps::callbacks::LicenseListCallback>(
             Box::new(move |cb| {
+                if !callback_is_current(&gate) {
+                    return;
+                }
                 if let Ok(mut l) = licenses.lock() {
                     *l = cb.license_list().iter().map(|lic| lic.package_id()).collect();
                 }
@@ -1021,8 +1143,12 @@ impl SteamClient for SteamKitClient {
             }),
         );
         let wallet = Arc::clone(&self.wallet);
+        let gate = Arc::clone(&self.connected_flag);
         self.client.subscribe::<steamkit::steam::handlers::steam_user::callbacks::WalletInfoCallback>(
             Box::new(move |cb| {
+                if !callback_is_current(&gate) {
+                    return;
+                }
                 if cb.has_wallet() {
                     if let Ok(mut w) = wallet.lock() {
                         *w = Some((cb.balance().into(), cb.currency() as i32));
@@ -1037,17 +1163,25 @@ impl SteamClient for SteamKitClient {
         // logs the bot off with LoggedInElsewhere, so the core
         // gates every games-played send on this state.
         let playing_session = Arc::clone(&self.playing_session);
+        let gate = Arc::clone(&self.connected_flag);
         self.client.subscribe::<
             steamkit::steam::handlers::steam_user::callbacks::PlayingSessionStateCallback,
         >(Box::new(move |cb| {
+            if !callback_is_current(&gate) {
+                return;
+            }
             if let Ok(mut p) = playing_session.lock() {
                 *p = Some((cb.playing_blocked(), cb.playing_app_id()));
             }
         }));
         let personas = Arc::clone(&self.personas);
         let personas_order = Arc::clone(&self.personas_order);
+        let gate = Arc::clone(&self.connected_flag);
         self.client.subscribe::<steamkit::steam::handlers::steam_friends::callbacks::PersonaStateCallback>(
             Box::new(move |cb| {
+                if !callback_is_current(&gate) {
+                    return;
+                }
                 if let Some(hash) = cb.avatar_hash() {
                     if !hash.is_empty() && hash.iter().any(|b| *b != 0) {
                         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
@@ -1067,7 +1201,11 @@ impl SteamClient for SteamKitClient {
         );
         let state = Arc::clone(&self.state);
         let parental = Arc::clone(&self.parental);
+        let gate = Arc::clone(&self.connected_flag);
         self.client.subscribe::<LoggedOnCallback>(Box::new(move |cb| {
+            if !callback_is_current(&gate) {
+                return;
+            }
             if let Ok(mut s) = state.lock() {
                 s.result = Some(cb.result());
                 s.steam_id = cb.client_steam_id().map(|id| id.convert_to_u64());
@@ -1088,9 +1226,13 @@ impl SteamClient for SteamKitClient {
         // instead of lingering in the set forever.
         let guest_passes = Arc::clone(&self.guest_passes);
         let guest_pass_list_received = Arc::clone(&self.guest_pass_list_received);
+        let gate = Arc::clone(&self.connected_flag);
         self.client.subscribe::<
             steamkit::steam::handlers::steam_apps::callbacks::GuestPassListCallback,
         >(Box::new(move |cb| {
+            if !callback_is_current(&gate) {
+                return;
+            }
             let mut listed = std::collections::BTreeSet::new();
             if cb.count_guest_passes_to_redeem() > 0 {
                 for pass in cb.guest_passes() {
@@ -1110,9 +1252,13 @@ impl SteamClient for SteamKitClient {
         // vendored callback drops the job id, so the SteamID is the
         // honest correlation key).
         let pending_friend_results = Arc::clone(&self.pending_friend_results);
+        let gate = Arc::clone(&self.connected_flag);
         self.client.subscribe::<
             steamkit::steam::handlers::steam_friends::callbacks::FriendAddedCallback,
         >(Box::new(move |cb| {
+            if !callback_is_current(&gate) {
+                return;
+            }
             use steamkit::base::generated::steam_language::EResult;
             pending_complete(
                 &pending_friend_results,
@@ -1125,9 +1271,13 @@ impl SteamClient for SteamKitClient {
         // the redeem message carries our source job id and the
         // response callback reports it back.
         let pending_guest_results = Arc::clone(&self.pending_guest_results);
+        let gate = Arc::clone(&self.connected_flag);
         self.client.subscribe::<
             steamkit::steam::handlers::steam_apps::callbacks::RedeemGuestPassResponseCallback,
         >(Box::new(move |cb| {
+            if !callback_is_current(&gate) {
+                return;
+            }
             use steamkit::base::generated::steam_language::EResult;
             use steamkit::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
             pending_complete(
@@ -1141,9 +1291,13 @@ impl SteamClient for SteamKitClient {
         // whose relationship moved on are dropped again.
         let friend_invites = Arc::clone(&self.friend_invites);
         let group_invites = Arc::clone(&self.group_invites);
+        let gate = Arc::clone(&self.connected_flag);
         self.client.subscribe::<
             steamkit::steam::handlers::steam_friends::callbacks::FriendsListCallback,
         >(Box::new(move |cb| {
+            if !callback_is_current(&gate) {
+                return;
+            }
             use steamkit::base::generated::steam_language::{EAccountType, EFriendRelationship};
             for friend in cb.friend_list() {
                 let id = friend.steam_id().convert_to_u64();
@@ -1160,14 +1314,6 @@ impl SteamClient for SteamKitClient {
         }));
 
         }
-
-        // steamkit-rs's default configuration uses an empty in-memory server
-        // list (unlike SteamKit2, which fetches the Steam Directory list), so
-        // an explicit CM endpoint is required. WebSocket on 443, Singapore.
-        let record = steamkit::steam::discovery::server_record::ServerRecord::create_web_socket_server(
-            "cmp2-sea1.steamserver.net:443",
-        )
-        .map_err(|e| LogOnError::Network(e.to_string()))?;
 
         let client = Arc::clone(&self.client);
         let user = Arc::clone(&self.user);
@@ -1247,10 +1393,16 @@ impl SteamClient for SteamKitClient {
                 });
                 let pump_slot = Arc::clone(&pump_slot);
 
-                // A previous attempt may have left the flag set and a stale
-                // logon result behind; without this reset a retry proceeds
-                // before the new connection is actually up and Steam
-                // answers "must be connected".
+                // Drain whatever a previous session left queued
+                // BEFORE this attempt connects: with the flag down,
+                // the gated state callbacks drop stale verdicts
+                // (playing-session, licenses, invites, a leftover
+                // LoggedOn) instead of polluting this session, and
+                // a stale ConnectedCallback cannot fake this
+                // attempt connection. The reset after the drain
+                // clears anything the drain itself set.
+                connected_flag.store(false, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 connected_flag.store(false, Ordering::SeqCst);
                 if let Ok(mut s) = state.lock() {
                     s.result = None;
@@ -1263,7 +1415,7 @@ impl SteamClient for SteamKitClient {
                 // progress" forever, poisoning every later retry until a
                 // process restart. Drop any leftover connection first.
                 if client.is_connected() {
-                    client.disconnect().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
                     let clear_deadline =
                         tokio::time::Instant::now() + Duration::from_secs(5);
                     while client.is_connected()
@@ -1273,19 +1425,36 @@ impl SteamClient for SteamKitClient {
                     }
                 }
 
-                if let Err(e) = client.connect(Some(record)) {
-                    pump.abort();
-                    return Err(LogOnError::Network(e.to_string()));
-                }
-                // Wait for the CM connection.
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-                while !connected_flag.load(Ordering::SeqCst) {
-                    if tokio::time::Instant::now() >= deadline {
-                        client.disconnect().await;
-                        pump.abort();
-                        return Err(LogOnError::Network("connect timed out".into()));
+                // Connect to a CM: try the discovered endpoints in
+                // order (at most four, 15 s each) instead of one
+                // hardcoded host whose outage bricked every logon.
+                let servers = cm_servers(&client).await;
+                let mut connected = false;
+                let mut last_error = String::from("no CM server available");
+                for record in servers.into_iter().take(4) {
+                    connected_flag.store(false, Ordering::SeqCst);
+                    if let Err(e) = client.connect(Some(record.clone())) {
+                        last_error = e.to_string();
+                        continue;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                    while !connected_flag.load(Ordering::SeqCst)
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if connected_flag.load(Ordering::SeqCst) {
+                        connected = true;
+                        break;
+                    }
+                    last_error = format!("connect to {} timed out", record.get_host());
+                    let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect())
+                        .await;
+                    connected_flag.store(false, Ordering::SeqCst);
+                }
+                if !connected {
+                    pump.abort();
+                    return Err(LogOnError::Network(last_error));
                 }
 
                 // Obtain a refresh token: reuse the stored one when present,
@@ -1320,17 +1489,36 @@ impl SteamClient for SteamKitClient {
                             details.device_friendly_name = Some(name.clone());
                         }
                         details.authenticator = Some(Arc::clone(&authenticator) as Arc<dyn IAuthenticator>);
-                        let session = match client
-                            .authentication()
-                            .begin_auth_session_via_credentials(&details)
-                            .await
+                        let session = match tokio::time::timeout(
+                            Duration::from_secs(60),
+                            client
+                                .authentication()
+                                .begin_auth_session_via_credentials(&details),
+                        )
+                        .await
                         {
-                            Ok(s) => s,
-                            Err(e) => {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(e)) => {
                                 awaiting_flag.store(0, Ordering::SeqCst);
-                                client.disconnect().await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    client.disconnect(),
+                                )
+                                .await;
                                 pump.abort();
                                 return Err(Self::map_auth_error(e));
+                            }
+                            Err(_) => {
+                                awaiting_flag.store(0, Ordering::SeqCst);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    client.disconnect(),
+                                )
+                                .await;
+                                pump.abort();
+                                return Err(LogOnError::Network(
+                                    "auth session start timed out".into(),
+                                ));
                             }
                         };
                         let cancel = tokio_util::sync::CancellationToken::new();
@@ -1365,9 +1553,34 @@ impl SteamClient for SteamKitClient {
                                 }
                             })
                         };
-                        let poll_result = session
-                            .polling_wait_for_result(cancel.clone())
-                            .await;
+                        // Bounded: an abandoned Guard wait (nobody
+                        // approves in the app, no code ever typed)
+                        // must not park this logon — and the bot
+                        // mutex behind it — forever. 30 minutes is
+                        // far beyond a human approval; the reconnect
+                        // loop starts a fresh session afterwards.
+                        let poll_result = match tokio::time::timeout(
+                            Duration::from_secs(30 * 60),
+                            session.polling_wait_for_result(cancel.clone()),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => {
+                                cancel.cancel();
+                                watcher.abort();
+                                awaiting_flag.store(0, Ordering::SeqCst);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    client.disconnect(),
+                                )
+                                .await;
+                                pump.abort();
+                                return Err(LogOnError::Other(
+                                    "Steam Guard wait timed out".into(),
+                                ));
+                            }
+                        };
                         watcher.abort();
                         match poll_result {
                             Ok(poll) => {
@@ -1417,7 +1630,7 @@ impl SteamClient for SteamKitClient {
                                     continue;
                                 }
                                 awaiting_flag.store(0, Ordering::SeqCst);
-                                client.disconnect().await;
+                                let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
                                 pump.abort();
                                 return Err(Self::map_auth_error(e));
                             }
@@ -1444,7 +1657,7 @@ impl SteamClient for SteamKitClient {
                     logon.machine_name = Some(name.clone());
                 }
                 if let Err(e) = user.log_on(&logon) {
-                    client.disconnect().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
                     pump.abort();
                     return Err(LogOnError::Other(e.to_string()));
                 }
@@ -1465,10 +1678,15 @@ impl SteamClient for SteamKitClient {
                             let sid = steam_id.unwrap_or_default();
                             if sid != 0 {
                                 let id = steamkit::types::steam_id::SteamID::from_id(sid);
-                                if let Ok(gen) = client
-                                    .authentication()
-                                    .generate_access_token_for_app(id, &token_for_web, true)
-                                    .await
+                                if let Ok(Ok(gen)) = tokio::time::timeout(
+                                    CM_JOB_TIMEOUT,
+                                    client.authentication().generate_access_token_for_app(
+                                        id,
+                                        &token_for_web,
+                                        true,
+                                    ),
+                                )
+                                .await
                                 {
                                     if !gen.access_token.is_empty() {
                                         if let Ok(mut w) = web_access.lock() {
@@ -1499,7 +1717,7 @@ impl SteamClient for SteamKitClient {
                                 }
                             }
                         } else {
-                            client.disconnect().await;
+                            let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
                             pump.abort();
                         }
                         return match result {
@@ -1533,7 +1751,7 @@ impl SteamClient for SteamKitClient {
                         };
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        client.disconnect().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
                         pump.abort();
                         return Err(LogOnError::Network("logon timed out".into()));
                     }
@@ -1616,14 +1834,20 @@ impl SteamClient for SteamKitClient {
             }
         }
         self.clear_session_state();
-        let _ = self.user.log_off();
-        let client = Arc::clone(&self.client);
-        self.block_on_fresh_thread(move |runtime| {
-            runtime.block_on(async move { client.disconnect().await });
-        });
+        // Flags down BEFORE disconnecting: callbacks the dying
+        // session still queues are gated out as stale instead of
+        // repopulating the state just cleared.
         self.connected = false;
         self.connected_flag.store(false, Ordering::SeqCst);
         self.disconnected_flag.store(false, Ordering::SeqCst);
+        let _ = self.user.log_off();
+        let client = Arc::clone(&self.client);
+        self.block_on_fresh_thread(move |runtime| {
+            runtime.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect())
+                    .await;
+            });
+        });
     }
 
     fn is_connected(&self) -> bool {
@@ -1927,9 +2151,14 @@ impl SteamClient for SteamKitClient {
             *out_ref = Some(runtime.block_on(async move {
                 use steamkit::steam::handlers::steam_apps::steam_apps::SteamApps;
                 let apps_handler = SteamApps::new(&client);
-                match apps_handler.request_free_licenses(&apps).await {
-                    Ok(cb) => cb.granted_apps().to_vec(),
-                    Err(_) => Vec::new(),
+                match tokio::time::timeout(
+                    CM_JOB_TIMEOUT,
+                    apps_handler.request_free_licenses(&apps),
+                )
+                .await
+                {
+                    Ok(Ok(cb)) => cb.granted_apps().to_vec(),
+                    _ => Vec::new(),
                 }
             }));
         });
@@ -2155,6 +2384,32 @@ mod guard_authenticator_tests {
         insert_persona_hash(&mut map, &mut order, newest, "new".into());
         assert_eq!(map.len(), MAX_PERSONA_HASHES);
         assert_eq!(map.get(&newest).map(String::as_str), Some("new"));
+    }
+
+    #[test]
+    fn stale_state_callbacks_are_gated_until_connected() {
+        // Previous session callbacks delivered before this session
+        // ConnectedCallback find the flag down and are dropped.
+        let connected = AtomicBool::new(false);
+        assert!(!callback_is_current(&connected));
+        connected.store(true, Ordering::SeqCst);
+        assert!(callback_is_current(&connected));
+    }
+
+    #[test]
+    fn cm_discovery_selects_websocket_endpoints_once() {
+        use steamkit::steam::discovery::server_record::ServerRecord;
+        let records = vec![
+            ServerRecord::create_web_socket_server("cm-a.example:443").unwrap(),
+            ServerRecord::create_dns_socket_server("cm-b.example:27017").unwrap(),
+            ServerRecord::create_web_socket_server("cm-a.example:443").unwrap(),
+            ServerRecord::create_web_socket_server("cm-c.example:443").unwrap(),
+        ];
+        let selected = select_websocket_servers(records);
+        let hosts: Vec<String> = selected.iter().map(|r| r.get_host()).collect();
+        assert_eq!(hosts, vec!["cm-a.example", "cm-c.example"]);
+        // Fallbacks always exist and are WebSocket endpoints.
+        assert_eq!(cm_fallback_servers().len(), 2);
     }
 
     #[test]
