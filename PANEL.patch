@@ -112,10 +112,10 @@ index 9bd88fb..98695f9 100644
        "version": "1.2.0",
        "resolved": "https://registry.npmjs.org/hyperdyperid/-/hyperdyperid-1.2.0.tgz",
 diff --git a/package.json b/package.json
-index 4c4e826..ce01f07 100644
+index 4c4e826..896d90a 100644
 --- a/package.json
 +++ b/package.json
-@@ -1,7 +1,7 @@
+@@ -1,12 +1,13 @@
  {
 -  "name": "asf-ui",
 +  "name": "xrf-ui",
@@ -125,7 +125,13 @@ index 4c4e826..ce01f07 100644
    "scripts": {
      "serve": "webpack serve --config webpack/config.js",
      "serve:ci": "webpack serve --config webpack/config.ci.js",
-@@ -41,14 +41,12 @@
+     "start": "webpack serve --config webpack/config.js",
+     "lint": "eslint src scripts webpack --fix",
++    "test:mass-editor": "node scripts/checkMassEditorLoad.js",
+     "build": "webpack --config webpack/config.prod.js",
+     "build:analyze": "webpack --config webpack/config.analyze.js",
+     "deploy": "webpack --config webpack/config.deploy.js"
+@@ -41,14 +42,12 @@
    },
    "dependencies": {
      "@fortawesome/fontawesome-svg-core": "6.7.2",
@@ -140,6 +146,71 @@ index 4c4e826..ce01f07 100644
      "linkify-html": "4.4.0",
      "linkifyjs": "4.4.0",
      "lodash-es": "4.18.1",
+diff --git a/scripts/checkMassEditorLoad.js b/scripts/checkMassEditorLoad.js
+new file mode 100644
+index 0000000..8f9350f
+--- /dev/null
++++ b/scripts/checkMassEditorLoad.js
+@@ -0,0 +1,59 @@
++// Regression check: Mass Editor must load when it is opened AFTER
++// the first bots poll has landed. Identical polls no longer commit
++// to the store, so a plain (non-immediate) bots watcher never fires
++// and the page sat on the loading spinner forever (2026-12-19).
++const fs = require('fs');
++const path = require('path');
++const Vue = require('vue');
++
++const source = fs.readFileSync(path.join(__dirname, '../src/views/MassEditor.vue'), 'utf8');
++const script = source.match(/<script>([\s\S]*?)<\/script>/)[1]
++  .replace(/^.*import .*$/gm, '')
++  .replace('export default', 'module.exports =');
++
++const preloadedBots = [{ name: 'Friday', status: 2 }];
++const stubs = `
++  const mapGetters = () => ({
++    bots: () => global.__preloadedBots,
++    version: () => '0.0.0',
++    orderDisabledBotsLast: () => false,
++    orderBotsNumeric: () => false,
++  });
++  const MassEditorSteps = {}; const MassEditorBots = {};
++  const MassEditorValue = {}; const MassEditorCheck = {};
++  const MassEditorSelect = {};
++  const fetchConfigSchema = async () => ({ body: {} });
++  const loadParameterDescriptions = async () => ({});
++  const isSameConfig = () => true;
++  const botCategories = [];
++  const BotStatus = { DISABLED: 0, ONLINE: 1, FARMING: 2 };
++  const stripNumericUint64Twins = config => config;
++`;
++global.__preloadedBots = preloadedBots;
++const moduleShim = { exports: {} };
++// eslint-disable-next-line no-new-func
++new Function('module', 'Vue', `${stubs}\n${script}`)(moduleShim, Vue);
++const MassEditor = moduleShim.exports;
++
++Vue.prototype.$t = key => key;
++Vue.prototype.$i18n = { locale: 'en' };
++Vue.prototype.$http = {
++  get: async () => ({ Friday: { BotConfig: {} } }),
++};
++
++async function main() {
++  MassEditor.render = h => h('div');
++  const page = new (Vue.extend(MassEditor))().$mount();
++  // No bots change after mount: exactly the unchanged-poll case.
++  await new Promise(resolve => { setTimeout(resolve, 50); });
++  if (page.loading || page.loadError || page.noBotsFound) {
++    console.error(`FAIL loading=${page.loading} loadError=${page.loadError} noBotsFound=${page.noBotsFound}`);
++    process.exit(1);
++  }
++  console.log('PASS Mass Editor loads with preloaded bots and no further poll change');
++}
++
++main().catch(err => {
++  console.error(err);
++  process.exit(1);
++});
 diff --git a/src/App.vue b/src/App.vue
 index 0fd55f4..8d924c5 100644
 --- a/src/App.vue
@@ -24640,7 +24711,7 @@ index a6e3a40..67fbe8a 100644
    export default {
      name: 'Log',
 diff --git a/src/views/MassEditor.vue b/src/views/MassEditor.vue
-index d7afd61..bd62b3f 100644
+index d7afd61..63c97cb 100644
 --- a/src/views/MassEditor.vue
 +++ b/src/views/MassEditor.vue
 @@ -1,74 +1,108 @@
@@ -24799,7 +24870,7 @@ index d7afd61..bd62b3f 100644
    export default {
      name: 'MassEditor',
      metaInfo() {
-@@ -102,43 +143,88 @@
+@@ -102,43 +143,95 @@
          descriptions: {},
          categories: botCategories,
          config: {},
@@ -24847,49 +24918,60 @@ index d7afd61..bd62b3f 100644
 +      },
      },
      watch: {
-       async bots() {
+-      async bots() {
 -        // I have no idea why but in the created/mounted hook,
 -        // 'this.bots' is sometimes empty after reload.
 -        const firstBot = this.bots[Object.keys(this.bots)[0]];
 -        if (!firstBot) {
-+        // Keep the selection pointing at live bot objects: polls
-+        // replace them, and a deleted bot used to stay selected
-+        // (and get saved to) forever.
-+        const byName = new Map(this.bots.map(bot => [bot.name, bot]));
-+        const refreshed = this.selectedBots.filter(bot => byName.has(bot.name)).map(bot => byName.get(bot.name));
-+        if (refreshed.length !== this.selectedBots.length
-+          || refreshed.some((bot, index) => bot !== this.selectedBots[index])) {
-+          this.selectedBots = refreshed;
-+        }
-+
-+        // 'this.bots' is sometimes empty after reload, then fills
-+        // in on the first poll. Load once bots exist; the old
-+        // loading-flag check never loaded if the empty state had
-+        // already been shown.
-+        if (!this.bots.length) {
-           this.noBotsFound = true;
+-          this.noBotsFound = true;
 -          this.loading = false;
 -        } else if (this.loading) {
-+          if (!this.loadStarted) this.loading = false;
-+        } else if (this.loadError) {
-+          // Bounded backoff/manual retry own recovery now; the
-+          // 2.5s bots poll must not hammer a failing load.
-+          this.noBotsFound = false;
-+        } else if (this.loadStarted) {
-+          this.noBotsFound = false;
-+        } else {
-+          this.noBotsFound = false;
-+          this.loading = true;
-           await this.loadBotConfig();
-         }
-       },
+-          await this.loadBotConfig();
+-        }
++      // immediate: navigating here after the first poll has landed
++      // must load at once. Polls that change nothing no longer
++      // commit to the store, so waiting for the next bots change
++      // could leave the spinner up forever.
++      bots: {
++        immediate: true,
++        async handler() {
++          // Keep the selection pointing at live bot objects: polls
++          // replace them, and a deleted bot used to stay selected
++          // (and get saved to) forever.
++          const byName = new Map(this.bots.map(bot => [bot.name, bot]));
++          const refreshed = this.selectedBots.filter(bot => byName.has(bot.name)).map(bot => byName.get(bot.name));
++          if (refreshed.length !== this.selectedBots.length
++            || refreshed.some((bot, index) => bot !== this.selectedBots[index])) {
++            this.selectedBots = refreshed;
++          }
++
++          // 'this.bots' is sometimes empty after reload, then fills
++          // in on the first poll. Load once bots exist; the old
++          // loading-flag check never loaded if the empty state had
++          // already been shown.
++          if (!this.bots.length) {
++            this.noBotsFound = true;
++            if (!this.loadStarted) this.loading = false;
++          } else if (this.loadError) {
++            // Bounded backoff/manual retry own recovery now; the
++            // 2.5s bots poll must not hammer a failing load.
++            this.noBotsFound = false;
++          } else if (this.loadStarted) {
++            this.noBotsFound = false;
++          } else {
++            this.noBotsFound = false;
++            this.loading = true;
++            await this.loadBotConfig();
++          }
++        },
++      },
 +      selectedBots() {
 +        this.syncGamesPickerBot();
-+      },
-+    },
+       },
+     },
 +    beforeDestroy() {
 +      if (this.loadRetryTimer) clearTimeout(this.loadRetryTimer);
-     },
++    },
      methods: {
        sortDefault() {
          if (!this.orderBotsNumeric) return undefined;
@@ -24898,7 +24980,7 @@ index d7afd61..bd62b3f 100644
          return function(a, b) {
            return a.name - b.name;
          };
-@@ -160,18 +246,59 @@
+@@ -160,18 +253,59 @@
            return 1;
          };
        },
@@ -24969,7 +25051,7 @@ index d7afd61..bd62b3f 100644
  
          Object.keys(model).forEach(key => {
            if (key.startsWith('s_')) delete model[key.substr(2)];
-@@ -193,9 +320,22 @@
+@@ -193,9 +327,22 @@
            return { description, ...fields[key], ...(extendedFields[key] || []) };
          });
  
@@ -24992,7 +25074,7 @@ index d7afd61..bd62b3f 100644
        updateSelectedBots(bot) {
          const selectedBotNames = this.selectedBots.map(bot => bot.name);
          if (selectedBotNames.includes(bot.name)) {
-@@ -204,76 +344,148 @@
+@@ -204,76 +351,148 @@
            this.selectedBots.push(bot);
          }
        },
