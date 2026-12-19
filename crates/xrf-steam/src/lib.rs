@@ -65,6 +65,7 @@ pub struct ParentalSettings {
 /// [`SteamClient::picker_net`] and the caller falls back to the
 /// regular locked calls; the fake never touches the network, so
 /// its results are the same either way.
+#[derive(Clone)]
 pub struct PickerNet {
     owned_games: std::sync::Arc<dyn Fn() -> Vec<(u32, String)> + Send + Sync>,
     app_info: std::sync::Arc<dyn Fn(u32) -> Option<(String, String)> + Send + Sync>,
@@ -152,7 +153,15 @@ pub trait SteamClient {
     /// Owned games with display names (ASF's `owns` data). The default
     /// knows IDs only; live clients fill names from PICS app info.
     fn owned_games(&self) -> Vec<(u32, String)> {
-        self.owned_app_ids().into_iter().map(|id| (id, String::new())).collect()
+        self.owned_app_ids()
+            .into_iter()
+            .map(|id| (id, String::new()))
+            .collect()
+    }
+    /// Cache-only owned games (#2): never a network expansion.
+    /// Panel/details paths use this so a poll cannot trigger PICS.
+    fn owned_games_cached(&self) -> Vec<(u32, String)> {
+        self.owned_games()
     }
     /// (Name, PICS type) of one app — owned or not — for the
     /// GamesPlayedWhileIdle picker playability check. The default
@@ -260,6 +269,8 @@ pub trait SteamClient {
     fn request_free_license(&mut self, _app_ids: &[u32]) -> Vec<u32> {
         Vec::new()
     }
+    /// Drop owned-games caches after a free-license grant (#3).
+    fn invalidate_owned_games(&mut self) {}
     /// Set the account's persona name (ASF's NICKNAME). Default: unsupported.
     fn set_nickname(&mut self, _name: &str) -> bool {
         false
@@ -309,9 +320,9 @@ pub fn build_play_entries(app_ids: &[u32]) -> Vec<(u64, Option<String>)> {
 
 #[cfg(feature = "steamkit")]
 mod steamkit_client;
+pub use app_id_cache::init_app_id_cache;
 #[cfg(feature = "steamkit")]
 pub use steamkit_client::SteamKitClient;
-pub use app_id_cache::init_app_id_cache;
 
 /// Append to a test-observability list, keeping only the most
 /// recent entries so a long dry-run cannot grow it without bound.
@@ -450,7 +461,10 @@ impl SteamClient for FakeSteamClient {
         // the live client (ASF resets PlayingBlocked on logoff).
         self.playing_session = None;
         self.connected = true;
-        Ok(LoggedOn { steam_id: 76_561_197_960_265_728, account_name: login.to_owned() })
+        Ok(LoggedOn {
+            steam_id: 76_561_197_960_265_728,
+            account_name: login.to_owned(),
+        })
     }
     fn log_off(&mut self) {
         self.connected = false;
@@ -466,10 +480,17 @@ impl SteamClient for FakeSteamClient {
         self.parental = None;
         self.playing_session = None;
     }
-    fn is_connected(&self) -> bool { self.connected }
-    fn owned_app_ids(&self) -> Vec<u32> { vec![730, 570] }
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+    fn owned_app_ids(&self) -> Vec<u32> {
+        vec![730, 570]
+    }
     fn owned_games(&self) -> Vec<(u32, String)> {
-        vec![(730, "Counter-Strike 2".to_owned()), (570, "Dota 2".to_owned())]
+        vec![
+            (730, "Counter-Strike 2".to_owned()),
+            (570, "Dota 2".to_owned()),
+        ]
     }
     fn set_games_played(&mut self, app_ids: &[u32]) {
         self.games_played = app_ids.to_vec();
@@ -481,7 +502,9 @@ impl SteamClient for FakeSteamClient {
     fn playing_session_state(&self) -> Option<(bool, u32)> {
         self.playing_session
     }
-    fn set_persona(&mut self, status: i32, flags: i32) { self.persona = Some((status, flags)); }
+    fn set_persona(&mut self, status: i32, flags: i32) {
+        self.persona = Some((status, flags));
+    }
     fn set_logon_presentation(&mut self, gaming_device_type: i32, machine_name: Option<String>) {
         self.logon_presentation = Some((gaming_device_type, machine_name));
     }
@@ -513,7 +536,8 @@ impl SteamClient for FakeSteamClient {
         std::mem::take(&mut self.guest_passes)
     }
     fn guest_passes_snapshot(&mut self) -> Option<Vec<u64>> {
-        self.guest_pass_list_received.then(|| self.guest_passes.clone())
+        self.guest_pass_list_received
+            .then(|| self.guest_passes.clone())
     }
     fn redeem_guest_pass(&mut self, guest_pass_id: u64) -> bool {
         self.guest_passes.retain(|id| *id != guest_pass_id);

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use xrf_commands::{BotApi as CmdBotApi, BotResolver, GlobalApi};
+use xrf_config::MutexExt;
 use xrf_core::{Bot, BotState};
 use xrf_ipc::{AppState, BotApi as IpcBotApi, BotStatus};
 use xrf_steam::FakeSteamClient;
@@ -263,9 +264,12 @@ struct BotHandle {
 static PEER_HANDLES: Mutex<Vec<std::sync::Weak<BotHandle>>> = Mutex::new(Vec::new());
 
 fn register_peer(handle: &Arc<BotHandle>) {
-    let mut peers = PEER_HANDLES.lock().unwrap();
+    let mut peers = PEER_HANDLES.lock_recover();
     peers.retain(|w| w.strong_count() > 0);
-    if !peers.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(handle))) {
+    if !peers
+        .iter()
+        .any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(handle)))
+    {
         peers.push(Arc::downgrade(handle));
     }
 }
@@ -275,7 +279,7 @@ fn peer_handle(steam_id: u64) -> Option<Arc<BotHandle>> {
     // handles, and search newest-first so the CURRENT handle for an
     // account wins over any predecessor still finishing its stop.
     let candidates: Vec<Arc<BotHandle>> = {
-        let mut peers = PEER_HANDLES.lock().unwrap();
+        let mut peers = PEER_HANDLES.lock_recover();
         peers.retain(|w| w.strong_count() > 0);
         peers
             .iter()
@@ -295,9 +299,12 @@ fn peer_handle(steam_id: u64) -> Option<Arc<BotHandle>> {
 static RETIRED_HANDLES: Mutex<Vec<std::sync::Weak<BotHandle>>> = Mutex::new(Vec::new());
 
 fn register_retired(handle: &Arc<BotHandle>) {
-    let mut retired = RETIRED_HANDLES.lock().unwrap();
+    let mut retired = RETIRED_HANDLES.lock_recover();
     retired.retain(|w| w.strong_count() > 0);
-    if !retired.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(handle))) {
+    if !retired
+        .iter()
+        .any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(handle)))
+    {
         retired.push(Arc::downgrade(handle));
     }
 }
@@ -317,10 +324,19 @@ fn peer_trade_token(steam_id: u64) -> Option<String> {
 }
 
 impl BotHandle {
-    fn fake_in(name: String, config: xrf_config::BotConfig, ma: Option<MaData>, config_dir: PathBuf) -> Arc<Self> {
+    fn fake_in(
+        name: String,
+        config: xrf_config::BotConfig,
+        ma: Option<MaData>,
+        config_dir: PathBuf,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             name: name.clone(),
-            inner: Inner::Fake(Mutex::new(Bot::new(name, config, FakeSteamClient::default()))),
+            inner: Inner::Fake(Mutex::new(Bot::new(
+                name,
+                config,
+                FakeSteamClient::default(),
+            ))),
             paused: Mutex::new(false),
             retired: std::sync::atomic::AtomicBool::new(false),
             pause_gen: std::sync::atomic::AtomicU64::new(0),
@@ -352,7 +368,13 @@ impl BotHandle {
     }
 
     #[cfg(feature = "steamkit")]
-    fn live(name: String, config: xrf_config::BotConfig, ma: Option<MaData>, tokens_path: PathBuf, config_dir: PathBuf) -> Arc<Self> {
+    fn live(
+        name: String,
+        config: xrf_config::BotConfig,
+        ma: Option<MaData>,
+        tokens_path: PathBuf,
+        config_dir: PathBuf,
+    ) -> Arc<Self> {
         let client = xrf_steam::SteamKitClient::new().expect("steamkit client init");
         let awaiting_probe = client.awaiting_probe();
         let manual_code = client.manual_code_slot();
@@ -393,8 +415,14 @@ impl BotHandle {
     /// Load the bot's farming state sources (execution-plan items 2+10):
     /// priority queue + farming blacklist from `<bot>.db`, the global
     /// idling blacklist, and the global farming limits.
-    fn configure_farming(&self, global_blacklist: &std::collections::BTreeSet<u32>, max_farming_time_hours: u8, farming_delay_minutes: u8, min_farming_delay_after_block_minutes: u8) {
-        *self.global_blacklist.lock().unwrap() = global_blacklist.clone();
+    fn configure_farming(
+        &self,
+        global_blacklist: &std::collections::BTreeSet<u32>,
+        max_farming_time_hours: u8,
+        farming_delay_minutes: u8,
+        min_farming_delay_after_block_minutes: u8,
+    ) {
+        *self.global_blacklist.lock_recover() = global_blacklist.clone();
         let db = xrf_config::database::BotDatabase::load(
             &self.config_dir.join(format!("{}.db", self.name)),
         )
@@ -403,23 +431,31 @@ impl BotHandle {
         blacklist.extend(db.farming_blacklist_app_ids.iter().copied());
         match &self.inner {
             Inner::Fake(bot) => {
-                let mut b = bot.lock().unwrap();
+                let mut b = bot.lock_recover();
                 b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
                 b.set_idling_blacklist(blacklist);
-                b.set_farming_limits(max_farming_time_hours, farming_delay_minutes, min_farming_delay_after_block_minutes);
+                b.set_farming_limits(
+                    max_farming_time_hours,
+                    farming_delay_minutes,
+                    min_farming_delay_after_block_minutes,
+                );
             }
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => {
-                let mut b = bot.lock().unwrap();
+                let mut b = bot.lock_recover();
                 b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
                 b.set_idling_blacklist(blacklist);
-                b.set_farming_limits(max_farming_time_hours, farming_delay_minutes, min_farming_delay_after_block_minutes);
+                b.set_farming_limits(
+                    max_farming_time_hours,
+                    farming_delay_minutes,
+                    min_farming_delay_after_block_minutes,
+                );
             }
         }
     }
 
     fn set_lifecycle(&self, state: LifecycleState) -> u64 {
-        let mut lifecycle = self.lifecycle.lock().unwrap();
+        let mut lifecycle = self.lifecycle.lock_recover();
         lifecycle.0 = state;
         lifecycle.1 += 1;
         lifecycle.1
@@ -430,7 +466,7 @@ impl BotHandle {
     }
 
     fn finish_lifecycle(&self, generation: u64, state: LifecycleState) {
-        let mut lifecycle = self.lifecycle.lock().unwrap();
+        let mut lifecycle = self.lifecycle.lock_recover();
         if lifecycle.1 == generation {
             lifecycle.0 = state;
         }
@@ -441,8 +477,11 @@ impl BotHandle {
         // bot that is already Starting/Running/Stopping as queued
         // overwrote the truthful state (and bumped the generation,
         // so the real operation could no longer settle it).
-        let mut lifecycle = self.lifecycle.lock().unwrap();
-        if matches!(lifecycle.0, LifecycleState::Stopped | LifecycleState::Queued) {
+        let mut lifecycle = self.lifecycle.lock_recover();
+        if matches!(
+            lifecycle.0,
+            LifecycleState::Stopped | LifecycleState::Queued
+        ) {
             lifecycle.0 = LifecycleState::Queued;
             lifecycle.1 += 1;
         }
@@ -453,7 +492,7 @@ impl BotHandle {
     /// itself so a lost connection (reconnect pending) reads as
     /// starting and an unexpectedly online bot reads as running.
     fn lifecycle_state(&self) -> LifecycleState {
-        let stored = self.lifecycle.lock().unwrap().0;
+        let stored = self.lifecycle.lock_recover().0;
         match stored {
             LifecycleState::Queued | LifecycleState::Stopping => return stored,
             LifecycleState::Starting => return stored,
@@ -464,12 +503,18 @@ impl BotHandle {
         }
         let (online, enabled) = match &self.inner {
             Inner::Fake(bot) => match bot.try_lock() {
-                Ok(b) => (matches!(b.state, BotState::Online | BotState::Farming), b.config.enabled),
+                Ok(b) => (
+                    matches!(b.state, BotState::Online | BotState::Farming),
+                    b.config.enabled,
+                ),
                 Err(_) => return stored,
             },
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => match bot.try_lock() {
-                Ok(b) => (matches!(b.state, BotState::Online | BotState::Farming), b.config.enabled),
+                Ok(b) => (
+                    matches!(b.state, BotState::Online | BotState::Farming),
+                    b.config.enabled,
+                ),
                 Err(_) => return stored,
             },
         };
@@ -491,45 +536,74 @@ impl BotHandle {
 
     fn connection_lost(&self) -> bool {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().connection_lost(),
+            Inner::Fake(bot) => bot.lock_recover().connection_lost(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().connection_lost(),
+            Inner::Live(bot) => bot.lock_recover().connection_lost(),
         }
     }
 
     fn farming_tick(&self, elapsed: std::time::Duration) {
         // ASF's OnFriendsList invite handling rides the same loop
         // (ASF reacts in the CM callback; we poll once a minute).
-        let owner = *STEAM_OWNER_ID.lock().unwrap();
+        let owner = *STEAM_OWNER_ID.lock_recover();
         match &self.inner {
             Inner::Fake(bot) => {
-                let mut bot = bot.lock().unwrap();
+                let mut bot = bot.lock_recover();
                 bot.farming_tick(elapsed);
                 bot.process_friend_invites(owner);
             }
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => {
-                let mut bot = bot.lock().unwrap();
+                let mut bot = bot.lock_recover();
                 bot.farming_tick(elapsed);
                 bot.process_friend_invites(owner);
             }
         }
     }
 
+    /// Badge discovery without holding the bot mutex across the
+    /// network walk (#2): begin (lock) -> scrape (lock-free,
+    /// turnstile-serialized) -> finish (lock, stale discarded).
     fn refresh_farming(&self) -> bool {
-        match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().refresh_farming(),
+        let job = match &self.inner {
+            Inner::Fake(bot) => bot.lock_recover().begin_discovery(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().refresh_farming(),
+            Inner::Live(bot) => bot.lock_recover().begin_discovery(),
+        };
+        let outcome = match &self.inner {
+            Inner::Fake(_) => xrf_core::Bot::<FakeSteamClient>::scrape_discovery(&job),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(_) => xrf_core::Bot::<xrf_steam::SteamKitClient>::scrape_discovery(&job),
+        };
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock_recover().finish_discovery(outcome),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock_recover().finish_discovery(outcome),
+        }
+    }
+
+    fn with_config<T>(&self, read: impl FnOnce(&xrf_config::BotConfig) -> T) -> T {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock_recover().with_config(read),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock_recover().with_config(read),
+        }
+    }
+
+    fn min_farming_delay_after_block_minutes(&self) -> u8 {
+        match &self.inner {
+            Inner::Fake(bot) => bot.lock_recover().min_farming_delay_after_block_minutes(),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot.lock_recover().min_farming_delay_after_block_minutes(),
         }
     }
 
     /// ASF's `Bot.GetAccess` for the trading engine.
     fn get_access(&self, steam_id: u64, owner_id: u64) -> u8 {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().get_access(steam_id, owner_id),
+            Inner::Fake(bot) => bot.lock_recover().get_access(steam_id, owner_id),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().get_access(steam_id, owner_id),
+            Inner::Live(bot) => bot.lock_recover().get_access(steam_id, owner_id),
         }
     }
 
@@ -547,7 +621,7 @@ impl BotHandle {
             .map(|(id, _)| *id)
             .min()
             .unwrap_or_else(|| {
-                let owner = *STEAM_OWNER_ID.lock().unwrap();
+                let owner = *STEAM_OWNER_ID.lock_recover();
                 if owner > 0 && owner != self_id {
                     owner
                 } else {
@@ -620,7 +694,11 @@ impl BotHandle {
                 .and_then(|v| v.as_str())
                 .unwrap_or("?")
                 .to_owned();
-            if value.get("needs_mobile_confirmation").and_then(|v| v.as_bool()) == Some(true) {
+            if value
+                .get("needs_mobile_confirmation")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
                 if let Ok(offer_num) = offer_id.parse::<u64>() {
                     let _ = self.handle_confirmations(true, Some(vec![offer_num]), Some(2));
                 }
@@ -643,7 +721,10 @@ impl BotHandle {
     /// of the given types goes to the first master, carrying the
     /// MASTER's trade token (Steam validates it against the
     /// recipient).
-    fn send_loot(&self, types: &std::collections::BTreeSet<xrf_config::EAssetType>) -> Result<String, String> {
+    fn send_loot(
+        &self,
+        types: &std::collections::BTreeSet<xrf_config::EAssetType>,
+    ) -> Result<String, String> {
         let master = self.first_master_id();
         if master == 0 {
             return Err("No master is defined for looting.".into());
@@ -694,56 +775,96 @@ impl BotHandle {
     /// round (and it runs only when types are configured).
     fn send_completed_sets(&self) {
         use xrf_core::trading::{complete_set_items, Asset, AssetType};
-        let cfg = self.config_snapshot();
-        if cfg.complete_types_to_send.is_empty() {
+        let complete_types = self.with_config(|c| c.complete_types_to_send.clone());
+        if complete_types.is_empty() {
             return;
         }
         let master = self.first_master_id();
         if master == 0 || master == self.steam_id().unwrap_or(0) {
             return;
         }
-        let Some(session) = self.web_session() else { return };
-        let Some(craftable) = session.badge_craftable_app_ids() else { return };
+        let Some(session) = self.web_session() else {
+            return;
+        };
+        // Badge rescrape serialized with farming discovery (#1).
+        let craftable = {
+            let _turn = xrf_steam::web::badge_scrape_turnstile();
+            session.badge_craftable_app_ids_paced(self.min_farming_delay_after_block_minutes())
+        };
+        let Some(craftable) = craftable else { return };
         if craftable.is_empty() {
             return;
         }
-        let Ok(items) = session.inventory_trade_items() else { return };
+        let Ok(items) = session.inventory_trade_items() else {
+            return;
+        };
         let assets: Vec<Asset> = items.iter().map(Asset::from_trade_item).collect();
-        // Card counts per game, cached in the global database (ASF.db)
-        // exactly like ASF's GlobalDatabase.CardCountsPerGame.
-        let _gdb_guard = GLOBAL_DB_LOCK.lock().unwrap();
         let gdb_path = self.config_dir.join("XRF.db");
-        let mut gdb = match xrf_config::database::GlobalDatabase::load(&gdb_path) {
-            Ok(gdb) => gdb,
-            Err(e) => {
-                // Never overwrite a corrupt global database with a
-                // defaulted one.
-                elog(&format!(
-                    "Global database {} is corrupt or unreadable ({e}); completed-sets round skipped.",
-                    gdb_path.display()
-                ));
-                return;
+        // Load under the global DB lock, release it for all network
+        // work, merge-save by reloading (#1): the lock never spans
+        // HTTP and concurrent writers' counts are preserved.
+        let mut counts = {
+            let _gdb_guard = GLOBAL_DB_LOCK.lock_recover();
+            match xrf_config::database::GlobalDatabase::load(&gdb_path) {
+                Ok(gdb) => gdb.card_counts_per_game,
+                Err(e) => {
+                    elog(&format!(
+                        "Global database {} is corrupt or unreadable ({e}); completed-sets round skipped.",
+                        gdb_path.display()
+                    ));
+                    return;
+                }
             }
         };
-        let mut counts = gdb.card_counts_per_game.clone();
         let relevant: std::collections::BTreeSet<u32> = assets
             .iter()
             .map(|a| a.real_app_id)
             .filter(|app| craftable.contains(app))
             .collect();
-        for app in &relevant {
-            if !counts.contains_key(app) {
+        let missing: Vec<u32> = relevant
+            .iter()
+            .copied()
+            .filter(|app| !counts.contains_key(app))
+            .collect();
+        let mut fetched: std::collections::BTreeMap<u32, u8> = Default::default();
+        let mut fetch_failed = false;
+        if !missing.is_empty() {
+            let _turn = xrf_steam::web::badge_scrape_turnstile();
+            for (index, app) in missing.iter().enumerate() {
+                if index > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                }
                 let count = session.card_count_for_game(*app);
                 if count == 0 {
-                    return; // ASF aborts the round on a failed fetch.
+                    fetch_failed = true;
+                    break;
                 }
-                counts.insert(*app, count);
-                gdb.card_counts_per_game = counts.clone();
-                let _ = gdb.save(&gdb_path);
+                fetched.insert(*app, count);
             }
         }
-        let types: std::collections::BTreeSet<AssetType> = cfg
-            .complete_types_to_send
+        if !fetched.is_empty() {
+            let _gdb_guard = GLOBAL_DB_LOCK.lock_recover();
+            match xrf_config::database::GlobalDatabase::load(&gdb_path) {
+                Ok(mut gdb) => {
+                    for (app, count) in &fetched {
+                        gdb.card_counts_per_game.entry(*app).or_insert(*count);
+                    }
+                    counts = gdb.card_counts_per_game.clone();
+                    let _ = gdb.save(&gdb_path);
+                }
+                Err(e) => {
+                    elog(&format!(
+                        "Global database {} is corrupt or unreadable ({e}); completed-sets round skipped.",
+                        gdb_path.display()
+                    ));
+                    return;
+                }
+            }
+        }
+        if fetch_failed {
+            return; // ASF aborts the round on a failed fetch.
+        }
+        let types: std::collections::BTreeSet<AssetType> = complete_types
             .iter()
             .map(|t| AssetType::from_u8(*t))
             .collect();
@@ -751,11 +872,13 @@ impl BotHandle {
         if selected.is_empty() {
             return;
         }
-        let send_items: Vec<(u64, u32)> =
-            selected.iter().map(|a| (a.asset_id, a.amount)).collect();
+        let send_items: Vec<(u64, u32)> = selected.iter().map(|a| (a.asset_id, a.amount)).collect();
         match self.send_items_to_id(master, peer_trade_token(master), &send_items) {
             Ok(msg) => elog(&format!("Bot {}: completed sets: {msg}", self.name)),
-            Err(e) => elog(&format!("Bot {}: completed sets send failed: {e}", self.name)),
+            Err(e) => elog(&format!(
+                "Bot {}: completed sets send failed: {e}",
+                self.name
+            )),
         }
     }
 
@@ -774,48 +897,45 @@ impl BotHandle {
         // expired, revoked) so its handled/retry/backoff state is
         // evicted instead of lingering for the process lifetime.
         let Some(passes) = (match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().guest_passes_snapshot(),
+            Inner::Fake(bot) => bot.lock_recover().guest_passes_snapshot(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().guest_passes_snapshot(),
+            Inner::Live(bot) => bot.lock_recover().guest_passes_snapshot(),
         }) else {
             return;
         };
         let listed: std::collections::BTreeSet<u64> = passes.into_iter().collect();
         self.handled_gifts
-            .lock()
-            .unwrap()
+            .lock_recover()
             .retain(|gid| listed.contains(gid));
         self.guest_pass_retries
-            .lock()
-            .unwrap()
+            .lock_recover()
             .retain(|gid| listed.contains(gid));
-        self.guest_pass_backoff
-            .lock()
-            .unwrap()
-            .retain_keys(&listed);
+        self.guest_pass_backoff.lock_recover().retain_keys(&listed);
         let now = std::time::Instant::now();
         for gid in listed {
-            if self.handled_gifts.lock().unwrap().contains(&gid) {
+            if self.handled_gifts.lock_recover().contains(&gid) {
                 continue;
             }
-            if !self.guest_pass_backoff.lock().unwrap().due(&gid, now) {
+            if !self.guest_pass_backoff.lock_recover().due(&gid, now) {
                 continue;
             }
-            self.handled_gifts.lock().unwrap().insert(gid);
+            self.handled_gifts.lock_recover().insert(gid);
             let ok = match &self.inner {
-                Inner::Fake(bot) => bot.lock().unwrap().redeem_guest_pass(gid),
+                Inner::Fake(bot) => bot.lock_recover().redeem_guest_pass(gid),
                 #[cfg(feature = "steamkit")]
-                Inner::Live(bot) => bot.lock().unwrap().redeem_guest_pass(gid),
+                Inner::Live(bot) => bot.lock_recover().redeem_guest_pass(gid),
             };
-            elog(&format!("Bot {}: accepting guest pass {gid}: {ok}.", self.name));
+            elog(&format!(
+                "Bot {}: accepting guest pass {gid}: {ok}.",
+                self.name
+            ));
             if ok {
-                self.guest_pass_retries.lock().unwrap().remove(&gid);
-                self.guest_pass_backoff.lock().unwrap().note_success(&gid);
+                self.guest_pass_retries.lock_recover().remove(&gid);
+                self.guest_pass_backoff.lock_recover().note_success(&gid);
             } else {
                 let failures = self
                     .guest_pass_backoff
-                    .lock()
-                    .unwrap()
+                    .lock_recover()
                     .note_failure(gid, now);
                 if failures >= xrf_core::MAX_ITEM_ATTEMPTS {
                     // Terminal: Steam refused this pass on every
@@ -826,10 +946,10 @@ impl BotHandle {
                         "Bot {}: guest pass {gid} refused {failures} times; giving up until it disappears from the guest pass list.",
                         self.name
                     ));
-                    self.guest_pass_retries.lock().unwrap().remove(&gid);
+                    self.guest_pass_retries.lock_recover().remove(&gid);
                 } else {
-                    self.handled_gifts.lock().unwrap().remove(&gid);
-                    self.guest_pass_retries.lock().unwrap().insert(gid);
+                    self.handled_gifts.lock_recover().remove(&gid);
+                    self.guest_pass_retries.lock_recover().insert(gid);
                 }
             }
         }
@@ -851,7 +971,9 @@ impl BotHandle {
         if cfg.bot_behaviour & xrf_config::e_bot_behaviour::DISABLE_INCOMING_TRADES_PARSING != 0 {
             return;
         }
-        let Some(session) = self.web_session() else { return };
+        let Some(session) = self.web_session() else {
+            return;
+        };
         let offers = match session.get_trade_offers() {
             Ok(offers) => offers,
             Err(e) => {
@@ -877,16 +999,15 @@ impl BotHandle {
             let active_ids: std::collections::BTreeSet<u64> =
                 active.iter().map(|offer| offer.id).collect();
             let now = std::time::Instant::now();
-            self.handled_trades.lock().unwrap().retain(|id, at| {
+            self.handled_trades.lock_recover().retain(|id, at| {
                 active_ids.contains(id)
-                    && now.duration_since(*at)
-                        < std::time::Duration::from_secs(7 * 24 * 3600)
+                    && now.duration_since(*at) < std::time::Duration::from_secs(7 * 24 * 3600)
             });
         }
         if active.is_empty() {
             return;
         }
-        let owner = *STEAM_OWNER_ID.lock().unwrap();
+        let owner = *STEAM_OWNER_ID.lock_recover();
         let all_bots = live_bot_ids();
         let db = self.load_db();
         let mut handled_sets: std::collections::BTreeSet<xrf_core::trading::SetKey> =
@@ -894,7 +1015,7 @@ impl BotHandle {
         let mut inventory: Option<Vec<Asset>> = None;
         for offer_data in active {
             {
-                let mut handled = self.handled_trades.lock().unwrap();
+                let mut handled = self.handled_trades.lock_recover();
                 if handled.contains_key(&offer_data.id) {
                     continue; // Already decided in an earlier round.
                 }
@@ -924,7 +1045,7 @@ impl BotHandle {
                     .iter()
                     .map(|t| xrf_core::trading::AssetType::from_u8(*t))
                     .collect(),
-                max_trade_hold_duration: *MAX_TRADE_HOLD_DURATION.lock().unwrap(),
+                max_trade_hold_duration: *MAX_TRADE_HOLD_DURATION.lock_recover(),
             };
             let hold_duration = if trade_needs_hold_duration(&view, &context) {
                 session
@@ -939,8 +1060,7 @@ impl BotHandle {
             // mirror that: fetch once per round, only when an offer
             // can actually reach the check, filtered to its sets.
             let needs_inventory = !view.items_to_give.is_empty()
-                && cfg.trading_preferences
-                    & xrf_config::e_trading_preferences::STEAM_TRADE_MATCHER
+                && cfg.trading_preferences & xrf_config::e_trading_preferences::STEAM_TRADE_MATCHER
                     != 0
                 && cfg.trading_preferences & xrf_config::e_trading_preferences::MATCH_EVERYTHING
                     == 0;
@@ -978,33 +1098,27 @@ impl BotHandle {
                 self.name, view.id, view.other_id
             ));
             match result {
-                TradeResult::Accepted => {
-                    match session.accept_trade_offer(view.id) {
-                        Ok(needs_confirmation) => {
-                            self.handled_trades.lock().unwrap().remove(&view.id);
-                            if needs_confirmation {
-                                let _ = self.handle_confirmations(
-                                    true,
-                                    Some(vec![view.id]),
-                                    Some(2),
-                                );
-                            }
-                            if cfg.bot_behaviour
-                                & xrf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
-                                != 0
-                            {
-                                session.mark_inventory();
-                            }
+                TradeResult::Accepted => match session.accept_trade_offer(view.id) {
+                    Ok(needs_confirmation) => {
+                        self.handled_trades.lock_recover().remove(&view.id);
+                        if needs_confirmation {
+                            let _ = self.handle_confirmations(true, Some(vec![view.id]), Some(2));
                         }
-                        Err(e) => {
-                            self.handled_trades.lock().unwrap().remove(&view.id);
-                            elog(&format!(
-                                "Bot {}: accepting trade {} failed: {e}",
-                                self.name, view.id
-                            ));
+                        if cfg.bot_behaviour
+                            & xrf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
+                            != 0
+                        {
+                            session.mark_inventory();
                         }
                     }
-                }
+                    Err(e) => {
+                        self.handled_trades.lock_recover().remove(&view.id);
+                        elog(&format!(
+                            "Bot {}: accepting trade {} failed: {e}",
+                            self.name, view.id
+                        ));
+                    }
+                },
                 TradeResult::Blacklisted => {
                     // ASF converts a failed decline into TryAgain:
                     // the ID leaves the handled set either way, so a
@@ -1016,7 +1130,7 @@ impl BotHandle {
                             self.name, view.id
                         ));
                     }
-                    self.handled_trades.lock().unwrap().remove(&view.id);
+                    self.handled_trades.lock_recover().remove(&view.id);
                 }
                 TradeResult::Rejected
                     if cfg.bot_behaviour & xrf_config::e_bot_behaviour::REJECT_INVALID_TRADES
@@ -1029,10 +1143,10 @@ impl BotHandle {
                             self.name, view.id
                         ));
                     }
-                    self.handled_trades.lock().unwrap().remove(&view.id);
+                    self.handled_trades.lock_recover().remove(&view.id);
                 }
                 TradeResult::TryAgain | TradeResult::RetryAfterOthers => {
-                    self.handled_trades.lock().unwrap().remove(&view.id);
+                    self.handled_trades.lock_recover().remove(&view.id);
                 }
                 _ => {}
             }
@@ -1041,9 +1155,9 @@ impl BotHandle {
 
     fn farming_delay_minutes(&self) -> u8 {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().farming_delay_minutes(),
+            Inner::Fake(bot) => bot.lock_recover().farming_delay_minutes(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().farming_delay_minutes(),
+            Inner::Live(bot) => bot.lock_recover().farming_delay_minutes(),
         }
     }
 
@@ -1051,9 +1165,9 @@ impl BotHandle {
     /// none has succeeded since.
     fn badge_rate_limited(&self) -> bool {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().badge_rate_limited(),
+            Inner::Fake(bot) => bot.lock_recover().badge_rate_limited(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().badge_rate_limited(),
+            Inner::Live(bot) => bot.lock_recover().badge_rate_limited(),
         }
     }
 
@@ -1062,9 +1176,9 @@ impl BotHandle {
     /// FarmingDelay cadence otherwise.
     fn next_discovery_delay_minutes(&self) -> u64 {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().next_discovery_delay_minutes(),
+            Inner::Fake(bot) => bot.lock_recover().next_discovery_delay_minutes(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().next_discovery_delay_minutes(),
+            Inner::Live(bot) => bot.lock_recover().next_discovery_delay_minutes(),
         }
     }
 
@@ -1074,10 +1188,9 @@ impl BotHandle {
     fn ensure_discovery_schedule(&self) -> (u64, u64) {
         let delay = self.farming_delay_minutes();
         let interval = self.next_discovery_delay_minutes();
-        let mut schedule = self.discovery_schedule.lock().unwrap();
-        let schedule = schedule.get_or_insert_with(|| {
-            DiscoverySchedule::new(&self.name, delay, interval)
-        });
+        let mut schedule = self.discovery_schedule.lock_recover();
+        let schedule =
+            schedule.get_or_insert_with(|| DiscoverySchedule::new(&self.name, delay, interval));
         (schedule.offset_secs, schedule.next_in_secs)
     }
 
@@ -1088,7 +1201,7 @@ impl BotHandle {
     fn reset_discovery_schedule(&self) {
         let delay = self.farming_delay_minutes();
         let interval = self.next_discovery_delay_minutes();
-        let mut schedule = self.discovery_schedule.lock().unwrap();
+        let mut schedule = self.discovery_schedule.lock_recover();
         match schedule.as_mut() {
             Some(schedule) => schedule.reset(interval),
             None => {
@@ -1100,8 +1213,7 @@ impl BotHandle {
     fn discovery_due(&self, elapsed_secs: u64) -> bool {
         self.ensure_discovery_schedule();
         self.discovery_schedule
-            .lock()
-            .unwrap()
+            .lock_recover()
             .as_mut()
             .map(|schedule| schedule.tick(elapsed_secs))
             .unwrap_or(false)
@@ -1111,8 +1223,7 @@ impl BotHandle {
         let interval = self.next_discovery_delay_minutes();
         self.ensure_discovery_schedule();
         self.discovery_schedule
-            .lock()
-            .unwrap()
+            .lock_recover()
             .as_mut()
             .map(|schedule| schedule.note_result(interval))
             .unwrap_or(interval)
@@ -1130,7 +1241,9 @@ impl BotHandle {
         if self.farming_loop_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(handle) = self.weak_self.upgrade() else { return };
+        let Some(handle) = self.weak_self.upgrade() else {
+            return;
+        };
         std::thread::spawn(move || {
             // Defense in depth: a panic in any loop work (discovery
             // parsing, trading, invites) restarts the loop instead
@@ -1138,14 +1251,10 @@ impl BotHandle {
             // schedule lives on the handle, so it survives.
             loop {
                 let run_handle = handle.clone();
-                let outcome = std::panic::catch_unwind(
-                    std::panic::AssertUnwindSafe(move || {
-                        run_farming_loop(&run_handle);
-                    }),
-                );
-                if outcome.is_ok()
-                    || !handle.loop_alive.load(std::sync::atomic::Ordering::SeqCst)
-                {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    run_farming_loop(&run_handle);
+                }));
+                if outcome.is_ok() || !handle.loop_alive.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
                 elog(&format!(
@@ -1165,167 +1274,161 @@ impl BotHandle {
 fn run_farming_loop(handle: &Arc<BotHandle>) {
     let handle = handle.clone();
     {
-            let mut minutes: u32 = 0;
-            let mut reconnect_failures: u32 = 0;
-            let mut next_reconnect_at: u32 = 0;
-            let mut trade_acc_secs: u64 = 0;
-            let mut send_acc_secs: u64 = 0;
-            let mut bgr_acc_secs: u64 = 0;
-            // Periodic badge discovery on a per-bot phase (see
-            // DiscoverySchedule): the first wait already honors the
-            // block delay when the logon-time discovery was
-            // rate-limited, plus this bot offset in the window.
-            let (discovery_offset, discovery_next) = handle.ensure_discovery_schedule();
+        let mut minutes: u32 = 0;
+        let mut reconnect_failures: u32 = 0;
+        let mut next_reconnect_at: u32 = 0;
+        let mut trade_acc_secs: u64 = 0;
+        let mut send_acc_secs: u64 = 0;
+        let mut bgr_acc_secs: u64 = 0;
+        // Periodic badge discovery on a per-bot phase (see
+        // DiscoverySchedule): the first wait already honors the
+        // block delay when the logon-time discovery was
+        // rate-limited, plus this bot offset in the window.
+        let (discovery_offset, discovery_next) = handle.ensure_discovery_schedule();
+        elog(&format!(
+            "Bot {}: badge discovery offset {}s within the {}m window; next discovery in {}s.",
+            handle.name,
+            discovery_offset,
+            handle.farming_delay_minutes().max(1),
+            discovery_next
+        ));
+        if handle.badge_rate_limited() {
             elog(&format!(
-                "Bot {}: badge discovery offset {}s within the {}m window; next discovery in {}s.",
-                handle.name,
-                discovery_offset,
-                handle.farming_delay_minutes().max(1),
-                discovery_next
-            ));
-            if handle.badge_rate_limited() {
-                elog(&format!(
                     "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {} minutes (MinFarmingDelayAfterBlock).",
                     handle.name,
                     handle.next_discovery_delay_minutes()
                 ));
+        }
+        let mut last_tick = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            // The handle was replaced (config save, rename) or the
+            // bot was deleted: this loop belongs to a dead handle
+            // and must stop acting for it.
+            if !handle.loop_alive.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
             }
-            let mut last_tick = std::time::Instant::now();
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
-                // The handle was replaced (config save, rename) or the
-                // bot was deleted: this loop belongs to a dead handle
-                // and must stop acting for it.
-                if !handle.loop_alive.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                // Credit real elapsed time: a trade round or a badge
-                // refresh can take minutes of HTTP work, and crediting
-                // a flat 60 s per iteration made every period timer
-                // (and the played-hours accrual) drift behind the
-                // wall clock.
-                let elapsed = last_tick.elapsed();
-                last_tick = std::time::Instant::now();
-                let elapsed_secs = elapsed.as_secs().max(1);
-                minutes += (elapsed_secs / 60) as u32;
-                // Auto-reconnect (execution-plan item 3): an unexpected
-                // CM disconnect is healed by logging on again with the
-                // stored refresh token, with exponential backoff
-                // (1, 2, 5, 15, 30, ... minutes between attempts). The
-                // attempt also runs when the bot is DOWN after a failed
-                // (re)start: gating it on is_running() made one
-                // transient failure permanent, because the failed start
-                // left the bot Stopped and the retry branch sat below
-                // the gate. Bots the user stopped (persistent marker)
-                // or disabled are always left alone.
-                let down = !handle.is_running();
-                let lost = handle.connection_lost();
-                if (lost || down)
-                    && minutes >= next_reconnect_at
-                    && handle.config_snapshot().enabled
-                    && !handle.is_stopped_by_user()
-                    && !handle.auth_terminal()
-                {
-                    elog(&format!(
-                        "Bot {}: connection lost, reconnect attempt {}...",
-                        handle.name,
-                        reconnect_failures + 1
-                    ));
-                    let _ = handle.stop_inner();
-                    match handle.start_inner() {
-                        Ok(_) => {
-                            elog(&format!("Bot {}: reconnected.", handle.name));
-                            reconnect_failures = 0;
-                            next_reconnect_at = 0;
-                            // The reconnect logon already ran a
-                            // discovery: schedule the next one from
-                            // its outcome (block delay if it 429ed).
-                            let interval = handle.discovery_note_result();
-                            if handle.badge_rate_limited() {
-                                elog(&format!(
+            // Credit real elapsed time: a trade round or a badge
+            // refresh can take minutes of HTTP work, and crediting
+            // a flat 60 s per iteration made every period timer
+            // (and the played-hours accrual) drift behind the
+            // wall clock.
+            let elapsed = last_tick.elapsed();
+            last_tick = std::time::Instant::now();
+            let elapsed_secs = elapsed.as_secs().max(1);
+            minutes += (elapsed_secs / 60) as u32;
+            // Auto-reconnect (execution-plan item 3): an unexpected
+            // CM disconnect is healed by logging on again with the
+            // stored refresh token, with exponential backoff
+            // (1, 2, 5, 15, 30, ... minutes between attempts). The
+            // attempt also runs when the bot is DOWN after a failed
+            // (re)start: gating it on is_running() made one
+            // transient failure permanent, because the failed start
+            // left the bot Stopped and the retry branch sat below
+            // the gate. Bots the user stopped (persistent marker)
+            // or disabled are always left alone.
+            let down = !handle.is_running();
+            let lost = handle.connection_lost();
+            if (lost || down)
+                && minutes >= next_reconnect_at
+                && handle.with_config(|c| c.enabled)
+                && !handle.is_stopped_by_user()
+                && !handle.auth_terminal()
+            {
+                elog(&format!(
+                    "Bot {}: connection lost, reconnect attempt {}...",
+                    handle.name,
+                    reconnect_failures + 1
+                ));
+                let _ = handle.stop_inner();
+                match handle.start_inner() {
+                    Ok(_) => {
+                        elog(&format!("Bot {}: reconnected.", handle.name));
+                        reconnect_failures = 0;
+                        next_reconnect_at = 0;
+                        // The reconnect logon already ran a
+                        // discovery: schedule the next one from
+                        // its outcome (block delay if it 429ed).
+                        let interval = handle.discovery_note_result();
+                        if handle.badge_rate_limited() {
+                            elog(&format!(
                                     "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {interval} minutes (MinFarmingDelayAfterBlock).",
                                     handle.name
                                 ));
-                            }
-                        }
-                        Err(e) => {
-                            elog(&format!("Bot {}: reconnect failed: {e}", handle.name));
-                            reconnect_failures += 1;
-                            let backoff = [1u32, 2, 5, 15, 30]
-                                .get((reconnect_failures - 1) as usize)
-                                .copied()
-                                .unwrap_or(30);
-                            next_reconnect_at = minutes + backoff;
                         }
                     }
-                    continue;
+                    Err(e) => {
+                        elog(&format!("Bot {}: reconnect failed: {e}", handle.name));
+                        reconnect_failures += 1;
+                        let backoff = [1u32, 2, 5, 15, 30]
+                            .get((reconnect_failures - 1) as usize)
+                            .copied()
+                            .unwrap_or(30);
+                        next_reconnect_at = minutes + backoff;
+                    }
                 }
-                if down {
-                    continue;
-                }
-                // Played time only accrues on a live connection.
-                if !lost {
-                    handle.farming_tick(elapsed.min(std::time::Duration::from_secs(300)));
-                }
-                // Register our SteamID for other bots' trading checks.
-                if let Some(id) = handle.steam_id() {
-                    register_bot_id(id, &handle.name);
-                }
-                // ASF's TradeCheckTimer (TradeCheckPeriod minutes),
-                // driven by accumulated real time, not tick counts.
-                trade_acc_secs += elapsed_secs;
-                let trade_period = u64::from(handle.config_snapshot().trade_check_period);
-                if trade_period > 0 && trade_acc_secs >= trade_period * 60 {
-                    trade_acc_secs = 0;
-                    handle.process_trades();
-                    handle.send_completed_sets();
-                }
-                // ASF's SendItemsTimer (SendTradePeriod hours).
-                send_acc_secs += elapsed_secs;
-                let send_period = u64::from(handle.config_snapshot().send_trade_period);
-                if send_period > 0 && send_acc_secs >= send_period * 3600 {
-                    send_acc_secs = 0;
-                    handle.send_loot_scheduled();
-                }
-                handle.accept_guest_passes();
-                // Background redeemer retry cadence: a pass that
-                // stopped on a rate limit/transport failure retries
-                // every 15 minutes while the bot stays logged on.
-                bgr_acc_secs += elapsed_secs;
-                if bgr_acc_secs >= 15 * 60 {
-                    bgr_acc_secs = 0;
-                    handle.process_background_redeemer();
-                }
-                if handle.discovery_due(elapsed_secs) {
-                    handle.refresh_farming();
-                    let interval = handle.discovery_note_result();
-                    if handle.badge_rate_limited() {
-                        elog(&format!(
+                continue;
+            }
+            if down {
+                continue;
+            }
+            // Played time only accrues on a live connection.
+            if !lost {
+                handle.farming_tick(elapsed.min(std::time::Duration::from_secs(300)));
+            }
+            // Register our SteamID for other bots' trading checks.
+            if let Some(id) = handle.steam_id() {
+                register_bot_id(id, &handle.name);
+            }
+            // ASF's TradeCheckTimer (TradeCheckPeriod minutes),
+            // driven by accumulated real time, not tick counts.
+            trade_acc_secs += elapsed_secs;
+            let trade_period = u64::from(handle.with_config(|c| c.trade_check_period));
+            if trade_period > 0 && trade_acc_secs >= trade_period * 60 {
+                trade_acc_secs = 0;
+                handle.process_trades();
+                handle.send_completed_sets();
+            }
+            // ASF's SendItemsTimer (SendTradePeriod hours).
+            send_acc_secs += elapsed_secs;
+            let send_period = u64::from(handle.with_config(|c| c.send_trade_period));
+            if send_period > 0 && send_acc_secs >= send_period * 3600 {
+                send_acc_secs = 0;
+                handle.send_loot_scheduled();
+            }
+            handle.accept_guest_passes();
+            // Background redeemer retry cadence: a pass that
+            // stopped on a rate limit/transport failure retries
+            // every 15 minutes while the bot stays logged on.
+            bgr_acc_secs += elapsed_secs;
+            if bgr_acc_secs >= 15 * 60 {
+                bgr_acc_secs = 0;
+                handle.process_background_redeemer();
+            }
+            if handle.discovery_due(elapsed_secs) {
+                handle.refresh_farming();
+                let interval = handle.discovery_note_result();
+                if handle.badge_rate_limited() {
+                    elog(&format!(
                             "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {interval} minutes (MinFarmingDelayAfterBlock).",
                             handle.name
                         ));
-                    }
                 }
             }
+        }
     }
 }
 
 /// Record a store-artwork miss, bounded: entries older than a day
 /// expire (the store may describe the app by then) and the map is
 /// capped oldest-first, so details polling cannot grow it forever.
-fn note_image_miss(
-    misses: &mut std::collections::HashMap<u32, std::time::Instant>,
-    app_id: u32,
-) {
+fn note_image_miss(misses: &mut std::collections::HashMap<u32, std::time::Instant>, app_id: u32) {
     const MAX_IMAGE_MISSES: usize = 4096;
     let now = std::time::Instant::now();
     misses.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(24 * 3600));
     misses.insert(app_id, now);
     while misses.len() > MAX_IMAGE_MISSES {
-        let oldest = misses
-            .iter()
-            .min_by_key(|(_, at)| *at)
-            .map(|(id, _)| *id);
+        let oldest = misses.iter().min_by_key(|(_, at)| *at).map(|(id, _)| *id);
         match oldest {
             Some(oldest) => {
                 misses.remove(&oldest);
@@ -1338,24 +1441,58 @@ fn note_image_miss(
 impl BotHandle {
     /// ASF's full `Bot` object for the IPC (XRF-ui's dashboard data).
     fn details(&self) -> serde_json::Value {
-        // A logon holds the bot mutex for its whole duration — minutes
-        // at a Guard wait. Blocking here would freeze the panel's bot
-        // list behind any connecting bot (and hide exactly the wait
-        // state the user needs to act on), so a busy bot answers with
-        // a skeleton built from lock-free state instead.
-        let busy = match &self.inner {
-            Inner::Fake(bot) => bot.try_lock().is_err(),
+        // One try_lock snapshot (#2): a busy bot (logon/discovery
+        // finish) answers with the skeleton instead of blocking,
+        // and there is no check-then-relock race.
+        type Snapshot = (
+            xrf_core::BotState,
+            Option<u64>,
+            Vec<u32>,
+            Vec<xrf_core::FarmGame>,
+            bool,
+            serde_json::Value,
+            Option<String>,
+            u8,
+            bool,
+            u32,
+        );
+        let snapshot: Option<Snapshot> = match &self.inner {
+            Inner::Fake(bot) => bot.try_lock().ok().map(|mut b| {
+                b.refresh_playing_blocked();
+                (
+                    b.state,
+                    b.steam_id(),
+                    b.played_games().to_vec(),
+                    b.farming_games(),
+                    b.is_paused(),
+                    serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null),
+                    b.avatar_hash(),
+                    b.awaiting_input(),
+                    b.playing_blocked(),
+                    b.playing_blocked_app_id(),
+                )
+            }),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.try_lock().is_err(),
+            Inner::Live(bot) => bot.try_lock().ok().map(|mut b| {
+                b.refresh_playing_blocked();
+                (
+                    b.state,
+                    b.steam_id(),
+                    b.played_games().to_vec(),
+                    b.farming_games(),
+                    b.is_paused(),
+                    serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null),
+                    b.avatar_hash(),
+                    b.awaiting_input(),
+                    b.playing_blocked(),
+                    b.playing_blocked_app_id(),
+                )
+            }),
         };
-        let mut value = if busy {
-            self.details_skeleton()
-        } else {
-            self.details_full()
+        let mut value = match snapshot {
+            Some(snapshot) => self.details_full(snapshot),
+            None => self.details_skeleton(),
         };
-        // Secrets never leave in an API response (see
-        // MASKED_SECRET): the panel editor round-trips the mask
-        // and the save path keeps the real value.
         if let Some(config) = value.get_mut("BotConfig") {
             mask_secret_fields(config, BOT_SECRET_FIELDS);
         }
@@ -1369,25 +1506,28 @@ impl BotHandle {
         let required_input = self.awaiting_input_probe();
         let (online, steam_id, avatar_hash) = self
             .last_known
-            .lock()
+            .lock_some()
             .map(|lk| lk.clone())
             .unwrap_or((false, None, None));
-        let config_json = std::fs::read_to_string(self.config_dir.join(format!("{}.json", self.name)))
-            .ok()
-            .and_then(|text| xrf_config::BotConfig::from_json(&text).ok())
-            .and_then(|cfg| serde_json::to_value(&cfg).ok())
-            .unwrap_or(serde_json::Value::Null);
+        let config_json = xrf_config::read_string_capped(
+            &self.config_dir.join(format!("{}.json", self.name)),
+            xrf_config::MAX_CONFIG_FILE_BYTES,
+        )
+        .ok()
+        .and_then(|text| xrf_config::BotConfig::from_json(&text).ok())
+        .and_then(|cfg| serde_json::to_value(&cfg).ok())
+        .unwrap_or(serde_json::Value::Null);
         serde_json::json!({
             "BotName": self.name,
             "CardsFarmer": {
                 "CurrentGamesFarming": Vec::<serde_json::Value>::new(),
                 "CurrentGamesPlaying": Vec::<serde_json::Value>::new(),
                 "GamesToFarm": Vec::<serde_json::Value>::new(),
-                "Paused": *self.paused.lock().unwrap(),
+                "Paused": *self.paused.lock_recover(),
                 "TimeRemaining": "00:00:00"
             },
             "GamesToRedeemInBackgroundCount": self.load_db().games_to_redeem_in_background.len(),
-            "HasMobileAuthenticator": self.ma.lock().unwrap().is_some(),
+            "HasMobileAuthenticator": self.ma.lock_recover().is_some(),
             "IsConnectedAndLoggedOn": online,
             "IsPlayingPossible": true,
             "PlayingBlocked": false,
@@ -1412,31 +1552,33 @@ impl BotHandle {
         })
     }
 
-    fn details_full(&self) -> serde_json::Value {
-        let _game = |g: &xrf_core::FarmGame| serde_json::json!({
-            "AppID": g.app_id, "GameName": g.name, "CardsRemaining": g.cards_remaining, "HoursPlayed": g.hours_played
-        });
-        let (state, steam_id, played, games, paused, config_json, avatar_hash, required_input, playing_blocked, playing_blocked_app_id) = match &self.inner {
-            Inner::Fake(bot) => {
-                let mut b = bot.lock().unwrap();
-                // Panel polls drive occupation transitions promptly
-                // (the farming tick is the headless cadence): the
-                // card flips to Occupied within one poll of the
-                // user starting a game on their PC.
-                b.refresh_playing_blocked();
-                (b.state, b.steam_id(), b.played_games().to_vec(), b.farming_games(), b.is_paused(),
-                 serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input(),
-                 b.playing_blocked(), b.playing_blocked_app_id())
-            }
-            #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => {
-                let mut b = bot.lock().unwrap();
-                b.refresh_playing_blocked();
-                (b.state, b.steam_id(), b.played_games().to_vec(), b.farming_games(), b.is_paused(),
-                 serde_json::to_value(&b.config).unwrap_or(serde_json::Value::Null), b.avatar_hash(), b.awaiting_input(),
-                 b.playing_blocked(), b.playing_blocked_app_id())
-            }
-        };
+    fn details_full(
+        &self,
+        snapshot: (
+            xrf_core::BotState,
+            Option<u64>,
+            Vec<u32>,
+            Vec<xrf_core::FarmGame>,
+            bool,
+            serde_json::Value,
+            Option<String>,
+            u8,
+            bool,
+            u32,
+        ),
+    ) -> serde_json::Value {
+        let (
+            state,
+            steam_id,
+            played,
+            games,
+            paused,
+            config_json,
+            avatar_hash,
+            required_input,
+            playing_blocked,
+            playing_blocked_app_id,
+        ) = snapshot;
         // Games the bot is playing right now (its idle/manual
         // selection when not farming): XRF-ui displays farming games
         // from CurrentGamesFarming, but an idling bot otherwise
@@ -1455,8 +1597,8 @@ impl BotHandle {
         static IMAGE_MISSES: std::sync::OnceLock<
             std::sync::Mutex<std::collections::HashMap<u32, std::time::Instant>>,
         > = std::sync::OnceLock::new();
-        let image_misses = IMAGE_MISSES
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let image_misses =
+            IMAGE_MISSES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut images: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
         // Two phases, and the shared cache lock is never held across
         // the network: phase one (locked, in-memory only) splits the
@@ -1467,7 +1609,7 @@ impl BotHandle {
         // stalled store request (2026-12-08).
         let mut miss_ids: Vec<u32> = Vec::new();
         {
-            let cache = xrf_steam::app_id_cache::shared().lock().ok();
+            let cache = xrf_steam::app_id_cache::shared().lock_some();
             let mut ids: Vec<u32> = played.iter().copied().filter(|id| *id != 0).collect();
             ids.extend(games.iter().map(|g| g.app_id));
             ids.sort_unstable();
@@ -1484,7 +1626,7 @@ impl BotHandle {
                     }
                 }
                 if image_misses
-                    .lock()
+                    .lock_some()
                     .map(|s| {
                         s.get(&id)
                             .map(|at| at.elapsed() < std::time::Duration::from_secs(24 * 3600))
@@ -1506,26 +1648,28 @@ impl BotHandle {
             // details calls after every restart), and the batch runs
             // in parallel so one slow app cannot serialize the rest.
             let batch: Vec<u32> = miss_ids.into_iter().take(8).collect();
-            let results: Vec<(u32, Option<(String, String, String)>)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = batch
-                    .iter()
-                    .map(|&id| scope.spawn(move || (id, xrf_steam::app_id_cache::fetch_store_info(id))))
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok())
-                    .collect()
-            });
+            let results: Vec<(u32, Option<(String, String, String)>)> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = batch
+                        .iter()
+                        .map(|&id| {
+                            scope.spawn(move || (id, xrf_steam::app_id_cache::fetch_store_info(id)))
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                });
             let mut fetched_any = false;
             for (id, info) in results {
                 match info {
                     Some((name, app_type, image)) => {
-                        if let Ok(mut c) = xrf_steam::app_id_cache::shared().lock() {
+                        {
+                            let mut c = xrf_steam::app_id_cache::shared().lock_recover();
                             c.put_store_info(id, name, app_type, image.clone(), now);
                             fetched_any = true;
                         }
                         if image.is_empty() {
-                            if let Ok(mut s) = image_misses.lock() {
+                            {
+                                let mut s = image_misses.lock_recover();
                                 note_image_miss(&mut s, id);
                             }
                         } else {
@@ -1533,16 +1677,13 @@ impl BotHandle {
                         }
                     }
                     None => {
-                        if let Ok(mut s) = image_misses.lock() {
-                            note_image_miss(&mut s, id);
-                        }
+                        let mut s = image_misses.lock_recover();
+                        note_image_miss(&mut s, id);
                     }
                 }
             }
             if fetched_any {
-                if let Ok(mut c) = xrf_steam::app_id_cache::shared().lock() {
-                    c.save();
-                }
+                xrf_steam::app_id_cache::schedule_shared_save();
             }
         }
         // The farming-game shape again, now with artwork (the plain
@@ -1555,7 +1696,7 @@ impl BotHandle {
             })
         };
         let playing: Vec<serde_json::Value> = {
-            let cache = xrf_steam::app_id_cache::shared().lock().ok();
+            let cache = xrf_steam::app_id_cache::shared().lock_some();
             played
                 .iter()
                 .filter(|id| **id != 0)
@@ -1572,7 +1713,10 @@ impl BotHandle {
                 .collect()
         };
         let farming = state == xrf_core::BotState::Farming;
-        let online = matches!(state, xrf_core::BotState::Online | xrf_core::BotState::Farming);
+        let online = matches!(
+            state,
+            xrf_core::BotState::Online | xrf_core::BotState::Farming
+        );
         // Name of the game the user is playing on another device
         // while this bot is occupied, from the AppID cache when it
         // knows the app; empty otherwise (panel falls back to the
@@ -1581,26 +1725,35 @@ impl BotHandle {
         // picker/owns traffic.
         let playing_blocked_game_name = if playing_blocked && playing_blocked_app_id != 0 {
             xrf_steam::app_id_cache::shared()
-                .lock()
-                .ok()
+                .lock_some()
                 .and_then(|c| c.fresh(playing_blocked_app_id, now).map(|e| e.name.clone()))
                 .unwrap_or_default()
         } else {
             String::new()
         };
-        if let Ok(mut lk) = self.last_known.lock() {
+        {
+            let mut lk = self.last_known.lock_recover();
             *lk = (online, steam_id, avatar_hash.clone());
         }
-        let current: Vec<&xrf_core::FarmGame> =
-            games.iter().filter(|g| played.contains(&g.app_id)).collect();
+        let current: Vec<&xrf_core::FarmGame> = games
+            .iter()
+            .filter(|g| played.contains(&g.app_id))
+            .collect();
         // ASF-style estimate: batch-boost deficit is shared across the
         // batch; afterwards each remaining card drops roughly every
         // 30 minutes of solo play.
-        let threshold = config_json.get("HoursUntilCardDrops").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let boost = games.iter()
+        let threshold = config_json
+            .get("HoursUntilCardDrops")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let boost = games
+            .iter()
             .map(|g| (threshold - f64::from(g.hours_played)).max(0.0))
             .fold(0.0f64, f64::max);
-        let solo: f64 = games.iter().map(|g| f64::from(g.cards_remaining) * 0.5).sum();
+        let solo: f64 = games
+            .iter()
+            .map(|g| f64::from(g.cards_remaining) * 0.5)
+            .sum();
         let total_secs = ((boost + solo) * 3600.0) as u64;
         let time_remaining = format!(
             "{:02}:{:02}:{:02}",
@@ -1618,7 +1771,7 @@ impl BotHandle {
                 "TimeRemaining": time_remaining
             },
             "GamesToRedeemInBackgroundCount": self.load_db().games_to_redeem_in_background.len(),
-            "HasMobileAuthenticator": self.ma.lock().unwrap().is_some(),
+            "HasMobileAuthenticator": self.ma.lock_recover().is_some(),
             "IsConnectedAndLoggedOn": online,
             // ASF's IsPlayingPossible: false while the user plays
             // on another client and this bot is occupied.
@@ -1654,25 +1807,19 @@ impl BotHandle {
 
     fn set_paused_bot(&self, paused: bool) {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().set_paused(paused),
+            Inner::Fake(bot) => bot.lock_recover().set_paused(paused),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().set_paused(paused),
+            Inner::Live(bot) => bot.lock_recover().set_paused(paused),
         }
     }
 
     fn state_text(&self) -> String {
         let base = match &self.inner {
-            Inner::Fake(bot) => format!(
-                "{:?}",
-                bot.lock().unwrap_or_else(|p| p.into_inner()).state
-            ),
+            Inner::Fake(bot) => format!("{:?}", bot.lock_recover().state),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => format!(
-                "{:?}",
-                bot.lock().unwrap_or_else(|p| p.into_inner()).state
-            ),
+            Inner::Live(bot) => format!("{:?}", bot.lock_recover().state),
         };
-        if *self.paused.lock().unwrap() && base == "Farming" {
+        if *self.paused.lock_recover() && base == "Farming" {
             format!("{base} (paused)")
         } else {
             base
@@ -1680,47 +1827,58 @@ impl BotHandle {
     }
 
     fn is_running(&self) -> bool {
-        matches!(self.state_text().as_str(), "Online" | "Farming" | "Farming (paused)")
+        matches!(
+            self.state_text().as_str(),
+            "Online" | "Farming" | "Farming (paused)"
+        )
     }
 
     /// ASF behaviour: with a mobile authenticator (.maFile) attached, the bot
     /// generates its own 2FA code at logon time — no phone needed.
     fn arm_mafile_code(&self) {
-        let secret = self.ma.lock().unwrap().as_ref().map(|ma| ma.shared_secret.clone());
-        let Some(secret) = secret.as_deref() else { return };
+        let secret = self
+            .ma
+            .lock_recover()
+            .as_ref()
+            .map(|ma| ma.shared_secret.clone());
+        let Some(secret) = secret.as_deref() else {
+            return;
+        };
         let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         if let Some(_code) = xrf_core::ma::generate_token_for_time(&secret, now) {
             match &self.inner {
                 Inner::Fake(_) => {}
                 #[cfg(feature = "steamkit")]
-                Inner::Live(bot) => bot.lock().unwrap().set_two_factor_code(Some(_code)),
+                Inner::Live(bot) => bot.lock_recover().set_two_factor_code(Some(_code)),
             }
         }
     }
 
     fn steam_id(&self) -> Option<u64> {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().steam_id(),
+            Inner::Fake(bot) => bot.lock_recover().steam_id(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().steam_id(),
+            Inner::Live(bot) => bot.lock_recover().steam_id(),
         }
     }
 
     #[cfg(feature = "steamkit")]
     fn account_name(&self) -> Option<String> {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().account_name(),
+            Inner::Fake(bot) => bot.lock_recover().account_name(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().account_name(),
+            Inner::Live(bot) => bot.lock_recover().account_name(),
         }
     }
 
     fn config_snapshot(&self) -> xrf_config::BotConfig {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap_or_else(|p| p.into_inner()).config.clone(),
+            Inner::Fake(bot) => bot.lock_recover().config.clone(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap_or_else(|p| p.into_inner()).config.clone(),
+            Inner::Live(bot) => bot.lock_recover().config.clone(),
         }
     }
 
@@ -1737,9 +1895,9 @@ impl BotHandle {
             self.clear_auth_terminal();
         }
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().apply_config(cfg),
+            Inner::Fake(bot) => bot.lock_recover().apply_config(cfg),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().apply_config(cfg),
+            Inner::Live(bot) => bot.lock_recover().apply_config(cfg),
         }
     }
 
@@ -1750,7 +1908,7 @@ impl BotHandle {
     /// forced a fresh Guard logon; a lost stop marker resurrected a
     /// stopped bot after a restart).
     fn db_guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.db_lock.lock().unwrap()
+        self.db_lock.lock_recover()
     }
 
     fn load_db(&self) -> xrf_config::database::BotDatabase {
@@ -1825,8 +1983,7 @@ impl BotHandle {
 
     fn ma_data(&self) -> Result<MaData, String> {
         self.ma
-            .lock()
-            .unwrap()
+            .lock_recover()
             .clone()
             .ok_or_else(|| "Mobile authenticator is not enabled on this bot.".to_string())
     }
@@ -1843,7 +2000,11 @@ impl BotHandle {
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         format!(
             "android:{}-{}-{}-{}-{}",
-            &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
         )
     }
 
@@ -1897,7 +2058,10 @@ impl BotHandle {
         let selected: Vec<_> = pending
             .into_iter()
             .filter(|c| {
-                creator_ids.as_ref().map(|ids| ids.contains(&c.creator_id)).unwrap_or(true)
+                creator_ids
+                    .as_ref()
+                    .map(|ids| ids.contains(&c.creator_id))
+                    .unwrap_or(true)
                     && accepted_type.map(|ty| ty == c.conf_type).unwrap_or(true)
             })
             .collect();
@@ -1915,8 +2079,7 @@ impl BotHandle {
         let params = xrf_core::mobileconf::multiajaxop_params(
             &device, steam_id, &hash, time, accept, &selected,
         );
-        let (status, body) =
-            session.post_form(xrf_core::mobileconf::MULTIAJAXOP_URL, &params)?;
+        let (status, body) = session.post_form(xrf_core::mobileconf::MULTIAJAXOP_URL, &params)?;
         if status != 200 {
             return Err(format!("Confirmation handling failed with HTTP {status}."));
         }
@@ -1937,7 +2100,7 @@ impl BotHandle {
         let text = serde_json::to_string_pretty(&ma.raw).map_err(|e| e.to_string())?;
         xrf_config::atomic_write(&path, &text)
             .map_err(|e| format!("Couldn't save the authenticator: {e}"))?;
-        *self.ma.lock().unwrap() = Some(ma);
+        *self.ma.lock_recover() = Some(ma);
         self.arm_mafile_code();
         Ok(true)
     }
@@ -1945,20 +2108,23 @@ impl BotHandle {
     /// Remove the mobile authenticator (ASF's IPC DELETE
     /// TwoFactorAuthentication): drops the maFile and deactivates it.
     fn remove_authenticator(&self) -> Result<String, String> {
-        if self.ma.lock().unwrap().take().is_none() {
+        if self.ma.lock_recover().take().is_none() {
             return Err("Mobile authenticator is not enabled on this bot.".into());
         }
         let path = self.config_dir.join(format!("{}.maFile", self.name));
         let _ = std::fs::remove_file(path);
-        Ok(format!("Mobile authenticator removed from bot {}.", self.name))
+        Ok(format!(
+            "Mobile authenticator removed from bot {}.",
+            self.name
+        ))
     }
 
     /// Steam web session for this bot (execution-plan item 1).
     fn web_session(&self) -> Option<xrf_steam::web::WebSession> {
         let session = match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().web_session(),
+            Inner::Fake(bot) => bot.lock_recover().web_session(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().web_session(),
+            Inner::Live(bot) => bot.lock_recover().web_session(),
         };
         // ASF persists a parental code it validated/recovered itself
         // into the bot config (SetUserInput in OnLoggedOn); mirror that
@@ -1977,9 +2143,9 @@ impl BotHandle {
     /// a code was determined (ASF's `ValidateSteamParental` outcome).
     fn parental_code(&self) -> Option<String> {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().parental_resolution().code,
+            Inner::Fake(bot) => bot.lock_recover().parental_resolution().code,
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().parental_resolution().code,
+            Inner::Live(bot) => bot.lock_recover().parental_resolution().code,
         }
     }
 
@@ -1987,9 +2153,9 @@ impl BotHandle {
     /// SteamParentalCode arrived through INPUT and must re-validate).
     fn reset_parental_cache(&self) {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().reset_parental_cache(),
+            Inner::Fake(bot) => bot.lock_recover().reset_parental_cache(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().reset_parental_cache(),
+            Inner::Live(bot) => bot.lock_recover().reset_parental_cache(),
         }
     }
 
@@ -2005,7 +2171,8 @@ impl BotHandle {
         // the only way a code reaches a waiting bot. The preset write
         // (for later attempts) is best-effort for the same reason.
         if let Some(slot) = &self.manual_code {
-            if let Ok(mut s) = slot.lock() {
+            {
+                let mut s = slot.lock_recover();
                 *s = code.clone();
             }
         }
@@ -2029,12 +2196,13 @@ impl BotHandle {
             return;
         }
         if let Some(slot) = &self.manual_code {
-            if let Ok(mut s) = slot.lock() {
+            {
+                let mut s = slot.lock_recover();
                 *s = code.clone();
             }
         }
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().set_two_factor_code(code),
+            Inner::Fake(bot) => bot.lock_recover().set_two_factor_code(code),
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => {
                 if let Ok(mut b) = bot.try_lock() {
@@ -2046,15 +2214,9 @@ impl BotHandle {
 
     fn refresh_token_rejected(&self) -> bool {
         match &self.inner {
-            Inner::Fake(bot) => bot
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .refresh_token_rejected(),
+            Inner::Fake(bot) => bot.lock_recover().refresh_token_rejected(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .refresh_token_rejected(),
+            Inner::Live(bot) => bot.lock_recover().refresh_token_rejected(),
         }
     }
 
@@ -2094,7 +2256,7 @@ impl BotHandle {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20 * 60);
         loop {
             let blockers: Vec<Arc<BotHandle>> = {
-                let mut retired = RETIRED_HANDLES.lock().unwrap();
+                let mut retired = RETIRED_HANDLES.lock_recover();
                 retired.retain(|w| w.strong_count() > 0);
                 retired
                     .iter()
@@ -2150,7 +2312,10 @@ impl BotHandle {
         let handle = self.clone();
         std::thread::spawn(move || {
             if let Err(e) = handle.start_inner_checked(Some(epoch)) {
-                elog(&format!("Bot {}: background start did not run: {e}", handle.name));
+                elog(&format!(
+                    "Bot {}: background start did not run: {e}",
+                    handle.name
+                ));
             }
         });
     }
@@ -2165,10 +2330,7 @@ impl BotHandle {
         // Serialize against stops and other starts on this handle.
         // A pending start that loses the race rechecks every
         // validity condition below once it holds the lock.
-        let _op_guard = self
-            .op_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _op_guard = self.op_lock.lock_recover();
         let abort = |handle: &Self, reason: String| -> Result<String, String> {
             handle.set_lifecycle(LifecycleState::Stopped);
             handle.op_stopped.store(true, Ordering::SeqCst);
@@ -2177,12 +2339,13 @@ impl BotHandle {
         if self.is_retired() {
             return abort(
                 self,
-                format!("Bot {} was replaced or deleted before it started.", self.name),
+                format!(
+                    "Bot {} was replaced or deleted before it started.",
+                    self.name
+                ),
             );
         }
-        if expected_epoch
-            .is_some_and(|epoch| epoch != self.start_epoch.load(Ordering::SeqCst))
-        {
+        if expected_epoch.is_some_and(|epoch| epoch != self.start_epoch.load(Ordering::SeqCst)) {
             return abort(
                 self,
                 format!(
@@ -2238,7 +2401,7 @@ impl BotHandle {
             let db = self.load_db();
             if let Some(token) = db.refresh_token.clone() {
                 if refresh_token_bound_to(db.refresh_token_account.as_deref(), login.as_deref()) {
-                    bot.lock().unwrap().set_refresh_token(Some(token));
+                    bot.lock_recover().set_refresh_token(Some(token));
                 } else {
                     elog(&format!(
                         "Bot {}: stored refresh token belongs to a different account than the configured SteamLogin; discarding it.",
@@ -2247,12 +2410,14 @@ impl BotHandle {
                     self.clear_stored_refresh_token();
                 }
             } else if let Some(path) = &self.tokens_path {
-                if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(text) =
+                    xrf_config::read_string_capped(path, xrf_config::MAX_SECRET_FILE_BYTES)
+                {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                         if let Some(token) = v.get("refresh_token").and_then(|x| x.as_str()) {
                             let bound = v.get("account").and_then(|x| x.as_str());
                             if refresh_token_bound_to(bound, login.as_deref()) {
-                                bot.lock().unwrap().set_refresh_token(Some(token.to_owned()));
+                                bot.lock_recover().set_refresh_token(Some(token.to_owned()));
                             } else {
                                 elog(&format!(
                                     "Bot {}: stored refresh token belongs to a different account than the configured SteamLogin; discarding it.",
@@ -2267,21 +2432,12 @@ impl BotHandle {
         }
         // A panic in the logon path must settle the lifecycle, not
         // leave the panel showing Starting forever.
-        let start_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match &self.inner {
-                Inner::Fake(bot) => bot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .start()
-                    .map_err(|e| format!("{e:?}")),
+        let start_outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.inner {
+                Inner::Fake(bot) => bot.lock_recover().start().map_err(|e| format!("{e:?}")),
                 #[cfg(feature = "steamkit")]
-                Inner::Live(bot) => bot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .start()
-                    .map_err(|e| format!("{e:?}")),
-            }
-        }));
+                Inner::Live(bot) => bot.lock_recover().start().map_err(|e| format!("{e:?}")),
+            }));
         let result: Result<(), String> = match start_outcome {
             Ok(result) => result,
             Err(_) => Err("the start attempt panicked".to_owned()),
@@ -2319,7 +2475,7 @@ impl BotHandle {
             #[cfg(feature = "steamkit")]
             if let Inner::Live(bot) = &self.inner {
                 let (tokens, account) = {
-                    let bot = bot.lock().unwrap();
+                    let bot = bot.lock_recover();
                     (bot.session_tokens(), bot.account_name())
                 };
                 // Hold the db lock across both session writes and
@@ -2394,23 +2550,13 @@ impl BotHandle {
 
     fn stop_inner(&self) -> Result<String, String> {
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
-        let _op_guard = self
-            .op_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match &self.inner {
-                Inner::Fake(bot) => bot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .stop(),
+        let _op_guard = self.op_lock.lock_recover();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.inner {
+                Inner::Fake(bot) => bot.lock_recover().stop(),
                 #[cfg(feature = "steamkit")]
-                Inner::Live(bot) => bot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .stop(),
-            }
-        }));
+                Inner::Live(bot) => bot.lock_recover().stop(),
+            }));
         self.op_stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.finish_lifecycle(lifecycle_generation, LifecycleState::Stopped);
@@ -2427,10 +2573,7 @@ impl BotHandle {
     /// identity can begin once this returns.
     fn retire_and_quiesce(&self) {
         self.retire();
-        let _op_guard = self
-            .op_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _op_guard = self.op_lock.lock_recover();
     }
 
     /// The persistent "stopped by user" marker (user decision,
@@ -2445,11 +2588,7 @@ impl BotHandle {
     fn awaiting_input_probe(&self) -> u8 {
         // Brief lock on the probe slot only (never the bot mutex):
         // the probe itself stays lock-free for the logon thread.
-        let probe = self
-            .awaiting_probe
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let probe = self.awaiting_probe.lock_recover().clone();
         probe
             .map(|a| a.load(std::sync::atomic::Ordering::SeqCst))
             .unwrap_or(0)
@@ -2470,7 +2609,8 @@ impl BotHandle {
     /// thread holds the handle alive — without this it kept waking
     /// every minute against a dead bot for the process lifetime.
     fn kill_loop(&self) {
-        self.loop_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.loop_alive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn is_stopped_by_user(&self) -> bool {
@@ -2492,10 +2632,7 @@ impl BotHandle {
     /// a start may still be in flight). Checked by the start path
     /// before it persists session files or arms the farming loop.
     fn retire(&self) {
-        if !self
-            .retired
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        if !self.retired.swap(true, std::sync::atomic::Ordering::SeqCst) {
             // Invalidate any background start already spawned for
             // this handle, and register for the same-name
             // predecessor wait in start_inner_checked.
@@ -2631,12 +2768,14 @@ fn start_bots_sequentially_with_cap(
     for (name, handle) in starters {
         let start_handle = handle.clone();
         let start_name = name.clone();
-        let thread = std::thread::spawn(move || match start_handle.start_background() {
+        let thread = std::thread::spawn(move || {
+            match start_handle.start_background() {
             Some(Ok(msg)) => elog(&msg),
             Some(Err(e)) => elog(&format!("Bot {start_name}: start failed: {e}")),
             None => elog(&format!(
                 "Bot {start_name}: stopped by the user, not starting (it stays stopped until Start)."
             )),
+        }
         });
         let wait_started = std::time::Instant::now();
         loop {
@@ -2674,7 +2813,11 @@ fn format_list<T: std::fmt::Display>(
     } else {
         format!(
             "{label}: {}",
-            values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+            values
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
 }
@@ -2703,8 +2846,7 @@ static ALL_BOT_IDS: Mutex<std::collections::BTreeMap<u64, (String, std::time::In
 /// tick by the bot itself).
 fn register_bot_id(steam_id: u64, name: &str) {
     ALL_BOT_IDS
-        .lock()
-        .unwrap()
+        .lock_recover()
         .insert(steam_id, (name.to_owned(), std::time::Instant::now()));
 }
 
@@ -2714,16 +2856,15 @@ fn register_bot_id(steam_id: u64, name: &str) {
 /// handle carries that name any more.
 fn live_bot_ids() -> std::collections::BTreeSet<u64> {
     let now = std::time::Instant::now();
-    let mut registry = ALL_BOT_IDS.lock().unwrap();
+    let mut registry = ALL_BOT_IDS.lock_recover();
     registry.retain(|_, (name, at)| {
-        now.duration_since(*at) < std::time::Duration::from_secs(600)
-            && peer_name_alive(name)
+        now.duration_since(*at) < std::time::Duration::from_secs(600) && peer_name_alive(name)
     });
     registry.keys().copied().collect()
 }
 
 fn peer_name_alive(name: &str) -> bool {
-    let peers = PEER_HANDLES.lock().unwrap();
+    let peers = PEER_HANDLES.lock_recover();
     peers.iter().any(|w| {
         w.upgrade()
             .map(|h| !h.is_retired() && h.name == name)
@@ -2751,17 +2892,31 @@ struct RedeemSwitches {
     assume_wallet: bool,
 }
 
-fn redeem_switches(flags: &[String], preferences: xrf_config::ERedeemingPreferences) -> RedeemSwitches {
+fn redeem_switches(
+    flags: &[String],
+    preferences: xrf_config::ERedeemingPreferences,
+) -> RedeemSwitches {
     use xrf_config::e_redeeming_preferences as p;
+    use xrf_config::MutexExt as _;
     let has = |names: &[&str]| {
-        flags.iter().any(|f| names.contains(&f.to_ascii_uppercase().as_str()))
+        flags
+            .iter()
+            .any(|f| names.contains(&f.to_ascii_uppercase().as_str()))
     };
     let effective = |skip: &[&str], force: &[&str], pref: u8| {
         !has(skip) && (has(force) || preferences & pref != 0)
     };
     RedeemSwitches {
-        forward: effective(&["SF", "SKIPFORWARDING"], &["FF", "FORCEFORWARDING"], p::FORWARDING),
-        distribute: effective(&["SD", "SKIPDISTRIBUTING"], &["FD", "FORCEDISTRIBUTING"], p::DISTRIBUTING),
+        forward: effective(
+            &["SF", "SKIPFORWARDING"],
+            &["FF", "FORCEFORWARDING"],
+            p::FORWARDING,
+        ),
+        distribute: effective(
+            &["SD", "SKIPDISTRIBUTING"],
+            &["FD", "FORCEDISTRIBUTING"],
+            p::DISTRIBUTING,
+        ),
         keep_missing: effective(
             &["SKMG", "SKIPKEEPMISSINGGAMES"],
             &["FKMG", "FORCEKEEPMISSINGGAMES"],
@@ -2805,16 +2960,16 @@ enum WalletOutcome {
 /// ASF's `ArchiWebHandler.RedeemWalletKey`: try the code as a Steam
 /// wallet code; success requires EResult OK *and* detail NoDetail
 /// (ASF does not trust the result alone), and yields the new balance.
-fn redeem_wallet_key(
-    session: &xrf_steam::web::WebSession,
-    key: &str,
-) -> (WalletOutcome, String) {
+fn redeem_wallet_key(session: &xrf_steam::web::WebSession, key: &str) -> (WalletOutcome, String) {
     let params = vec![
         ("wallet_code".to_owned(), key.to_owned()),
         ("sessionid".to_owned(), session.session_id().to_owned()),
     ];
     let outcome = session
-        .post_form("https://store.steampowered.com/account/ajaxredeemwalletcode/", &params)
+        .post_form(
+            "https://store.steampowered.com/account/ajaxredeemwalletcode/",
+            &params,
+        )
         .and_then(|(status, body)| {
             if status != 200 {
                 return Err(format!("HTTP {status}"));
@@ -2839,12 +2994,7 @@ fn redeem_wallet_key(
                 ))
             }
         });
-    outcome.unwrap_or_else(|e| {
-        (
-            WalletOutcome::Failed,
-            format!("wallet attempt failed: {e}"),
-        )
-    })
+    outcome.unwrap_or_else(|e| (WalletOutcome::Failed, format!("wallet attempt failed: {e}")))
 }
 
 /// Redeem one product key through the store's ajaxregisterkey
@@ -2864,7 +3014,10 @@ fn redeem_one_key(
         ("sessionid".to_owned(), session.session_id().to_owned()),
     ];
     let outcome = session
-        .post_form("https://store.steampowered.com/account/ajaxregisterkey/", &params)
+        .post_form(
+            "https://store.steampowered.com/account/ajaxregisterkey/",
+            &params,
+        )
         .and_then(|(status, body)| {
             if status != 200 {
                 return Err(format!("HTTP {status}"));
@@ -2951,14 +3104,31 @@ fn bgr_outcome(details: Option<i64>, wallet: Option<WalletOutcome>) -> BgrOutcom
     }
 }
 
+/// Dedup preserving first-occurrence order (#11/#13).
+fn dedup_order<T: Clone + Eq + std::hash::Hash>(items: &[T]) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .iter()
+        .filter(|i| seen.insert((*i).clone()))
+        .cloned()
+        .collect()
+}
+
 /// Remove one occurrence of each redeemed key from the queue,
 /// preserving order and any keys queued meanwhile.
 fn bgr_remove_redeemed(queue: &mut Vec<(String, String)>, redeemed: &[String]) {
+    // HashSet O(n) (#11), one occurrence per redeemed key.
+    let mut pending: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for key in redeemed {
-        if let Some(pos) = queue.iter().position(|(k, _)| k == key) {
-            queue.remove(pos);
-        }
+        *pending.entry(key.as_str()).or_default() += 1;
     }
+    queue.retain(|(key, _)| match pending.get_mut(key.as_str()) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            false
+        }
+        _ => true,
+    });
 }
 
 impl BotHandle {
@@ -2975,11 +3145,26 @@ impl BotHandle {
         foreground: bool,
     ) -> Result<String, String> {
         const KNOWN_FLAGS: &[&str] = &[
-            "FAWK", "FORCEASSUMEWALLETKEY", "FD", "FORCEDISTRIBUTING", "FF",
-            "FORCEFORWARDING", "FKMG", "FORCEKEEPMISSINGGAMES", "SAWK",
-            "SKIPASSUMEWALLETKEY", "SD", "SKIPDISTRIBUTING", "SF",
-            "SKIPFORWARDING", "SI", "SKIPINITIAL", "SKMG",
-            "SKIPKEEPMISSINGGAMES", "V", "VALIDATE",
+            "FAWK",
+            "FORCEASSUMEWALLETKEY",
+            "FD",
+            "FORCEDISTRIBUTING",
+            "FF",
+            "FORCEFORWARDING",
+            "FKMG",
+            "FORCEKEEPMISSINGGAMES",
+            "SAWK",
+            "SKIPASSUMEWALLETKEY",
+            "SD",
+            "SKIPDISTRIBUTING",
+            "SF",
+            "SKIPFORWARDING",
+            "SI",
+            "SKIPINITIAL",
+            "SKMG",
+            "SKIPKEEPMISSINGGAMES",
+            "V",
+            "VALIDATE",
         ];
         for flag in flags {
             if !KNOWN_FLAGS.contains(&flag.to_ascii_uppercase().as_str()) {
@@ -2989,9 +3174,17 @@ impl BotHandle {
         // ASF's effective redeem switches (Commands.cs): each is
         // !Skip && (Force || config RedeemingPreferences).
         let switches = redeem_switches(flags, self.config_snapshot().redeeming_preferences);
+        let keys = dedup_order(keys);
         if keys.is_empty() {
             return Err("No keys given.".into());
         }
+        if keys.len() > 100 {
+            return Err(format!(
+                "Too many keys: {} given, at most 100 per redeem.",
+                keys.len()
+            ));
+        }
+        let keys = &keys[..];
         if !self.is_running() {
             if foreground {
                 return Err("Bot is not connected.".into());
@@ -2999,8 +3192,14 @@ impl BotHandle {
             let _db_guard = self.db_guard();
             let mut db = self.load_db();
             for key in keys {
-                db.games_to_redeem_in_background
-                    .push((key.clone(), "Unknown".to_owned()));
+                if !db
+                    .games_to_redeem_in_background
+                    .iter()
+                    .any(|(k, _)| k == key)
+                {
+                    db.games_to_redeem_in_background
+                        .push((key.clone(), "Unknown".to_owned()));
+                }
             }
             self.save_db(&db)?;
             return Ok(format!(
@@ -3012,9 +3211,23 @@ impl BotHandle {
             .web_session()
             .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
         let mut lines = Vec::new();
-        for key in keys {
-            let (_, text, _) = redeem_one_key(&session, key, switches.assume_wallet);
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+            let (details, text, _) = redeem_one_key(&session, key, switches.assume_wallet);
             lines.push(format!("{key} | {text}"));
+            if details == Some(53) {
+                let unattempted = &keys[index + 1..];
+                if !unattempted.is_empty() {
+                    lines.push(format!(
+                        "Stopped after rate limit (result 53); {} key(s) not attempted: {}",
+                        unattempted.len(),
+                        unattempted.join(", ")
+                    ));
+                }
+                break;
+            }
         }
         Ok(lines.join("\n"))
     }
@@ -3057,9 +3270,18 @@ impl BotHandle {
             queue.len()
         ));
         let mut redeemed: Vec<String> = Vec::new();
-        for (key, _game_name) in &queue {
+        let mut seen_keys = std::collections::HashSet::new();
+        let batch: Vec<&(String, String)> = queue
+            .iter()
+            .filter(|(key, _)| seen_keys.insert(key.clone()))
+            .take(25)
+            .collect();
+        for (index, (key, _game_name)) in batch.iter().enumerate() {
             if self.is_retired() || !self.is_running() {
                 break;
+            }
+            if index > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
             }
             let (details, text, wallet) = redeem_one_key(&session, key, assume_wallet);
             // Never log the key itself.
@@ -3122,14 +3344,10 @@ impl BotHandle {
                 // Include form (loot^/loot@/transfer^/transfer@):
                 // only items of the given games; an item with no
                 // known game is not one of them.
-                Some((apps, false)) => {
-                    i.market_fee_app.map(|a| apps.contains(&a)).unwrap_or(false)
-                }
+                Some((apps, false)) => i.market_fee_app.map(|a| apps.contains(&a)).unwrap_or(false),
                 // Exclude form (loot%/transfer%): everything except
                 // the given games, unknown-game items included.
-                Some((apps, true)) => {
-                    i.market_fee_app.map(|a| !apps.contains(&a)).unwrap_or(true)
-                }
+                Some((apps, true)) => i.market_fee_app.map(|a| !apps.contains(&a)).unwrap_or(true),
                 None => true,
             })
             .collect();
@@ -3164,49 +3382,69 @@ impl BotHandle {
         let label = match list {
             ListKind::FarmingBlacklist => {
                 for v in values.iter().filter_map(parse_u32) {
-                    if add { db.farming_blacklist_app_ids.insert(v); } else { db.farming_blacklist_app_ids.remove(&v); }
+                    if add {
+                        db.farming_blacklist_app_ids.insert(v);
+                    } else {
+                        db.farming_blacklist_app_ids.remove(&v);
+                    }
                 }
                 "Farming blacklist"
             }
             ListKind::FarmingQueue => {
                 for v in values.iter().filter_map(parse_u32) {
-                    if add { db.farming_priority_queue_app_ids.insert(v); } else { db.farming_priority_queue_app_ids.remove(&v); }
+                    if add {
+                        db.farming_priority_queue_app_ids.insert(v);
+                    } else {
+                        db.farming_priority_queue_app_ids.remove(&v);
+                    }
                 }
                 "Farming priority queue"
             }
             ListKind::MatchActivelyBlacklist => {
                 for v in values.iter().filter_map(parse_u32) {
-                    if add { db.match_actively_blacklist_app_ids.insert(v); } else { db.match_actively_blacklist_app_ids.remove(&v); }
+                    if add {
+                        db.match_actively_blacklist_app_ids.insert(v);
+                    } else {
+                        db.match_actively_blacklist_app_ids.remove(&v);
+                    }
                 }
                 "Match-actively blacklist"
             }
             ListKind::TradingBlacklist => {
                 for v in values.iter().filter_map(parse_u64) {
-                    if add { db.trading_blacklist_steam_ids.insert(v); } else { db.trading_blacklist_steam_ids.remove(&v); }
+                    if add {
+                        db.trading_blacklist_steam_ids.insert(v);
+                    } else {
+                        db.trading_blacklist_steam_ids.remove(&v);
+                    }
                 }
                 "Trading blacklist"
             }
         };
         self.save_db(&db)?;
         // Apply the farming lists to the live bot.
-        let mut blacklist = self.global_blacklist.lock().unwrap().clone();
+        let mut blacklist = self.global_blacklist.lock_recover().clone();
         blacklist.extend(db.farming_blacklist_app_ids.iter().copied());
         match &self.inner {
             Inner::Fake(bot) => {
-                let mut b = bot.lock().unwrap();
+                let mut b = bot.lock_recover();
                 b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
                 b.set_idling_blacklist(blacklist);
             }
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => {
-                let mut b = bot.lock().unwrap();
+                let mut b = bot.lock_recover();
                 b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
                 b.set_idling_blacklist(blacklist);
             }
         }
         Ok(format!(
             "{label} {}: now {} entr(ies).",
-            if add { "updated (added)" } else { "updated (removed)" },
+            if add {
+                "updated (added)"
+            } else {
+                "updated (removed)"
+            },
             match list {
                 ListKind::FarmingBlacklist => db.farming_blacklist_app_ids.len(),
                 ListKind::FarmingQueue => db.farming_priority_queue_app_ids.len(),
@@ -3219,6 +3457,12 @@ impl BotHandle {
     /// ASF's INPUT command: set one bot config property and persist it.
     /// Values are never logged (they are usually passwords).
     fn input_property(&self, property: &str, value: &str) -> Result<String, String> {
+        // #12: serialize with upsert/rename/delete for this bot,
+        // build a candidate first, and only touch memory after the
+        // file write succeeds. Encryption failure keeps the old
+        // file and old memory, with an honest error.
+        let name_lock = bot_name_lock(&self.name);
+        let _name_guard = name_lock.lock_recover();
         let apply = |cfg: &mut xrf_config::BotConfig| -> Result<(), String> {
             match property.to_ascii_lowercase().as_str() {
                 "steampassword" => {
@@ -3236,36 +3480,53 @@ impl BotHandle {
                 _ => Err(format!("Property {property} can not be set with INPUT.")),
             }
         };
-        match &self.inner {
-            Inner::Fake(bot) => apply(&mut bot.lock().unwrap().config)?,
-            #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => apply(&mut bot.lock().unwrap().config)?,
-        }
-        let mut cfg = self.config_snapshot();
-        // The file copy is stored per PasswordFormat (ASF encrypts on
-        // save); the in-memory config keeps the plain value.
-        if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
-            if let Some(plain) = cfg.steam_password.take() {
-                cfg.steam_password =
-                    xrf_config::crypto::encrypt(cfg.password_format, &plain);
+        let mut candidate = self.config_snapshot();
+        let old_plain = candidate.steam_password.clone();
+        apply(&mut candidate)?;
+        let mut file_cfg = candidate.clone();
+        if file_cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
+            if let Some(plain) = file_cfg.steam_password.take() {
+                let unchanged = old_plain.as_deref() == Some(plain.as_str());
+                let preserved = if unchanged {
+                    // Preserve the stored encrypted value byte-for-byte.
+                    let path = self.config_dir.join(format!("{}.json", self.name));
+                    xrf_config::read_string_capped(&path, xrf_config::MAX_CONFIG_FILE_BYTES)
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                        .and_then(|v| {
+                            v.get("SteamPassword")
+                                .and_then(|p| p.as_str())
+                                .map(str::to_owned)
+                        })
+                } else {
+                    None
+                };
+                file_cfg.steam_password = Some(match preserved {
+                    Some(stored) => stored,
+                    None => xrf_config::crypto::encrypt(file_cfg.password_format, &plain)
+                        .ok_or_else(|| {
+                            "Couldn't encrypt the password with the configured PasswordFormat; config unchanged."
+                                .to_string()
+                        })?,
+                });
             }
         }
         if self.is_retired() {
             return Err(format!("Bot {} was replaced or deleted.", self.name));
         }
-        let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-        xrf_config::atomic_write(
-            &self.config_dir.join(format!("{}.json", self.name)),
-            &text,
-        )
-        .map_err(|e| format!("Couldn't save the config: {e}"))?;
+        let text = serde_json::to_string_pretty(&file_cfg).map_err(|e| e.to_string())?;
+        xrf_config::atomic_write(&self.config_dir.join(format!("{}.json", self.name)), &text)
+            .map_err(|e| format!("Couldn't save the config: {e}"))?;
+        // File is durable; now apply to memory.
+        match &self.inner {
+            Inner::Fake(bot) => apply(&mut bot.lock_recover().config)?,
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => apply(&mut bot.lock_recover().config)?,
+        }
         if matches!(
             property.to_ascii_lowercase().as_str(),
             "steamlogin" | "steampassword"
         ) {
-            // A credential correction through INPUT is a way out of
-            // the InvalidPassword latch, like a credential-changing
-            // config save.
             self.clear_auth_terminal();
         }
         Ok(format!("Property {property} has been updated."))
@@ -3278,9 +3539,9 @@ impl BotHandle {
     /// state, after which every network wait runs outside the mutex.
     fn picker_net(&self) -> Option<xrf_steam::PickerNet> {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().picker_net(),
+            Inner::Fake(bot) => bot.lock_recover().picker_net(),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().picker_net(),
+            Inner::Live(bot) => bot.lock_recover().picker_net(),
         }
     }
 
@@ -3288,9 +3549,9 @@ impl BotHandle {
     /// cache / PICS), for the picker playability check.
     fn picker_app_info(&self, app_id: u32) -> Option<(String, String)> {
         match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().app_info(app_id),
+            Inner::Fake(bot) => bot.lock_recover().app_info(app_id),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().app_info(app_id),
+            Inner::Live(bot) => bot.lock_recover().app_info(app_id),
         }
     }
 
@@ -3320,9 +3581,9 @@ impl BotHandle {
         let owned = match &net {
             Some(net) => net.owned_games(),
             None => match &self.inner {
-                Inner::Fake(bot) => bot.lock().unwrap().owned_games(),
+                Inner::Fake(bot) => bot.lock_recover().owned_games(),
                 #[cfg(feature = "steamkit")]
-                Inner::Live(bot) => bot.lock().unwrap().owned_games(),
+                Inner::Live(bot) => bot.lock_recover().owned_games(),
             },
         };
         let owned_hits = cache::owned_matches(&owned, query);
@@ -3345,26 +3606,68 @@ impl BotHandle {
         };
         let mut seen: std::collections::HashSet<u32> =
             owned_hits.iter().map(|(id, _)| *id).collect();
-        let mut catalog: Vec<(u32, String)> = Vec::new();
-        for (id, search_name) in candidates.into_iter().take(15) {
-            if catalog.len() >= 10 {
-                break;
-            }
-            if !seen.insert(id) || exclude.contains(&id) {
-                continue;
-            }
-            let resolved = (match &net {
+        let filtered: Vec<(u32, String)> = candidates
+            .into_iter()
+            .take(15)
+            .filter(|(id, _)| seen.insert(*id) && !exclude.contains(id))
+            .collect();
+        // #7 bounded parallel x4 candidate resolution (order and
+        // max-10/playable rules unchanged); fake client sequential.
+        let resolve = |net: &Option<xrf_steam::PickerNet>, id: u32| -> Option<(String, String)> {
+            (match net {
                 Some(net) => net.app_info(id),
                 None => self.picker_app_info(id),
             })
             .or_else(|| {
                 let (name, app_type, image) = cache::fetch_store_info(id)?;
-                if let Ok(mut c) = cache::shared().lock() {
+                {
+                    let mut c = cache::shared().lock_recover();
                     c.put_store_info(id, name.clone(), app_type.clone(), image, cache::now_secs());
-                    c.save();
                 }
+                cache::schedule_shared_save();
                 Some((name, app_type))
-            });
+            })
+        };
+        let mut resolved: Vec<Option<(String, String)>> = Vec::with_capacity(filtered.len());
+        if net.is_some() {
+            for chunk in filtered.chunks(4) {
+                let chunk_results: Vec<Option<(String, String)>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|(id, _)| {
+                            let net = net.clone();
+                            scope.spawn(move || resolve(&net, *id))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_default())
+                        .collect()
+                });
+                resolved.extend(chunk_results);
+                if resolved
+                    .iter()
+                    .filter(|r| {
+                        r.as_ref()
+                            .map(|(_, ty)| cache::is_playable_type(ty))
+                            .unwrap_or(false)
+                    })
+                    .count()
+                    >= 10
+                {
+                    break;
+                }
+            }
+        } else {
+            for (id, _) in &filtered {
+                resolved.push(resolve(&net, *id));
+            }
+        }
+        let mut catalog: Vec<(u32, String)> = Vec::new();
+        for ((id, search_name), resolved) in filtered.into_iter().zip(resolved) {
+            if catalog.len() >= 10 {
+                break;
+            }
             if let Some((name, app_type)) = resolved {
                 if cache::is_playable_type(&app_type) {
                     catalog.push((id, if name.is_empty() { search_name } else { name }));
@@ -3379,18 +3682,28 @@ impl CmdBotApi for BotHandle {
     fn status(&self) -> Result<String, String> {
         Ok(format!("Bot {} is {}.", self.name, self.state_text()))
     }
-    fn start(&self) -> Result<String, String> { self.start_by_user() }
-    fn stop(&self) -> Result<String, String> { self.stop_by_user() }
+    fn start(&self) -> Result<String, String> {
+        self.start_by_user()
+    }
+    fn stop(&self) -> Result<String, String> {
+        self.stop_by_user()
+    }
     fn pause(&self, permanent: bool) -> Result<String, String> {
-        *self.paused.lock().unwrap() = true;
+        *self.paused.lock_recover() = true;
         self.set_paused_bot(true);
-        self.pause_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(format!("Bot {} paused{}.", self.name, if permanent { " permanently" } else { "" }))
+        self.pause_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(format!(
+            "Bot {} paused{}.",
+            self.name,
+            if permanent { " permanently" } else { "" }
+        ))
     }
     fn resume(&self) -> Result<String, String> {
-        *self.paused.lock().unwrap() = false;
+        *self.paused.lock_recover() = false;
         self.set_paused_bot(false);
-        self.pause_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.pause_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(format!("Bot {} resumed.", self.name))
     }
     fn pause_timed(&self, resume_secs: Option<u64>) -> Result<String, String> {
@@ -3403,7 +3716,7 @@ impl CmdBotApi for BotHandle {
             if let Some(handle) = self.weak_self.upgrade() {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(secs));
-                    if *handle.paused.lock().unwrap()
+                    if *handle.paused.lock_recover()
                         && handle.pause_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
                     {
                         let _ = CmdBotApi::resume(handle.as_ref());
@@ -3414,16 +3727,25 @@ impl CmdBotApi for BotHandle {
                     }
                 });
             }
-            return Ok(format!("Bot {} paused, will resume in {secs} second(s).", self.name));
+            return Ok(format!(
+                "Bot {} paused, will resume in {secs} second(s).",
+                self.name
+            ));
         }
         Ok(format!("Bot {} paused.", self.name))
     }
     fn two_factor_auth(&self) -> Result<String, String> {
-        let secret = self.ma.lock().unwrap().as_ref().map(|ma| ma.shared_secret.clone());
-        let secret = secret
-            .ok_or_else(|| "Mobile authenticator is not enabled on this bot.".to_string())?;
+        let secret = self
+            .ma
+            .lock_recover()
+            .as_ref()
+            .map(|ma| ma.shared_secret.clone());
+        let secret =
+            secret.ok_or_else(|| "Mobile authenticator is not enabled on this bot.".to_string())?;
         let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         xrf_core::ma::generate_token_for_time(&secret, now)
             .ok_or_else(|| "Could not generate a token (invalid shared secret).".to_string())
     }
@@ -3431,12 +3753,15 @@ impl CmdBotApi for BotHandle {
         match cmd {
             xrf_commands::Command::Owns { query, .. } => {
                 let games = match &self.inner {
-                    Inner::Fake(bot) => bot.lock().unwrap().owned_games(),
+                    Inner::Fake(bot) => bot.lock_recover().owned_games(),
                     #[cfg(feature = "steamkit")]
-                    Inner::Live(bot) => bot.lock().unwrap().owned_games(),
+                    Inner::Live(bot) => bot.lock_recover().owned_games(),
                 };
                 if games.is_empty() {
-                    return Ok(format!("Bot {} owns no apps (or is not online).", self.name));
+                    return Ok(format!(
+                        "Bot {} owns no apps (or is not online).",
+                        self.name
+                    ));
                 }
                 let line = |id: &u32, name: &str| {
                     if name.is_empty() {
@@ -3450,7 +3775,11 @@ impl CmdBotApi for BotHandle {
                     // XRF-ui's games picker asks for `owns <bot> regex/.` and
                     // parses one "Owned already: app/<id> | <name>" line per
                     // game; a bare `owns` lists everything the same way.
-                    return Ok(games.iter().map(|(id, name)| line(id, name)).collect::<Vec<_>>().join("\n"));
+                    return Ok(games
+                        .iter()
+                        .map(|(id, name)| line(id, name))
+                        .collect::<Vec<_>>()
+                        .join("\n"));
                 }
                 if let Ok(want) = q.parse::<u32>() {
                     return Ok(match games.iter().find(|(id, _)| *id == want) {
@@ -3459,7 +3788,8 @@ impl CmdBotApi for BotHandle {
                     });
                 }
                 let needle = q.to_lowercase();
-                let hits: Vec<String> = games.iter()
+                let hits: Vec<String> = games
+                    .iter()
                     .filter(|(_, name)| name.to_lowercase().contains(&needle))
                     .map(|(id, name)| line(id, name))
                     .collect();
@@ -3471,9 +3801,9 @@ impl CmdBotApi for BotHandle {
             }
             xrf_commands::Command::Balance { .. } => {
                 let wallet = match &self.inner {
-                    Inner::Fake(bot) => bot.lock().unwrap().wallet(),
+                    Inner::Fake(bot) => bot.lock_recover().wallet(),
                     #[cfg(feature = "steamkit")]
-                    Inner::Live(bot) => bot.lock().unwrap().wallet(),
+                    Inner::Live(bot) => bot.lock_recover().wallet(),
                 };
                 match wallet {
                     Some((cents, currency)) => Ok(format!(
@@ -3485,7 +3815,8 @@ impl CmdBotApi for BotHandle {
                 }
             }
             xrf_commands::Command::Level { .. } => {
-                let session = self.web_session()
+                let session = self
+                    .web_session()
                     .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
                 let url = format!(
                     "https://steamcommunity.com/profiles/{}/badges/?l=english&p=1",
@@ -3496,8 +3827,10 @@ impl CmdBotApi for BotHandle {
                     let i = body.find(marker)?;
                     let rest = &body[i + marker.len()..];
                     let start = rest.find(|c: char| c.is_ascii_digit())?;
-                    let num: String =
-                        rest[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                    let num: String = rest[start..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
                     num.parse().ok()
                 };
                 // The badges page carries the level in its meta
@@ -3534,9 +3867,9 @@ impl CmdBotApi for BotHandle {
                     return Err("Farming discovery failed (no web session).".into());
                 }
                 let games = match &self.inner {
-                    Inner::Fake(bot) => bot.lock().unwrap().farming_games(),
+                    Inner::Fake(bot) => bot.lock_recover().farming_games(),
                     #[cfg(feature = "steamkit")]
-                    Inner::Live(bot) => bot.lock().unwrap().farming_games(),
+                    Inner::Live(bot) => bot.lock_recover().farming_games(),
                 };
                 let cards: u32 = games.iter().map(|g| u32::from(g.cards_remaining)).sum();
                 Ok(format!(
@@ -3548,9 +3881,9 @@ impl CmdBotApi for BotHandle {
             }
             xrf_commands::Command::Reset { .. } => {
                 match &self.inner {
-                    Inner::Fake(bot) => bot.lock().unwrap().reset_farming(),
+                    Inner::Fake(bot) => bot.lock_recover().reset_farming(),
                     #[cfg(feature = "steamkit")]
-                    Inner::Live(bot) => bot.lock().unwrap().reset_farming(),
+                    Inner::Live(bot) => bot.lock_recover().reset_farming(),
                 }
                 Ok(format!("Bot {} farming state has been reset.", self.name))
             }
@@ -3575,40 +3908,57 @@ impl CmdBotApi for BotHandle {
                 ))
             }
             xrf_commands::Command::Unpack { .. } => {
-                let session = self.web_session()
+                let session = self
+                    .web_session()
                     .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
                 let items = self.inventory_items()?;
                 let mut unpacked = 0usize;
                 let mut failed = 0usize;
-                for item in items.iter().filter(|i| i.asset_type() == xrf_config::e_asset_type::BOOSTER_PACK) {
-                    let Some(app) = item.market_fee_app else { continue };
+                for item in items
+                    .iter()
+                    .filter(|i| i.asset_type() == xrf_config::e_asset_type::BOOSTER_PACK)
+                {
+                    let Some(app) = item.market_fee_app else {
+                        continue;
+                    };
                     let params = vec![
                         ("sessionid".to_owned(), session.session_id().to_owned()),
                         ("appid".to_owned(), app.to_string()),
                         ("assetid".to_owned(), item.asset_id.clone()),
                     ];
-                    match session.post_form("https://steamcommunity.com/my/ajaxunpackbooster/", &params) {
-                        Ok((200, body)) if body.contains("\"success\":1") || body.contains("\"success\": 1") => {
+                    match session
+                        .post_form("https://steamcommunity.com/my/ajaxunpackbooster/", &params)
+                    {
+                        Ok((200, body))
+                            if body.contains("\"success\":1")
+                                || body.contains("\"success\": 1") =>
+                        {
                             unpacked += 1;
                         }
                         _ => failed += 1,
                     }
                 }
-                Ok(format!("Unpacked {unpacked} booster pack(s), {failed} failed."))
+                Ok(format!(
+                    "Unpacked {unpacked} booster pack(s), {failed} failed."
+                ))
             }
             xrf_commands::Command::Play { app_ids, .. } => {
                 if app_ids.is_empty() {
                     return Err("No games given.".into());
                 }
                 match &self.inner {
-                    Inner::Fake(bot) => bot.lock().unwrap().play_custom(app_ids.clone()),
+                    Inner::Fake(bot) => bot.lock_recover().play_custom(app_ids.clone()),
                     #[cfg(feature = "steamkit")]
-                    Inner::Live(bot) => bot.lock().unwrap().play_custom(app_ids.clone()),
+                    Inner::Live(bot) => bot.lock_recover().play_custom(app_ids.clone()),
                 }
                 Ok(format!(
                     "Bot {} is now playing: {}.",
                     self.name,
-                    app_ids.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+                    app_ids
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ))
             }
             xrf_commands::Command::Nickname { nickname, .. } => {
@@ -3616,9 +3966,9 @@ impl CmdBotApi for BotHandle {
                     return Err("No nickname given.".into());
                 };
                 let done = match &self.inner {
-                    Inner::Fake(bot) => bot.lock().unwrap().set_nickname(name),
+                    Inner::Fake(bot) => bot.lock_recover().set_nickname(name),
                     #[cfg(feature = "steamkit")]
-                    Inner::Live(bot) => bot.lock().unwrap().set_nickname(name),
+                    Inner::Live(bot) => bot.lock_recover().set_nickname(name),
                 };
                 if done {
                     Ok(format!("Nickname changed to {name}."))
@@ -3627,7 +3977,8 @@ impl CmdBotApi for BotHandle {
                 }
             }
             xrf_commands::Command::Privacy { settings, .. } => {
-                let session = self.web_session()
+                let session = self
+                    .web_session()
                     .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
                 // ASF's argument order: Profile, OwnedGames, Playtime,
                 // FriendsList, Inventory, InventoryGifts, Comments.
@@ -3668,34 +4019,48 @@ impl CmdBotApi for BotHandle {
                     session.steam_id()
                 );
                 let (status, body) = session.post_form(&url, &params)?;
-                if status == 200 && (body.contains("\"success\":1") || body.contains("\"success\": 1")) {
+                if status == 200
+                    && (body.contains("\"success\":1") || body.contains("\"success\": 1"))
+                {
                     Ok("Privacy settings updated.".into())
                 } else {
                     Err(format!("Steam refused the privacy change (HTTP {status})."))
                 }
             }
-            xrf_commands::Command::Input { property, value, .. } => {
-                self.input_property(property, value)
-            }
+            xrf_commands::Command::Input {
+                property, value, ..
+            } => self.input_property(property, value),
             xrf_commands::Command::FarmingBlacklist { .. } => {
                 let db = self.load_db();
-                Ok(format_list("Farming blacklist", &db.farming_blacklist_app_ids))
+                Ok(format_list(
+                    "Farming blacklist",
+                    &db.farming_blacklist_app_ids,
+                ))
             }
             xrf_commands::Command::FarmingQueue { .. } => {
                 let db = self.load_db();
-                Ok(format_list("Farming priority queue", &db.farming_priority_queue_app_ids))
+                Ok(format_list(
+                    "Farming priority queue",
+                    &db.farming_priority_queue_app_ids,
+                ))
             }
             xrf_commands::Command::MatchActivelyBlacklist { .. } => {
                 let db = self.load_db();
-                Ok(format_list("Match-actively blacklist", &db.match_actively_blacklist_app_ids))
+                Ok(format_list(
+                    "Match-actively blacklist",
+                    &db.match_actively_blacklist_app_ids,
+                ))
             }
             xrf_commands::Command::TradingBlacklist { .. } => {
                 let db = self.load_db();
-                Ok(format_list("Trading blacklist", &db.trading_blacklist_steam_ids))
+                Ok(format_list(
+                    "Trading blacklist",
+                    &db.trading_blacklist_steam_ids,
+                ))
             }
-            xrf_commands::Command::ListEdit { list, add, values, .. } => {
-                self.edit_list(*list, *add, values)
-            }
+            xrf_commands::Command::ListEdit {
+                list, add, values, ..
+            } => self.edit_list(*list, *add, values),
             xrf_commands::Command::BackgroundGamesRedeemer { .. } => {
                 let db = self.load_db();
                 if db.games_to_redeem_in_background.is_empty() {
@@ -3721,12 +4086,20 @@ impl CmdBotApi for BotHandle {
                 let count = db.games_to_redeem_in_background.len();
                 db.games_to_redeem_in_background.clear();
                 self.save_db(&db)?;
-                Ok(format!("Cleared {count} game(s) from the background redeemer."))
+                Ok(format!(
+                    "Cleared {count} game(s) from the background redeemer."
+                ))
             }
-            xrf_commands::Command::Redeem { keys, flags, foreground, .. } => {
-                self.redeem(keys, flags, *foreground)
-            }
-            other => Err(format!("Command {} is not available on this bot.", other.name())),
+            xrf_commands::Command::Redeem {
+                keys,
+                flags,
+                foreground,
+                ..
+            } => self.redeem(keys, flags, *foreground),
+            other => Err(format!(
+                "Command {} is not available on this bot.",
+                other.name()
+            )),
         }
     }
     fn two_factor_auth_confirm(&self, accept: bool) -> Result<String, String> {
@@ -3738,13 +4111,21 @@ impl CmdBotApi for BotHandle {
         ))
     }
     fn add_license(&self, app_ids: &[u32]) -> Result<String, String> {
-        if app_ids.is_empty() {
+        let deduped = dedup_order(app_ids);
+        if deduped.is_empty() {
             return Err("No games given.".into());
         }
+        if deduped.len() > 1000 {
+            return Err(format!(
+                "Too many games: {} given, at most 1000 per addlicense.",
+                deduped.len()
+            ));
+        }
+        let app_ids = &deduped[..];
         let mut granted = match &self.inner {
-            Inner::Fake(bot) => bot.lock().unwrap().request_free_license(app_ids),
+            Inner::Fake(bot) => bot.lock_recover().request_free_license(app_ids),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => bot.lock().unwrap().request_free_license(app_ids),
+            Inner::Live(bot) => bot.lock_recover().request_free_license(app_ids),
         };
         // The CM RequestFreeLicense only grants apps whose own
         // package is free (F2P, true free packages). Discounted-to-
@@ -3752,11 +4133,18 @@ impl CmdBotApi for BotHandle {
         // exist only as store packages: fall back to ASF's web route
         // (resolve the app's free package, claim it by subID) for
         // whatever the CM request did not grant.
-        let missing: Vec<u32> =
-            app_ids.iter().copied().filter(|id| !granted.contains(id)).collect();
+        let granted_set: std::collections::HashSet<u32> = granted.iter().copied().collect();
+        let missing: Vec<u32> = app_ids
+            .iter()
+            .copied()
+            .filter(|id| !granted_set.contains(id))
+            .collect();
         if !missing.is_empty() {
             if let Some(session) = self.web_session() {
-                for app in missing {
+                for (index, app) in missing.into_iter().enumerate() {
+                    if index > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                    }
                     if let Some(package_id) = session.free_package_for_app(app) {
                         if session.add_free_license_package(package_id) {
                             granted.push(app);
@@ -3765,10 +4153,20 @@ impl CmdBotApi for BotHandle {
                 }
             }
         }
+        if !granted.is_empty() {
+            // #3: a web-route grant can leave the owned snapshot
+            // stale; drop it so the next query re-expands.
+            match &self.inner {
+                Inner::Fake(bot) => bot.lock_recover().invalidate_owned_games(),
+                #[cfg(feature = "steamkit")]
+                Inner::Live(bot) => bot.lock_recover().invalidate_owned_games(),
+            }
+        }
+        let granted_set: std::collections::HashSet<u32> = granted.iter().copied().collect();
         let lines: Vec<String> = app_ids
             .iter()
             .map(|id| {
-                if granted.contains(id) {
+                if granted_set.contains(id) {
                     format!("app/{id} | license granted")
                 } else {
                     format!("app/{id} | not granted (already owned or not free)")
@@ -3785,12 +4183,18 @@ impl CmdBotApi for BotHandle {
 
 struct Global;
 impl GlobalApi for Global {
-    fn version(&self) -> Result<String, String> { Ok(format!("XinuRustyFarm {VERSION}")) }
+    fn version(&self) -> Result<String, String> {
+        Ok(format!("XinuRustyFarm {VERSION}"))
+    }
     fn help(&self) -> Result<String, String> {
         Ok("Commands: status, start, stop, pause, resume, restart, 2fa, addlicense, owns, version, help, exit, update".into())
     }
-    fn exit(&self) -> Result<String, String> { Err("Exit is only available from the console.".into()) }
-    fn update(&self) -> Result<String, String> { Err("Self-update is disabled in XinuRustyFarm.".into()) }
+    fn exit(&self) -> Result<String, String> {
+        Err("Exit is only available from the console.".into())
+    }
+    fn update(&self) -> Result<String, String> {
+        Err("Self-update is disabled in XinuRustyFarm.".into())
+    }
     /// ENCRYPT/HASH (owner-only, deliberately absent from the panel
     /// commands help): the crypto itself is ASF's ArchiCryptoHelper
     /// port, the same code the IPC Encrypt/Hash endpoints use. An
@@ -3805,9 +4209,7 @@ impl GlobalApi for Global {
                     )
                 })?;
                 xrf_config::crypto::encrypt(parsed, text).ok_or_else(|| {
-                    format!(
-                        "Encryption method {method} is not available on this platform."
-                    )
+                    format!("Encryption method {method} is not available on this platform.")
                 })
             }
             Command::Hash { method, text } => {
@@ -3830,9 +4232,7 @@ fn parse_crypto_method(method: &str) -> Option<u8> {
         "protecteddataforcurrentuser" | "2" => {
             Some(xrf_config::e_crypto_method::PROTECTED_DATA_FOR_CURRENT_USER)
         }
-        "environmentvariable" | "3" => {
-            Some(xrf_config::e_crypto_method::ENVIRONMENT_VARIABLE)
-        }
+        "environmentvariable" | "3" => Some(xrf_config::e_crypto_method::ENVIRONMENT_VARIABLE),
         "file" | "4" => Some(xrf_config::e_crypto_method::FILE),
         _ => None,
     }
@@ -3859,19 +4259,26 @@ impl BotResolver for Resolver<'_> {
         (&h.name, h.as_ref())
     }
     fn bot(&self, name: &str) -> Option<&dyn CmdBotApi> {
-        self.handles.iter()
+        self.handles
+            .iter()
             .find(|h| h.name.eq_ignore_ascii_case(name))
             .map(|h| h.as_ref() as &dyn CmdBotApi)
     }
     fn bot_with_name(&self, name: &str) -> Option<(String, &dyn CmdBotApi)> {
-        self.handles.iter()
+        self.handles
+            .iter()
             .find(|h| h.name.eq_ignore_ascii_case(name))
             .map(|h| (h.name.clone(), h.as_ref() as &dyn CmdBotApi))
     }
     fn all_bots(&self) -> Vec<(String, &dyn CmdBotApi)> {
-        self.handles.iter().map(|h| (h.name.clone(), h.as_ref() as &dyn CmdBotApi)).collect()
+        self.handles
+            .iter()
+            .map(|h| (h.name.clone(), h.as_ref() as &dyn CmdBotApi))
+            .collect()
     }
-    fn global(&self) -> &dyn GlobalApi { &self.global }
+    fn global(&self) -> &dyn GlobalApi {
+        &self.global
+    }
 }
 
 /// LOOT/TRANSFER need two bots at once (sender + destination), which
@@ -3923,7 +4330,10 @@ fn run_transfer_family(
         cmd,
         Command::Loot { .. }
             | Command::TransferAdvanced { .. }
-            | Command::Transfer { destination: Some(_), .. }
+            | Command::Transfer {
+                destination: Some(_),
+                ..
+            }
     );
     if !handled {
         return None;
@@ -3933,9 +4343,7 @@ fn run_transfer_family(
     if receiving_access < xrf_commands::access::FAMILY_SHARING {
         return Some(String::new());
     }
-    let find = |name: &str| {
-        handles.iter().find(|h| h.name.eq_ignore_ascii_case(name))
-    };
+    let find = |name: &str| handles.iter().find(|h| h.name.eq_ignore_ascii_case(name));
     // Comma-separated source lists (ASF fan-out): each name
     // resolves independently — XRF means every bot except the
     // destination, a known bot runs (gated per bot in `run`), and
@@ -3943,9 +4351,7 @@ fn run_transfer_family(
     // the whole command silently doing nothing (the old single
     // lookup of "bot1,bot2" matched no bot and replied empty).
     // Repeated names run once.
-    let sources = |target: &str,
-                   dest: &Arc<BotHandle>|
-     -> Vec<Result<Arc<BotHandle>, String>> {
+    let sources = |target: &str, dest: &Arc<BotHandle>| -> Vec<Result<Arc<BotHandle>, String>> {
         let mut out: Vec<Result<Arc<BotHandle>, String>> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         for part in target.split(',').map(str::trim).filter(|n| !n.is_empty()) {
@@ -3965,16 +4371,12 @@ fn run_transfer_family(
                 seen.push(part.to_owned());
                 match find(part) {
                     Some(h) => out.push(Ok(h.clone())),
-                    None => out.push(Err(format!(
-                        "<XRF> Couldn't find any bot named {part}!"
-                    ))),
+                    None => out.push(Err(format!("<XRF> Couldn't find any bot named {part}!"))),
                 }
             }
         }
         if out.is_empty() {
-            out.push(Err(format!(
-                "<XRF> Couldn't find any bot named {target}!"
-            )));
+            out.push(Err(format!("<XRF> Couldn't find any bot named {target}!")));
         }
         out
     };
@@ -4002,7 +4404,10 @@ fn run_transfer_family(
         format!("<{}> {text}", source.name)
     };
     match cmd {
-        Command::Transfer { target, destination } => {
+        Command::Transfer {
+            target,
+            destination,
+        } => {
             let dest_name = destination.as_deref()?;
             let Some(dest) = find(dest_name) else {
                 return Some(format!("<XRF> Couldn't find any bot named {dest_name}!"));
@@ -4019,7 +4424,11 @@ fn run_transfer_family(
                 .collect();
             Some(lines.join("\n"))
         }
-        Command::TransferAdvanced { target, args, variant } => {
+        Command::TransferAdvanced {
+            target,
+            args,
+            variant,
+        } => {
             if *variant == '&' {
                 return Some(
                     "<XRF> transfer& (rarity-based transfer) is not supported by XinuRustyFarm."
@@ -4052,7 +4461,11 @@ fn run_transfer_family(
                 .collect();
             Some(lines.join("\n"))
         }
-        Command::Loot { target, args, variant } => {
+        Command::Loot {
+            target,
+            args,
+            variant,
+        } => {
             if *variant == '&' {
                 return Some(
                     "<XRF> loot& (rarity-based loot) is not supported by XinuRustyFarm.".into(),
@@ -4060,7 +4473,7 @@ fn run_transfer_family(
             }
             // ASF loots to the master account's bot: the bot whose
             // SteamID is the configured SteamOwnerID.
-            let owner = *STEAM_OWNER_ID.lock().unwrap();
+            let owner = *STEAM_OWNER_ID.lock_recover();
             let dest = handles.iter().find(|h| h.steam_id() == Some(owner));
             let Some(dest) = dest else {
                 return Some(
@@ -4108,13 +4521,9 @@ fn run_transfer_family(
 /// exactly like ASF's IPC controllers. Production callers use this;
 /// it is a thin wrapper over [`run_command_with_access`].
 fn run_command(handles: &[Arc<BotHandle>], text: &str) -> Result<String, String> {
-    run_command_with_access(
-        handles,
-        0,
-        text,
-        xrf_commands::access::OWNER,
-        &|_| xrf_commands::access::OWNER,
-    )
+    run_command_with_access(handles, 0, text, xrf_commands::access::OWNER, &|_| {
+        xrf_commands::access::OWNER
+    })
 }
 
 /// Run a command for a caller with limited access (the shape a
@@ -4158,7 +4567,11 @@ fn run_command_with_access(
     ) {
         return Ok(reply);
     }
-    let resolver = Resolver { handles, current, global: Global };
+    let resolver = Resolver {
+        handles,
+        current,
+        global: Global,
+    };
     Ok(xrf_commands::execute_with_access(
         &cmd,
         &resolver,
@@ -4180,11 +4593,18 @@ static LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 fn elog(message: &str) {
     println!("{message}");
     let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let tod = secs % 86_400;
-    let line = format!("{:02}:{:02}:{:02} {message}", tod / 3600, (tod % 3600) / 60, tod % 60);
+    let line = format!(
+        "{:02}:{:02}:{:02} {message}",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    );
     let seq = LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let mut buffer = LOG_BUFFER.lock().unwrap();
+    let mut buffer = LOG_BUFFER.lock_recover();
     buffer.push_back((seq, secs, line));
     while buffer.len() > 500 {
         buffer.pop_front();
@@ -4232,6 +4652,19 @@ fn valid_bot_name_inner(name: &str, allow_route_chars: bool) -> bool {
     if name.eq_ignore_ascii_case("XRF") || name.eq_ignore_ascii_case("new") {
         return false;
     }
+    // Windows-reserved device names (minor): <name>.json for a bot
+    // named CON is still CON on Windows. Existing bots grandfathered
+    // via upsert/rename paths.
+    {
+        let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem[3..].chars().all(|c| ('1'..='9').contains(&c)))
+        {
+            return false;
+        }
+    }
     if name == "." || name == ".." || name.ends_with('.') {
         return false;
     }
@@ -4240,7 +4673,10 @@ fn valid_bot_name_inner(name: &str, allow_route_chars: bool) -> bool {
     }
     !name.chars().any(|c| {
         c.is_control()
-            || matches!(c, '/' | '\\' | ',' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            || matches!(
+                c,
+                '/' | '\\' | ',' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
             || (!allow_route_chars && matches!(c, '#' | '%' | ';'))
     })
 }
@@ -4265,10 +4701,7 @@ fn rename_bot_file(from: &Path, to: &Path) -> std::io::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "bot".to_owned());
-    let tmp = to.with_file_name(format!(
-        ".{file_name}.tmp.rename-{}",
-        std::process::id()
-    ));
+    let tmp = to.with_file_name(format!(".{file_name}.tmp.rename-{}", std::process::id()));
     if tmp.exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -4285,7 +4718,7 @@ fn rename_bot_file(from: &Path, to: &Path) -> std::io::Result<()> {
 
 fn bot_name_lock(name: &str) -> Arc<Mutex<()>> {
     let key = name.to_ascii_lowercase();
-    let mut locks = BOT_NAME_LOCKS.lock().unwrap();
+    let mut locks = BOT_NAME_LOCKS.lock_recover();
     locks.retain(|_, weak| weak.strong_count() > 0);
     if let Some(lock) = locks.get(&key).and_then(|weak| weak.upgrade()) {
         return lock;
@@ -4331,18 +4764,11 @@ fn is_masked(value: Option<&serde_json::Value>) -> bool {
 /// decrypted to plain form (the form the panel contract posts).
 /// Read from the file, not the live handle, so a save never blocks
 /// behind a Guard-parked bot mutex.
-fn stored_bot_config(
-    config_dir: &Path,
-    name: &str,
-) -> Option<xrf_config::BotConfig> {
-    let mut cfg = xrf_config::BotConfig::load(
-        &config_dir.join(format!("{name}.json")),
-    )
-    .ok()??;
+fn stored_bot_config(config_dir: &Path, name: &str) -> Option<xrf_config::BotConfig> {
+    let mut cfg = xrf_config::BotConfig::load(&config_dir.join(format!("{name}.json"))).ok()??;
     if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
         if let Some(stored) = cfg.steam_password.take() {
-            cfg.steam_password =
-                xrf_config::crypto::decrypt(cfg.password_format, &stored);
+            cfg.steam_password = xrf_config::crypto::decrypt(cfg.password_format, &stored);
         }
     }
     Some(cfg)
@@ -4351,10 +4777,7 @@ fn stored_bot_config(
 /// Find a stored bot config with the same SteamLogin: the panel
 /// copy path posts the source bot masked config under a new name,
 /// and the secrets must follow the account, not leak or vanish.
-fn stored_bot_config_by_login(
-    config_dir: &Path,
-    login: &str,
-) -> Option<xrf_config::BotConfig> {
+fn stored_bot_config_by_login(config_dir: &Path, login: &str) -> Option<xrf_config::BotConfig> {
     let entries = std::fs::read_dir(config_dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -4405,10 +4828,12 @@ struct IpcBots {
 
 impl IpcBots {
     fn snapshot(&self) -> Vec<Arc<BotHandle>> {
-        self.handles.lock().unwrap().clone()
+        self.handles.lock_recover().clone()
     }
     fn find(&self, name: &str) -> Option<Arc<BotHandle>> {
-        self.snapshot().into_iter().find(|h| h.name.eq_ignore_ascii_case(name))
+        self.snapshot()
+            .into_iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
     }
     fn make_handle(&self, name: &str, cfg: xrf_config::BotConfig) -> Arc<BotHandle> {
         // Contract: cfg.steam_password is PLAIN here. The panel posts
@@ -4438,7 +4863,12 @@ impl IpcBots {
             BotHandle::fake_in(name.to_owned(), cfg, ma, self.config_dir.clone())
         };
         register_peer(&handle);
-        handle.configure_farming(&self.global_blacklist, self.max_farming_time, self.farming_delay, self.min_farming_delay_after_block);
+        handle.configure_farming(
+            &self.global_blacklist,
+            self.max_farming_time,
+            self.farming_delay,
+            self.min_farming_delay_after_block,
+        );
         handle.set_guard_code(self.guard_code.clone());
         handle.arm_mafile_code();
         handle
@@ -4490,7 +4920,7 @@ fn rollback_new_bot(
     // Serialize against a recreate/upsert/delete of the same name
     // so file removal cannot race the new bot files.
     let name_lock = bot_name_lock(name);
-    let _name_guard = name_lock.lock().unwrap();
+    let _name_guard = name_lock.lock_recover();
     // Retire first: a start still in flight for this bot must not
     // persist session files or arm its loop once it finishes (the
     // start path checks the flag, under the db lock taken below).
@@ -4507,7 +4937,7 @@ fn rollback_new_bot(
         }
     }
     {
-        let mut hs = handles.lock().unwrap();
+        let mut hs = handles.lock_recover();
         // Remove only THIS handle: after a panel Cancel the user may
         // already have re-created a bot under the same name, and that
         // new bot's registration and files are not ours to roll back.
@@ -4570,10 +5000,12 @@ impl IpcBotApi for IpcBots {
         self.snapshot().iter().map(|h| h.name.clone()).collect()
     }
     fn bot_status(&self, name: &str) -> Option<BotStatus> {
-        self.find(name).map(|h| BotStatus::new(h.name.clone(), h.is_running()))
+        self.find(name)
+            .map(|h| BotStatus::new(h.name.clone(), h.is_running()))
     }
     fn start_bot(&self, name: &str) -> Result<bool, String> {
-        let h = self.find(name)
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         // Explicit Start: also clears the persistent stopped-by-user
         // marker (see BotHandle::start_by_user).
@@ -4584,7 +5016,8 @@ impl IpcBotApi for IpcBots {
         result
     }
     fn stop_bot(&self, name: &str) -> Result<bool, String> {
-        let h = self.find(name)
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         // Explicit Stop: persistent — the bot stays stopped across
         // process restarts until an explicit Start.
@@ -4606,7 +5039,8 @@ impl IpcBotApi for IpcBots {
         query: &str,
         exclude: &[u32],
     ) -> Result<Vec<(u32, String)>, String> {
-        let h = self.find(name)
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         Ok(h.picker_game_search(query, exclude))
     }
@@ -4616,7 +5050,8 @@ impl IpcBotApi for IpcBots {
         permanent: bool,
         resume_in_seconds: u32,
     ) -> Result<bool, String> {
-        let h = self.find(name)
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         if resume_in_seconds > 0 {
             CmdBotApi::pause_timed(h.as_ref(), Some(u64::from(resume_in_seconds))).map(|_| true)
@@ -4625,7 +5060,8 @@ impl IpcBotApi for IpcBots {
         }
     }
     fn resume_bot(&self, name: &str) -> Result<bool, String> {
-        let h = self.find(name)
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         CmdBotApi::resume(h.as_ref()).map(|_| true)
     }
@@ -4702,6 +5138,22 @@ impl IpcBotApi for IpcBots {
                 }
             }
         }
+        // #12 null-password fix: posting SteamPassword: null for an
+        // existing bot preserves the stored password (like the
+        // mask); only an explicit empty string clears it.
+        if config
+            .get("SteamPassword")
+            .map(|v| v.is_null())
+            .unwrap_or(false)
+        {
+            if let Some(stored) = stored_bot_config(&self.config_dir, name) {
+                if let Some(plain) = stored.steam_password {
+                    if let Some(obj) = config.as_object_mut() {
+                        obj.insert("SteamPassword".into(), serde_json::Value::String(plain));
+                    }
+                }
+            }
+        }
         let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         let cfg = xrf_config::BotConfig::from_json(&text)
             .map_err(|e| format!("Invalid bot config: {e}"))?;
@@ -4728,8 +5180,36 @@ impl IpcBotApi for IpcBots {
         let save_text = if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             let mut save_cfg = cfg.clone();
             if let Some(plain) = save_cfg.steam_password.take() {
-                save_cfg.steam_password =
-                    xrf_config::crypto::encrypt(save_cfg.password_format, &plain);
+                // #12: unchanged password + format preserves the
+                // stored encrypted value byte-for-byte; encryption
+                // failure is an honest error before any write, never
+                // a null password in the saved file.
+                let stored = stored_bot_config(&self.config_dir, name);
+                let preserved = match &stored {
+                    Some(stored)
+                        if stored.password_format == cfg.password_format
+                            && stored.steam_password.as_deref() == Some(plain.as_str()) =>
+                    {
+                        let path = self.config_dir.join(format!("{name}.json"));
+                        xrf_config::read_string_capped(&path, xrf_config::MAX_CONFIG_FILE_BYTES)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                            .and_then(|v| {
+                                v.get("SteamPassword")
+                                    .and_then(|p| p.as_str())
+                                    .map(str::to_owned)
+                            })
+                    }
+                    _ => None,
+                };
+                save_cfg.steam_password = Some(match preserved {
+                    Some(stored) => stored,
+                    None => xrf_config::crypto::encrypt(save_cfg.password_format, &plain)
+                        .ok_or_else(|| {
+                            "Couldn't encrypt the password with the configured PasswordFormat; config unchanged."
+                                .to_string()
+                        })?,
+                });
             }
             serde_json::to_string_pretty(&save_cfg).map_err(|e| e.to_string())?
         } else {
@@ -4749,12 +5229,9 @@ impl IpcBotApi for IpcBots {
         }
         let outcome = {
             let name_lock = bot_name_lock(name);
-            let _name_guard = name_lock.lock().unwrap();
-            xrf_config::atomic_write(
-                &self.config_dir.join(format!("{name}.json")),
-                &save_text,
-            )
-            .map_err(|e| format!("Couldn't save the config for {name}: {e}"))?;
+            let _name_guard = name_lock.lock_recover();
+            xrf_config::atomic_write(&self.config_dir.join(format!("{name}.json")), &save_text)
+                .map_err(|e| format!("Couldn't save the config for {name}: {e}"))?;
             // A brand-new bot (no handle registered under this name) is
             // gated on its first logon, per the user's request: the create
             // call must not report success for a bot that never connects.
@@ -4790,8 +5267,7 @@ impl IpcBotApi for IpcBots {
                         elog(&format!(
                             "Bot {name} config saved; enabled in place and started."
                         ));
-                        in_place_outcome =
-                            Some(UpsertOutcome::Background(existing.clone(), epoch));
+                        in_place_outcome = Some(UpsertOutcome::Background(existing.clone(), epoch));
                     } else {
                         elog(&format!(
                             "Bot {name} config saved; applied in place, session kept (no restart)."
@@ -4810,7 +5286,7 @@ impl IpcBotApi for IpcBots {
                 let mut carry_pause = false;
                 let mut carry_auth_terminal = false;
                 if let Some(old) = &existing {
-                    carry_pause = *old.paused.lock().unwrap();
+                    carry_pause = *old.paused.lock_recover();
                     // The InvalidPassword latch carries over unless
                     // the credentials themselves changed: a proxy or
                     // presentation edit must not resume automatic
@@ -4834,7 +5310,7 @@ impl IpcBotApi for IpcBots {
                     handle.mark_queued();
                 }
                 {
-                    let mut handles = self.handles.lock().unwrap();
+                    let mut handles = self.handles.lock_recover();
                     // Identity-checked swap: replace the exact old
                     // handle we quiesced, not whatever a racing
                     // operation may have registered since.
@@ -4858,9 +5334,7 @@ impl IpcBotApi for IpcBots {
                 if enabled && is_new && !handle.is_stopped_by_user() {
                     UpsertOutcome::Gate(handle)
                 } else if enabled && !handle.is_stopped_by_user() {
-                    let epoch = handle
-                        .start_epoch
-                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let epoch = handle.start_epoch.load(std::sync::atomic::Ordering::SeqCst);
                     UpsertOutcome::Background(handle, epoch)
                 } else {
                     if enabled {
@@ -4874,216 +5348,210 @@ impl IpcBotApi for IpcBots {
         };
         match outcome {
             UpsertOutcome::Gate(handle) => {
-
-            // Wait for the first logon outcome (the XRF-ui create dialog
-            // shows its spinner for exactly this wait). On failure or
-            // timeout the creation is rolled back: a bot that could not
-            // connect is not added.
-            let (tx, rx) = std::sync::mpsc::channel();
-            let start_handle = handle.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(start_handle.start_inner());
-            });
-            // The wait also ends early, as a success, when the logon
-            // reaches the Steam Guard step: reaching it proves the
-            // credentials are right, and the code itself can only be
-            // entered once the bot exists (the panel input prompt, the
-            // IPC input endpoint, or the headless code file) — the
-            // start thread keeps running in the background meanwhile.
-            // The 150-second budget only burns while the logon is NOT
-            // parked at a Steam Guard step: waiting for the user (an app
-            // approval above all) can legitimately take minutes, so the
-            // clock pauses during a device-confirmation wait; a
-            // 2-hour absolute ceiling (not the 10-minute hard
-            // deadline) bounds the whole gate, so an abandoned Guard
-            // wait still ends eventually (audit #3 finding 2).
-            let gate_start = std::time::Instant::now();
-            let hard_deadline = gate_start + std::time::Duration::from_secs(600);
-            // The hard deadline above bounds the non-Guard phases; a
-            // logon parked at a Steam Guard step is bounded only by
-            // this ceiling (finding 2).
-            let absolute_ceiling = gate_start + std::time::Duration::from_secs(7200);
-            let mut last_wait = gate_start;
-            let mut gate_outcome: Option<Result<String, String>> = None;
-            let mut gate_removed = false;
-            let mut gate_replaced = false;
-            // The gate passed at a Guard-code wait, not at a
-            // completed logon: the start thread is still running
-            // and a watcher (below) owns its outcome.
-            let mut gate_via_guard_wait = false;
-            while gate_outcome.is_none() {
-                match rx.recv_timeout(std::time::Duration::from_millis(500)) {
-                    Ok(result) => gate_outcome = Some(result),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        // Audit #3 finding 3: if the bot was deleted
-                        // while the gate was waiting, end the gate now
-                        // with an accurate log line instead of idling
-                        // to a deadline and then reporting a rollback
-                        // that never happened. No rollback action is
-                        // taken: the removal already handled the
-                        // files. Audit #4 finding 2: a handle that
-                        // was REPLACED by a newer config save (same
-                        // name, new handle, not retired) is a
-                        // different case with its own log line; it
-                        // also ends the gate without a rollback,
-                        // because the replacement save runs its own
-                        // start.
-                        let (removed, replaced) = {
-                            let handles = self.handles.lock().unwrap();
-                            let ours_present = handles
-                                .iter()
-                                .any(|h| std::ptr::eq(h.as_ref(), handle.as_ref()));
-                            if ours_present {
-                                (false, false)
-                            } else if handle.is_retired()
-                                || !handles
+                // Wait for the first logon outcome (the XRF-ui create dialog
+                // shows its spinner for exactly this wait). On failure or
+                // timeout the creation is rolled back: a bot that could not
+                // connect is not added.
+                let (tx, rx) = std::sync::mpsc::channel();
+                let start_handle = handle.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(start_handle.start_inner());
+                });
+                // The wait also ends early, as a success, when the logon
+                // reaches the Steam Guard step: reaching it proves the
+                // credentials are right, and the code itself can only be
+                // entered once the bot exists (the panel input prompt, the
+                // IPC input endpoint, or the headless code file) — the
+                // start thread keeps running in the background meanwhile.
+                // The 150-second budget only burns while the logon is NOT
+                // parked at a Steam Guard step: waiting for the user (an app
+                // approval above all) can legitimately take minutes, so the
+                // clock pauses during a device-confirmation wait; a
+                // 2-hour absolute ceiling (not the 10-minute hard
+                // deadline) bounds the whole gate, so an abandoned Guard
+                // wait still ends eventually (audit #3 finding 2).
+                let gate_start = std::time::Instant::now();
+                let hard_deadline = gate_start + std::time::Duration::from_secs(600);
+                // The hard deadline above bounds the non-Guard phases; a
+                // logon parked at a Steam Guard step is bounded only by
+                // this ceiling (finding 2).
+                let absolute_ceiling = gate_start + std::time::Duration::from_secs(7200);
+                let mut last_wait = gate_start;
+                let mut gate_outcome: Option<Result<String, String>> = None;
+                let mut gate_removed = false;
+                let mut gate_replaced = false;
+                // The gate passed at a Guard-code wait, not at a
+                // completed logon: the start thread is still running
+                // and a watcher (below) owns its outcome.
+                let mut gate_via_guard_wait = false;
+                while gate_outcome.is_none() {
+                    match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                        Ok(result) => gate_outcome = Some(result),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            // Audit #3 finding 3: if the bot was deleted
+                            // while the gate was waiting, end the gate now
+                            // with an accurate log line instead of idling
+                            // to a deadline and then reporting a rollback
+                            // that never happened. No rollback action is
+                            // taken: the removal already handled the
+                            // files. Audit #4 finding 2: a handle that
+                            // was REPLACED by a newer config save (same
+                            // name, new handle, not retired) is a
+                            // different case with its own log line; it
+                            // also ends the gate without a rollback,
+                            // because the replacement save runs its own
+                            // start.
+                            let (removed, replaced) = {
+                                let handles = self.handles.lock_recover();
+                                let ours_present = handles
                                     .iter()
-                                    .any(|h| h.name.eq_ignore_ascii_case(name))
-                            {
-                                (true, false)
-                            } else {
-                                (false, true)
+                                    .any(|h| std::ptr::eq(h.as_ref(), handle.as_ref()));
+                                if ours_present {
+                                    (false, false)
+                                } else if handle.is_retired()
+                                    || !handles.iter().any(|h| h.name.eq_ignore_ascii_case(name))
+                                {
+                                    (true, false)
+                                } else {
+                                    (false, true)
+                                }
+                            };
+                            if removed {
+                                gate_removed = true;
+                                gate_outcome = Some(Ok(String::new()));
+                                continue;
                             }
-                        };
-                        if removed {
-                            gate_removed = true;
-                            gate_outcome = Some(Ok(String::new()));
-                            continue;
-                        }
-                        if replaced {
-                            gate_replaced = true;
-                            gate_outcome = Some(Ok(String::new()));
-                            continue;
-                        }
-                        let probe = handle.awaiting_input_probe();
-                        let now = std::time::Instant::now();
-                        if probe == 3 || probe == 5 {
-                            elog(&format!(
+                            if replaced {
+                                gate_replaced = true;
+                                gate_outcome = Some(Ok(String::new()));
+                                continue;
+                            }
+                            let probe = handle.awaiting_input_probe();
+                            let now = std::time::Instant::now();
+                            if probe == 3 || probe == 5 {
+                                elog(&format!(
                                 "Bot {name} is waiting for Steam Guard input: credentials accepted, creation approved."
                             ));
-                            gate_via_guard_wait = true;
-                            gate_outcome = Some(Ok(String::new()));
-                        } else if probe == 6 {
-                            // Waiting for the user to approve the logon
-                            // in the Steam app: keep waiting without
-                            // burning the failure budget, and without
-                            // the 10-minute hard deadline firing either
-                            // (finding 2) — only the 2-hour absolute
-                            // ceiling bounds a Guard wait.
-                            last_wait = now;
-                            if now >= absolute_ceiling {
+                                gate_via_guard_wait = true;
+                                gate_outcome = Some(Ok(String::new()));
+                            } else if probe == 6 {
+                                // Waiting for the user to approve the logon
+                                // in the Steam app: keep waiting without
+                                // burning the failure budget, and without
+                                // the 10-minute hard deadline firing either
+                                // (finding 2) — only the 2-hour absolute
+                                // ceiling bounds a Guard wait.
+                                last_wait = now;
+                                if now >= absolute_ceiling {
+                                    gate_outcome = Some(Err(String::from("timeout")));
+                                }
+                            } else if now >= hard_deadline
+                                || now.duration_since(last_wait)
+                                    >= std::time::Duration::from_secs(150)
+                            {
                                 gate_outcome = Some(Err(String::from("timeout")));
                             }
-                        } else if now >= hard_deadline
-                            || now.duration_since(last_wait)
-                                >= std::time::Duration::from_secs(150)
-                        {
-                            gate_outcome = Some(Err(String::from("timeout")));
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            gate_outcome =
+                                Some(Err(String::from("The start attempt ended unexpectedly.")));
                         }
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        gate_outcome = Some(Err(String::from(
-                            "The start attempt ended unexpectedly.",
-                        )));
-                    }
                 }
-            }
-            if gate_removed {
-                elog(&format!(
+                if gate_removed {
+                    elog(&format!(
                     "Bot {name} creation gate ended: the bot was removed while its first logon was still being awaited."
                 ));
-            }
-            if gate_replaced {
-                elog(&format!(
+                }
+                if gate_replaced {
+                    elog(&format!(
                     "Bot {name} creation gate ended: the bot was replaced by a newer config save, so the gate no longer applies."
                 ));
-            }
-            match gate_outcome.unwrap() {
-                Ok(_) => {
-                    if gate_via_guard_wait {
-                        // The user rule is failure = no bot, no
-                        // file — and that includes a logon that
-                        // fails AFTER the Guard wait let creation
-                        // through (wrong code, Steam refusal,
-                        // abandonment). A watcher owns the start
-                        // thread outcome: success ends it; failure
-                        // rolls the creation back exactly like a
-                        // gate failure. A deliberate user Stop or a
-                        // delete/replace meanwhile is the user
-                        // taking over, never a rollback trigger.
-                        let handles = self.handles.clone();
-                        let config_dir = self.config_dir.clone();
-                        let name = name.to_owned();
-                        let handle = handle.clone();
-                        std::thread::spawn(move || {
-                            let deadline = std::time::Instant::now()
-                                + std::time::Duration::from_secs(7200);
-                            loop {
-                                match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-                                    Ok(Ok(_)) => return,
-                                    Ok(Err(reason)) => {
-                                        if handle.is_retired()
-                                            || handle.is_stopped_by_user()
-                                        {
-                                            return;
-                                        }
-                                        elog(&format!(
+                }
+                match gate_outcome.unwrap() {
+                    Ok(_) => {
+                        if gate_via_guard_wait {
+                            // The user rule is failure = no bot, no
+                            // file — and that includes a logon that
+                            // fails AFTER the Guard wait let creation
+                            // through (wrong code, Steam refusal,
+                            // abandonment). A watcher owns the start
+                            // thread outcome: success ends it; failure
+                            // rolls the creation back exactly like a
+                            // gate failure. A deliberate user Stop or a
+                            // delete/replace meanwhile is the user
+                            // taking over, never a rollback trigger.
+                            let handles = self.handles.clone();
+                            let config_dir = self.config_dir.clone();
+                            let name = name.to_owned();
+                            let handle = handle.clone();
+                            std::thread::spawn(move || {
+                                let deadline = std::time::Instant::now()
+                                    + std::time::Duration::from_secs(7200);
+                                loop {
+                                    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                                        Ok(Ok(_)) => return,
+                                        Ok(Err(reason)) => {
+                                            if handle.is_retired() || handle.is_stopped_by_user() {
+                                                return;
+                                            }
+                                            elog(&format!(
                                             "Bot {name} first logon failed after the Steam Guard wait ({reason}); rolling the creation back."
                                         ));
-                                        rollback_new_bot(&handles, &config_dir, &name, &handle);
-                                        return;
-                                    }
-                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                        if !handle.is_retired()
-                                            && !handle.is_stopped_by_user()
-                                            && !handle.is_running()
-                                        {
-                                            rollback_new_bot(
-                                                &handles,
-                                                &config_dir,
-                                                &name,
-                                                &handle,
-                                            );
-                                        }
-                                        return;
-                                    }
-                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                        if handle.is_retired()
-                                            || handle.is_stopped_by_user()
-                                            || handle.is_running()
-                                        {
+                                            rollback_new_bot(&handles, &config_dir, &name, &handle);
                                             return;
                                         }
-                                        if std::time::Instant::now() >= deadline {
-                                            elog(&format!(
+                                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                            if !handle.is_retired()
+                                                && !handle.is_stopped_by_user()
+                                                && !handle.is_running()
+                                            {
+                                                rollback_new_bot(
+                                                    &handles,
+                                                    &config_dir,
+                                                    &name,
+                                                    &handle,
+                                                );
+                                            }
+                                            return;
+                                        }
+                                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                            if handle.is_retired()
+                                                || handle.is_stopped_by_user()
+                                                || handle.is_running()
+                                            {
+                                                return;
+                                            }
+                                            if std::time::Instant::now() >= deadline {
+                                                elog(&format!(
                                                 "Bot {name} Steam Guard wait abandoned; rolling the creation back."
                                             ));
-                                            rollback_new_bot(
-                                                &handles,
-                                                &config_dir,
-                                                &name,
-                                                &handle,
-                                            );
-                                            return;
+                                                rollback_new_bot(
+                                                    &handles,
+                                                    &config_dir,
+                                                    &name,
+                                                    &handle,
+                                                );
+                                                return;
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        });
+                            });
+                        }
+                        Ok(true)
                     }
-                    Ok(true)
-                }
-                Err(reason) if reason == "timeout" => {
-                    rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
-                    Err(format!(
+                    Err(reason) if reason == "timeout" => {
+                        rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
+                        Err(format!(
                         "Timed out waiting for bot {name} to connect (Steam Guard not completed in time). The bot was not added."
                     ))
+                    }
+                    Err(reason) => {
+                        rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
+                        Err(reason)
+                    }
                 }
-                Err(reason) => {
-                    rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
-                    Err(reason)
-                }
-            }
             }
             UpsertOutcome::Background(handle, epoch) => {
                 // ASF connects a freshly saved bot in the background; the
@@ -5099,10 +5567,12 @@ impl IpcBotApi for IpcBots {
     }
     fn delete_bot(&self, name: &str) -> Result<bool, String> {
         let name_lock = bot_name_lock(name);
-        let _name_guard = name_lock.lock().unwrap();
+        let _name_guard = name_lock.lock_recover();
         let removed = {
-            let mut handles = self.handles.lock().unwrap();
-            handles.iter().position(|h| h.name.eq_ignore_ascii_case(name))
+            let mut handles = self.handles.lock_recover();
+            handles
+                .iter()
+                .position(|h| h.name.eq_ignore_ascii_case(name))
                 .map(|pos| handles.remove(pos))
         };
         let handle = removed.ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
@@ -5132,7 +5602,7 @@ impl IpcBotApi for IpcBots {
             let _ = handle.stop_inner();
             handle.kill_loop();
             if let Some(id) = handle.steam_id() {
-                ALL_BOT_IDS.lock().unwrap().remove(&id);
+                ALL_BOT_IDS.lock_recover().remove(&id);
             }
         });
         if undeleted.is_empty() {
@@ -5147,15 +5617,14 @@ impl IpcBotApi for IpcBots {
         }
     }
     fn two_factor_token(&self, name: &str) -> Result<String, String> {
-        let h = self.find(name)
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         CmdBotApi::two_factor_auth(h.as_ref())
     }
-    fn two_factor_confirmations(
-        &self,
-        name: &str,
-    ) -> Result<Vec<serde_json::Value>, String> {
-        let h = self.find(name)
+    fn two_factor_confirmations(&self, name: &str) -> Result<Vec<serde_json::Value>, String> {
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         Ok(h.confirmations()?.iter().map(|c| c.to_xrf_json()).collect())
     }
@@ -5166,7 +5635,8 @@ impl IpcBotApi for IpcBots {
         creator_ids: Option<Vec<u64>>,
         accepted_type: Option<i32>,
     ) -> Result<Vec<serde_json::Value>, String> {
-        let h = self.find(name)
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         Ok(h.handle_confirmations(accept, creator_ids, accepted_type)?
             .iter()
@@ -5178,22 +5648,50 @@ impl IpcBotApi for IpcBots {
         name: &str,
         authenticator: serde_json::Value,
     ) -> Result<bool, String> {
-        let h = self.find(name)
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         h.import_authenticator(&authenticator)
     }
     fn two_factor_remove(&self, name: &str) -> Result<String, String> {
-        let h = self.find(name)
+        let h = self
+            .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
         h.remove_authenticator()
     }
     fn log_entries(&self) -> Vec<(u64, u64, String)> {
-        LOG_BUFFER.lock().unwrap().iter().cloned().collect()
+        LOG_BUFFER.lock_recover().iter().cloned().collect()
+    }
+    fn log_entries_since(&self, seq: u64) -> Vec<(u64, u64, String)> {
+        LOG_BUFFER
+            .lock_recover()
+            .iter()
+            .filter(|e| e.0 > seq)
+            .cloned()
+            .collect()
+    }
+    fn log_entries_page(&self, count: usize, last_at: u64) -> (u64, Vec<(u64, u64, String)>) {
+        let buffer = LOG_BUFFER.lock_recover();
+        let total = buffer.back().map(|e| e.0).unwrap_or(0);
+        let end = if last_at == 0 || last_at > total {
+            total
+        } else {
+            last_at
+        };
+        let mut picked: Vec<(u64, u64, String)> = buffer
+            .iter()
+            .filter(|e| e.0 <= end)
+            .rev()
+            .take(count.max(1))
+            .cloned()
+            .collect();
+        picked.reverse();
+        (total, picked)
     }
     fn global_config(&self) -> Option<serde_json::Value> {
         // Masked copy only; the cache keeps the stored form for
         // stored_ipc_password and masked-save substitution.
-        let mut value = self.global_config.lock().unwrap().clone();
+        let mut value = self.global_config.lock_recover().clone();
         mask_secret_fields(&mut value, GLOBAL_SECRET_FIELDS);
         Some(value)
     }
@@ -5207,13 +5705,16 @@ impl IpcBotApi for IpcBots {
         // live-password mismatch. An invalid IPCPasswordFormat is
         // rejected by GlobalConfig::from_json before anything is
         // written.
-        let _save_guard = self.global_config_lock.lock().unwrap();
+        let _save_guard = self.global_config_lock.lock_recover();
         let mut config = config;
         let ipc_password_was_masked = is_masked(config.get("IPCPassword"));
         // Masked secrets keep the stored values (see MASKED_SECRET).
-        if GLOBAL_SECRET_FIELDS.iter().any(|f| is_masked(config.get(f))) {
+        if GLOBAL_SECRET_FIELDS
+            .iter()
+            .any(|f| is_masked(config.get(f)))
+        {
             let stored = {
-                let cache = self.global_config.lock().unwrap();
+                let cache = self.global_config.lock_recover();
                 if cache.is_object() {
                     Some(cache.clone())
                 } else {
@@ -5289,18 +5790,16 @@ impl IpcBotApi for IpcBots {
             && parsed.ipc_password_format != xrf_config::e_hashing_method::PLAIN_TEXT
         {
             if let Some(plain) = parsed.ipc_password.take() {
-                parsed.ipc_password = Some(xrf_config::crypto::hash(
-                    parsed.ipc_password_format,
-                    &plain,
-                ));
+                parsed.ipc_password =
+                    Some(xrf_config::crypto::hash(parsed.ipc_password_format, &plain));
             }
         }
         parsed
             .save(&self.config_dir.join("XRF.json"))
             .map_err(|e| format!("Couldn't save XRF.json: {e}"))?;
-        *STEAM_OWNER_ID.lock().unwrap() = parsed.steam_owner_id;
+        *STEAM_OWNER_ID.lock_recover() = parsed.steam_owner_id;
         let password_changed = {
-            let cache = self.global_config.lock().unwrap();
+            let cache = self.global_config.lock_recover();
             cache.is_object()
                 && (cache.get("IPCPassword").and_then(|v| v.as_str())
                     != parsed.ipc_password.as_deref()
@@ -5310,7 +5809,7 @@ impl IpcBotApi for IpcBots {
                         .unwrap_or(0)
                         != u64::from(parsed.ipc_password_format))
         };
-        *self.global_config.lock().unwrap() =
+        *self.global_config.lock_recover() =
             serde_json::to_value(&parsed).unwrap_or(serde_json::Value::Null);
         if password_changed {
             // The IPC layer hot-swaps the live password from
@@ -5325,7 +5824,7 @@ impl IpcBotApi for IpcBots {
         // the hot-swap matches what a restart would load. A
         // non-object cache means the saved form is unknown; leave
         // the live password unchanged then.
-        let cache = self.global_config.lock().unwrap();
+        let cache = self.global_config.lock_recover();
         if !cache.is_object() {
             return None;
         }
@@ -5413,12 +5912,12 @@ impl IpcBotApi for IpcBots {
             (new_name, name)
         };
         let first_lock = bot_name_lock(first);
-        let _first_guard = first_lock.lock().unwrap();
+        let _first_guard = first_lock.lock_recover();
         let second_lock = bot_name_lock(second);
         let _second_guard = if first.eq_ignore_ascii_case(second) {
             None
         } else {
-            Some(second_lock.lock().unwrap())
+            Some(second_lock.lock_recover())
         };
         let old = self
             .find(name)
@@ -5455,7 +5954,11 @@ impl IpcBotApi for IpcBots {
         // case-only rename's "orphans" are the bot's own sidecars.
         if !case_only {
             for suffix in ["tokens.json", "db", "maFile"] {
-                if self.config_dir.join(format!("{new_name}.{suffix}")).exists() {
+                if self
+                    .config_dir
+                    .join(format!("{new_name}.{suffix}"))
+                    .exists()
+                {
                     return Err(format!(
                         "A file {new_name}.{suffix} already exists; remove it before renaming."
                     ));
@@ -5483,12 +5986,11 @@ impl IpcBotApi for IpcBots {
         // Stored form -> plain, the make_handle contract.
         if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             if let Some(stored) = cfg.steam_password.take() {
-                cfg.steam_password =
-                    xrf_config::crypto::decrypt(cfg.password_format, &stored);
+                cfg.steam_password = xrf_config::crypto::decrypt(cfg.password_format, &stored);
             }
         }
         let enabled = cfg.enabled;
-        let was_paused = *old.paused.lock().unwrap();
+        let was_paused = *old.paused.lock_recover();
         // The InvalidPassword latch travels with the bot: renaming
         // must not resume automatic retries against a rejected
         // password.
@@ -5547,7 +6049,7 @@ impl IpcBotApi for IpcBots {
             handle.mark_queued();
         }
         {
-            let mut handles = self.handles.lock().unwrap();
+            let mut handles = self.handles.lock_recover();
             if let Some(pos) = handles
                 .iter()
                 .position(|h| std::ptr::eq(h.as_ref(), old.as_ref()))
@@ -5680,7 +6182,7 @@ fn ma_data_from_json(value: &serde_json::Value) -> Option<MaData> {
 
 fn load_ma_data(config_dir: &Path, bot: &str) -> Option<MaData> {
     let path = config_dir.join(format!("{bot}.maFile"));
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = xrf_config::read_string_capped(&path, xrf_config::MAX_SECRET_FILE_BYTES).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     ma_data_from_json(&value)
 }
@@ -5721,7 +6223,11 @@ fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+        let name = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned();
         if name.is_empty()
             || name.eq_ignore_ascii_case("XRF")
             || name.eq_ignore_ascii_case("AppID")
@@ -5764,7 +6270,8 @@ fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let config_dir = arg_value(&args, "--config").map(PathBuf::from)
+    let config_dir = arg_value(&args, "--config")
+        .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("config"));
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let once = args.iter().any(|a| a == "--once");
@@ -5782,7 +6289,10 @@ async fn main() {
         );
         std::process::exit(1);
     }
-    elog(&format!("XinuRustyFarm {VERSION} — config dir: {}", config_dir.display()));
+    elog(&format!(
+        "XinuRustyFarm {VERSION} — config dir: {}",
+        config_dir.display()
+    ));
     // Owner-only enforcement for secret files already on disk
     // (configs, databases, tokens, maFiles and their backups):
     // saves write 0600, but a file copied in by hand or left by an
@@ -5831,13 +6341,13 @@ async fn main() {
     // Self-update is fully disabled (user decision, 2026-12-06):
     // GlobalConfig.UpdatePeriod is still parsed for ASF config
     // compatibility but never acted on.
-    *STEAM_OWNER_ID.lock().unwrap() = global.steam_owner_id;
-    *MAX_TRADE_HOLD_DURATION.lock().unwrap() = global.max_trade_hold_duration;
+    *STEAM_OWNER_ID.lock_recover() = global.steam_owner_id;
+    *MAX_TRADE_HOLD_DURATION.lock_recover() = global.max_trade_hold_duration;
 
     // ASF's global database (ASF.db): create-or-load, minting the
     // Identifier ASF assigns on first run, and persist it back.
     {
-        let _gdb_guard = GLOBAL_DB_LOCK.lock().unwrap();
+        let _gdb_guard = GLOBAL_DB_LOCK.lock_recover();
         let db_path = config_dir.join("XRF.db");
         let mut gdb = match xrf_config::database::GlobalDatabase::load(&db_path) {
             Ok(gdb) => gdb,
@@ -5851,8 +6361,8 @@ async fn main() {
                 xrf_config::database::GlobalDatabase::default()
             }
         };
-        let gdb_corrupt = db_path.exists()
-            && xrf_config::database::GlobalDatabase::load(&db_path).is_err();
+        let gdb_corrupt =
+            db_path.exists() && xrf_config::database::GlobalDatabase::load(&db_path).is_err();
         if gdb.identifier.is_none() {
             // OS RNG on every platform (the /dev/urandom-only read
             // minted an all-zero identifier on Windows).
@@ -5869,7 +6379,11 @@ async fn main() {
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             gdb.identifier = Some(format!(
                 "{}-{}-{}-{}-{}",
-                &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]
+                &hex[0..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..32]
             ));
         }
         if gdb_corrupt {
@@ -5893,13 +6407,17 @@ async fn main() {
     // can no longer lock the owner out of the panel.
     let ipc_server = {
         let start_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let ipc = IpcBots {
             handles: handles.clone(),
             config_dir: config_dir.clone(),
             live,
             guard_code: guard_code.clone(),
-            global_config: Mutex::new(serde_json::to_value(&global).unwrap_or(serde_json::Value::Null)),
+            global_config: Mutex::new(
+                serde_json::to_value(&global).unwrap_or(serde_json::Value::Null),
+            ),
             global_config_lock: Mutex::new(()),
             process_start_time: rfc3339_utc(start_secs),
             global_blacklist: global.blacklist.clone(),
@@ -5945,8 +6463,7 @@ async fn main() {
     for (name, mut cfg) in load_bots(&config_dir) {
         if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             if let Some(stored) = cfg.steam_password.take() {
-                cfg.steam_password =
-                    xrf_config::crypto::decrypt(cfg.password_format, &stored);
+                cfg.steam_password = xrf_config::crypto::decrypt(cfg.password_format, &stored);
             }
         }
         let ma = load_ma_data(&config_dir, &name);
@@ -5954,11 +6471,19 @@ async fn main() {
         let handle = if live {
             #[cfg(feature = "steamkit")]
             {
-                BotHandle::live(name.clone(), cfg.clone(), ma, _tokens_path.clone(), config_dir.clone())
+                BotHandle::live(
+                    name.clone(),
+                    cfg.clone(),
+                    ma,
+                    _tokens_path.clone(),
+                    config_dir.clone(),
+                )
             }
             #[cfg(not(feature = "steamkit"))]
             {
-                println!("--live needs the `steamkit` cargo feature; bot {name} uses the fake client.");
+                println!(
+                    "--live needs the `steamkit` cargo feature; bot {name} uses the fake client."
+                );
                 BotHandle::fake_in(name.clone(), cfg.clone(), ma, config_dir.clone())
             }
         } else {
@@ -5968,10 +6493,15 @@ async fn main() {
         // find bots that were loaded at startup, not only bots
         // created or saved through the panel afterwards.
         register_peer(&handle);
-        handle.configure_farming(&global.blacklist, global.max_farming_time, global.farming_delay, global.min_farming_delay_after_block);
+        handle.configure_farming(
+            &global.blacklist,
+            global.max_farming_time,
+            global.farming_delay,
+            global.min_farming_delay_after_block,
+        );
         handle.set_guard_code(guard_code.clone());
         handle.arm_mafile_code();
-        handles.lock().unwrap().push(handle.clone());
+        handles.lock_recover().push(handle.clone());
         if cfg.enabled {
             // Collected, not started: the bulk start below runs the
             // bots strictly one at a time (user decision, 2026-12-09).
@@ -5991,13 +6521,13 @@ async fn main() {
     if !starters.is_empty() {
         std::thread::spawn(move || start_bots_sequentially(starters));
     }
-    if handles.lock().unwrap().is_empty() {
+    if handles.lock_recover().is_empty() {
         println!("No bot configs found in {}.", config_dir.display());
     }
 
     // A one-off command from the CLI: asf --config config --command "status ASF"
     if let Some(text) = arg_value(&args, "--command") {
-        match run_command(&handles.lock().unwrap().clone(), &text) {
+        match run_command(&handles.lock_recover().clone(), &text) {
             Ok(reply) => println!("{reply}"),
             Err(e) => println!("Command failed: {e}"),
         }
@@ -6005,7 +6535,7 @@ async fn main() {
 
     // One-off web-session diagnostic: asf --config <dir> --live --web-check
     if args.iter().any(|a| a == "--web-check") {
-        for h in handles.lock().unwrap().iter() {
+        for h in handles.lock_recover().iter() {
             match h.web_session() {
                 Some(session) => {
                     let url = "https://steamcommunity.com/my/badges/?l=english&p=1";
@@ -6020,13 +6550,16 @@ async fn main() {
                         Err(e) => elog(&format!("Web check {}: {e}", h.name)),
                     }
                 }
-                None => elog(&format!("Web check {}: no web session (not logged on with a token).", h.name)),
+                None => elog(&format!(
+                    "Web check {}: no web session (not logged on with a token).",
+                    h.name
+                )),
             }
         }
     }
 
     if once {
-        for h in handles.lock().unwrap().iter() {
+        for h in handles.lock_recover().iter() {
             println!("{}: {}", h.name, h.state_text());
         }
         return;
@@ -6041,7 +6574,7 @@ async fn main() {
     // Snapshot first: stopping a Guard-parked bot waits for its
     // logon to conclude, and that wait must not hold the global
     // handles lock.
-    let shutdown_handles = handles.lock().unwrap().clone();
+    let shutdown_handles = handles.lock_recover().clone();
     for h in &shutdown_handles {
         let _ = h.stop_inner();
     }
@@ -6071,7 +6604,6 @@ async fn main() {
     let _ = BotState::Stopped;
 }
 
-
 /// Wait for Ctrl-C or an IPC-requested process action (Exit/Restart).
 /// Returns the PROCESS_ACTION value (0 = plain Ctrl-C shutdown).
 async fn wait_for_shutdown() -> u8 {
@@ -6097,9 +6629,10 @@ mod tests {
         discovery_offset_secs, ensure_config_dir, redeem_switches, BotHandle, DiscoverySchedule,
         LifecycleState,
     };
-    use xrf_config::e_redeeming_preferences as p;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use xrf_config::e_redeeming_preferences as p;
+    use xrf_config::MutexExt as _;
 
     fn flags(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -6134,7 +6667,10 @@ mod tests {
         let s = redeem_switches(&flags(&[]), 0);
         assert!(!s.forward && !s.distribute && !s.keep_missing && !s.assume_wallet);
         // Config preferences alone turn behaviors on.
-        let s = redeem_switches(&flags(&[]), p::FORWARDING | p::ASSUME_WALLET_KEY_ON_BAD_ACTIVATION_CODE);
+        let s = redeem_switches(
+            &flags(&[]),
+            p::FORWARDING | p::ASSUME_WALLET_KEY_ON_BAD_ACTIVATION_CODE,
+        );
         assert!(s.forward && s.assume_wallet && !s.distribute && !s.keep_missing);
         // Force flags turn behaviors on without config.
         let s = redeem_switches(&flags(&["FD", "FKMG"]), 0);
@@ -6142,7 +6678,10 @@ mod tests {
         // Skip beats both Force and config (ASF: !Skip && (Force || pref)).
         let s = redeem_switches(&flags(&["FF", "SF"]), p::FORWARDING);
         assert!(!s.forward);
-        let s = redeem_switches(&flags(&["SAWK"]), p::ASSUME_WALLET_KEY_ON_BAD_ACTIVATION_CODE);
+        let s = redeem_switches(
+            &flags(&["SAWK"]),
+            p::ASSUME_WALLET_KEY_ON_BAD_ACTIVATION_CODE,
+        );
         assert!(!s.assume_wallet);
         // Long flag names work too, case-insensitively.
         let s = redeem_switches(&flags(&["forceforwarding"]), 0);
@@ -6258,7 +6797,10 @@ mod tests {
         // The pure cap decision: not expired before the cap, expired
         // at/after it (a zero cap is already met).
         let now = std::time::Instant::now();
-        assert!(!start_wait_expired(now, std::time::Duration::from_secs(600)));
+        assert!(!start_wait_expired(
+            now,
+            std::time::Duration::from_secs(600)
+        ));
         assert!(start_wait_expired(now, std::time::Duration::ZERO));
         // With a zero cap the driver cannot be held by any start: it
         // detaches both start threads at once, and both bots still
@@ -6315,10 +6857,8 @@ mod tests {
 
     #[test]
     fn lifecycle_failed_start_settles_stopped() {
-        let dir = std::env::temp_dir().join(format!(
-            "xrfarm-lifecycle-test-{}-Fail",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-lifecycle-test-{}-Fail", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = xrf_config::BotConfig::default();
@@ -6416,9 +6956,9 @@ mod tests {
         // Fix the login behind the handle back so only the manual
         // Start path can clear the latch in this step.
         match &handle.inner {
-            super::Inner::Fake(bot) => bot.lock().unwrap().config = fixed,
+            super::Inner::Fake(bot) => bot.lock_recover().config = fixed,
             #[cfg(feature = "steamkit")]
-            super::Inner::Live(bot) => bot.lock().unwrap().config = fixed,
+            super::Inner::Live(bot) => bot.lock_recover().config = fixed,
         }
         handle.start_by_user().unwrap();
         assert!(handle.is_running());
@@ -6433,7 +6973,10 @@ mod tests {
         let (handle, dir) = temp_handle("NoCycle");
         let weak = Arc::downgrade(&handle);
         drop(handle);
-        assert!(weak.upgrade().is_none(), "handle leaked through a self-reference cycle");
+        assert!(
+            weak.upgrade().is_none(),
+            "handle leaked through a self-reference cycle"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6448,7 +6991,10 @@ mod tests {
         crate::register_peer(&new);
         old.retire();
         let found = crate::peer_handle(steam_id).expect("a current peer must be found");
-        assert!(Arc::ptr_eq(&found, &new), "peer lookup returned the retired predecessor");
+        assert!(
+            Arc::ptr_eq(&found, &new),
+            "peer lookup returned the retired predecessor"
+        );
         let _ = old.stop_inner();
         old.kill_loop();
         let _ = new.stop_inner();
@@ -6479,7 +7025,7 @@ mod tests {
         let (handle, dir) = temp_handle("BgStopRace");
         // Hold the op lock so the spawned background start is still
         // pending when the user Stop lands.
-        let op_guard = handle.op_lock.lock().unwrap();
+        let op_guard = handle.op_lock.lock_recover();
         handle.spawn_background_start();
         let stopper = handle.clone();
         let stop_thread = std::thread::spawn(move || stopper.stop_by_user());
@@ -6489,7 +7035,10 @@ mod tests {
         drop(op_guard);
         stop_thread.join().unwrap().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(!handle.is_running(), "background start overrode the user Stop");
+        assert!(
+            !handle.is_running(),
+            "background start overrode the user Stop"
+        );
         assert!(handle.is_stopped_by_user());
         assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6519,13 +7068,15 @@ mod tests {
 
     #[test]
     fn corrupt_bot_config_is_skipped_healthy_bots_load() {
-        let dir = std::env::temp_dir().join(format!(
-            "xrfarm-load-bots-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-load-bots-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("Good.json"), r#"{ "Enabled": true, "SteamLogin": "good" }"#).unwrap();
+        std::fs::write(
+            dir.join("Good.json"),
+            r#"{ "Enabled": true, "SteamLogin": "good" }"#,
+        )
+        .unwrap();
         std::fs::write(dir.join("Broken.json"), "{ not json").unwrap();
         std::fs::write(dir.join("XRF.json"), r#"{ "IPCPassword": "placeholder" }"#).unwrap();
         let bots = crate::load_bots(&dir);
@@ -6565,7 +7116,7 @@ mod tests {
         // Simulate a nearly-due schedule left over from before a
         // stop, then a manual restart resetting it.
         {
-            let mut schedule = handle.discovery_schedule.lock().unwrap();
+            let mut schedule = handle.discovery_schedule.lock_recover();
             let schedule = schedule.as_mut().expect("schedule armed at start");
             schedule.next_in_secs = 30;
         }
@@ -6573,8 +7124,7 @@ mod tests {
         handle.start_by_user().unwrap();
         let next = handle
             .discovery_schedule
-            .lock()
-            .unwrap()
+            .lock_recover()
             .map(|schedule| schedule.next_in_secs)
             .unwrap();
         assert!(
@@ -6617,7 +7167,10 @@ mod tests {
         let ipc = ipc_bots(dir.clone(), vec![handle.clone()]);
         ipc.rename_bot("RenameLatch", "RenamedLatch").unwrap();
         let renamed = ipc.find("RenamedLatch").expect("renamed bot registered");
-        assert!(renamed.auth_terminal(), "rename cleared the InvalidPassword latch");
+        assert!(
+            renamed.auth_terminal(),
+            "rename cleared the InvalidPassword latch"
+        );
         assert!(handle.is_retired());
         assert!(dir.join("RenamedLatch.json").exists());
         assert!(!dir.join("RenameLatch.json").exists());
@@ -6631,10 +7184,30 @@ mod tests {
             assert!(valid_bot_name(ok), "{ok} should be valid");
         }
         for bad in [
-            "", " ", " new", "new", "NEW", "XRF", "xrf", "@ALL", "!status",
-            "a/b", "a\\b", "a,b", ".", "..", "bot.", "a:b", "a|b",
+            "",
+            " ",
+            " new",
+            "new",
+            "NEW",
+            "XRF",
+            "xrf",
+            "@ALL",
+            "!status",
+            "a/b",
+            "a\\b",
+            "a,b",
+            ".",
+            "..",
+            "bot.",
+            "a:b",
+            "a|b",
             // Route-breaking characters, rejected server-side.
-            "bot#1", "bot%20", "bot;param", "#bot", "%", ";",
+            "bot#1",
+            "bot%20",
+            "bot;param",
+            "#bot",
+            "%",
+            ";",
         ] {
             assert!(!valid_bot_name(bad), "{bad:?} should be invalid");
         }
@@ -6662,7 +7235,10 @@ mod tests {
         )
         .unwrap();
         let replaced = ipc.find("ReplaceLatch").expect("bot still registered");
-        assert!(!Arc::ptr_eq(&replaced, &handle), "handle should have been replaced");
+        assert!(
+            !Arc::ptr_eq(&replaced, &handle),
+            "handle should have been replaced"
+        );
         assert!(replaced.auth_terminal(), "replacement cleared the latch");
         assert!(handle.is_retired());
         let _ = std::fs::remove_dir_all(&dir);
@@ -6680,14 +7256,15 @@ mod tests {
         let ipc = std::sync::Arc::new(ipc_bots(dir.clone(), vec![handle.clone()]));
         // Simulate an in-flight start holding the op lock: the
         // rename must wait for it instead of moving files under it.
-        let op_guard = handle.op_lock.lock().unwrap();
+        let op_guard = handle.op_lock.lock_recover();
         let (tx, rx) = std::sync::mpsc::channel();
         let rename_ipc = ipc.clone();
         std::thread::spawn(move || {
             let _ = tx.send(rename_ipc.rename_bot("RenameQuiesce", "RenamedQuiesce"));
         });
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
             "rename completed while a start was still in flight"
         );
         drop(op_guard);
@@ -6735,12 +7312,14 @@ mod tests {
         )
         .unwrap();
         // Simulate a logon parked at a Steam Guard wait.
-        *handle.awaiting_probe.lock().unwrap() =
-            Some(Arc::new(std::sync::atomic::AtomicU8::new(6)));
+        *handle.awaiting_probe.lock_recover() = Some(Arc::new(std::sync::atomic::AtomicU8::new(6)));
         let ipc = ipc_bots(dir.clone(), vec![handle.clone()]);
         let started = std::time::Instant::now();
         let err = ipc.rename_bot("GuardBot", "RenamedGuard").unwrap_err();
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "rename stalled");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "rename stalled"
+        );
         assert!(err.contains("Steam Guard"), "{err}");
         // Nothing retired, moved or re-registered.
         assert!(!handle.is_retired());
@@ -6768,7 +7347,10 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("Invalid WebProxy"), "{err}");
-        assert!(!dir.join("ProxyBot.json").exists(), "invalid config was written");
+        assert!(
+            !dir.join("ProxyBot.json").exists(),
+            "invalid config was written"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6816,7 +7398,10 @@ mod tests {
         let starter = new.clone();
         let start_thread = std::thread::spawn(move || starter.start_inner());
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(!new.is_running(), "recreated bot logged on before predecessor settled");
+        assert!(
+            !new.is_running(),
+            "recreated bot logged on before predecessor settled"
+        );
         old.op_stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
         start_thread.join().unwrap().unwrap();
@@ -6830,10 +7415,8 @@ mod tests {
     #[test]
     fn global_config_save_rejects_invalid_password_format() {
         use xrf_ipc::BotApi as _;
-        let dir = std::env::temp_dir().join(format!(
-            "xrfarm-global-format-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-global-format-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ipc = ipc_bots(dir.clone(), Vec::new());
@@ -6842,7 +7425,10 @@ mod tests {
             "IPCPasswordFormat": 3
         }));
         assert!(result.is_err());
-        assert!(!dir.join("XRF.json").exists(), "invalid save must write nothing");
+        assert!(
+            !dir.join("XRF.json").exists(),
+            "invalid save must write nothing"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6930,10 +7516,8 @@ mod tests {
     #[test]
     fn masked_global_secrets_keep_stored_form() {
         use xrf_ipc::BotApi as _;
-        let dir = std::env::temp_dir().join(format!(
-            "xrfarm-global-mask-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-global-mask-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ipc = ipc_bots(dir.clone(), Vec::new());
@@ -6943,8 +7527,7 @@ mod tests {
             "WebProxyPassword": "proxy-pw"
         }))
         .unwrap();
-        let stored_before =
-            std::fs::read_to_string(dir.join("XRF.json")).unwrap();
+        let stored_before = std::fs::read_to_string(dir.join("XRF.json")).unwrap();
         assert!(!stored_before.contains("panel-pw"), "stored form is hashed");
         // GET masks both secrets.
         let shown = ipc.global_config().unwrap();
@@ -6957,12 +7540,9 @@ mod tests {
             "WebProxyPassword": crate::MASKED_SECRET
         }))
         .unwrap();
-        let stored_after =
-            std::fs::read_to_string(dir.join("XRF.json")).unwrap();
-        let before: serde_json::Value =
-            serde_json::from_str(&stored_before).unwrap();
-        let after: serde_json::Value =
-            serde_json::from_str(&stored_after).unwrap();
+        let stored_after = std::fs::read_to_string(dir.join("XRF.json")).unwrap();
+        let before: serde_json::Value = serde_json::from_str(&stored_before).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&stored_after).unwrap();
         assert_eq!(before["IPCPassword"], after["IPCPassword"]);
         assert_eq!(after["WebProxyPassword"], "proxy-pw");
         // Mask + format change is refused.
@@ -6993,8 +7573,14 @@ mod tests {
     #[test]
     fn refresh_token_only_presented_for_its_account() {
         // Bound token: only its own account (case-insensitive).
-        assert!(crate::refresh_token_bound_to(Some("pemboy004"), Some("Pemboy004")));
-        assert!(!crate::refresh_token_bound_to(Some("pemboy004"), Some("other")));
+        assert!(crate::refresh_token_bound_to(
+            Some("pemboy004"),
+            Some("Pemboy004")
+        ));
+        assert!(!crate::refresh_token_bound_to(
+            Some("pemboy004"),
+            Some("other")
+        ));
         assert!(!crate::refresh_token_bound_to(Some("pemboy004"), None));
         // Legacy unbound token: presented once, bound on success.
         assert!(crate::refresh_token_bound_to(None, Some("anyone")));
@@ -7062,14 +7648,12 @@ mod tests {
         // Rarity form: clear not-supported, not plain loot.
         let reply = crate::run_command(&handles, "loot& LootVariant").unwrap();
         assert!(reply.contains("not supported"), "{reply}");
-        let reply =
-            crate::run_command(&handles, "transfer& LootVariant Other").unwrap();
+        let reply = crate::run_command(&handles, "transfer& LootVariant Other").unwrap();
         assert!(reply.contains("not supported"), "{reply}");
         // Filtered forms without AppIDs error instead of looting all.
         let reply = crate::run_command(&handles, "loot^ LootVariant").unwrap();
         assert!(
-            reply.contains("needs at least one AppID")
-                || reply.contains("master bot"),
+            reply.contains("needs at least one AppID") || reply.contains("master bot"),
             "{reply}"
         );
         // Malformed AppID errors.
@@ -7097,12 +7681,11 @@ mod tests {
         let (beta, dir_beta) = temp_handle("LootBeta");
         let handles = vec![dest.clone(), alpha, beta];
         let previous_owner = {
-            let mut owner = crate::STEAM_OWNER_ID.lock().unwrap();
+            let mut owner = crate::STEAM_OWNER_ID.lock_recover();
             std::mem::replace(&mut *owner, dest.steam_id().unwrap())
         };
         let run = |current: usize, text: &str, receiving: u8, access_of: &dyn Fn(&str) -> u8| {
-            crate::run_command_with_access(&handles, current, text, receiving, access_of)
-                .unwrap()
+            crate::run_command_with_access(&handles, current, text, receiving, access_of).unwrap()
         };
         // Master on LootAlpha only (Operator on LootBeta), command
         // received by LootDest where the caller rates feedback.
@@ -7115,8 +7698,12 @@ mod tests {
         let loot_beta_master_alpha = run(0, "loot LootBeta", FAMILY_SHARING, &master_alpha);
         let transfer_xrf_master_alpha =
             run(0, "transfer XRF LootDest", FAMILY_SHARING, &master_alpha);
-        let transfer_beta_master_alpha =
-            run(0, "transfer LootBeta LootDest", FAMILY_SHARING, &master_alpha);
+        let transfer_beta_master_alpha = run(
+            0,
+            "transfer LootBeta LootDest",
+            FAMILY_SHARING,
+            &master_alpha,
+        );
         // Owner on the receiving bot carries over to every source,
         // even with no per-bot access recorded anywhere else; the
         // production Owner wrapper answers identically.
@@ -7139,12 +7726,11 @@ mod tests {
         let loot_comma_owner = crate::run_command(&handles, "loot LootAlpha,LootBeta").unwrap();
         let loot_comma_master_alpha =
             run(0, "loot LootAlpha,LootBeta", FAMILY_SHARING, &master_alpha);
-        let loot_comma_unknown =
-            crate::run_command(&handles, "loot LootAlpha,NoSuchBot").unwrap();
+        let loot_comma_unknown = crate::run_command(&handles, "loot LootAlpha,NoSuchBot").unwrap();
         let loot_unknown = crate::run_command(&handles, "loot NoSuchBot").unwrap();
         let transfer_comma_unknown =
             crate::run_command(&handles, "transfer NoSuchBot,LootBeta LootDest").unwrap();
-        *crate::STEAM_OWNER_ID.lock().unwrap() = previous_owner;
+        *crate::STEAM_OWNER_ID.lock_recover() = previous_owner;
         let allowed_alpha = "<LootAlpha> Bot is not logged on (no web session).";
         let allowed_beta = "<LootBeta> Bot is not logged on (no web session).";
         assert_eq!(
@@ -7197,10 +7783,8 @@ mod tests {
 
     #[test]
     fn ensure_config_dir_creates_missing_directory() {
-        let dir = std::env::temp_dir().join(format!(
-            "xrfarm-config-dir-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-config-dir-test-{}", std::process::id()));
         let nested = dir.join("config");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!nested.exists());
@@ -7210,5 +7794,21 @@ mod tests {
         ensure_config_dir(&nested).unwrap();
         assert!(nested.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod audit3_tests {
+    #[test]
+    fn dedup_and_reserved_names() {
+        assert_eq!(super::dedup_order(&[3, 1, 3, 2, 1]), vec![3, 1, 2]);
+        for name in [
+            "CON", "con", "PRN", "AUX", "NUL", "COM1", "lpt9", "CON.json",
+        ] {
+            assert!(!super::valid_bot_name(name), "{name}");
+        }
+        for name in ["COM0", "COM10", "Friday", "console"] {
+            assert!(super::valid_bot_name(name), "{name}");
+        }
     }
 }

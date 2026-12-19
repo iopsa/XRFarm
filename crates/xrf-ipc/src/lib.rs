@@ -45,6 +45,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use xrf_config::{MutexExt, RwLockExt};
 
 /// ASF's standard IPC response envelope.
 #[derive(Debug, Serialize, PartialEq)]
@@ -59,10 +60,18 @@ pub struct ApiResponse<T: Serialize> {
 
 impl<T: Serialize> ApiResponse<T> {
     pub fn ok(result: T) -> Self {
-        Self { success: true, message: "OK".into(), result: Some(result) }
+        Self {
+            success: true,
+            message: "OK".into(),
+            result: Some(result),
+        }
     }
     pub fn fail(message: impl Into<String>) -> Self {
-        Self { success: false, message: message.into(), result: None }
+        Self {
+            success: false,
+            message: message.into(),
+            result: None,
+        }
     }
 }
 
@@ -93,7 +102,10 @@ pub fn routes() -> Vec<(&'static str, &'static str)> {
         ("*", "/Api/Bot/{botNames}/GamesToRedeemInBackground"),
         ("*", "/Api/Bot/{botNames}/TwoFactorAuthentication"),
         ("*", "/Api/Bot/{botNames}/TwoFactorAuthentication/Token"),
-        ("*", "/Api/Bot/{botNames}/TwoFactorAuthentication/Confirmations"),
+        (
+            "*",
+            "/Api/Bot/{botNames}/TwoFactorAuthentication/Confirmations",
+        ),
         ("*", "/Api/Bot/{botNames}/Redeem"),
         ("*", "/Api/Bot/{botNames}/AddLicense"),
         ("POST", "/Api/Command"),
@@ -130,7 +142,10 @@ pub struct BotStatus {
 
 impl BotStatus {
     pub fn new(bot_name: impl Into<String>, running: bool) -> Self {
-        Self { bot_name: bot_name.into(), running }
+        Self {
+            bot_name: bot_name.into(),
+            running,
+        }
     }
 }
 
@@ -190,10 +205,7 @@ pub trait BotApi: Send + Sync {
     }
     /// Pending mobile confirmations of one bot, as ASF `Confirmation`
     /// JSON objects (GET .../TwoFactorAuthentication/Confirmations).
-    fn two_factor_confirmations(
-        &self,
-        _name: &str,
-    ) -> Result<Vec<serde_json::Value>, String> {
+    fn two_factor_confirmations(&self, _name: &str) -> Result<Vec<serde_json::Value>, String> {
         Err("Two-factor authentication is not available for this bot.".into())
     }
     /// Accept/decline pending confirmations of one bot (POST
@@ -298,6 +310,32 @@ pub trait BotApi: Send + Sync {
     fn log_entries(&self) -> Vec<(u64, u64, String)> {
         Vec::new()
     }
+    /// Entries with seq > `seq` (minor: slice, not whole ring).
+    fn log_entries_since(&self, seq: u64) -> Vec<(u64, u64, String)> {
+        self.log_entries()
+            .into_iter()
+            .filter(|e| e.0 > seq)
+            .collect()
+    }
+    /// (total seq, page of at most `count` entries ending at
+    /// `last_at` or the newest when 0/out of range).
+    fn log_entries_page(&self, count: usize, last_at: u64) -> (u64, Vec<(u64, u64, String)>) {
+        let entries = self.log_entries();
+        let total = entries.last().map(|e| e.0).unwrap_or(0);
+        let end = if last_at == 0 || last_at > total {
+            total
+        } else {
+            last_at
+        };
+        let mut picked: Vec<(u64, u64, String)> = entries
+            .into_iter()
+            .filter(|e| e.0 <= end)
+            .rev()
+            .take(count.max(1))
+            .collect();
+        picked.reverse();
+        (total, picked)
+    }
 
     /// The global config object ASF embeds in GET /Api/ASF responses.
     fn global_config(&self) -> Option<serde_json::Value> {
@@ -335,16 +373,25 @@ pub struct AppState {
     /// Version string reported by GET /Api/ASF.
     pub version: String,
     /// ASF Storage endpoint backing map (XRF-ui keeps its settings here).
-    pub storage: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    pub storage:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
     /// Failed-authentication counters per client IP (ASF's
     /// ApiAuthenticationMiddleware: 5 failures = banned, counters
     /// cleared hourly).
-    pub failed_auth: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (u8, std::time::Instant)>>>,
+    pub failed_auth: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, (u8, std::time::Instant)>>,
+    >,
     /// Serializes a global-config save with the live-password
     /// hot-swap that follows it, so concurrent saves cannot leave
     /// the file, the handler cache and the live password from
     /// different saves.
     pub global_config_update_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    /// #9 hashed-password verification memo: keyed digest -> expiry.
+    pub auth_memo:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], std::time::Instant>>>,
+    pub auth_memo_key: std::sync::Arc<[u8; 32]>,
+    /// Pending first-message WS auth connections (cap 32).
+    pub pending_ws_auth: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Failed-auth counters kept at most (see note_failed_auth).
@@ -358,22 +405,37 @@ fn prune_failed_auth(
     map: &mut std::collections::HashMap<String, (u8, std::time::Instant)>,
     now: std::time::Instant,
 ) {
-    map.retain(|_, (_, since)| {
-        now.duration_since(*since) < std::time::Duration::from_secs(3600)
-    });
+    map.retain(|_, (_, since)| now.duration_since(*since) < std::time::Duration::from_secs(3600));
 }
 
 impl AppState {
     pub fn new(handler: Arc<dyn BotApi>) -> Self {
         let bot_names = handler.bot_names();
-        Self { bot_names, handler, ipc_password: Arc::new(RwLock::new(IpcPassword::default())), version: env!("CARGO_PKG_VERSION").to_owned(), storage: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), failed_auth: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())) , global_config_update_lock: std::sync::Arc::new(std::sync::Mutex::new(())) }
+        Self {
+            bot_names,
+            handler,
+            ipc_password: Arc::new(RwLock::new(IpcPassword::default())),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            storage: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            failed_auth: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            global_config_update_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            auth_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            auth_memo_key: std::sync::Arc::new({
+                let bytes = xrf_config::crypto::os_random_bytes(32).unwrap_or_default();
+                let mut key = [0u8; 32];
+                for (idx, b) in bytes.iter().take(32).enumerate() {
+                    key[idx] = *b;
+                }
+                key
+            }),
+            pending_ws_auth: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
     }
 
     pub fn with_ipc_password(self, password: Option<String>) -> Self {
-        self.ipc_password
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .password = password.filter(|p| !p.is_empty());
+        self.ipc_password.write_recover().password = password.filter(|p| !p.is_empty());
         self
     }
 
@@ -381,18 +443,12 @@ impl AppState {
     /// (ASF's IPCPasswordFormat); presented passwords are verified
     /// against it with ASF's ArchiCryptoHelper.VerifyHash.
     pub fn with_ipc_password_format(self, format: u8) -> Self {
-        self.ipc_password
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .format = format;
+        self.ipc_password.write_recover().format = format;
         self
     }
 
     fn ipc_password_snapshot(&self) -> IpcPassword {
-        self.ipc_password
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.ipc_password.read_recover().clone()
     }
 
     /// Hot-swap the live IPC password after a successful
@@ -409,16 +465,14 @@ impl AppState {
         // stored password means open mode.
         let password = password.filter(|p| !p.is_empty());
         {
-            let mut current = self
-                .ipc_password
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut current = self.ipc_password.write_recover();
             if current.password == password && current.format == format {
                 return false;
             }
             *current = IpcPassword { password, format };
         }
         self.clear_bans();
+        self.auth_memo.lock_recover().clear();
         true
     }
 
@@ -444,23 +498,25 @@ impl AppState {
                 }
             }
         }
-        remote.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into())
+        remote
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|| "unknown".into())
     }
 
     /// ASF bans an IP at 5 failed authorization attempts; the counters
     /// are cleared hourly, so a ban (and the count leading to it) only
     /// lives inside a one-hour window from the first failure.
     fn is_banned(&self, ip: &str) -> bool {
-        if let Ok(mut map) = self.failed_auth.lock() {
+        {
+            let mut map = self.failed_auth.lock_recover();
             prune_failed_auth(&mut map, std::time::Instant::now());
             map.get(ip).map(|(count, _)| *count >= 5).unwrap_or(false)
-        } else {
-            false
         }
     }
 
     fn note_failed_auth(&self, ip: &str) {
-        if let Ok(mut map) = self.failed_auth.lock() {
+        {
+            let mut map = self.failed_auth.lock_recover();
             let now = std::time::Instant::now();
             prune_failed_auth(&mut map, now);
             if !map.contains_key(ip) && map.len() >= MAX_FAILED_AUTH_ENTRIES {
@@ -487,28 +543,29 @@ impl AppState {
 
     /// A successful authorization clears the IP's failure counter.
     fn clear_failed_auth(&self, ip: &str) {
-        if let Ok(mut map) = self.failed_auth.lock() {
+        {
+            let mut map = self.failed_auth.lock_recover();
             map.remove(ip);
         }
     }
 
     /// Currently banned IPs (ASF's IPCBans GET).
     pub fn banned_ips(&self) -> Vec<String> {
-        if let Ok(mut map) = self.failed_auth.lock() {
+        {
+            let mut map = self.failed_auth.lock_recover();
             prune_failed_auth(&mut map, std::time::Instant::now());
             map.iter()
                 .filter(|(_, (count, _))| *count >= 5)
                 .map(|(ip, _)| ip.clone())
                 .collect()
-        } else {
-            Vec::new()
         }
     }
 
     /// ASF's IPCBans DELETE /{ip}: true when the IP was banned.
     pub fn unban_ip(&self, ip: &str) -> bool {
         let was_banned = self.is_banned(ip);
-        if let Ok(mut map) = self.failed_auth.lock() {
+        {
+            let mut map = self.failed_auth.lock_recover();
             map.remove(ip);
         }
         was_banned
@@ -516,7 +573,8 @@ impl AppState {
 
     /// ASF's IPCBans DELETE: clear all bans/counters.
     pub fn clear_bans(&self) {
-        if let Ok(mut map) = self.failed_auth.lock() {
+        {
+            let mut map = self.failed_auth.lock_recover();
             map.clear();
         }
     }
@@ -530,19 +588,25 @@ impl AppState {
     /// otherwise a comma-separated list of names. Returns the ASF-style
     /// error message when any requested bot is unknown.
     fn resolve_bots(&self, bot_names: &str) -> Result<Vec<String>, String> {
-        // ASF resolves bot names case-insensitively (its IPC layer uses
-        // OrdinalIgnoreCase), and XRF-ui asks for `bot/asf` in lowercase.
-        // Consult the handler live: bots can be created/deleted at runtime.
         let known = self.handler.bot_names();
-        if bot_names.eq_ignore_ascii_case("XRF") {
-            return Ok(known);
-        }
-        let mut resolved = Vec::new();
-        for name in bot_names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            if let Some(actual) = known.iter().find(|b| b.eq_ignore_ascii_case(name)) {
-                resolved.push(actual.clone());
+        let mut resolved: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for name in bot_names
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            if name.eq_ignore_ascii_case("XRF") {
+                for actual in &known {
+                    if seen.insert(actual.to_ascii_lowercase()) {
+                        resolved.push(actual.clone());
+                    }
+                }
+            } else if let Some(actual) = known.iter().find(|b| b.eq_ignore_ascii_case(name)) {
+                if seen.insert(actual.to_ascii_lowercase()) {
+                    resolved.push(actual.clone());
+                }
             } else {
-                // ASF: Strings.FormatBotNotFound(botNames)
                 return Err(format!("Couldn't find any bot named {bot_names}!"));
             }
         }
@@ -637,7 +701,10 @@ fn bot_get_sync(state: &AppState, bot_names: &str) -> Envelope {
                 }
                 match state.handler.bot_status(&name) {
                     Some(status) => {
-                        result.insert(name, serde_json::to_value(status).unwrap_or(serde_json::Value::Null));
+                        result.insert(
+                            name,
+                            serde_json::to_value(status).unwrap_or(serde_json::Value::Null),
+                        );
                     }
                     None => return fail(format!("Couldn't find any bot named {bot_names}!")),
                 }
@@ -700,7 +767,27 @@ async fn bot_post(
             let names = bot_names.clone();
             tokio::task::spawn_blocking(move || {
                 let mut results = serde_json::Map::new();
+                let mut expanded: Vec<String> = Vec::new();
+                let mut seen_names = std::collections::HashSet::new();
                 for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                    if name.eq_ignore_ascii_case("XRF") {
+                        let known = state2.handler.bot_names();
+                        if known.is_empty() {
+                            if seen_names.insert("xrf".to_owned()) {
+                                expanded.push(name.to_owned());
+                            }
+                        }
+                        for actual in known {
+                            if seen_names.insert(actual.to_ascii_lowercase()) {
+                                expanded.push(actual);
+                            }
+                        }
+                    } else if seen_names.insert(name.to_ascii_lowercase()) {
+                        expanded.push(name.to_owned());
+                    }
+                }
+                for name in &expanded {
+                    let name = name.as_str();
                     match state2.handler.upsert_bot(name, config.clone()) {
                         Ok(done) => {
                             results.insert(name.to_owned(), serde_json::Value::Bool(done));
@@ -716,7 +803,9 @@ async fn bot_post(
             .await
             .unwrap_or_else(|_| fail("IPC upsert task failed".to_owned()))
         }
-        None => bot_action_blocking(&state, &bot_names, |handler, name| handler.start_bot(name)).await,
+        None => {
+            bot_action_blocking(&state, &bot_names, |handler, name| handler.start_bot(name)).await
+        }
     }
 }
 
@@ -738,7 +827,10 @@ async fn bot_pause(
             .or_else(|| v.get("permanent"))
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
-        let secs = match v.get("ResumeInSeconds").or_else(|| v.get("resumeInSeconds")) {
+        let secs = match v
+            .get("ResumeInSeconds")
+            .or_else(|| v.get("resumeInSeconds"))
+        {
             None => Some(0),
             Some(x) => x.as_u64().and_then(|n| u32::try_from(n).ok()),
         };
@@ -914,7 +1006,16 @@ fn fetch_text(url: &str) -> Result<String, String> {
         .header("User-Agent", "XinuRustyFarm")
         .call()
         .map_err(|e| e.to_string())?;
-    response.body_mut().read_to_string().map_err(|e| e.to_string())
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(4 * 1024 * 1024 + 1)
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    if body.len() > 4 * 1024 * 1024 {
+        return Err("Response too large.".into());
+    }
+    Ok(body)
 }
 
 /// GET Api/WWW/GitHub/Wiki/Page/{page} — ASF proxies the project's wiki
@@ -929,7 +1030,8 @@ async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
         std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>,
     > = OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut c) = cache.lock() {
+    {
+        let mut c = cache.lock_recover();
         let now = std::time::Instant::now();
         c.retain(|_, (at, _)| now.duration_since(*at) < WIKI_CACHE_TTL);
         if let Some((_, html)) = c.get(&page) {
@@ -952,13 +1054,9 @@ async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
                 fragment = strip_wiki_parameter(&fragment, "SteamMasterClanID");
                 fragment = strip_wiki_parameter(&fragment, "UserInterfaceMode");
             }
-            if let Ok(mut c) = cache.lock() {
-                wiki_cache_insert(
-                    &mut c,
-                    page,
-                    fragment.clone(),
-                    std::time::Instant::now(),
-                );
+            {
+                let mut c = cache.lock_recover();
+                wiki_cache_insert(&mut c, page, fragment.clone(), std::time::Instant::now());
             }
             ok(fragment)
         }
@@ -989,7 +1087,10 @@ fn strip_remote_communication(fragment: &str) -> String {
     ] {
         if let Some(pos) = out.find(needle) {
             let line_start = out[..pos].rfind('\n').map(|i| i + 1).unwrap_or(pos);
-            let line_end = out[pos..].find('\n').map(|i| i + pos + 1).unwrap_or(out.len());
+            let line_end = out[pos..]
+                .find('\n')
+                .map(|i| i + pos + 1)
+                .unwrap_or(out.len());
             out.replace_range(line_start..line_end, "");
         }
     }
@@ -1012,13 +1113,13 @@ fn strip_wiki_parameter(fragment: &str, name: &str) -> String {
             .unwrap_or(out.len());
         out.replace_range(section_start..section_end, "");
     }
-    for needle in [
-        format!("&quot;{name}&quot;"),
-        format!(">\"{name}\"</span>"),
-    ] {
+    for needle in [format!("&quot;{name}&quot;"), format!(">\"{name}\"</span>")] {
         while let Some(pos) = out.find(&needle) {
             let line_start = out[..pos].rfind('\n').map(|i| i + 1).unwrap_or(pos);
-            let line_end = out[pos..].find('\n').map(|i| i + pos + 1).unwrap_or(out.len());
+            let line_end = out[pos..]
+                .find('\n')
+                .map(|i| i + pos + 1)
+                .unwrap_or(out.len());
             out.replace_range(line_start..line_end, "");
         }
     }
@@ -1059,29 +1160,19 @@ async fn nlog_file_get(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Envelope {
-    let entries = state.handler.log_entries();
-    if entries.is_empty() {
+    let count: usize = params
+        .get("count")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let last_at: u64 = params
+        .get("lastAt")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let (total, picked) = state.handler.log_entries_page(count, last_at);
+    if total == 0 {
         return fail("Log is empty.");
     }
-    // Pagination runs on the entries' absolute sequence numbers, which
-    // never shift when the ring buffer evicts old lines (ASF's file is
-    // append-only, so its indices are stable the same way).
-    let total = entries.last().map(|e| e.0).unwrap_or(0);
-    let count: usize = params.get("count").and_then(|v| v.parse().ok()).unwrap_or(100);
-    let mut last_at: u64 = params.get("lastAt").and_then(|v| v.parse().ok()).unwrap_or(0);
-    if last_at == 0 || last_at > total {
-        last_at = total;
-    }
-    let mut picked: Vec<&(u64, u64, String)> = entries
-        .iter()
-        .filter(|e| e.0 <= last_at)
-        .rev()
-        .take(count.max(1))
-        .collect();
-    picked.reverse();
     ok(serde_json::json!({
-        // ASF writes its log file in the same NLog layout it streams, so
-        // history lines parse identically to live ones in the panel.
         "Content": picked
             .iter()
             .map(|e| format_nlog_line(e.1, &e.2))
@@ -1091,7 +1182,7 @@ async fn nlog_file_get(
 }
 
 async fn storage_get(State(state): State<AppState>, Path(key): Path<String>) -> Envelope {
-    match state.storage.lock().ok().and_then(|s| s.get(&key).cloned()) {
+    match state.storage.lock_some().and_then(|s| s.get(&key).cloned()) {
         Some(value) => ok(value),
         None => fail(format!("Couldn't find a storage entry named {key}!")),
     }
@@ -1113,12 +1204,15 @@ async fn storage_post(
     if key.len() > MAX_STORAGE_KEY_BYTES {
         return fail("Storage key is too long!");
     }
-    if serde_json::to_string(&value).map(|s| s.len()).unwrap_or(usize::MAX)
+    if serde_json::to_string(&value)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
         > MAX_STORAGE_VALUE_BYTES
     {
         return fail("Storage value is too large!");
     }
-    if let Ok(mut store) = state.storage.lock() {
+    {
+        let mut store = state.storage.lock_recover();
         if !store.contains_key(&key) && store.len() >= MAX_STORAGE_ENTRIES {
             return fail("Storage is full!");
         }
@@ -1130,8 +1224,7 @@ async fn storage_post(
 async fn storage_delete(State(state): State<AppState>, Path(key): Path<String>) -> Envelope {
     let removed = state
         .storage
-        .lock()
-        .ok()
+        .lock_some()
         .and_then(|mut s| s.remove(&key))
         .is_some();
     ok(removed)
@@ -1226,7 +1319,9 @@ async fn two_factor_token_get(
     Path(bot_names): Path<String>,
 ) -> Envelope {
     nested_envelope(&state, &bot_names, |handler, name| {
-        handler.two_factor_token(name).map(serde_json::Value::String)
+        handler
+            .two_factor_token(name)
+            .map(serde_json::Value::String)
     })
 }
 
@@ -1235,7 +1330,9 @@ async fn two_factor_confirmations_get(
     Path(bot_names): Path<String>,
 ) -> Envelope {
     nested_envelope_blocking(&state, &bot_names, false, |handler, name| {
-        handler.two_factor_confirmations(name).map(serde_json::Value::Array)
+        handler
+            .two_factor_confirmations(name)
+            .map(serde_json::Value::Array)
     })
     .await
 }
@@ -1279,7 +1376,8 @@ async fn two_factor_confirmations_post(
                     Some(id) => parsed.push(id),
                     None => {
                         return fail(
-                            "Invalid AcceptedCreatorIDs: every entry must be a creator ID.".to_owned(),
+                            "Invalid AcceptedCreatorIDs: every entry must be a creator ID."
+                                .to_owned(),
                         );
                     }
                 }
@@ -1316,26 +1414,22 @@ async fn two_factor_delete(
     Path(bot_names): Path<String>,
 ) -> Envelope {
     nested_envelope_blocking(&state, &bot_names, false, |handler, name| {
-        handler.two_factor_remove(name).map(serde_json::Value::String)
+        handler
+            .two_factor_remove(name)
+            .map(serde_json::Value::String)
     })
     .await
 }
 
 /// POST /Api/ASF — ASF's global-config update (body: { GlobalConfig }).
-async fn xrf_post(
-    State(state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
-) -> Envelope {
+async fn xrf_post(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Envelope {
     let config = body
         .get("GlobalConfig")
         .or_else(|| body.get("globalConfig"))
         .cloned();
     // Hold across save + stored-password read + live swap (no
     // await inside): concurrent saves serialize as whole units.
-    let _update_guard = state
-        .global_config_update_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _update_guard = state.global_config_update_lock.lock_recover();
     match config {
         Some(config) => match state.handler.update_global_config(config) {
             Ok(done) => {
@@ -1378,9 +1472,18 @@ fn enum_value(value: Option<&serde_json::Value>, names: &[&str]) -> Option<u8> {
 async fn xrf_encrypt(Json(body): Json<serde_json::Value>) -> Envelope {
     let method = enum_value(
         body.get("CryptoMethod"),
-        &["PlainText", "AES", "ProtectedDataForCurrentUser", "EnvironmentVariable", "File"],
+        &[
+            "PlainText",
+            "AES",
+            "ProtectedDataForCurrentUser",
+            "EnvironmentVariable",
+            "File",
+        ],
     );
-    let text = body.get("StringToEncrypt").and_then(|v| v.as_str()).unwrap_or("");
+    let text = body
+        .get("StringToEncrypt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     match method {
         Some(method) => match xrf_config::crypto::encrypt(method, text) {
             Some(out) => ok(out),
@@ -1396,7 +1499,10 @@ async fn xrf_hash(Json(body): Json<serde_json::Value>) -> Envelope {
         body.get("HashingMethod"),
         &["PlainText", "SCrypt", "Pbkdf2"],
     );
-    let text = body.get("StringToHash").and_then(|v| v.as_str()).unwrap_or("");
+    let text = body
+        .get("StringToHash")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     match method {
         Some(method) => ok(xrf_config::crypto::hash(method, text)),
         None => fail("\"HashingMethod\" is invalid!"),
@@ -1437,9 +1543,7 @@ fn ids_from_body(body: &serde_json::Value, key: &str) -> Result<Vec<u32>, String
     };
     for item in list {
         let id = match item {
-            serde_json::Value::Number(n) => {
-                n.as_u64().and_then(|v| u32::try_from(v).ok())
-            }
+            serde_json::Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
             serde_json::Value::String(s) => s.trim().parse::<u32>().ok(),
             _ => None,
         };
@@ -1478,6 +1582,14 @@ async fn bot_add_license(
     if apps.is_empty() {
         return fail("\"Apps\" is empty!");
     }
+    let mut seen_apps = std::collections::HashSet::new();
+    let apps: Vec<u32> = apps
+        .into_iter()
+        .filter(|id| seen_apps.insert(*id))
+        .collect();
+    if apps.len() > 1000 {
+        return fail("Too many apps: at most 1000 per AddLicense.");
+    }
     bot_action_blocking(&state, &bot_names, move |handler, name| {
         handler.add_license(name, apps.clone())
     })
@@ -1489,15 +1601,28 @@ async fn bot_redeem(
     Path(bot_names): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
-    let keys: Vec<String> = body
-        .get("KeysToRedeem")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|k| k.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Strict validation (#11): KeysToRedeem must be an array of
+    // non-empty strings, at most 100 after dedup; anything else is
+    // an error with nothing redeemed.
+    let Some(list) = body.get("KeysToRedeem").and_then(|v| v.as_array()) else {
+        return fail("\"KeysToRedeem\" is invalid!");
+    };
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in list {
+        let Some(key) = item.as_str().map(str::trim).filter(|k| !k.is_empty()) else {
+            return fail("\"KeysToRedeem\" contains an invalid key!");
+        };
+        if seen.insert(key.to_owned()) {
+            keys.push(key.to_owned());
+        }
+    }
+    if keys.is_empty() {
+        return fail("\"KeysToRedeem\" is empty!");
+    }
+    if keys.len() > 100 {
+        return fail("Too many keys: at most 100 per Redeem.");
+    }
     bot_action_blocking(&state, &bot_names, move |handler, name| {
         handler.redeem_keys(name, keys.clone())
     })
@@ -1602,7 +1727,11 @@ async fn bot_games_search_get(
     let query = params.get("q").cloned().unwrap_or_default();
     let exclude: Vec<u32> = params
         .get("exclude")
-        .map(|raw| raw.split(',').filter_map(|part| part.trim().parse().ok()).collect())
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|part| part.trim().parse().ok())
+                .collect()
+        })
         .unwrap_or_default();
     // The search can wait on PICS/store round trips; keep it off the
     // async workers (see bot_action_blocking).
@@ -1643,10 +1772,7 @@ async fn bot_games_search_get(
     .unwrap_or_else(|_| fail("IPC game search task failed".to_owned()))
 }
 
-async fn bot_bgr_get(
-    State(state): State<AppState>,
-    Path(bot_names): Path<String>,
-) -> Envelope {
+async fn bot_bgr_get(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
     match state.resolve_bots(&bot_names) {
         Ok(names) => {
             let mut result = BTreeMap::new();
@@ -1703,11 +1829,10 @@ async fn bot_bgr_post(
     })
 }
 
-async fn bot_bgr_delete(
-    State(state): State<AppState>,
-    Path(bot_names): Path<String>,
-) -> Envelope {
-    bot_action(&state, &bot_names, |handler, name| handler.clear_games_to_redeem(name))
+async fn bot_bgr_delete(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
+    bot_action(&state, &bot_names, |handler, name| {
+        handler.clear_games_to_redeem(name)
+    })
 }
 
 async fn bot_inventory_ctx_get(
@@ -1739,7 +1864,12 @@ async fn structure_get(Path(name): Path<String>) -> Envelope {
 fn enum_type_response(pairs: &[(&str, i64)]) -> serde_json::Value {
     let body: serde_json::Map<String, serde_json::Value> = pairs
         .iter()
-        .map(|(name, value)| (name.to_string(), serde_json::Value::String(value.to_string())))
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                serde_json::Value::String(value.to_string()),
+            )
+        })
         .collect();
     let properties: serde_json::Map<String, serde_json::Value> = pairs
         .iter()
@@ -1798,11 +1928,7 @@ fn type_response(name: &str) -> Option<serde_json::Value> {
             ("EnvironmentVariable", 3),
             ("File", 4),
         ]),
-        "EHashingMethod" => enum_type_response(&[
-            ("PlainText", 0),
-            ("SCrypt", 1),
-            ("Pbkdf2", 2),
-        ]),
+        "EHashingMethod" => enum_type_response(&[("PlainText", 0), ("SCrypt", 1), ("Pbkdf2", 2)]),
         "EFarmingOrder" => enum_type_response(&[
             ("Unordered", 0),
             ("AppIDsAscending", 1),
@@ -1869,10 +1995,7 @@ async fn bans_delete_all(State(state): State<AppState>) -> Envelope {
     ok(true)
 }
 
-async fn bans_delete_one(
-    State(state): State<AppState>,
-    Path(ip): Path<String>,
-) -> Envelope {
+async fn bans_delete_one(State(state): State<AppState>, Path(ip): Path<String>) -> Envelope {
     ok(state.unban_ip(&ip))
 }
 
@@ -1889,20 +2012,16 @@ async fn github_release_version_get(
         return github_release_get(State(state)).await;
     }
     // ASF tags carry no "v" prefix (e.g. "7.0.0.11"); accept both.
-    let url = format!(
-        "https://api.github.com/repos/JustArchiNET/ArchiSteamFarm/releases/tags/{version}"
-    );
+    let url =
+        format!("https://api.github.com/repos/JustArchiNET/ArchiSteamFarm/releases/tags/{version}");
     let alt_url = if version.starts_with('v') {
         url.clone()
     } else {
-        format!(
-            "https://api.github.com/repos/JustArchiNET/ArchiSteamFarm/releases/tags/v{version}"
-        )
+        format!("https://api.github.com/repos/JustArchiNET/ArchiSteamFarm/releases/tags/v{version}")
     };
-    let fetched = tokio::task::spawn_blocking(move || {
-        fetch_text(&url).or_else(|_| fetch_text(&alt_url))
-    })
-    .await;
+    let fetched =
+        tokio::task::spawn_blocking(move || fetch_text(&url).or_else(|_| fetch_text(&alt_url)))
+            .await;
     match fetched {
         Ok(Ok(text)) => {
             let value: serde_json::Value =
@@ -1925,17 +2044,14 @@ async fn github_wiki_history_get(Path(page): Path<String>) -> Envelope {
     if !valid_wiki_page(&page) {
         return fail("Invalid wiki page!");
     }
-    let url =
-        format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}/_history");
+    let url = format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}/_history");
     let fetched = tokio::task::spawn_blocking(move || fetch_text(&url)).await;
     match fetched {
         Ok(Ok(html)) => {
             let fragment = extract_markdown_body(&html).unwrap_or_else(|| {
                 // The _history view has no markdown-body; ASF serves the
                 // page's main content region instead.
-                if let (Some(start), Some(end)) =
-                    (html.find("<main"), html.find("</main>"))
-                {
+                if let (Some(start), Some(end)) = (html.find("<main"), html.find("</main>")) {
                     html[start..end + 7].to_owned()
                 } else {
                     html.clone()
@@ -1983,34 +2099,57 @@ fn format_nlog_line(epoch_secs: u64, line: &str) -> String {
 /// then every new line as it is logged.
 async fn nlog_ws(
     State(state): State<AppState>,
+    pending: Option<axum::Extension<PendingWsAuth>>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
     ws.on_upgrade(move |mut socket| async move {
         use axum::extract::ws::Message;
-        // ASF streams only lines logged after the client connects;
-        // history belongs to /Api/NLog/File. Sending the backlog here
-        // made every stored line appear twice on the Log page.
-        // Progress is tracked by the entries' absolute sequence
-        // numbers: the ring buffer evicts from the front once full, so
-        // a plain index into it would stall the stream forever at the
-        // cap (and skip or repeat lines around evictions).
-        let mut last_seq = state
-            .handler
-            .log_entries()
-            .last()
-            .map(|e| e.0)
-            .unwrap_or(0);
+        // First-message password auth for deferred upgrades: 5 s to
+        // authenticate, failures count toward the ban, close 4401.
+        if let Some(axum::Extension(pending)) = pending {
+            struct PendingGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for PendingGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _guard = PendingGuard(state.pending_ws_auth.clone());
+            let first =
+                tokio::time::timeout(std::time::Duration::from_secs(5), socket.recv()).await;
+            let candidate = match first {
+                Ok(Some(Ok(Message::Text(text)))) => parse_ws_auth_message(&text),
+                _ => None,
+            };
+            let stored = state.ipc_password_snapshot();
+            let valid = match candidate {
+                Some(candidate) => {
+                    stored
+                        .password
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .is_some()
+                        && verify_ipc_password(&state, &stored, &candidate).await
+                }
+                None => false,
+            };
+            if !valid {
+                state.note_failed_auth(&pending.ip);
+                let _ = socket
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 4401,
+                        reason: "Unauthorized".into(),
+                    })))
+                    .await;
+                return;
+            }
+            state.clear_failed_auth(&pending.ip);
+        }
+        let mut last_seq = state.handler.log_entries_page(1, 0).0;
+        let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        ping_tick.tick().await;
         loop {
-            let entries = state.handler.log_entries();
-            let pending: Vec<(u64, u64, String)> = entries
-                .iter()
-                .filter(|e| e.0 > last_seq)
-                .cloned()
-                .collect();
-            for entry in &pending {
-                // XRF-ui parses each frame as JSON and reads .Result, then
-                // splits the line as time|process|level|logger|text — raw
-                // text frames make the Log page render nothing at all.
+            let pending_entries = state.handler.log_entries_since(last_seq);
+            for entry in &pending_entries {
                 let frame = serde_json::json!({
                     "Result": format_nlog_line(entry.1, &entry.2)
                 });
@@ -2023,15 +2162,36 @@ async fn nlog_ws(
                 }
                 last_seq = entry.0;
             }
-            // Wait for the next tick, but notice a disconnect even
-            // while the log is quiet: without the recv arm, a tab
-            // closed during a quiet period leaves this handler
-            // polling once a second for the life of the process.
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                _ = ping_tick.tick() => {
+                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        return;
+                    }
+                }
                 incoming = socket.recv() => {
                     match incoming {
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                        Some(Ok(Message::Text(text))) => {
+                            let trimmed = text.trim();
+                            let is_ping = trimmed.eq_ignore_ascii_case("ping")
+                                || serde_json::from_str::<serde_json::Value>(trimmed)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("type")
+                                            .and_then(|t| t.as_str())
+                                            .map(|t| t.eq_ignore_ascii_case("ping"))
+                                    })
+                                    .unwrap_or(false);
+                            if is_ping
+                                && socket
+                                    .send(Message::Text("pong".into()))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2053,40 +2213,16 @@ async fn swagger_get(
     // actually used; XRF-ui takes its API base URL from `servers`, so a
     // baked-in 127.0.0.1 would send every browser to its own localhost.
     let header = |name: &str| {
-        headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
     };
     let proto = header("x-forwarded-proto").unwrap_or_else(|| "http".into());
     let host = header("x-forwarded-host")
         .or_else(|| header("host"))
         .unwrap_or_else(|| "127.0.0.1:1242".into());
     document["servers"] = serde_json::json!([{ "url": format!("{proto}://{host}") }]);
-    // XinuRustyFarm has no remote-communication feature (removed at the
-    // user's request): drop the property from every schema in the
-    // served document. XRF-ui builds the bot config editor's fields
-    // from the BotConfig schema inlined in the request bodies, so a
-    // property that is not in the spec does not appear in the menu.
-    strip_schema_property(&mut document, "RemoteCommunication");
-    // M1 (Program 2): SteamMasterClanID is never implemented (XinuRustyFarm
-    // bots must never join a Steam group) and UserInterfaceMode has no
-    // meaning for a headless service; hide both from the menu the same
-    // way. Their stored values are untouched (SteamMasterClanID is
-    // additionally forced to 0 on config upserts that omit it).
-    strip_schema_property(&mut document, "SteamMasterClanID");
-    strip_schema_property(&mut document, "UserInterfaceMode");
-    // XinuRustyFarm has no plugin system (removed at the user's
-    // request, 2026-12-06): the Plugins operations are not served, so
-    // they must not appear in the document XRF-ui reads either.
-    if let Some(paths) = document["paths"].as_object_mut() {
-        paths.remove("/Api/Plugins");
-        paths.remove("/Api/Plugins/Update");
-        // POINTS / REDEEMPOINTS / RMLICENSE were removed entirely
-        // (user decision, 2026-12-08): the operations are not served,
-        // so they must not appear in the document either.
-        paths.retain(|key, _| {
-            !key.starts_with("/Api/Bot/{botNames}/RemoveLicense")
-                && !key.starts_with("/Api/Bot/{botNames}/RedeemPoints")
-        });
-    }
     Json(document)
 }
 
@@ -2121,8 +2257,27 @@ fn strip_schema_property(value: &mut serde_json::Value, name: &str) {
 /// XinuRustyFarm exactly like ASF. Paths XinuRustyFarm has not implemented yet simply
 /// answer 404 until they land.
 pub fn swagger_document() -> serde_json::Value {
-    static RAW: &str = include_str!("../assets/swagger.json");
-    serde_json::from_str(RAW).unwrap_or_else(|_| serde_json::json!({}))
+    // Template cache (minor): parse + strip hidden properties once.
+    static TEMPLATE: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            static RAW: &str = include_str!("../assets/swagger.json");
+            let mut document: serde_json::Value =
+                serde_json::from_str(RAW).unwrap_or_else(|_| serde_json::json!({}));
+            strip_schema_property(&mut document, "RemoteCommunication");
+            strip_schema_property(&mut document, "SteamMasterClanID");
+            strip_schema_property(&mut document, "UserInterfaceMode");
+            if let Some(paths) = document["paths"].as_object_mut() {
+                paths.remove("/Api/Plugins");
+                paths.remove("/Api/Plugins/Update");
+                paths.retain(|key, _| {
+                    !key.starts_with("/Api/Bot/{botNames}/RemoveLicense")
+                        && !key.starts_with("/Api/Bot/{botNames}/RedeemPoints")
+                });
+            }
+            document
+        })
+        .clone()
 }
 
 #[allow(dead_code)]
@@ -2360,6 +2515,86 @@ fn origin_matches_host(headers: &HeaderMap, remote: Option<std::net::SocketAddr>
 /// (see [`open_mode_allowed`]): the bind address already enforces
 /// that at startup, and this guard covers the password being removed
 /// at runtime while the server still listens on all interfaces.
+#[derive(Clone)]
+struct PendingWsAuth {
+    ip: String,
+}
+
+/// Verify a presented IPC password (#9): plain format constant-time;
+/// hashed formats memoized by keyed digest for 15 min (cap 64,
+/// failures never memoized), verification on the blocking pool.
+async fn verify_ipc_password(state: &AppState, stored: &IpcPassword, candidate: &str) -> bool {
+    let Some(password) = stored.password.as_deref().filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    if stored.format == 0 {
+        return xrf_config::crypto::constant_time_eq(candidate.as_bytes(), password.as_bytes());
+    }
+    let domain = format!("ipc-auth:{}:{}", stored.format, password);
+    let digest = xrf_config::crypto::keyed_digest(&*state.auth_memo_key, &domain, candidate);
+    {
+        let mut memo = state.auth_memo.lock_recover();
+        let now = std::time::Instant::now();
+        memo.retain(|_, expiry| *expiry > now);
+        if memo.contains_key(&digest) {
+            return true;
+        }
+    }
+    let format = stored.format;
+    let candidate = candidate.to_owned();
+    let stored_password = password.to_owned();
+    let valid = tokio::task::spawn_blocking(move || {
+        xrf_config::crypto::verify_hash(format, &candidate, &stored_password)
+    })
+    .await
+    .unwrap_or(false);
+    if valid {
+        let mut memo = state.auth_memo.lock_recover();
+        let now = std::time::Instant::now();
+        memo.retain(|_, expiry| *expiry > now);
+        while memo.len() >= 64 {
+            if let Some(oldest) = memo.iter().min_by_key(|(_, e)| **e).map(|(k, _)| *k) {
+                memo.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        memo.insert(digest, now + std::time::Duration::from_secs(15 * 60));
+    }
+    valid
+}
+
+/// Parse a first-message WS auth frame: raw password text, or JSON
+/// with a password/Authentication/auth field (panel 570a047).
+fn parse_ws_auth_message(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = value.as_object() {
+            for field in [
+                "password",
+                "Password",
+                "Authentication",
+                "authentication",
+                "auth",
+                "Auth",
+            ] {
+                if let Some(candidate) = obj.get(field).and_then(|v| v.as_str()) {
+                    return Some(candidate.to_owned());
+                }
+            }
+            return None;
+        }
+        if let Some(candidate) = value.as_str() {
+            return Some(candidate.to_owned());
+        }
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 async fn require_authentication(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2377,7 +2612,12 @@ async fn require_authentication(
         None => true,
         Some(authority) => parse_authority(authority.as_str())
             .map(|(host, _)| {
-                if stored.password.as_deref().filter(|p| !p.is_empty()).is_none() {
+                if stored
+                    .password
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .is_none()
+                {
                     is_loopback_host(&host)
                 } else {
                     // Password mode: the URI authority, when present,
@@ -2391,71 +2631,84 @@ async fn require_authentication(
             })
             .unwrap_or(false),
     };
-    if stored.password.as_deref().filter(|p| !p.is_empty()).is_none()
+    if stored
+        .password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .is_none()
         && (!open_mode_allowed(&headers, remote) || !uri_authority_ok)
     {
         let body = ApiResponse::<serde_json::Value>::fail(
             "Unauthorized: no IPC password is set, so the panel only answers local (loopback) requests. Set an IPC password to allow remote access.",
         );
-        return (StatusCode::UNAUTHORIZED, Json(
-            serde_json::to_value(body).unwrap_or(serde_json::Value::Null),
-        ))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+        )
             .into_response();
     }
-    if let Some(password) = stored.password.as_deref().filter(|p| !p.is_empty()) {
+    if stored
+        .password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .is_some()
+    {
         if !origin_matches_host(&headers, remote) || !uri_authority_ok {
-            let body = ApiResponse::<serde_json::Value>::fail(
-                "Forbidden: cross-origin request rejected.",
-            );
-            return (StatusCode::FORBIDDEN, Json(
-                serde_json::to_value(body).unwrap_or(serde_json::Value::Null),
-            ))
+            let body =
+                ApiResponse::<serde_json::Value>::fail("Forbidden: cross-origin request rejected.");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+            )
                 .into_response();
         }
         let ip = AppState::client_ip(&headers, remote);
         // ASF: a banned IP stays banned even with the right password.
         if state.is_banned(&ip) {
             let body = ApiResponse::<serde_json::Value>::fail("Unauthorized");
-            return (StatusCode::UNAUTHORIZED, Json(
-                serde_json::to_value(body).unwrap_or(serde_json::Value::Null),
-            ))
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+            )
                 .into_response();
         }
         let provided = headers.get("Authentication").and_then(|v| v.to_str().ok());
-        let check = |candidate: &str| {
-            if stored.format == 0 {
-                // Constant-time: a plain == leaks the matching
-                // prefix length through response timing.
-                xrf_config::crypto::constant_time_eq(candidate.as_bytes(), password.as_bytes())
-            } else {
-                xrf_config::crypto::verify_hash(stored.format, candidate, password)
-            }
+        let valid = match provided {
+            Some(candidate) => verify_ipc_password(&state, &stored, candidate).await,
+            None => false,
         };
-        let mut valid = provided.map(&check).unwrap_or(false);
         if !valid {
-            // Browsers cannot set headers on a websocket, so ASF accepts
-            // the IPC password as ?password= for the NLog stream. Honour
-            // that on the NLog paths only; every other route still needs
-            // the Authentication header.
+            // Log WS: defer unauthenticated upgrades to first-message
+            // auth (origin + ban already checked above; query-password
+            // removed). Pending cap 32.
             let path = request.uri().path().to_lowercase();
-            if path == "/api/nlog" {
-                if let Some(query) = request.uri().query() {
-                    for pair in query.split('&') {
-                        if let Some(value) = pair.strip_prefix("password=") {
-                            if check(&percent_decode(value)) {
-                                valid = true;
-                            }
-                        }
-                    }
+            let is_ws_upgrade = headers
+                .get("upgrade")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.eq_ignore_ascii_case("websocket"))
+                .unwrap_or(false);
+            if path == "/api/nlog" && is_ws_upgrade {
+                use std::sync::atomic::Ordering;
+                if state.pending_ws_auth.fetch_add(1, Ordering::SeqCst) >= 32 {
+                    state.pending_ws_auth.fetch_sub(1, Ordering::SeqCst);
+                    let body =
+                        ApiResponse::<serde_json::Value>::fail("Too many pending log connections.");
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+                    )
+                        .into_response();
                 }
+                let mut request = request;
+                request.extensions_mut().insert(PendingWsAuth { ip });
+                return next.run(request).await;
             }
-        }
-        if !valid {
             state.note_failed_auth(&ip);
             let body = ApiResponse::<serde_json::Value>::fail("Unauthorized");
-            return (StatusCode::UNAUTHORIZED, Json(
-                serde_json::to_value(body).unwrap_or(serde_json::Value::Null),
-            ))
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+            )
                 .into_response();
         }
         state.clear_failed_auth(&ip);
@@ -2507,12 +2760,30 @@ pub fn router(state: AppState) -> Router {
         .route("/Api/WWW/GitHub/Release", get(github_release_get))
         .route("/api/www/github/release/", get(github_release_get))
         .route("/Api/WWW/GitHub/Release/", get(github_release_get))
-        .route("/Api/WWW/GitHub/Release/{version}", get(github_release_version_get))
-        .route("/api/www/github/release/{version}", get(github_release_version_get))
-        .route("/api/www/github/wiki/page/{page}", get(github_wiki_page_get))
-        .route("/Api/WWW/GitHub/Wiki/Page/{page}", get(github_wiki_page_get))
-        .route("/Api/WWW/GitHub/Wiki/History/{page}", get(github_wiki_history_get))
-        .route("/api/www/github/wiki/history/{page}", get(github_wiki_history_get))
+        .route(
+            "/Api/WWW/GitHub/Release/{version}",
+            get(github_release_version_get),
+        )
+        .route(
+            "/api/www/github/release/{version}",
+            get(github_release_version_get),
+        )
+        .route(
+            "/api/www/github/wiki/page/{page}",
+            get(github_wiki_page_get),
+        )
+        .route(
+            "/Api/WWW/GitHub/Wiki/Page/{page}",
+            get(github_wiki_page_get),
+        )
+        .route(
+            "/Api/WWW/GitHub/Wiki/History/{page}",
+            get(github_wiki_history_get),
+        )
+        .route(
+            "/api/www/github/wiki/history/{page}",
+            get(github_wiki_history_get),
+        )
         .route(
             "/Api/Bot/{botNames}/TwoFactorAuthentication/Token",
             get(two_factor_token_get),
@@ -2614,7 +2885,11 @@ pub fn router(state: AppState) -> Router {
             "/Api/Storage/{key}",
             get(storage_get).post(storage_post).delete(storage_delete),
         )
-        .layer(middleware::from_fn_with_state(state.clone(), require_authentication));
+        .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_authentication,
+        ));
 
     Router::new()
         .route("/HealthCheck", get(health_check))
@@ -2718,7 +2993,11 @@ async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
     // below exists for client-side panel routes only. (A mistyped or
     // unimplemented /Api/* path answering 200 text/html breaks JSON
     // clients and contradicts the 404 contract in the crate docs.)
-    if raw.split('/').next().is_some_and(|part| part.eq_ignore_ascii_case("api")) {
+    if raw
+        .split('/')
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("api"))
+    {
         return not_found().into_response();
     }
     let mut file = dir.join(raw);
@@ -2730,7 +3009,7 @@ async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
             return not_found().into_response();
         }
     }
-    match std::fs::read(&file) {
+    match xrf_config::read_capped(&file, 32 * 1024 * 1024) {
         Ok(bytes) => (
             [(axum::http::header::CONTENT_TYPE, content_type_for(&file))],
             bytes,
@@ -2854,15 +3133,9 @@ mod tests {
         // A client-supplied first hop is forgeable: the ban keys on
         // the LAST entry, the one the trusted proxy appended, so
         // rotating a forged first entry cannot dodge the ban.
-        headers.insert(
-            "x-forwarded-for",
-            "10.0.0.1, 198.51.100.9".parse().unwrap(),
-        );
+        headers.insert("x-forwarded-for", "10.0.0.1, 198.51.100.9".parse().unwrap());
         assert_eq!(AppState::client_ip(&headers, proxied), "198.51.100.9");
-        headers.insert(
-            "x-forwarded-for",
-            "10.0.0.2, 198.51.100.9".parse().unwrap(),
-        );
+        headers.insert("x-forwarded-for", "10.0.0.2, 198.51.100.9".parse().unwrap());
         assert_eq!(AppState::client_ip(&headers, proxied), "198.51.100.9");
     }
 
@@ -2870,10 +3143,8 @@ mod tests {
     fn no_password_binds_loopback_and_open_mode_is_loopback_only() {
         assert_eq!(ipc_bind_addr(false), "127.0.0.1:1242");
         assert_eq!(ipc_bind_addr(true), "0.0.0.0:1242");
-        let loopback: Option<std::net::SocketAddr> =
-            Some("127.0.0.1:5000".parse().unwrap());
-        let remote: Option<std::net::SocketAddr> =
-            Some("203.0.113.7:5000".parse().unwrap());
+        let loopback: Option<std::net::SocketAddr> = Some("127.0.0.1:5000".parse().unwrap());
+        let remote: Option<std::net::SocketAddr> = Some("203.0.113.7:5000".parse().unwrap());
         let headers = |pairs: &[(&str, &str)]| {
             let mut h = axum::http::HeaderMap::new();
             for (k, v) in pairs {
@@ -2885,30 +3156,57 @@ mod tests {
             h
         };
         // The beginner SSH-tunnel shape, with and without Origin.
-        assert!(open_mode_allowed(&headers(&[("host", "localhost:1242")]), loopback));
         assert!(open_mode_allowed(
-            &headers(&[("host", "127.0.0.1:1242"), ("origin", "http://127.0.0.1:1242")]),
+            &headers(&[("host", "localhost:1242")]),
             loopback
         ));
-        assert!(open_mode_allowed(&headers(&[("host", "[::1]:1242")]), loopback));
-        assert!(open_mode_allowed(&headers(&[("host", "panel.localhost:1242")]), loopback));
+        assert!(open_mode_allowed(
+            &headers(&[
+                ("host", "127.0.0.1:1242"),
+                ("origin", "http://127.0.0.1:1242")
+            ]),
+            loopback
+        ));
+        assert!(open_mode_allowed(
+            &headers(&[("host", "[::1]:1242")]),
+            loopback
+        ));
+        assert!(open_mode_allowed(
+            &headers(&[("host", "panel.localhost:1242")]),
+            loopback
+        ));
         // Non-loopback peer / missing peer / missing Host fail closed.
-        assert!(!open_mode_allowed(&headers(&[("host", "localhost:1242")]), remote));
-        assert!(!open_mode_allowed(&headers(&[("host", "localhost:1242")]), None));
+        assert!(!open_mode_allowed(
+            &headers(&[("host", "localhost:1242")]),
+            remote
+        ));
+        assert!(!open_mode_allowed(
+            &headers(&[("host", "localhost:1242")]),
+            None
+        ));
         assert!(!open_mode_allowed(&headers(&[]), loopback));
         // Relayed through a reverse proxy: peer is loopback but the
         // real origin is not this machine.
         assert!(!open_mode_allowed(
-            &headers(&[("host", "localhost:1242"), ("x-forwarded-for", "198.51.100.9")]),
+            &headers(&[
+                ("host", "localhost:1242"),
+                ("x-forwarded-for", "198.51.100.9")
+            ]),
             loopback
         ));
         assert!(!open_mode_allowed(
-            &headers(&[("host", "localhost:1242"), ("x-forwarded-host", "panel.example")]),
+            &headers(&[
+                ("host", "localhost:1242"),
+                ("x-forwarded-host", "panel.example")
+            ]),
             loopback
         ));
         // DNS rebinding: the browser thinks it talks to the attacker
         // domain, so Host (and Origin) name it, not localhost.
-        assert!(!open_mode_allowed(&headers(&[("host", "evil.example:1242")]), loopback));
+        assert!(!open_mode_allowed(
+            &headers(&[("host", "evil.example:1242")]),
+            loopback
+        ));
         assert!(!open_mode_allowed(
             &headers(&[("host", "evil.example"), ("origin", "http://evil.example")]),
             loopback
@@ -2916,7 +3214,10 @@ mod tests {
         // CSRF: a visited page fetches localhost; Host is loopback
         // but Origin names the attacker site.
         assert!(!open_mode_allowed(
-            &headers(&[("host", "localhost:1242"), ("origin", "https://evil.example")]),
+            &headers(&[
+                ("host", "localhost:1242"),
+                ("origin", "https://evil.example")
+            ]),
             loopback
         ));
         assert!(!open_mode_allowed(
@@ -2924,17 +3225,23 @@ mod tests {
             loopback
         ));
         // Malformed authorities never parse as loopback.
-        for host in ["localhost@evil.example", "localhost:99999", "localhost/path", ""] {
-            assert!(!open_mode_allowed(&headers(&[("host", host)]), loopback), "{host}");
+        for host in [
+            "localhost@evil.example",
+            "localhost:99999",
+            "localhost/path",
+            "",
+        ] {
+            assert!(
+                !open_mode_allowed(&headers(&[("host", host)]), loopback),
+                "{host}"
+            );
         }
     }
 
     #[test]
     fn password_mode_origin_must_match_effective_host() {
-        let loopback: Option<std::net::SocketAddr> =
-            Some("127.0.0.1:5000".parse().unwrap());
-        let remote: Option<std::net::SocketAddr> =
-            Some("203.0.113.7:5000".parse().unwrap());
+        let loopback: Option<std::net::SocketAddr> = Some("127.0.0.1:5000".parse().unwrap());
+        let remote: Option<std::net::SocketAddr> = Some("203.0.113.7:5000".parse().unwrap());
         let headers = |pairs: &[(&str, &str)]| {
             let mut h = axum::http::HeaderMap::new();
             for (k, v) in pairs {
@@ -2948,7 +3255,10 @@ mod tests {
         // Reverse-proxied panel: public Origin, public Host (the
         // proxy preserves it) — unaffected.
         assert!(origin_matches_host(
-            &headers(&[("host", "panel.example"), ("origin", "https://panel.example")]),
+            &headers(&[
+                ("host", "panel.example"),
+                ("origin", "https://panel.example")
+            ]),
             loopback
         ));
         // Proxy rewrites Host to the backend but forwards the public
@@ -2982,21 +3292,33 @@ mod tests {
         ));
         // SSH tunnel and LAN access, same-origin.
         assert!(origin_matches_host(
-            &headers(&[("host", "localhost:1242"), ("origin", "http://localhost:1242")]),
+            &headers(&[
+                ("host", "localhost:1242"),
+                ("origin", "http://localhost:1242")
+            ]),
             loopback
         ));
         // Cross-site page with a stolen/guessed password header shape.
         assert!(!origin_matches_host(
-            &headers(&[("host", "panel.example"), ("origin", "https://evil.example")]),
+            &headers(&[
+                ("host", "panel.example"),
+                ("origin", "https://evil.example")
+            ]),
             loopback
         ));
         // Port mismatch when both sides state one.
         assert!(!origin_matches_host(
-            &headers(&[("host", "localhost:1242"), ("origin", "http://localhost:9999")]),
+            &headers(&[
+                ("host", "localhost:1242"),
+                ("origin", "http://localhost:9999")
+            ]),
             loopback
         ));
         // No Origin (curl / API tools) passes to the password check.
-        assert!(origin_matches_host(&headers(&[("host", "panel.example")]), remote));
+        assert!(origin_matches_host(
+            &headers(&[("host", "panel.example")]),
+            remote
+        ));
         // Origin without a Host to match fails closed.
         assert!(!origin_matches_host(
             &headers(&[("origin", "https://panel.example")]),
@@ -3066,7 +3388,7 @@ mod tests {
     #[test]
     fn failed_auth_entries_expire_and_ban_semantics_hold() {
         let state = AppState::new(Arc::new(FakeApi::default()));
-        state.failed_auth.lock().unwrap().insert(
+        state.failed_auth.lock_recover().insert(
             "192.0.2.1".into(),
             (
                 5,
@@ -3074,7 +3396,7 @@ mod tests {
             ),
         );
         assert!(!state.is_banned("192.0.2.1"));
-        assert!(state.failed_auth.lock().unwrap().is_empty());
+        assert!(state.failed_auth.lock_recover().is_empty());
         for _ in 0..4 {
             state.note_failed_auth("192.0.2.2");
         }
@@ -3107,7 +3429,9 @@ mod tests {
         ] {
             assert!(ids_from_body(&bad, "Apps").is_err(), "{bad}");
         }
-        assert!(ids_from_body(&serde_json::json!({}), "Apps").unwrap().is_empty());
+        assert!(ids_from_body(&serde_json::json!({}), "Apps")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -3154,13 +3478,17 @@ mod tests {
                 .body(Body::from(value.to_string()))
                 .unwrap()
         };
-        let (_, json) = call(router(state.clone()), post("theme", serde_json::json!("dark"))).await;
+        let (_, json) = call(
+            router(state.clone()),
+            post("theme", serde_json::json!("dark")),
+        )
+        .await;
         assert_eq!(json["Success"], true);
         let big = serde_json::json!("x".repeat(MAX_STORAGE_VALUE_BYTES + 1));
         let (_, json) = call(router(state.clone()), post("big", big)).await;
         assert_eq!(json["Success"], false);
         {
-            let mut store = state.storage.lock().unwrap();
+            let mut store = state.storage.lock_recover();
             for i in 0..MAX_STORAGE_ENTRIES {
                 store.insert(format!("k{i}"), serde_json::json!(i));
             }
@@ -3188,7 +3516,10 @@ mod tests {
         .await;
         assert_eq!(json["Success"], false);
         assert!(
-            json["Message"].as_str().unwrap().contains("Package IDs are not supported"),
+            json["Message"]
+                .as_str()
+                .unwrap()
+                .contains("Package IDs are not supported"),
             "{json}"
         );
         let (_, json) = call(
@@ -3209,11 +3540,19 @@ mod tests {
         // The three menu-hidden properties must vanish from every
         // schema in the served document while real properties stay.
         let mut document = swagger_document();
-        for name in ["RemoteCommunication", "SteamMasterClanID", "UserInterfaceMode"] {
+        for name in [
+            "RemoteCommunication",
+            "SteamMasterClanID",
+            "UserInterfaceMode",
+        ] {
             strip_schema_property(&mut document, name);
         }
         let text = document.to_string();
-        for name in ["RemoteCommunication", "SteamMasterClanID", "UserInterfaceMode"] {
+        for name in [
+            "RemoteCommunication",
+            "SteamMasterClanID",
+            "UserInterfaceMode",
+        ] {
             assert!(!text.contains(&format!("\"{name}\"")), "{name} leaked");
         }
         assert!(text.contains("\"SteamLogin\""));
@@ -3256,13 +3595,16 @@ mod tests {
 
     impl BotApi for FakeApi {
         fn bot_names(&self) -> Vec<String> {
-            self.running.lock().unwrap().keys().cloned().collect()
+            self.running.lock_recover().keys().cloned().collect()
         }
         fn bot_status(&self, name: &str) -> Option<BotStatus> {
-            self.running.lock().unwrap().get(name).map(|&r| BotStatus::new(name, r))
+            self.running
+                .lock_recover()
+                .get(name)
+                .map(|&r| BotStatus::new(name, r))
         }
         fn start_bot(&self, name: &str) -> Result<bool, String> {
-            let mut running = self.running.lock().unwrap();
+            let mut running = self.running.lock_recover();
             match running.get_mut(name) {
                 Some(r) => {
                     *r = true;
@@ -3272,7 +3614,7 @@ mod tests {
             }
         }
         fn stop_bot(&self, name: &str) -> Result<bool, String> {
-            let mut running = self.running.lock().unwrap();
+            let mut running = self.running.lock_recover();
             match running.get_mut(name) {
                 Some(r) => {
                     *r = false;
@@ -3285,11 +3627,11 @@ mod tests {
             Ok(format!("executed: {command}"))
         }
         fn upsert_bot(&self, name: &str, _config: serde_json::Value) -> Result<bool, String> {
-            self.running.lock().unwrap().insert(name.to_owned(), true);
+            self.running.lock_recover().insert(name.to_owned(), true);
             Ok(true)
         }
         fn delete_bot(&self, name: &str) -> Result<bool, String> {
-            match self.running.lock().unwrap().remove(name) {
+            match self.running.lock_recover().remove(name) {
                 Some(_) => Ok(true),
                 None => Err(format!("Couldn't find any bot named {name}!")),
             }
@@ -3297,8 +3639,7 @@ mod tests {
         fn games_to_redeem(&self, _name: &str) -> Result<serde_json::Value, String> {
             let map: serde_json::Map<String, serde_json::Value> = self
                 .bgr
-                .lock()
-                .unwrap()
+                .lock_recover()
                 .iter()
                 .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
                 .collect();
@@ -3309,15 +3650,15 @@ mod tests {
             _name: &str,
             games: Vec<(String, String)>,
         ) -> Result<bool, String> {
-            *self.bgr.lock().unwrap() = games;
+            *self.bgr.lock_recover() = games;
             Ok(true)
         }
         fn clear_games_to_redeem(&self, _name: &str) -> Result<bool, String> {
-            self.bgr.lock().unwrap().clear();
+            self.bgr.lock_recover().clear();
             Ok(true)
         }
         fn update_global_config(&self, config: serde_json::Value) -> Result<bool, String> {
-            if *self.save_global_fails.lock().unwrap() {
+            if *self.save_global_fails.lock_recover() {
                 return Err("save failed".into());
             }
             let password = config
@@ -3328,11 +3669,11 @@ mod tests {
                 .get("IPCPasswordFormat")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u8;
-            *self.global_password.lock().unwrap() = Some((password, format));
+            *self.global_password.lock_recover() = Some((password, format));
             Ok(true)
         }
         fn stored_ipc_password(&self) -> Option<(Option<String>, u8)> {
-            self.global_password.lock().unwrap().clone()
+            self.global_password.lock_recover().clone()
         }
         fn picker_game_search(
             &self,
@@ -3340,7 +3681,7 @@ mod tests {
             _query: &str,
             _exclude: &[u32],
         ) -> Result<Vec<(u32, String)>, String> {
-            self.searches.lock().unwrap().push(name.to_owned());
+            self.searches.lock_recover().push(name.to_owned());
             Ok(vec![(2676230, "FiveM".to_owned())])
         }
     }
@@ -3371,13 +3712,19 @@ mod tests {
         }
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, json)
     }
 
     fn get(uri: &str) -> Request<Body> {
-        Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap()
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
     }
 
     // -- Endpoint tests -----------------------------------------------------
@@ -3422,7 +3769,11 @@ mod tests {
     async fn bot_post_starts_and_delete_deletes() {
         let app = router(test_state());
 
-        let post = Request::builder().method("POST").uri("/Api/Bot/bot1").body(Body::empty()).unwrap();
+        let post = Request::builder()
+            .method("POST")
+            .uri("/Api/Bot/bot1")
+            .body(Body::empty())
+            .unwrap();
         let (status, json) = call(app.clone(), post).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["Result"]["bot1"], true);
@@ -3431,8 +3782,11 @@ mod tests {
         assert_eq!(json["Result"]["bot1"]["Running"], true);
 
         // ASF semantics: DELETE removes the bot entirely.
-        let delete_req =
-            Request::builder().method("DELETE").uri("/Api/Bot/bot1").body(Body::empty()).unwrap();
+        let delete_req = Request::builder()
+            .method("DELETE")
+            .uri("/Api/Bot/bot1")
+            .body(Body::empty())
+            .unwrap();
         let (_, json) = call(app.clone(), delete_req).await;
         assert_eq!(json["Result"]["bot1"], true);
 
@@ -3457,7 +3811,12 @@ mod tests {
     #[tokio::test]
     async fn malformed_bot_post_does_not_start_the_bot() {
         let app = router(test_state());
-        for body in ["{not json", "[1,2]", "{\"botConfig\": \"nope\"}", "{\"botConfig\": 42}"] {
+        for body in [
+            "{not json",
+            "[1,2]",
+            "{\"botConfig\": \"nope\"}",
+            "{\"botConfig\": 42}",
+        ] {
             let request = Request::builder()
                 .method("POST")
                 .uri("/Api/Bot/bot1")
@@ -3498,11 +3857,7 @@ mod tests {
         ] {
             let (_, json) = call(app.clone(), post(body.clone())).await;
             assert_eq!(json["Success"], false, "{body}");
-            let (_, json) = call(
-                app.clone(),
-                get("/Api/Bot/bot1/GamesToRedeemInBackground"),
-            )
-            .await;
+            let (_, json) = call(app.clone(), get("/Api/Bot/bot1/GamesToRedeemInBackground")).await;
             assert_eq!(
                 json["Result"]["bot1"]["UnusedKeys"]["AAAAA-BBBBB-CCCCC"], "Game",
                 "queue wiped by {body}"
@@ -3601,13 +3956,13 @@ mod tests {
         let (_, json) = call(app.clone(), get("/Api/Bot/bot1,bot2/GamesSearch?q=FiveM")).await;
         assert_eq!(json["Result"]["bot1"], serde_json::json!([]));
         assert_eq!(json["Result"]["bot2"], serde_json::json!([]));
-        assert!(api.searches.lock().unwrap().is_empty());
+        assert!(api.searches.lock_recover().is_empty());
 
         // A single bot searches normally.
         let (_, json) = call(app, get("/Api/Bot/bot1/GamesSearch?q=FiveM")).await;
         assert_eq!(json["Result"]["bot1"][0]["AppID"], 2676230);
         assert_eq!(json["Result"]["bot1"][0]["Name"], "FiveM");
-        assert_eq!(api.searches.lock().unwrap().as_slice(), ["bot1"]);
+        assert_eq!(api.searches.lock_recover().as_slice(), ["bot1"]);
     }
 
     #[tokio::test]
@@ -3615,7 +3970,12 @@ mod tests {
         let (status, json) = call(router(test_state()), get("/swagger/XRF/swagger.json")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(json["openapi"].as_str().unwrap().starts_with("3."));
-        for path in ["/Api/XRF", "/Api/Bot/{botNames}", "/Api/Bot/{botNames}/GamesSearch", "/Api/Command"] {
+        for path in [
+            "/Api/XRF",
+            "/Api/Bot/{botNames}",
+            "/Api/Bot/{botNames}/GamesSearch",
+            "/Api/Command",
+        ] {
             assert!(json["paths"].get(path).is_some(), "missing path {path}");
         }
     }
@@ -3786,7 +4146,7 @@ mod tests {
     #[tokio::test]
     async fn failed_global_save_keeps_live_password() {
         let api = Arc::new(FakeApi::with_bots(&["bot1"]));
-        *api.save_global_fails.lock().unwrap() = true;
+        *api.save_global_fails.lock_recover() = true;
         let state = AppState::new(api)
             .with_version("9.9.9-test")
             .with_ipc_password(Some("old-pass".into()));
@@ -3847,5 +4207,24 @@ mod percent_decode_tests {
         assert_eq!(percent_decode("trail%"), "trail%");
         assert_eq!(percent_decode("short%4"), "short%4");
         assert_eq!(percent_decode("plain"), "plain");
+    }
+}
+
+#[cfg(test)]
+mod audit3_tests {
+    use super::*;
+    #[test]
+    fn ws_auth_message_shapes() {
+        assert_eq!(parse_ws_auth_message("secret").as_deref(), Some("secret"));
+        assert_eq!(
+            parse_ws_auth_message(r#"{"password":"secret"}"#).as_deref(),
+            Some("secret")
+        );
+        assert_eq!(
+            parse_ws_auth_message(r#"{"type":"auth","Authentication":"secret"}"#).as_deref(),
+            Some("secret")
+        );
+        assert_eq!(parse_ws_auth_message(r#"{"type":"ping"}"#), None);
+        assert_eq!(parse_ws_auth_message("  "), None);
     }
 }

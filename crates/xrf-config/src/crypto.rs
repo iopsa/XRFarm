@@ -22,7 +22,7 @@ use cbc::{Decryptor, Encryptor};
 use ecb::{Decryptor as EcbDecryptor, Encryptor as EcbEncryptor};
 use sha2::{Digest, Sha256};
 
-use crate::{e_crypto_method, e_hashing_method, ECryptoMethod, EHashingMethod};
+use crate::{e_crypto_method, e_hashing_method, ECryptoMethod, EHashingMethod, MutexExt};
 
 type Aes256CbcEnc = Encryptor<Aes256>;
 type Aes256CbcDec = Decryptor<Aes256>;
@@ -32,7 +32,7 @@ type Aes256EcbDec = EcbDecryptor<Aes256>;
 static ENCRYPTION_KEY: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 fn encryption_key() -> Vec<u8> {
-    let key = ENCRYPTION_KEY.lock().unwrap();
+    let key = ENCRYPTION_KEY.lock_recover();
     if key.is_empty() {
         b"ArchiSteamFarm".to_vec()
     } else {
@@ -42,12 +42,12 @@ fn encryption_key() -> Vec<u8> {
 
 /// ASF's `ArchiCryptoHelper.SetEncryptionKey`.
 pub fn set_encryption_key(key: &str) {
-    *ENCRYPTION_KEY.lock().unwrap() = key.as_bytes().to_vec();
+    *ENCRYPTION_KEY.lock_recover() = key.as_bytes().to_vec();
 }
 
 /// True when the default ASF key is in use (ASF's `HasDefaultCryptKey`).
 pub fn has_default_key() -> bool {
-    ENCRYPTION_KEY.lock().unwrap().is_empty()
+    ENCRYPTION_KEY.lock_recover().is_empty()
 }
 
 /// Bytes from the operating system RNG, or `None` when it is
@@ -105,9 +105,7 @@ pub fn encrypt(method: ECryptoMethod, text: &str) -> Option<String> {
         e_crypto_method::AES => encrypt_aes(text),
         // ASF returns the reference itself for these two on encrypt:
         // the stored value *is* the variable name / file path.
-        e_crypto_method::ENVIRONMENT_VARIABLE | e_crypto_method::FILE => {
-            Some(text.to_owned())
-        }
+        e_crypto_method::ENVIRONMENT_VARIABLE | e_crypto_method::FILE => Some(text.to_owned()),
         // ProtectedData is Windows-only in ASF (DPAPI); elsewhere null.
         _ => None,
     }
@@ -118,12 +116,10 @@ pub fn decrypt(method: ECryptoMethod, text: &str) -> Option<String> {
     match method {
         e_crypto_method::PLAIN_TEXT => Some(text.to_owned()),
         e_crypto_method::AES => decrypt_aes(text),
-        e_crypto_method::ENVIRONMENT_VARIABLE => {
-            std::env::var(text).ok().filter(|v| !v.is_empty())
-        }
-        e_crypto_method::FILE => {
-            std::fs::read_to_string(text).ok().map(|v| v.trim().to_owned())
-        }
+        e_crypto_method::ENVIRONMENT_VARIABLE => std::env::var(text).ok().filter(|v| !v.is_empty()),
+        e_crypto_method::FILE => crate::read_string_capped(std::path::Path::new(text), 64 * 1024)
+            .ok()
+            .map(|v| v.trim().to_owned()),
         _ => None,
     }
 }
@@ -136,7 +132,9 @@ fn encrypt_aes(text: &str) -> Option<String> {
     // deterministic IV.
     let iv = os_random_bytes(16)?;
     let mut iv_block = aes::Block::clone_from_slice(&iv);
-    Aes256EcbEnc::new_from_slice(&key).ok()?.encrypt_block_mut(&mut iv_block);
+    Aes256EcbEnc::new_from_slice(&key)
+        .ok()?
+        .encrypt_block_mut(&mut iv_block);
     let encrypted_text = Aes256CbcEnc::new_from_slices(&key, &iv)
         .ok()?
         .encrypt_padded_vec_mut::<Pkcs7>(text.as_bytes());
@@ -156,7 +154,9 @@ fn decrypt_aes(text: &str) -> Option<String> {
     }
     let (enc_iv, enc_text) = data.split_at(16);
     let mut iv_block = aes::Block::clone_from_slice(enc_iv);
-    Aes256EcbDec::new_from_slice(&key).ok()?.decrypt_block_mut(&mut iv_block);
+    Aes256EcbDec::new_from_slice(&key)
+        .ok()?
+        .decrypt_block_mut(&mut iv_block);
     let plain = Aes256CbcDec::new_from_slices(&key, iv_block.as_slice())
         .ok()?
         .decrypt_padded_vec_mut::<Pkcs7>(enc_text)
@@ -170,19 +170,13 @@ pub fn hash(method: EHashingMethod, text: &str) -> String {
         e_hashing_method::PLAIN_TEXT => text.to_owned(),
         e_hashing_method::PBKDF2 => {
             let mut out = [0u8; 32];
-            pbkdf2::pbkdf2_hmac::<Sha256>(
-                text.as_bytes(),
-                &encryption_key(),
-                10_000,
-                &mut out,
-            );
+            pbkdf2::pbkdf2_hmac::<Sha256>(text.as_bytes(), &encryption_key(), 10_000, &mut out);
             BASE64.encode(out)
         }
         e_hashing_method::S_CRYPT => {
             let params = scrypt::Params::new(13, 8, 1, 32).expect("valid scrypt params");
             let mut out = [0u8; 32];
-            scrypt::scrypt(text.as_bytes(), &encryption_key(), &params, &mut out)
-                .expect("scrypt");
+            scrypt::scrypt(text.as_bytes(), &encryption_key(), &params, &mut out).expect("scrypt");
             BASE64.encode(out)
         }
         // Unknown method: never fall back to plaintext. The empty
@@ -216,7 +210,12 @@ pub fn verify_hash(method: EHashingMethod, text: &str, expected: &str) -> bool {
 /// form used for Steam parental codes — password is the PIN's digit
 /// bytes, salt and output length come from the account's parental
 /// settings (PBKDF2-HMAC-SHA256 x10000 or scrypt N=8192/r=8/p=1).
-pub fn hash_parental(method: EHashingMethod, password: &[u8], salt: &[u8], out_len: usize) -> Vec<u8> {
+pub fn hash_parental(
+    method: EHashingMethod,
+    password: &[u8],
+    salt: &[u8],
+    out_len: usize,
+) -> Vec<u8> {
     match method {
         e_hashing_method::PBKDF2 => {
             let mut out = vec![0u8; out_len];
@@ -235,7 +234,12 @@ pub fn hash_parental(method: EHashingMethod, password: &[u8], salt: &[u8], out_l
 
 /// ASF's parental candidate check in `ValidateSteamParental`: the code
 /// must be all digits and hash to the stored parental password hash.
-pub fn parental_code_matches(code: &str, password_hash: &[u8], salt: &[u8], method: EHashingMethod) -> bool {
+pub fn parental_code_matches(
+    code: &str,
+    password_hash: &[u8],
+    salt: &[u8],
+    method: EHashingMethod,
+) -> bool {
     !code.is_empty()
         && code.bytes().all(|b| b.is_ascii_digit())
         && constant_time_eq(
@@ -247,11 +251,18 @@ pub fn parental_code_matches(code: &str, password_hash: &[u8], salt: &[u8], meth
 /// ASF's `ArchiCryptoHelper.RecoverSteamParentalCode`: brute-force the
 /// 4-digit PIN space (0000-9999) against the parental hash, in parallel
 /// like ASF's `AsParallel` scan.
-pub fn recover_parental_code(password_hash: &[u8], salt: &[u8], method: EHashingMethod) -> Option<String> {
+pub fn recover_parental_code(
+    password_hash: &[u8],
+    salt: &[u8],
+    method: EHashingMethod,
+) -> Option<String> {
     if password_hash.is_empty() || password_hash.len() > 255 {
         return None;
     }
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
     let found = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let chunk = 10_000usize.div_ceil(workers);
@@ -273,7 +284,7 @@ pub fn recover_parental_code(password_hash: &[u8], salt: &[u8], method: EHashing
                 }
                 let code = format!("{n:04}");
                 if parental_code_matches(&code, &hash, &salt, method) {
-                    *found.lock().unwrap() = Some(code);
+                    *found.lock_recover() = Some(code);
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     return;
                 }
@@ -283,7 +294,7 @@ pub fn recover_parental_code(password_hash: &[u8], salt: &[u8], method: EHashing
     for h in handles {
         let _ = h.join();
     }
-    let result = found.lock().unwrap().clone();
+    let result = found.lock_recover().clone();
     result
 }
 
@@ -292,8 +303,7 @@ mod tests {
     use super::*;
 
     // ASF's own test password from ArchiSteamFarm.Tests/ArchiCryptoHelper.cs
-    const TEST_PASSWORD: &str =
-        "a2o41PuPdZNDLw9AT6dZt5pLVC23MN9O7NfKI4a0MWJgWWIAVGt3naYiIA0BhPel";
+    const TEST_PASSWORD: &str = "a2o41PuPdZNDLw9AT6dZt5pLVC23MN9O7NfKI4a0MWJgWWIAVGt3naYiIA0BhPel";
 
     #[test]
     fn hash_matches_xrf_test_vectors() {
@@ -306,8 +316,15 @@ mod tests {
             hash(e_hashing_method::S_CRYPT, TEST_PASSWORD),
             "9LjhjyugakDQ7Haq/ufyTZDfIGeeWbLcE+/9IeKm8gc="
         );
-        assert_eq!(hash(e_hashing_method::PLAIN_TEXT, TEST_PASSWORD), TEST_PASSWORD);
-        assert!(verify_hash(e_hashing_method::PBKDF2, TEST_PASSWORD, "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A="));
+        assert_eq!(
+            hash(e_hashing_method::PLAIN_TEXT, TEST_PASSWORD),
+            TEST_PASSWORD
+        );
+        assert!(verify_hash(
+            e_hashing_method::PBKDF2,
+            TEST_PASSWORD,
+            "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A="
+        ));
         // Unknown methods fail closed, never plaintext-compare.
         assert_eq!(hash(3, TEST_PASSWORD), "");
         assert!(!verify_hash(3, TEST_PASSWORD, TEST_PASSWORD));
@@ -342,7 +359,10 @@ mod tests {
             recover_parental_code(&stored, &salt, e_hashing_method::PBKDF2).as_deref(),
             Some("0007")
         );
-        assert_eq!(recover_parental_code(&[], &salt, e_hashing_method::PBKDF2), None);
+        assert_eq!(
+            recover_parental_code(&[], &salt, e_hashing_method::PBKDF2),
+            None
+        );
     }
 
     #[test]
@@ -358,10 +378,26 @@ mod tests {
     fn aes_roundtrip_like_asf() {
         let encrypted = encrypt(e_crypto_method::AES, TEST_PASSWORD).unwrap();
         assert_ne!(encrypted, TEST_PASSWORD);
-        assert_eq!(decrypt(e_crypto_method::AES, &encrypted).as_deref(), Some(TEST_PASSWORD));
+        assert_eq!(
+            decrypt(e_crypto_method::AES, &encrypted).as_deref(),
+            Some(TEST_PASSWORD)
+        );
         // Random IV: two encryptions of the same text differ.
         let again = encrypt(e_crypto_method::AES, TEST_PASSWORD).unwrap();
         assert_ne!(encrypted, again);
         assert_eq!(decrypt(e_crypto_method::AES, "!!!not-base64!!!"), None);
     }
+}
+
+/// Keyed digest for memoizing a verified secret without storing it:
+/// HMAC-style SHA-256 over (key, domain, value). The key is a
+/// per-process random secret held by the caller.
+pub fn keyed_digest(key: &[u8], domain: &str, value: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(key);
+    hasher.update([0u8]);
+    hasher.update(domain.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(value.as_bytes());
+    hasher.finalize().into()
 }

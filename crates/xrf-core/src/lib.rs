@@ -14,7 +14,7 @@ pub mod trading;
 pub use cards::FarmGame;
 pub use trading::{is_fair_exchange, is_trade_neutral_or_better, Asset, AssetRarity, AssetType};
 
-use xrf_config::BotConfig;
+use xrf_config::{BotConfig, MutexExt};
 use xrf_steam::{LogOnError, SessionTokens, SteamClient};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +134,9 @@ pub struct ItemRetryBackoff<K: Ord + Clone> {
 
 impl<K: Ord + Clone> ItemRetryBackoff<K> {
     pub fn new() -> Self {
-        Self { entries: std::collections::BTreeMap::new() }
+        Self {
+            entries: std::collections::BTreeMap::new(),
+        }
     }
 
     /// Whether `key` may be attempted at `now` (never failed, reset,
@@ -159,8 +161,10 @@ impl<K: Ord + Clone> ItemRetryBackoff<K> {
             3 => 4 * 60 * 60,
             _ => 24 * 60 * 60,
         };
-        self.entries
-            .insert(key, (failures, now + std::time::Duration::from_secs(delay_secs)));
+        self.entries.insert(
+            key,
+            (failures, now + std::time::Duration::from_secs(delay_secs)),
+        );
         failures
     }
 
@@ -239,6 +243,9 @@ pub struct Bot<C: SteamClient> {
     /// web_session() is called on loop ticks, and the same visible
     /// error must not spam the log every minute.
     proxy_error_logged: std::sync::atomic::AtomicBool,
+    /// Discovery generation (#2): bumped by begin/apply_config/stop;
+    /// a scrape finishing with a stale generation is discarded.
+    discovery_generation: u64,
 }
 
 /// Outcome of ASF's `Bot.ValidateSteamParental` for the current logon:
@@ -251,9 +258,33 @@ pub struct ParentalResolution {
     pub code: Option<String>,
 }
 
+/// Snapshot taken under the bot mutex for a lock-free badge scrape
+/// (audit batch 3 #2): everything the network walk needs, nothing
+/// that requires holding the bot.
+pub struct DiscoveryJob {
+    pub generation: u64,
+    name: String,
+    steam_id: Option<u64>,
+    token: Option<String>,
+    proxy: Option<xrf_steam::web::ProxyConfig>,
+    proxy_error: Option<String>,
+    parental: ParentalResolution,
+}
+
+/// Result of the lock-free scrape, applied under the bot mutex by
+/// `finish_discovery` (discarded when its generation is stale).
+pub struct DiscoveryOutcome {
+    pub generation: u64,
+    result: Result<(Vec<crate::cards::FarmGame>, bool), (BadgeFailureKind, String)>,
+}
+
 impl<C: SteamClient> Bot<C> {
     pub fn new(name: impl Into<String>, config: BotConfig, client: C) -> Self {
-        let state = if config.enabled { BotState::Stopped } else { BotState::Disabled };
+        let state = if config.enabled {
+            BotState::Stopped
+        } else {
+            BotState::Disabled
+        };
         Self {
             name: name.into(),
             config,
@@ -278,6 +309,7 @@ impl<C: SteamClient> Bot<C> {
             invite_backoff: ItemRetryBackoff::new(),
             parental_cache: std::sync::Mutex::new(None),
             proxy_error_logged: std::sync::atomic::AtomicBool::new(false),
+            discovery_generation: 0,
         }
     }
 
@@ -321,8 +353,16 @@ impl<C: SteamClient> Bot<C> {
             .filter(|text| !text.is_empty())
             .map(|text| xrf_steam::web::ProxyConfig {
                 url: text.to_owned(),
-                username: self.config.web_proxy_username.clone().filter(|v| !v.is_empty()),
-                password: self.config.web_proxy_password.clone().filter(|v| !v.is_empty()),
+                username: self
+                    .config
+                    .web_proxy_username
+                    .clone()
+                    .filter(|v| !v.is_empty()),
+                password: self
+                    .config
+                    .web_proxy_password
+                    .clone()
+                    .filter(|v| !v.is_empty()),
             })
     }
 
@@ -343,35 +383,27 @@ impl<C: SteamClient> Bot<C> {
     pub fn web_session(&self) -> Option<xrf_steam::web::WebSession> {
         let steam_id = self.steam_id?;
         let token = self.client.access_token()?;
-        // ASF's BotConfig.WebProxy cluster: the bot's web traffic (and
-        // only the web traffic) goes through the configured proxy.
         let proxy = self.proxy_config();
-        let session = match &proxy {
-            Some(proxy) => match xrf_steam::web::WebSession::try_new_proxied(steam_id, token, proxy) {
-                Ok(session) => session,
-                Err(e) => {
-                    // Fail closed with a visible error: a configured
-                    // but invalid proxy must never silently fall
-                    // back to a direct connection (real IP leak).
-                    if !self
-                        .proxy_error_logged
-                        .swap(true, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        eprintln!(
-                            "bot {}: {e} Web session refused; fix WebProxy in the bot config (traffic is NOT sent direct).",
-                            self.name
-                        );
-                    }
-                    return None;
+        let session = match xrf_steam::web::WebSession::pooled(steam_id, token, proxy.as_ref()) {
+            Ok(session) => session,
+            Err(e) => {
+                if !self
+                    .proxy_error_logged
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    eprintln!(
+                        "bot {}: {e} Web session refused; fix WebProxy in the bot config (traffic is NOT sent direct).",
+                        self.name
+                    );
                 }
-            },
-            None => xrf_steam::web::WebSession::new(steam_id, token),
+                return None;
+            }
         };
         let resolution = self.parental_resolution();
         if resolution.active {
             match &resolution.code {
                 Some(code) => {
-                    if !session.unlock_parental(code) {
+                    if !session.unlock_parental_once(code) {
                         return None;
                     }
                 }
@@ -379,6 +411,12 @@ impl<C: SteamClient> Bot<C> {
             }
         }
         Some(session)
+    }
+
+    /// Read config fields without cloning the whole config (minor:
+    /// tick paths used to clone BotConfig every minute).
+    pub fn with_config<T>(&self, read: impl FnOnce(&BotConfig) -> T) -> T {
+        read(&self.config)
     }
 
     /// ASF's `Bot.ValidateSteamParental`, resolved once per logon and
@@ -391,16 +429,19 @@ impl<C: SteamClient> Bot<C> {
     /// hash type leaves the account active with no code (ASF logs the
     /// same and asks the user).
     pub fn parental_resolution(&self) -> ParentalResolution {
-        if let Some(resolution) = self.parental_cache.lock().unwrap().clone() {
+        if let Some(resolution) = self.parental_cache.lock_recover().clone() {
             return resolution;
         }
         let resolution = self.resolve_parental();
-        *self.parental_cache.lock().unwrap() = Some(resolution.clone());
+        *self.parental_cache.lock_recover() = Some(resolution.clone());
         resolution
     }
 
     fn resolve_parental(&self) -> ParentalResolution {
-        let inactive = ParentalResolution { active: false, code: None };
+        let inactive = ParentalResolution {
+            active: false,
+            code: None,
+        };
         let Some(settings) = self.client.parental_settings() else {
             return inactive;
         };
@@ -410,7 +451,12 @@ impl<C: SteamClient> Bot<C> {
         let method = match settings.hash_type {
             4 => xrf_config::e_hashing_method::PBKDF2,
             6 => xrf_config::e_hashing_method::S_CRYPT,
-            _ => return ParentalResolution { active: true, code: None },
+            _ => {
+                return ParentalResolution {
+                    active: true,
+                    code: None,
+                }
+            }
         };
         if let Some(code) = &self.config.steam_parental_code {
             if xrf_config::crypto::parental_code_matches(
@@ -419,7 +465,10 @@ impl<C: SteamClient> Bot<C> {
                 &settings.salt,
                 method,
             ) {
-                return ParentalResolution { active: true, code: Some(code.clone()) };
+                return ParentalResolution {
+                    active: true,
+                    code: Some(code.clone()),
+                };
             }
         }
         let code = xrf_config::crypto::recover_parental_code(
@@ -433,7 +482,7 @@ impl<C: SteamClient> Bot<C> {
     /// Forget the cached parental resolution (after the user supplies a
     /// new `SteamParentalCode` through INPUT, so it gets re-validated).
     pub fn reset_parental_cache(&self) {
-        *self.parental_cache.lock().unwrap() = None;
+        *self.parental_cache.lock_recover() = None;
     }
 
     /// Guest passes Steam listed as redeemable (ASF's OnGuestPassList
@@ -484,7 +533,8 @@ impl<C: SteamClient> Bot<C> {
             if self.invite_backoff.exhausted(&key) || !self.invite_backoff.due(&key, now) {
                 continue;
             }
-            let acted = if self.get_access(steam_id, owner_id) >= e_bot_user_access::FAMILY_SHARING {
+            let acted = if self.get_access(steam_id, owner_id) >= e_bot_user_access::FAMILY_SHARING
+            {
                 Some(self.client.accept_friend_invite(steam_id))
             } else if self.config.bot_behaviour & behaviour::REJECT_INVALID_FRIEND_INVITES != 0 {
                 Some(self.client.decline_friend_invite(steam_id))
@@ -647,6 +697,10 @@ impl<C: SteamClient> Bot<C> {
         self.farming_delay_minutes
     }
 
+    pub fn min_farming_delay_after_block_minutes(&self) -> u8 {
+        self.min_farming_delay_after_block_minutes
+    }
+
     /// The latest completed badge discovery was rate-limited by
     /// Steam (HTTP 429, retries exhausted) and no discovery has
     /// succeeded since: the bot is in the rate-limit idle posture.
@@ -675,7 +729,7 @@ impl<C: SteamClient> Bot<C> {
             return self.farming.games.clone();
         }
         let names: std::collections::HashMap<u32, String> =
-            self.client.owned_games().into_iter().collect();
+            self.client.owned_games_cached().into_iter().collect();
         self.farming
             .fallback
             .iter()
@@ -716,7 +770,7 @@ impl<C: SteamClient> Bot<C> {
     /// errors, and a 429 that outlasted the retries — the play
     /// selection treats the rate-limited kind differently).
     fn fetch_badge_page(
-        &self,
+        name: &str,
         session: &xrf_steam::web::WebSession,
         url: &str,
         page: u32,
@@ -744,8 +798,7 @@ impl<C: SteamClient> Bot<C> {
                     }
                     *wait_budget_secs -= wait;
                     eprintln!(
-                        "badge discovery for {}: page {page} rate-limited (HTTP 429), retry {retries}/{BADGE_429_MAX_RETRIES} in {wait}s",
-                        self.name
+                        "badge discovery for {name}: page {page} rate-limited (HTTP 429), retry {retries}/{BADGE_429_MAX_RETRIES} in {wait}s"
                     );
                     std::thread::sleep(std::time::Duration::from_secs(wait));
                 }
@@ -797,7 +850,7 @@ impl<C: SteamClient> Bot<C> {
     /// session creation, failure handling, cache save, play
     /// selection — runs outside that lock.
     fn scrape_badge_pages(
-        &self,
+        name: &str,
         session: &xrf_steam::web::WebSession,
     ) -> Result<(Vec<crate::cards::FarmGame>, bool), (BadgeFailureKind, String)> {
         let mut games = Vec::new();
@@ -826,7 +879,7 @@ impl<C: SteamClient> Bot<C> {
                 session.steam_id()
             );
             let (status, body) =
-                self.fetch_badge_page(session, &url, page, &mut wait_budget_secs)?;
+                Self::fetch_badge_page(name, session, &url, page, &mut wait_budget_secs)?;
             if status != 200 {
                 return Err((
                     BadgeFailureKind::Other,
@@ -886,48 +939,73 @@ impl<C: SteamClient> Bot<C> {
         Ok((games, !ended_naturally))
     }
 
-    fn refresh_farming_inner(&mut self) -> bool {
-        // The web session is built BEFORE taking the scrape lock:
-        // creating it can involve a parental-unlock request, and
-        // that must not park every other bot's discovery behind it.
-        // Only the badge-page walk itself is serialized (below).
-        let Some(session) = self.web_session() else {
-            let reason = if let Some(error) = self.proxy_error() {
-                format!("{error} Web session refused (not sent direct)")
-            } else if self.steam_id.is_none() {
-                "not logged on".to_owned()
-            } else if self.client.access_token().is_none() {
-                "no web access token this session (the logon-time token mint did not produce one)"
-                    .to_owned()
-            } else {
-                "web session unavailable (parental unlock failed)".to_owned()
+    /// Begin a discovery under the bot mutex (#2): snapshot only.
+    pub fn begin_discovery(&mut self) -> DiscoveryJob {
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        DiscoveryJob {
+            generation: self.discovery_generation,
+            name: self.name.clone(),
+            steam_id: self.steam_id,
+            token: self.client.access_token(),
+            proxy: self.proxy_config(),
+            proxy_error: self.proxy_error(),
+            parental: self.parental_resolution(),
+        }
+    }
+
+    /// The lock-free scrape: session build + parental unlock +
+    /// turnstile-serialized badge walk. No bot mutex held.
+    pub fn scrape_discovery(job: &DiscoveryJob) -> DiscoveryOutcome {
+        let result = (|| {
+            let (Some(steam_id), Some(token)) = (job.steam_id, job.token.clone()) else {
+                let reason = if let Some(error) = &job.proxy_error {
+                    format!("{error} Web session refused (not sent direct)")
+                } else if job.steam_id.is_none() {
+                    "not logged on".to_owned()
+                } else {
+                    "no web access token this session (the logon-time token mint did not produce one)"
+                        .to_owned()
+                };
+                return Err((BadgeFailureKind::Other, reason));
             };
-            self.note_badge_failure(BadgeFailureKind::Other, &reason);
+            let session = xrf_steam::web::WebSession::pooled(steam_id, token, job.proxy.as_ref())
+                .map_err(|e| {
+                (
+                    BadgeFailureKind::Other,
+                    format!("{e} Web session refused (not sent direct)"),
+                )
+            })?;
+            if job.parental.active {
+                match &job.parental.code {
+                    Some(code) if session.unlock_parental_once(code) => {}
+                    _ => {
+                        return Err((
+                            BadgeFailureKind::Other,
+                            "web session unavailable (parental unlock failed)".to_owned(),
+                        ));
+                    }
+                }
+            }
+            let _turn = xrf_steam::web::badge_scrape_turnstile();
+            Self::scrape_badge_pages(&job.name, &session)
+        })();
+        DiscoveryOutcome {
+            generation: job.generation,
+            result,
+        }
+    }
+
+    /// Finish under the bot mutex; stale generations (a newer
+    /// discovery, config save or stop intervened) are discarded.
+    pub fn finish_discovery(&mut self, outcome: DiscoveryOutcome) -> bool {
+        if outcome.generation != self.discovery_generation {
+            eprintln!(
+                "badge discovery for {} discarded: stale generation {} (current {})",
+                self.name, outcome.generation, self.discovery_generation
+            );
             return false;
-        };
-        // One badge scrape at a time, process-wide: the bots share
-        // one public IP, and phase-aligned periodic cycles used to
-        // scrape steamcommunity.com from several bots in the same
-        // minute. Serializing the page walk (logon-time, periodic,
-        // RESET) guarantees scrapes never overlap; the per-bot
-        // schedule offset in the app loop spreads their start times
-        // on top of this. The lock covers ONLY the walk: session
-        // creation happened above, and failure handling, the AppID
-        // cache save and play selection all run after it is dropped
-        // (note_badge_failure can trigger a PICS owned-games query,
-        // which must never run under this lock). Worst case inside
-        // the lock: 100 pages x (400 ms pacing + one 30 s-timeout
-        // fetch) plus at most BADGE_429_TOTAL_WAIT_BUDGET_SECS of
-        // 429 retry waiting. A poisoned lock still serializes — the
-        // guard is only a turnstile, its payload carries no state.
-        static BADGE_SCRAPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let scrape_result = {
-            let _scrape_turn = BADGE_SCRAPE_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.scrape_badge_pages(&session)
-        };
-        let (mut games, capped) = match scrape_result {
+        }
+        let (mut games, capped) = match outcome.result {
             Ok(result) => result,
             Err((kind, reason)) => {
                 self.note_badge_failure(kind, &reason);
@@ -945,7 +1023,6 @@ impl<C: SteamClient> Bot<C> {
                 self.name
             );
         }
-        // ASF's ShouldIdle filters + FarmingPreferences.
         let prefs = self.config.farming_preferences;
         games.retain(|g| !self.idling_blacklist.contains(&g.app_id));
         if prefs & xrf_config::e_farming_preferences::FARM_PRIORITY_QUEUE_ONLY != 0 {
@@ -954,16 +1031,22 @@ impl<C: SteamClient> Bot<C> {
         if prefs & xrf_config::e_farming_preferences::SKIP_UNPLAYED_GAMES != 0 {
             games.retain(|g| g.hours_played > 0.0);
         }
-        let ordered = crate::cards::order_games(games, &self.config.farming_orders, &self.farming_priority);
-        // Badge pages carry current names: record them in the AppID.json
-        // cache so owns queries never ask PICS for these apps.
-        let noted: Vec<(u32, String)> = ordered.iter().map(|g| (g.app_id, g.name.clone())).collect();
+        let ordered =
+            crate::cards::order_games(games, &self.config.farming_orders, &self.farming_priority);
+        let noted: Vec<(u32, String)> =
+            ordered.iter().map(|g| (g.app_id, g.name.clone())).collect();
         self.farming.set_badge_games(ordered);
         self.client.note_app_names(&noted);
         if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
             self.apply_play_selection();
         }
         true
+    }
+
+    fn refresh_farming_inner(&mut self) -> bool {
+        let job = self.begin_discovery();
+        let outcome = Self::scrape_discovery(&job);
+        self.finish_discovery(outcome)
     }
 
     /// Periodic farming engine tick (called by the app's farming loop):
@@ -978,8 +1061,7 @@ impl<C: SteamClient> Bot<C> {
     /// never unpauses. Driven by the farming tick (headless
     /// cadence) and by panel details polls (prompt status).
     pub fn refresh_playing_blocked(&mut self) {
-        if self.sync_playing_blocked()
-            && matches!(self.state, BotState::Online | BotState::Farming)
+        if self.sync_playing_blocked() && matches!(self.state, BotState::Online | BotState::Farming)
         {
             self.apply_play_selection();
         }
@@ -1063,10 +1145,14 @@ impl<C: SteamClient> Bot<C> {
         // Persona + logon presentation come from the config (ASF applies
         // them on every logon): OnlineStatus/OnlineFlags (A1),
         // GamingDeviceType + MachineName (A3/A4).
-        self.client.set_persona(self.config.online_status, self.config.online_flags);
+        self.client
+            .set_persona(self.config.online_status, self.config.online_flags);
         self.client.set_logon_presentation(
             self.config.gaming_device_type,
-            Some(machine_name_for(self.config.machine_name.as_deref(), &host_name())),
+            Some(machine_name_for(
+                self.config.machine_name.as_deref(),
+                &host_name(),
+            )),
         );
         let login = self.config.steam_login.clone().unwrap_or_default();
         let password = self.config.steam_password.clone().unwrap_or_default();
@@ -1353,6 +1439,7 @@ impl<C: SteamClient> Bot<C> {
     /// every cycle, so light edits — GamesPlayedWhileIdle above all —
     /// take effect immediately instead of forcing a relogon.
     pub fn apply_config(&mut self, config: BotConfig) {
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
         self.config = config;
         // Enabled toggles are state transitions, not just a flag:
         // enabling a Disabled bot makes it startable (Stopped),
@@ -1365,7 +1452,8 @@ impl<C: SteamClient> Bot<C> {
             self.state = BotState::Disabled;
         }
         if matches!(self.state, BotState::Online | BotState::Farming) {
-            self.client.set_persona(self.config.online_status, self.config.online_flags);
+            self.client
+                .set_persona(self.config.online_status, self.config.online_flags);
             self.apply_play_selection();
         }
     }
@@ -1407,7 +1495,15 @@ impl<C: SteamClient> Bot<C> {
 
     /// Request free licenses; returns granted appIDs.
     pub fn request_free_license(&mut self, app_ids: &[u32]) -> Vec<u32> {
-        self.client.request_free_license(app_ids)
+        let granted = self.client.request_free_license(app_ids);
+        if !granted.is_empty() {
+            self.client.invalidate_owned_games();
+        }
+        granted
+    }
+
+    pub fn invalidate_owned_games(&mut self) {
+        self.client.invalidate_owned_games();
     }
 
     /// Set the persona name (ASF's NICKNAME command).
@@ -1436,6 +1532,7 @@ impl<C: SteamClient> Bot<C> {
     }
 
     pub fn stop(&mut self) {
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
         self.reset_parental_cache();
         self.playing_blocked = false;
         self.playing_blocked_app_id = 0;
@@ -1458,7 +1555,7 @@ impl<C: SteamClient> Bot<C> {
 /// posture instead — farming blind would only pile more requests
 /// onto the limiter.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BadgeFailureKind {
+pub enum BadgeFailureKind {
     /// Steam answered HTTP 429 and the page retries ran out.
     RateLimited,
     /// Any other genuine failure: no web session, a transport
@@ -1607,7 +1704,12 @@ impl CardsFarmer {
         // The offset can outlive a shrinking queue (on_game_done);
         // wrap instead of returning an empty window.
         let offset = self.fallback_offset % self.fallback.len();
-        self.fallback.iter().skip(offset).take(32).copied().collect()
+        self.fallback
+            .iter()
+            .skip(offset)
+            .take(32)
+            .copied()
+            .collect()
     }
 
     /// ASF's farming selection: with a card-drop hour threshold, games at
@@ -1620,12 +1722,18 @@ impl CardsFarmer {
             if let Some(game) = self.games.iter().find(|g| g.hours_played >= threshold) {
                 return vec![game.app_id];
             }
-            let mut below: Vec<&FarmGame> =
-                self.games.iter().filter(|g| g.hours_played < threshold).collect();
+            let mut below: Vec<&FarmGame> = self
+                .games
+                .iter()
+                .filter(|g| g.hours_played < threshold)
+                .collect();
             below.sort_by(|a, b| b.hours_played.total_cmp(&a.hours_played));
             return below.iter().take(32).map(|g| g.app_id).collect();
         }
-        self.games.first().map(|g| vec![g.app_id]).unwrap_or_default()
+        self.games
+            .first()
+            .map(|g| vec![g.app_id])
+            .unwrap_or_default()
     }
 
     fn add_hours(&mut self, app_ids: &[u32], hours: f32) {
@@ -1641,7 +1749,11 @@ impl CardsFarmer {
         self.fallback.retain(|&a| a != app_id);
     }
     pub fn is_empty(&self) -> bool {
-        if self.badge_data { self.games.is_empty() } else { self.fallback.is_empty() }
+        if self.badge_data {
+            self.games.is_empty()
+        } else {
+            self.fallback.is_empty()
+        }
     }
 }
 
@@ -1682,7 +1794,11 @@ fn host_name() -> String {
 /// bot/Steam state, so it is not ported. This helper merely encodes the
 /// naive pre-check shape: never give items for nothing unless donations
 /// are explicitly allowed.
-pub fn should_accept_trade(items_to_give: u32, items_to_receive: u32, is_donation_allowed: bool) -> bool {
+pub fn should_accept_trade(
+    items_to_give: u32,
+    items_to_receive: u32,
+    is_donation_allowed: bool,
+) -> bool {
     if items_to_receive == 0 && items_to_give > 0 {
         return is_donation_allowed;
     }
@@ -1724,7 +1840,8 @@ mod tests {
         let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
         bot.set_farming_limits(10, 15, 60);
         assert_eq!(bot.next_discovery_delay_minutes(), 15);
-        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
         assert!(bot.badge_rate_limited());
         assert_eq!(bot.next_discovery_delay_minutes(), 60);
         // The next successful discovery clears the block wait.
@@ -1884,7 +2001,10 @@ mod tests {
         let mut bot = Bot::new("b", cfg, client);
         bot.set_refresh_token(Some("dead-token".into()));
         let err = bot.start().unwrap_err();
-        assert!(matches!(err, BotError::LogOn(LogOnError::InvalidPassword)), "{err:?}");
+        assert!(
+            matches!(err, BotError::LogOn(LogOnError::InvalidPassword)),
+            "{err:?}"
+        );
         assert_eq!(bot.client.logon_attempts(), 2);
         assert_eq!(bot.state, BotState::Stopped);
     }
@@ -1939,7 +2059,8 @@ mod tests {
             gaming_device_type: i32,
             machine_name: Option<String>,
         ) {
-            self.inner.set_logon_presentation(gaming_device_type, machine_name)
+            self.inner
+                .set_logon_presentation(gaming_device_type, machine_name)
         }
     }
 
@@ -1984,7 +2105,9 @@ mod tests {
         cfg.enabled = true;
         cfg.steam_login = Some("example_bot".into());
         cfg.steam_password = Some("placeholder".into());
-        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let client = MixedLibraryClient {
+            inner: FakeSteamClient::default(),
+        };
         let mut bot = Bot::new("b", cfg, client);
         bot.start().unwrap();
         // The fake web session never materializes, so the start-time
@@ -2007,10 +2130,13 @@ mod tests {
         let mut cfg = BotConfig::default();
         cfg.enabled = true;
         cfg.games_played_while_idle = vec![440];
-        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let client = MixedLibraryClient {
+            inner: FakeSteamClient::default(),
+        };
         let mut bot = Bot::new("b", cfg, client);
         bot.state = BotState::Online;
-        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
         bot.apply_play_selection();
         assert_eq!(bot.state, BotState::Online);
         assert_eq!(bot.played_games(), &vec![440]);
@@ -2025,7 +2151,9 @@ mod tests {
         let mut cfg = BotConfig::default();
         cfg.enabled = true;
         cfg.games_played_while_idle = vec![440];
-        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let client = MixedLibraryClient {
+            inner: FakeSteamClient::default(),
+        };
         let mut bot = Bot::new("b", cfg, client);
         bot.state = BotState::Online;
         bot.farming.note_discovery_failure(BadgeFailureKind::Other);
@@ -2044,10 +2172,13 @@ mod tests {
         let mut cfg = BotConfig::default();
         cfg.enabled = true;
         cfg.games_played_while_idle = vec![440];
-        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let client = MixedLibraryClient {
+            inner: FakeSteamClient::default(),
+        };
         let mut bot = Bot::new("b", cfg, client);
         bot.state = BotState::Online;
-        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
         bot.apply_play_selection();
         assert_eq!(bot.state, BotState::Online);
         assert_eq!(bot.played_games(), &vec![440]);
@@ -2072,10 +2203,13 @@ mod tests {
         let mut cfg = BotConfig::default();
         cfg.enabled = true;
         cfg.games_played_while_idle = vec![440];
-        let client = MixedLibraryClient { inner: FakeSteamClient::default() };
+        let client = MixedLibraryClient {
+            inner: FakeSteamClient::default(),
+        };
         let mut bot = Bot::new("b", cfg, client);
         bot.state = BotState::Online;
-        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
         bot.apply_play_selection();
         assert_eq!(bot.state, BotState::Online);
         assert_eq!(bot.played_games(), &vec![440]);
@@ -2083,7 +2217,8 @@ mod tests {
         bot.apply_play_selection();
         assert_eq!(bot.state, BotState::Farming);
         assert_eq!(bot.played_games(), &vec![730]);
-        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
         bot.apply_play_selection();
         assert_eq!(bot.state, BotState::Online);
         assert_eq!(bot.played_games(), &vec![440]);
@@ -2169,7 +2304,8 @@ mod tests {
             gaming_device_type: i32,
             machine_name: Option<String>,
         ) {
-            self.inner.set_logon_presentation(gaming_device_type, machine_name)
+            self.inner
+                .set_logon_presentation(gaming_device_type, machine_name)
         }
         fn friend_invites(&self) -> Vec<u64> {
             self.inner.friend_invites()
@@ -2225,7 +2361,8 @@ mod tests {
         let mut client = FakeSteamClient::default();
         client.set_invites(vec![111, 222], vec![333]);
         let mut cfg = BotConfig::default();
-        cfg.steam_user_permissions.insert(111, e_bot_access::OPERATOR);
+        cfg.steam_user_permissions
+            .insert(111, e_bot_access::OPERATOR);
         cfg.bot_behaviour = e_bot_behaviour::REJECT_INVALID_FRIEND_INVITES
             | e_bot_behaviour::REJECT_INVALID_GROUP_INVITES;
         let mut bot = Bot::new("b", cfg, client);
@@ -2268,7 +2405,8 @@ mod tests {
         cfg.steam_login = Some("example_bot".into());
         cfg.steam_password = Some("placeholder".into());
         cfg.steam_user_permissions.insert(111, e_bot_access::MASTER);
-        cfg.steam_user_permissions.insert(222, e_bot_access::OPERATOR);
+        cfg.steam_user_permissions
+            .insert(222, e_bot_access::OPERATOR);
         cfg.steam_user_permissions.insert(333, e_bot_access::NONE);
         let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
         bot.set_family_sharing_ids([444].into_iter().collect());
@@ -2293,7 +2431,10 @@ mod tests {
             format!("serperku (XinuRustyFarm/{})", env!("CARGO_PKG_VERSION"))
         );
         // A config format string is honored verbatim.
-        assert_eq!(machine_name_for(Some("Bot di {0}"), "serperku"), "Bot di serperku");
+        assert_eq!(
+            machine_name_for(Some("Bot di {0}"), "serperku"),
+            "Bot di serperku"
+        );
         assert_eq!(machine_name_for(Some("Statis"), "serperku"), "Statis");
     }
 
@@ -2445,8 +2586,7 @@ mod tests {
         bot.client.set_playing_session(Some((false, 0)));
         bot.farming_tick(std::time::Duration::from_secs(60));
         assert!(bot.playing_blocked());
-        bot.playing_resume_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        bot.playing_resume_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         bot.farming_tick(std::time::Duration::from_secs(60));
         assert!(!bot.playing_blocked());
         assert_eq!(bot.playing_blocked_app_id(), 0);
@@ -2480,8 +2620,7 @@ mod tests {
         bot.set_paused(true);
         bot.client.set_playing_session(Some((false, 0)));
         bot.farming_tick(std::time::Duration::from_secs(60));
-        bot.playing_resume_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        bot.playing_resume_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         bot.farming_tick(std::time::Duration::from_secs(60));
         assert!(!bot.playing_blocked());
         assert!(bot.is_paused());
@@ -2509,8 +2648,7 @@ mod tests {
         bot.client.set_playing_session(Some((false, 0)));
         bot.farming_tick(std::time::Duration::from_secs(60));
         assert!(bot.played_games().is_empty());
-        bot.playing_resume_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        bot.playing_resume_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         bot.farming_tick(std::time::Duration::from_secs(60));
         assert_eq!(bot.state, BotState::Farming);
         assert_eq!(bot.played_games(), &vec![570]);
@@ -2572,7 +2710,9 @@ mod tests {
         cfg.steam_login = Some("example_bot".into());
         cfg.steam_password = Some("placeholder".into());
         cfg.games_played_while_idle = vec![440];
-        let client = OccupiedClient { inner: FakeSteamClient::default() };
+        let client = OccupiedClient {
+            inner: FakeSteamClient::default(),
+        };
         let mut bot = Bot::new("b", cfg, client);
         bot.start().unwrap();
         // Online and connected, but playing nothing and never

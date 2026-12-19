@@ -88,7 +88,7 @@ macro_rules! db_impl {
             /// Load from `path`; a missing file yields a fresh default
             /// database, mirroring ASF's `CreateOrLoad`.
             pub fn load(path: &Path) -> std::io::Result<Self> {
-                match std::fs::read_to_string(path) {
+                match crate::read_string_capped(path, crate::MAX_CONFIG_FILE_BYTES) {
                     Ok(text) => Self::from_json(&text).map_err(|e| {
                         std::io::Error::new(std::io::ErrorKind::InvalidData, e)
                     }),

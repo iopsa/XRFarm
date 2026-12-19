@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use xrf_config::MutexExt;
 
 /// How long a recorded entry stays fresh: 30 days.
 pub const STALE_AFTER_SECS: u64 = 30 * 24 * 60 * 60;
@@ -32,12 +33,24 @@ pub struct AppIdEntry {
     pub fetched: u64,
 }
 
+pub const MAX_APP_ID_ENTRIES: usize = 20_000;
+
 #[derive(Default)]
 pub struct AppIdCache {
     path: Option<PathBuf>,
     entries: HashMap<u32, AppIdEntry>,
+    /// Trigram index over lowercased names (#6) for picker search.
+    trigrams: HashMap<String, std::collections::HashSet<u32>>,
     loaded: bool,
     dirty: bool,
+}
+
+fn name_trigrams(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.to_lowercase().chars().collect();
+    if chars.len() < 3 {
+        return Vec::new();
+    }
+    chars.windows(3).map(|w| w.iter().collect()).collect()
 }
 
 impl AppIdCache {
@@ -55,18 +68,92 @@ impl AppIdCache {
     fn load(&mut self) {
         self.loaded = true;
         self.entries.clear();
+        self.trigrams.clear();
         let Some(path) = &self.path else { return };
-        let Ok(text) = std::fs::read_to_string(path) else { return };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return };
-        let Some(object) = value.as_object() else { return };
+        let Ok(text) = xrf_config::read_string_capped(path, 32 * 1024 * 1024) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        let Some(object) = value.as_object() else {
+            return;
+        };
         for (key, entry) in object {
             let Ok(id) = key.parse::<u32>() else { continue };
-            let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
-            let app_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
-            let image = entry.get("image").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+            let name = entry
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let app_type = entry
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let image = entry
+                .get("image")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
             let fetched = entry.get("fetched").and_then(|v| v.as_u64()).unwrap_or(0);
-            self.entries.insert(id, AppIdEntry { name, app_type, image, fetched });
+            self.entries.insert(
+                id,
+                AppIdEntry {
+                    name,
+                    app_type,
+                    image,
+                    fetched,
+                },
+            );
         }
+        self.rebuild_index();
+        self.evict_if_needed();
+    }
+
+    fn rebuild_index(&mut self) {
+        self.trigrams.clear();
+        for (id, entry) in &self.entries {
+            for tri in name_trigrams(&entry.name) {
+                self.trigrams.entry(tri).or_default().insert(*id);
+            }
+        }
+    }
+
+    fn index_name(&mut self, id: u32, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        for tri in name_trigrams(old) {
+            if let Some(set) = self.trigrams.get_mut(&tri) {
+                set.remove(&id);
+            }
+        }
+        for tri in name_trigrams(new) {
+            self.trigrams.entry(tri).or_default().insert(id);
+        }
+    }
+
+    /// Cap 20k, evict oldest-fetched down to 95% (#6).
+    fn evict_if_needed(&mut self) {
+        if self.entries.len() <= MAX_APP_ID_ENTRIES {
+            return;
+        }
+        let target = MAX_APP_ID_ENTRIES * 95 / 100;
+        let mut by_age: Vec<(u64, u32)> = self
+            .entries
+            .iter()
+            .map(|(id, e)| (e.fetched, *id))
+            .collect();
+        by_age.sort_unstable();
+        let remove = self.entries.len() - target;
+        for (_, id) in by_age.into_iter().take(remove) {
+            if let Some(entry) = self.entries.remove(&id) {
+                let name = entry.name.clone();
+                self.index_name(id, &name, "");
+            }
+        }
+        self.dirty = true;
     }
 
     fn ensure_loaded(&mut self) {
@@ -124,11 +211,38 @@ impl AppIdCache {
         if needle.is_empty() {
             return Vec::new();
         }
+        let candidates: Option<std::collections::HashSet<u32>> = {
+            let tris = name_trigrams(&needle);
+            if tris.is_empty() {
+                None
+            } else {
+                let mut iter = tris.iter();
+                let mut set = iter
+                    .next()
+                    .and_then(|tri| self.trigrams.get(tri).cloned())
+                    .unwrap_or_default();
+                for tri in iter {
+                    match self.trigrams.get(tri) {
+                        Some(other) => set.retain(|id| other.contains(id)),
+                        None => {
+                            set.clear();
+                            break;
+                        }
+                    }
+                }
+                Some(set)
+            }
+        };
         let mut hits: Vec<(u32, String)> = self
             .entries
             .iter()
-            .filter(|(_, entry)| {
-                !entry.name.is_empty() && entry.name.to_lowercase().contains(&needle)
+            .filter(|(id, entry)| {
+                candidates
+                    .as_ref()
+                    .map(|set| set.contains(id))
+                    .unwrap_or(true)
+                    && !entry.name.is_empty()
+                    && entry.name.to_lowercase().contains(&needle)
             })
             .map(|(id, entry)| (*id, entry.name.clone()))
             .collect();
@@ -140,11 +254,28 @@ impl AppIdCache {
     /// Record a freshly fetched entry.
     pub fn put(&mut self, id: u32, name: String, app_type: String, now: u64) {
         // PICS data carries no artwork: keep any resolved image.
-        let image = self.entries.get(&id).map(|e| e.image.clone()).unwrap_or_default();
-        let entry = AppIdEntry { name, app_type, image, fetched: now };
+        let image = self
+            .entries
+            .get(&id)
+            .map(|e| e.image.clone())
+            .unwrap_or_default();
+        let entry = AppIdEntry {
+            name,
+            app_type,
+            image,
+            fetched: now,
+        };
         if self.entries.get(&id) != Some(&entry) {
+            let old_name = self
+                .entries
+                .get(&id)
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
+            let new_name = entry.name.clone();
             self.entries.insert(id, entry);
+            self.index_name(id, &old_name, &new_name);
             self.dirty = true;
+            self.evict_if_needed();
         }
     }
 
@@ -154,6 +285,12 @@ impl AppIdCache {
         if name.is_empty() {
             return;
         }
+        let old_name = self
+            .entries
+            .get(&id)
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let is_new = !self.entries.contains_key(&id);
         let entry = self.entries.entry(id).or_insert_with(|| AppIdEntry {
             name: String::new(),
             app_type: String::new(),
@@ -165,18 +302,32 @@ impl AppIdCache {
             entry.fetched = now;
             self.dirty = true;
         } else if now.saturating_sub(entry.fetched) > 24 * 60 * 60 {
-            // Same name: refresh the stamp at most once a day, so a
-            // badge refresh cycle does not rewrite the whole file
-            // every few minutes for zero information change.
             entry.fetched = now;
             self.dirty = true;
+        }
+        self.index_name(id, &old_name, name);
+        if is_new {
+            self.evict_if_needed();
         }
     }
 
     /// Record store metadata (from the public appdetails document):
     /// refreshes name/type when provided and stores the header
     /// artwork URL, which the PICS path cannot supply.
-    pub fn put_store_info(&mut self, id: u32, name: String, app_type: String, image: String, now: u64) {
+    pub fn put_store_info(
+        &mut self,
+        id: u32,
+        name: String,
+        app_type: String,
+        image: String,
+        now: u64,
+    ) {
+        let old_name = self
+            .entries
+            .get(&id)
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let is_new = !self.entries.contains_key(&id);
         let entry = self.entries.entry(id).or_insert_with(|| AppIdEntry {
             name: String::new(),
             app_type: String::new(),
@@ -200,58 +351,34 @@ impl AppIdCache {
             entry.fetched = now;
             self.dirty = true;
         }
+        let new_name = self
+            .entries
+            .get(&id)
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        self.index_name(id, &old_name, &new_name);
+        if is_new {
+            self.evict_if_needed();
+        }
     }
 
-    /// Persist pending changes atomically (temp file + rename), so a crash
-    /// mid-write can never leave a torn AppID.json behind.
-    pub fn save(&mut self) {
+    /// Snapshot for a save performed outside the cache lock (#6).
+    fn save_snapshot(&mut self) -> Option<(PathBuf, HashMap<u32, AppIdEntry>)> {
         self.ensure_loaded();
         if !self.dirty {
-            return;
+            return None;
         }
-        let Some(path) = &self.path else { return };
-        let mut object = serde_json::Map::new();
-        for (id, entry) in &self.entries {
-            let mut item = serde_json::json!({
-                "name": entry.name,
-                "type": entry.app_type,
-                "fetched": entry.fetched,
-            });
-            if !entry.image.is_empty() {
-                item["image"] = serde_json::Value::String(entry.image.clone());
+        let path = self.path.clone()?;
+        self.dirty = false;
+        Some((path, self.entries.clone()))
+    }
+
+    /// Persist pending changes atomically (temp file + rename, 0600).
+    pub fn save(&mut self) {
+        if let Some((path, entries)) = self.save_snapshot() {
+            if !write_cache_file(&path, &entries) {
+                self.dirty = true;
             }
-            object.insert(id.to_string(), item);
-        }
-        let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(object)) else {
-            return;
-        };
-        // Unique temp name per writer: a fixed AppID.tmp let two
-        // concurrent saves tear each other.
-        static COUNTER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        // Same owner-only discipline as the config writer: the
-        // cache lives beside secret-bearing files in the config
-        // directory and must not be the world-readable exception.
-        let written = {
-            use std::io::Write;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options
-                .open(&tmp)
-                .and_then(|mut file| file.write_all(text.as_bytes()))
-                .is_ok()
-        };
-        if written && std::fs::rename(&tmp, path).is_ok() {
-            self.dirty = false;
-        } else {
-            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -270,10 +397,85 @@ pub fn shared() -> &'static Mutex<AppIdCache> {
     SHARED.get_or_init(|| Mutex::new(AppIdCache::default()))
 }
 
+fn write_cache_file(path: &std::path::Path, entries: &HashMap<u32, AppIdEntry>) -> bool {
+    let mut object = serde_json::Map::new();
+    for (id, entry) in entries {
+        let mut item = serde_json::json!({
+            "name": entry.name,
+            "type": entry.app_type,
+            "fetched": entry.fetched,
+        });
+        if !entry.image.is_empty() {
+            item["image"] = serde_json::Value::String(entry.image.clone());
+        }
+        object.insert(id.to_string(), item);
+    }
+    let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(object)) else {
+        return false;
+    };
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let written = {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .is_ok()
+    };
+    if written && std::fs::rename(&tmp, path).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
+/// Debounced shared-cache save (#6): coalesces bursts for 2 s, then
+/// snapshots under the lock and writes outside it.
+pub fn schedule_shared_save() {
+    static SAVER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    if SAVER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let snapshot = shared().lock_recover().save_snapshot();
+            match snapshot {
+                Some((path, entries)) => {
+                    if !write_cache_file(&path, &entries) {
+                        shared().lock_recover().dirty = true;
+                        break;
+                    }
+                    if !shared().lock_recover().dirty {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        SAVER_RUNNING.store(false, Ordering::SeqCst);
+        // Lost-wakeup guard: changes that landed while exiting.
+        if shared().lock_recover().dirty {
+            schedule_shared_save();
+        }
+    });
+}
+
 /// Point the shared cache at `<config dir>/AppID.json`. Called when the
 /// first live bot is created; harmless to call again.
 pub fn init_app_id_cache(path: PathBuf) {
-    if let Ok(mut cache) = shared().lock() {
+    {
+        let mut cache = shared().lock_recover();
         cache.set_path(path);
     }
 }
@@ -302,15 +504,34 @@ pub fn fetch_store_info(app_id: u32) -> Option<(String, String, String)> {
     let url = format!("https://store.steampowered.com/api/appdetails?appids={app_id}&cc=us&l=en");
     let mut response = agent
         .get(&url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
+        )
         .call()
         .ok()?;
-    let body = response.body_mut().read_to_string().ok()?;
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(2 * 1024 * 1024 + 1)
+        .read_to_string()
+        .ok()?;
+    if body.len() > 2 * 1024 * 1024 {
+        return None;
+    }
     let value: serde_json::Value = serde_json::from_str(&body).ok()?;
     let data = value.get(app_id.to_string())?.get("data")?;
     let name = data.get("name")?.as_str()?.to_owned();
-    let app_type = data.get("type").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
-    let image = data.get("header_image").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    let app_type = data
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let image = data
+        .get("header_image")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
     Some((name, app_type, image))
 }
 
@@ -335,21 +556,106 @@ fn percent_encode(value: &str) -> String {
 /// (network, timeout, malformed body) yields an empty list, so
 /// callers degrade to owned-only results instead of erroring.
 pub fn search_store(term: &str) -> Vec<(u32, String)> {
+    // Picker store-search cache (#7): 600 s TTL, cap 512, in-flight
+    // dedup so concurrent keystrokes share one store request.
+    type SearchState = (
+        HashMap<String, (std::time::Instant, Vec<(u32, String)>)>,
+        std::collections::HashSet<String>,
+    );
+    static STATE: OnceLock<(Mutex<SearchState>, std::sync::Condvar)> = OnceLock::new();
+    let (lock, condvar) = STATE.get_or_init(|| {
+        (
+            Mutex::new((HashMap::new(), Default::default())),
+            std::sync::Condvar::new(),
+        )
+    });
+    let key = term.trim().to_lowercase();
+    {
+        let mut state = lock.lock_recover();
+        loop {
+            if let Some((at, hits)) = state.0.get(&key) {
+                if at.elapsed() < std::time::Duration::from_secs(600) {
+                    return hits.clone();
+                }
+                state.0.remove(&key);
+            }
+            if state.1.contains(&key) {
+                let (guard, _) = condvar
+                    .wait_timeout(state, std::time::Duration::from_secs(10))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                // After waiting, serve cache if filled; else become leader.
+                if let Some((at, hits)) = state.0.get(&key) {
+                    if at.elapsed() < std::time::Duration::from_secs(600) {
+                        return hits.clone();
+                    }
+                }
+                if state.1.contains(&key) {
+                    continue;
+                }
+            }
+            state.1.insert(key.clone());
+            break;
+        }
+    }
+    let hits = search_store_uncached(term);
+    {
+        let mut state = lock.lock_recover();
+        state.1.remove(&key);
+        state
+            .0
+            .retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(600));
+        if state.0.len() >= 512 {
+            if let Some(oldest) = state
+                .0
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                state.0.remove(&oldest);
+            }
+        }
+        state
+            .0
+            .insert(key, (std::time::Instant::now(), hits.clone()));
+    }
+    condvar.notify_all();
+    hits
+}
+
+fn search_store_uncached(term: &str) -> Vec<(u32, String)> {
     let url = format!(
         "https://store.steampowered.com/api/storesearch/?term={}&l=en&cc=US",
         percent_encode(term)
     );
     let mut response = match store_agent()
         .get(&url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
+        )
         .call()
     {
         Ok(response) => response,
         Err(_) => return Vec::new(),
     };
-    let Ok(body) = response.body_mut().read_to_string() else { return Vec::new() };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else { return Vec::new() };
-    let Some(items) = value.get("items").and_then(|v| v.as_array()) else { return Vec::new() };
+    let Ok(body) = response
+        .body_mut()
+        .with_config()
+        .limit(1024 * 1024 + 1)
+        .read_to_string()
+    else {
+        return Vec::new();
+    };
+    if body.len() > 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Vec::new();
+    };
+    let Some(items) = value.get("items").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
     items
         .iter()
         .filter_map(|item| {
@@ -367,7 +673,10 @@ pub fn search_store(term: &str) -> Vec<(u32, String)> {
 /// ownership. Games, applications (e.g. FiveM) and demos qualify;
 /// DLC, videos, tools, soundtracks and everything else do not.
 pub fn is_playable_type(app_type: &str) -> bool {
-    matches!(app_type.to_lowercase().as_str(), "game" | "application" | "demo")
+    matches!(
+        app_type.to_lowercase().as_str(),
+        "game" | "application" | "demo"
+    )
 }
 
 /// Whether a cached type settles playability on its own. The cache
@@ -384,7 +693,7 @@ pub fn type_is_conclusive(app_type: &str) -> bool {
 /// The cached (name, type) for `id` when a fresh entry exists and
 /// its type is conclusive (see [`type_is_conclusive`]).
 pub fn cached_info(id: u32) -> Option<(String, String)> {
-    let cache = shared().lock().ok()?;
+    let cache = shared().lock_recover();
     let entry = cache.fresh(id, now_secs())?;
     if entry.app_type.is_empty() || !type_is_conclusive(&entry.app_type) {
         return None;
@@ -396,9 +705,9 @@ pub fn cached_info(id: u32) -> Option<(String, String)> {
 /// (see [`AppIdCache::game_ids`]). One lock for the whole list:
 /// the farming fallback filters an account's entire owned set.
 pub fn game_ids(ids: &[u32]) -> Vec<u32> {
-    match shared().lock() {
-        Ok(cache) => cache.game_ids(ids, now_secs()),
-        Err(_) => Vec::new(),
+    match shared().lock_some() {
+        Some(cache) => cache.game_ids(ids, now_secs()),
+        None => Vec::new(),
     }
 }
 
@@ -410,9 +719,9 @@ pub fn game_ids(ids: &[u32]) -> Vec<u32> {
 /// own right. Candidates still pass the same PICS type check as
 /// any other catalog hit before they are offered.
 pub fn cached_name_matches(query: &str, limit: usize) -> Vec<(u32, String)> {
-    match shared().lock() {
-        Ok(cache) => cache.name_matches(query, limit),
-        Err(_) => Vec::new(),
+    match shared().lock_some() {
+        Some(cache) => cache.name_matches(query, limit),
+        None => Vec::new(),
     }
 }
 
@@ -427,9 +736,7 @@ pub fn owned_matches(owned: &[(u32, String)], query: &str) -> Vec<(u32, String)>
     let needle = raw.to_lowercase();
     let mut hits: Vec<(u32, String)> = owned
         .iter()
-        .filter(|(id, name)| {
-            name.to_lowercase().contains(&needle) || id.to_string().contains(raw)
-        })
+        .filter(|(id, name)| name.to_lowercase().contains(&needle) || id.to_string().contains(raw))
         .cloned()
         .collect();
     hits.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
@@ -546,7 +853,10 @@ mod tests {
         assert_eq!(cache.fresh(570, 200).map(|e| e.app_type.as_str()), Some(""));
         // Empty names never overwrite.
         cache.note_name(730, "", 300);
-        assert_eq!(cache.fresh(730, 300).map(|e| e.name.as_str()), Some("New Name"));
+        assert_eq!(
+            cache.fresh(730, 300).map(|e| e.name.as_str()),
+            Some("New Name")
+        );
     }
 
     #[test]
@@ -554,16 +864,31 @@ mod tests {
         let mut cache = AppIdCache::default();
         cache.put(730, "Counter-Strike 2".to_owned(), "Game".to_owned(), 1_000);
         cache.put(570, "Dota 2".to_owned(), "game".to_owned(), 1_000);
-        cache.put(844890, "Ishizuchi Starter Pack".to_owned(), "DLC".to_owned(), 1_000);
+        cache.put(
+            844890,
+            "Ishizuchi Starter Pack".to_owned(),
+            "DLC".to_owned(),
+            1_000,
+        );
         cache.put(211, "Source SDK".to_owned(), "Tool".to_owned(), 1_000);
-        cache.put(760, "Steam Screenshots".to_owned(), "Application".to_owned(), 1_000);
+        cache.put(
+            760,
+            "Steam Screenshots".to_owned(),
+            "Application".to_owned(),
+            1_000,
+        );
         // A name without a type (badge-noted only) settles nothing.
         cache.note_name(440, "Team Fortress 2", 1_000);
-        assert_eq!(cache.game_ids(&[730, 570, 844890, 211, 760, 440, 999999], 2_000), vec![730, 570]);
+        assert_eq!(
+            cache.game_ids(&[730, 570, 844890, 211, 760, 440, 999999], 2_000),
+            vec![730, 570]
+        );
         // Past the staleness window the same entries no longer count
         // as determined: the fallback must stay clean rather than
         // farm on month-old type data.
-        assert!(cache.game_ids(&[730, 570], 1_001 + STALE_AFTER_SECS).is_empty());
+        assert!(cache
+            .game_ids(&[730, 570], 1_001 + STALE_AFTER_SECS)
+            .is_empty());
     }
 
     #[test]
@@ -571,7 +896,16 @@ mod tests {
         for ty in ["Game", "game", "Application", "Demo", "demo"] {
             assert!(is_playable_type(ty), "{ty} must be playable");
         }
-        for ty in ["DLC", "dlc", "Video", "Tool", "Music", "advertising", "", "Hardware"] {
+        for ty in [
+            "DLC",
+            "dlc",
+            "Video",
+            "Tool",
+            "Music",
+            "advertising",
+            "",
+            "Hardware",
+        ] {
             assert!(!is_playable_type(ty), "{ty} must not be playable");
         }
     }
@@ -602,7 +936,10 @@ mod tests {
             owned_matches(&owned, "COUNTER"),
             vec![(730, "Counter-Strike 2".to_owned())]
         );
-        assert_eq!(owned_matches(&owned, "2676"), vec![(2676230, "FiveM".to_owned())]);
+        assert_eq!(
+            owned_matches(&owned, "2676"),
+            vec![(2676230, "FiveM".to_owned())]
+        );
         assert!(owned_matches(&owned, "").is_empty());
         assert!(owned_matches(&owned, "zelda").is_empty());
     }
@@ -618,8 +955,14 @@ mod tests {
             1_000,
         );
         cache.put(730, "Counter-Strike 2".to_owned(), "Game".to_owned(), 1_000);
-        assert_eq!(cache.name_matches("fivem", 10), vec![(2676230, "FiveM".to_owned())]);
-        assert_eq!(cache.name_matches("FIVEM", 10), vec![(2676230, "FiveM".to_owned())]);
+        assert_eq!(
+            cache.name_matches("fivem", 10),
+            vec![(2676230, "FiveM".to_owned())]
+        );
+        assert_eq!(
+            cache.name_matches("FIVEM", 10),
+            vec![(2676230, "FiveM".to_owned())]
+        );
         assert!(cache.name_matches("", 10).is_empty());
         assert!(cache.name_matches("zelda", 10).is_empty());
         // Matching is by name only; playability is judged by the caller.
@@ -628,7 +971,10 @@ mod tests {
 
     #[test]
     fn merge_puts_owned_first_dedupes_excludes_and_caps() {
-        let owned = vec![(730, "Counter-Strike 2".to_owned()), (570, "Dota 2".to_owned())];
+        let owned = vec![
+            (730, "Counter-Strike 2".to_owned()),
+            (570, "Dota 2".to_owned()),
+        ];
         let catalog = vec![
             (730, "Counter-Strike 2 (catalog dupe)".to_owned()),
             (2676230, "FiveM".to_owned()),
@@ -648,11 +994,36 @@ mod tests {
         let merged = merge_picker_results(owned.clone(), catalog.clone(), &[570, 2676230], 10);
         assert_eq!(
             merged,
-            vec![(730, "Counter-Strike 2".to_owned()), (440, "Team Fortress 2".to_owned())]
+            vec![
+                (730, "Counter-Strike 2".to_owned()),
+                (440, "Team Fortress 2".to_owned())
+            ]
         );
         // The cap counts merged results, owned first.
         let merged = merge_picker_results(owned, catalog, &[], 2);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[1].0, 570);
+    }
+}
+
+#[cfg(test)]
+mod audit3_tests {
+    use super::*;
+    #[test]
+    fn trigram_name_matches_and_eviction() {
+        let mut cache = AppIdCache::default();
+        cache.put(1, "Portal Knights".into(), "Game".into(), 10);
+        cache.put(2, "Portal 2".into(), "Game".into(), 10);
+        cache.put(3, "Dota 2".into(), "Game".into(), 10);
+        let hits = cache.name_matches("portal", 10);
+        assert_eq!(hits.len(), 2);
+        cache.note_name(2, "Renamed Game", 11);
+        assert_eq!(cache.name_matches("portal", 10).len(), 1);
+        assert_eq!(cache.name_matches("renamed", 10).len(), 1);
+        for id in 100..(100 + MAX_APP_ID_ENTRIES as u32 + 5) {
+            cache.put(id, format!("Game {id}"), "Game".into(), id as u64);
+        }
+        assert!(cache.len() <= MAX_APP_ID_ENTRIES);
+        assert!(cache.fresh(100, 100).is_none(), "oldest evicted");
     }
 }

@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use xrf_config::MutexExt;
 
 use async_trait::async_trait;
 use steamkit::error::SteamError;
@@ -145,17 +146,17 @@ fn select_websocket_servers(
 /// Directory discovery fails or answers nothing usable — a single
 /// hardcoded endpoint used to be the ONLY route, so its outage
 /// (or a routing problem to that one host) took every bot down.
-fn cm_fallback_servers(
-) -> Vec<steamkit::steam::discovery::server_record::ServerRecord> {
-    ["cmp2-sea1.steamserver.net:443", "cmp1-sea1.steamserver.net:443"]
-        .iter()
-        .filter_map(|endpoint| {
-            steamkit::steam::discovery::server_record::ServerRecord::create_web_socket_server(
-                endpoint,
-            )
+fn cm_fallback_servers() -> Vec<steamkit::steam::discovery::server_record::ServerRecord> {
+    [
+        "cmp2-sea1.steamserver.net:443",
+        "cmp1-sea1.steamserver.net:443",
+    ]
+    .iter()
+    .filter_map(|endpoint| {
+        steamkit::steam::discovery::server_record::ServerRecord::create_web_socket_server(endpoint)
             .ok()
-        })
-        .collect()
+    })
+    .collect()
 }
 
 /// CM endpoints for one logon: the Steam Directory list (cached
@@ -167,10 +168,16 @@ async fn cm_servers(
 ) -> Vec<steamkit::steam::discovery::server_record::ServerRecord> {
     use std::sync::OnceLock;
     static CACHE: OnceLock<
-        Mutex<Option<(std::time::Instant, Vec<steamkit::steam::discovery::server_record::ServerRecord>)>>,
+        Mutex<
+            Option<(
+                std::time::Instant,
+                Vec<steamkit::steam::discovery::server_record::ServerRecord>,
+            )>,
+        >,
     > = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(slot) = cache.lock() {
+    {
+        let slot = cache.lock_recover();
         if let Some((fetched, servers)) = &*slot {
             if fetched.elapsed() < Duration::from_secs(3600) && !servers.is_empty() {
                 return servers.clone();
@@ -189,7 +196,8 @@ async fn cm_servers(
     if discovered.is_empty() {
         return cm_fallback_servers();
     }
-    if let Ok(mut slot) = cache.lock() {
+    {
+        let mut slot = cache.lock_recover();
         *slot = Some((std::time::Instant::now(), discovered.clone()));
     }
     discovered
@@ -203,13 +211,15 @@ async fn cm_servers(
 type PendingResults = Arc<Mutex<std::collections::HashMap<u64, Option<bool>>>>;
 
 fn pending_register(pending: &PendingResults, key: u64) {
-    if let Ok(mut map) = pending.lock() {
+    {
+        let mut map = pending.lock_recover();
         map.insert(key, None);
     }
 }
 
 fn pending_complete(pending: &PendingResults, key: u64, ok: bool) {
-    if let Ok(mut map) = pending.lock() {
+    {
+        let mut map = pending.lock_recover();
         if let Some(slot) = map.get_mut(&key) {
             *slot = Some(ok);
         }
@@ -222,7 +232,8 @@ fn pending_complete(pending: &PendingResults, key: u64, ok: bool) {
 fn pending_wait(pending: &PendingResults, key: u64, timeout: Duration) -> Option<bool> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if let Ok(mut map) = pending.lock() {
+        {
+            let mut map = pending.lock_recover();
             match map.get(&key) {
                 Some(Some(ok)) => {
                     let ok = *ok;
@@ -234,7 +245,8 @@ fn pending_wait(pending: &PendingResults, key: u64, timeout: Duration) -> Option
             }
         }
         if std::time::Instant::now() >= deadline {
-            if let Ok(mut map) = pending.lock() {
+            {
+                let mut map = pending.lock_recover();
                 map.remove(&key);
             }
             return None;
@@ -296,20 +308,20 @@ struct GuardAuthenticator {
     session_start: std::time::SystemTime,
 }
 
-
 impl GuardAuthenticator {
     /// The code Steam just rejected, if the previous attempt failed:
     /// it is banned from being returned again by this authenticator.
     fn banned_code(&self, previous_code_was_incorrect: bool) -> Option<String> {
         if previous_code_was_incorrect {
-            self.last_code.lock().ok().and_then(|slot| slot.clone())
+            self.last_code.lock_some().and_then(|slot| slot.clone())
         } else {
             None
         }
     }
 
     fn remember_code(&self, code: &str) {
-        if let Ok(mut slot) = self.last_code.lock() {
+        {
+            let mut slot = self.last_code.lock_recover();
             *slot = Some(code.to_owned());
         }
     }
@@ -337,7 +349,8 @@ impl GuardAuthenticator {
 
     async fn wait_for_submitted_code(&self, banned: Option<&str>) -> Option<String> {
         for _ in 0..200 {
-            if let Ok(slot) = self.manual_code.lock() {
+            {
+                let slot = self.manual_code.lock_recover();
                 if let Some(code) = &*slot {
                     let code = code.trim();
                     if !code.is_empty() && Some(code) != banned {
@@ -346,7 +359,7 @@ impl GuardAuthenticator {
                 }
             }
             if let Some(path) = &self.code_file {
-                if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(text) = xrf_config::read_string_capped(path, 4 * 1024) {
                     let code = text.trim().to_owned();
                     if !code.is_empty()
                         && Some(code.as_str()) != banned
@@ -367,7 +380,6 @@ impl GuardAuthenticator {
         }
         None
     }
-
 }
 
 #[async_trait]
@@ -432,7 +444,9 @@ impl IAuthenticator for GuardAuthenticator {
                 self.remember_code(&code);
                 Ok(code)
             }
-            None => Err(SteamError::Connection("no e-mail code available".to_string())),
+            None => Err(SteamError::Connection(
+                "no e-mail code available".to_string(),
+            )),
         }
     }
 
@@ -444,7 +458,7 @@ impl IAuthenticator for GuardAuthenticator {
         // path, whose getter polls exactly that submitted-code slot.
         let code_waiting = self
             .manual_code
-            .lock()
+            .lock_some()
             .map(|slot| slot.as_ref().is_some_and(|c| !c.trim().is_empty()))
             .unwrap_or(false);
         if self.device_code.is_some() || code_waiting {
@@ -471,6 +485,31 @@ impl IAuthenticator for GuardAuthenticator {
 struct LogOnState {
     result: Option<steamkit::base::generated::steam_language::EResult>,
     steam_id: Option<u64>,
+}
+
+#[derive(Default)]
+struct OwnedExpansionState {
+    in_flight: bool,
+    empty_until: Option<std::time::Instant>,
+    failures: u32,
+    next_attempt: Option<std::time::Instant>,
+    last_owned: Vec<u32>,
+}
+type OwnedExpansion = Arc<(Mutex<OwnedExpansionState>, std::sync::Condvar)>;
+
+#[derive(Default)]
+struct RemintState {
+    in_flight: bool,
+    failures: u32,
+    next_attempt: Option<std::time::Instant>,
+}
+type RemintGate = Arc<(Mutex<RemintState>, std::sync::Condvar)>;
+
+fn escalating_backoff(failures: u32) -> Duration {
+    let secs = 120u64
+        .saturating_mul(1u64 << failures.saturating_sub(1).min(3))
+        .min(900);
+    Duration::from_secs(secs)
 }
 
 pub struct SteamKitClient {
@@ -546,6 +585,8 @@ pub struct SteamKitClient {
     gaming_device_type: i32,
     machine_name: Option<String>,
 
+    owned_expansion: OwnedExpansion,
+    remint_gate: RemintGate,
     pump: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Generation of the current callback pump; bumped whenever a
     /// pump is superseded or stopped (see pump_is_current).
@@ -602,6 +643,14 @@ impl SteamKitClient {
             persona_flags: 0,
             gaming_device_type: 1, // EGamingDeviceType::StandardPC, ASF's default
             machine_name: None,
+            owned_expansion: Arc::new((
+                Mutex::new(OwnedExpansionState::default()),
+                std::sync::Condvar::new(),
+            )),
+            remint_gate: Arc::new((
+                Mutex::new(RemintState::default()),
+                std::sync::Condvar::new(),
+            )),
             pump: Arc::new(Mutex::new(None)),
             pump_generation: Arc::new(AtomicU64::new(0)),
         })
@@ -612,7 +661,9 @@ impl SteamKitClient {
         // on a malformed CM message) must not take the calling bot
         // thread down with it: swallow the join error and let the
         // caller observe the missing result through its Option.
-        let Some(runtime) = self.runtime.as_ref() else { return };
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
         block_on_fresh_thread(runtime, f);
     }
 
@@ -627,55 +678,82 @@ impl SteamKitClient {
     /// and deliberately survives: it is what stops a refused invite
     /// or guest pass from being retried from scratch every relogon.
     fn clear_session_state(&self) {
-        if let Ok(mut l) = self.licenses.lock() {
+        {
+            let mut l = self.licenses.lock_recover();
             l.clear();
         }
         self.licenses_received.store(false, Ordering::SeqCst);
-        if let Ok(mut c) = self.games_cache.lock() {
+        {
+            let mut c = self.games_cache.lock_recover();
             c.clear();
         }
-        if let Ok(mut w) = self.web_access.lock() {
+        {
+            let mut w = self.web_access.lock_recover();
             *w = None;
         }
-        if let Ok(mut w) = self.wallet.lock() {
+        {
+            let mut w = self.wallet.lock_recover();
             *w = None;
         }
         // ASF resets PlayingBlocked on logoff: a verdict from the
         // previous session must not gate (or un-gate) this one.
-        if let Ok(mut p) = self.playing_session.lock() {
+        {
+            let mut p = self.playing_session.lock_recover();
             *p = None;
         }
-        if let Ok(mut p) = self.parental.lock() {
+        {
+            let mut p = self.parental.lock_recover();
             *p = None;
         }
-        if let Ok(mut set) = self.friend_invites.lock() {
+        {
+            let mut set = self.friend_invites.lock_recover();
             set.clear();
         }
-        if let Ok(mut set) = self.group_invites.lock() {
+        {
+            let mut set = self.group_invites.lock_recover();
             set.clear();
         }
-        if let Ok(mut set) = self.guest_passes.lock() {
+        {
+            let mut set = self.guest_passes.lock_recover();
             set.clear();
         }
         self.guest_pass_list_received.store(false, Ordering::SeqCst);
-        if let Ok(mut map) = self.personas.lock() {
+        {
+            let mut map = self.personas.lock_recover();
             map.clear();
         }
-        if let Ok(mut order) = self.personas_order.lock() {
+        {
+            let mut order = self.personas_order.lock_recover();
             order.clear();
         }
-        if let Ok(mut t) = self.tokens.lock() {
+        {
+            let mut t = self.tokens.lock_recover();
             *t = None;
         }
-        if let Ok(mut map) = self.pending_friend_results.lock() {
+        {
+            let mut map = self.pending_friend_results.lock_recover();
             map.clear();
         }
-        if let Ok(mut map) = self.pending_guest_results.lock() {
+        {
+            let mut map = self.pending_guest_results.lock_recover();
             map.clear();
         }
-        if let Ok(mut s) = self.state.lock() {
+        {
+            let mut s = self.state.lock_recover();
             s.result = None;
             s.steam_id = None;
+        }
+        {
+            let mut owned = self.owned_expansion.0.lock_recover();
+            owned.empty_until = None;
+            owned.failures = 0;
+            owned.next_attempt = None;
+            owned.last_owned.clear();
+        }
+        {
+            let mut remint = self.remint_gate.0.lock_recover();
+            remint.failures = 0;
+            remint.next_attempt = None;
         }
     }
 
@@ -719,16 +797,15 @@ impl SteamKitClient {
         let mut msg =
             ClientMsgProtobuf::<CMsgClientGamesPlayed>::new(EMsg::ClientGamesPlayedWithDataBlob);
         msg.body_mut().client_os_type = Some(client_os_type());
-        msg.body_mut().games_played =
-            crate::build_play_entries(app_ids)
-                .into_iter()
-                .map(|(game_id, extra)| {
-                    let mut game = GamePlayed::default();
-                    game.game_id = Some(game_id);
-                    game.game_extra_info = extra;
-                    game
-                })
-                .collect();
+        msg.body_mut().games_played = crate::build_play_entries(app_ids)
+            .into_iter()
+            .map(|(game_id, extra)| {
+                let mut game = GamePlayed::default();
+                game.game_id = Some(game_id);
+                game.game_extra_info = extra;
+                game
+            })
+            .collect();
         let _ = self.client.send(&msg);
     }
 
@@ -787,6 +864,11 @@ fn block_on_fresh_thread<T: Send>(
     runtime: &tokio::runtime::Runtime,
     f: impl FnOnce(&tokio::runtime::Runtime) -> T + Send,
 ) -> Option<T> {
+    // Minor: only spawn a thread when already inside a tokio
+    // runtime (block_on would panic there); otherwise run direct.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(runtime))).ok();
+    }
     let mut out: Option<T> = None;
     let out_ref = &mut out;
     std::thread::scope(|scope| {
@@ -810,14 +892,81 @@ fn pics_owned_app_ids(
     licenses: Arc<Mutex<Vec<u32>>>,
     licenses_received: Arc<AtomicBool>,
     games_cache: Arc<Mutex<Vec<(u32, String)>>>,
+    expansion: &OwnedExpansion,
 ) -> Vec<u32> {
+    // #3: dedup concurrent expansions, 15 min negative cache for a
+    // genuinely empty library, escalating failure backoff.
+    {
+        let (lock, condvar) = &**expansion;
+        let mut state = lock.lock_recover();
+        loop {
+            let now = std::time::Instant::now();
+            if state.empty_until.map(|t| t > now).unwrap_or(false) {
+                return Vec::new();
+            }
+            if state.next_attempt.map(|t| t > now).unwrap_or(false) {
+                return state.last_owned.clone();
+            }
+            if state.in_flight {
+                let (guard, timeout) = condvar
+                    .wait_timeout(state, Duration::from_secs(120))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                if timeout.timed_out() {
+                    return state.last_owned.clone();
+                }
+                continue;
+            }
+            state.in_flight = true;
+            break;
+        }
+    }
+    let (owned, success) = pics_owned_inner(
+        runtime,
+        client,
+        licenses,
+        licenses_received,
+        games_cache.clone(),
+    );
+    {
+        let (lock, condvar) = &**expansion;
+        let mut state = lock.lock_recover();
+        state.in_flight = false;
+        if success {
+            state.failures = 0;
+            state.next_attempt = None;
+            state.last_owned = owned.clone();
+            let named_empty = games_cache.lock_recover().is_empty();
+            if owned.is_empty() || named_empty {
+                state.empty_until = Some(std::time::Instant::now() + Duration::from_secs(15 * 60));
+            } else {
+                state.empty_until = None;
+            }
+        } else {
+            state.failures = state.failures.saturating_add(1);
+            state.next_attempt =
+                Some(std::time::Instant::now() + escalating_backoff(state.failures));
+        }
+        condvar.notify_all();
+    }
+    owned
+}
+
+fn pics_owned_inner(
+    runtime: &tokio::runtime::Runtime,
+    client: Arc<SkClient>,
+    licenses: Arc<Mutex<Vec<u32>>>,
+    licenses_received: Arc<AtomicBool>,
+    games_cache: Arc<Mutex<Vec<(u32, String)>>>,
+) -> (Vec<u32>, bool) {
     block_on_fresh_thread(runtime, move |runtime| {
         runtime.block_on(async move {
             use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
             // Steam sends the license list right after logon; wait for it.
             let mut packages: Vec<u32> = Vec::new();
             for _ in 0..60 {
-                if let Ok(l) = licenses.lock() {
+                {
+                    let l = licenses.lock_recover();
                     if !l.is_empty() {
                         packages = l.clone();
                         break;
@@ -832,37 +981,42 @@ fn pics_owned_app_ids(
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             if packages.is_empty() {
-                return Vec::new();
+                return (Vec::new(), licenses_received.load(Ordering::SeqCst));
             }
             let apps = match SteamApps::new(&client) {
                 a => a,
             };
             let tokens = tokio::time::timeout(
-                    CM_JOB_TIMEOUT,
-                    apps.pics_get_access_tokens_for_ids(&[], &packages),
-                )
-                .await
-                .ok()
-                .and_then(|result| result.ok())
-                .map(|cb| cb.package_tokens().clone())
-                .unwrap_or_default();
+                CM_JOB_TIMEOUT,
+                apps.pics_get_access_tokens_for_ids(&[], &packages),
+            )
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .map(|cb| cb.package_tokens().clone())
+            .unwrap_or_default();
             let requests: Vec<PICSRequest> = packages
                 .iter()
                 .map(|id| PICSRequest::new(*id, tokens.get(id).copied().unwrap_or(0)))
                 .collect();
             let mut owned = std::collections::BTreeSet::new();
+            let mut package_info_ok = false;
             if let Ok(Ok(set)) = tokio::time::timeout(
                 CM_JOB_TIMEOUT,
                 apps.pics_get_product_info_for_ids(&[], &requests, false),
             )
             .await
             {
+                package_info_ok = true;
                 for cb in set.results.unwrap_or_default() {
                     for info in cb.packages().values() {
                         for child in info.key_values().children() {
-                            if child.name().map(|n| n.eq_ignore_ascii_case("appids")) == Some(true) {
+                            if child.name().map(|n| n.eq_ignore_ascii_case("appids")) == Some(true)
+                            {
                                 for entry in child.children() {
-                                    if let Some(v) = entry.value().and_then(|s| s.parse::<u32>().ok()) {
+                                    if let Some(v) =
+                                        entry.value().and_then(|s| s.parse::<u32>().ok())
+                                    {
                                         owned.insert(v);
                                     }
                                 }
@@ -879,30 +1033,30 @@ fn pics_owned_app_ids(
             // recorded, so this costs Steam traffic once per app, not
             // once per query or per process start.
             let now = crate::app_id_cache::now_secs();
-            let to_fetch: Vec<u32> = match crate::app_id_cache::shared().lock() {
-                Ok(cache) => cache.missing_or_stale(&owned_ids, now),
-                Err(_) => owned_ids.clone(),
+            let to_fetch: Vec<u32> = match crate::app_id_cache::shared().lock_some() {
+                Some(cache) => cache.missing_or_stale(&owned_ids, now),
+                None => owned_ids.clone(),
             };
             if !to_fetch.is_empty() {
                 let app_tokens = tokio::time::timeout(
-                        CM_JOB_TIMEOUT,
-                        apps.pics_get_access_tokens_for_ids(&to_fetch, &[]),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|result| result.ok())
-                    .map(|cb| cb.app_tokens().clone())
-                    .unwrap_or_default();
+                    CM_JOB_TIMEOUT,
+                    apps.pics_get_access_tokens_for_ids(&to_fetch, &[]),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .map(|cb| cb.app_tokens().clone())
+                .unwrap_or_default();
                 let app_requests: Vec<PICSRequest> = to_fetch
                     .iter()
                     .map(|id| PICSRequest::new(*id, app_tokens.get(id).copied().unwrap_or(0)))
                     .collect();
                 if let Ok(Ok(set)) = tokio::time::timeout(
-                CM_JOB_TIMEOUT,
-                apps.pics_get_product_info_for_ids(&app_requests, &[], false),
-            )
-            .await
-            {
+                    CM_JOB_TIMEOUT,
+                    apps.pics_get_product_info_for_ids(&app_requests, &[], false),
+                )
+                .await
+                {
                     let mut names: std::collections::HashMap<u32, String> =
                         std::collections::HashMap::new();
                     let mut types: std::collections::HashMap<u32, String> =
@@ -910,14 +1064,20 @@ fn pics_owned_app_ids(
                     for cb in set.results.unwrap_or_default() {
                         for (app_id, info) in cb.apps() {
                             for section in info.key_values().children() {
-                                if section.name().map(|n| n.eq_ignore_ascii_case("common")) == Some(true) {
+                                if section.name().map(|n| n.eq_ignore_ascii_case("common"))
+                                    == Some(true)
+                                {
                                     for field in section.children() {
-                                        if field.name().map(|n| n.eq_ignore_ascii_case("name")) == Some(true) {
+                                        if field.name().map(|n| n.eq_ignore_ascii_case("name"))
+                                            == Some(true)
+                                        {
                                             if let Some(value) = field.value() {
                                                 names.insert(*app_id, value.to_owned());
                                             }
                                         }
-                                        if field.name().map(|n| n.eq_ignore_ascii_case("type")) == Some(true) {
+                                        if field.name().map(|n| n.eq_ignore_ascii_case("type"))
+                                            == Some(true)
+                                        {
                                             if let Some(value) = field.value() {
                                                 types.insert(*app_id, value.to_owned());
                                             }
@@ -927,7 +1087,8 @@ fn pics_owned_app_ids(
                             }
                         }
                     }
-                    if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
+                    {
+                        let mut cache = crate::app_id_cache::shared().lock_recover();
                         for (id, name) in &names {
                             cache.put(
                                 *id,
@@ -936,7 +1097,8 @@ fn pics_owned_app_ids(
                                 now,
                             );
                         }
-                        cache.save();
+                        drop(cache);
+                        crate::app_id_cache::schedule_shared_save();
                     }
                 }
             }
@@ -944,14 +1106,16 @@ fn pics_owned_app_ids(
             // without one keeps an empty name and an unknown type,
             // exactly like an unread PICS entry before this cache.
             let snapshot: std::collections::HashMap<u32, (String, String)> =
-                match crate::app_id_cache::shared().lock() {
-                    Ok(cache) => owned_ids
+                match crate::app_id_cache::shared().lock_some() {
+                    Some(cache) => owned_ids
                         .iter()
                         .filter_map(|id| {
-                            cache.fresh(*id, now).map(|e| (*id, (e.name.clone(), e.app_type.clone())))
+                            cache
+                                .fresh(*id, now)
+                                .map(|e| (*id, (e.name.clone(), e.app_type.clone())))
                         })
                         .collect(),
-                    Err(_) => std::collections::HashMap::new(),
+                    None => std::collections::HashMap::new(),
                 };
             eprintln!(
                 "AppID names: {} from cache, {} requested from Steam",
@@ -960,7 +1124,12 @@ fn pics_owned_app_ids(
             );
             let mut named: Vec<(u32, String)> = owned_ids
                 .iter()
-                .map(|id| (*id, snapshot.get(id).map(|(n, _)| n.clone()).unwrap_or_default()))
+                .map(|id| {
+                    (
+                        *id,
+                        snapshot.get(id).map(|(n, _)| n.clone()).unwrap_or_default(),
+                    )
+                })
                 .collect();
             // Games only for the named list (XRF-ui's games
             // picker): PICS marks DLC/tools/soundtracks via
@@ -978,10 +1147,11 @@ fn pics_owned_app_ids(
                 named.len(),
                 before - named.len()
             );
-            if let Ok(mut cache) = games_cache.lock() {
+            {
+                let mut cache = games_cache.lock_recover();
                 *cache = named;
             }
-            owned_ids
+            (owned_ids, package_info_ok)
         })
     })
     .unwrap_or_default()
@@ -996,19 +1166,83 @@ fn pics_app_info(
     client: Arc<SkClient>,
     app_id: u32,
 ) -> Option<(String, String)> {
+    // #7: in-flight dedup + 5 min negative cache per app.
+    type PicsState = (
+        std::collections::HashSet<u32>,
+        std::collections::HashMap<u32, std::time::Instant>,
+    );
+    static STATE: std::sync::OnceLock<(Mutex<PicsState>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    let (lock, condvar) = STATE.get_or_init(|| {
+        (
+            Mutex::new((Default::default(), Default::default())),
+            std::sync::Condvar::new(),
+        )
+    });
+    {
+        let mut state = lock.lock_recover();
+        loop {
+            if state
+                .1
+                .get(&app_id)
+                .map(|t| *t > std::time::Instant::now())
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            if state.0.contains(&app_id) {
+                let (guard, timeout) = condvar
+                    .wait_timeout(state, Duration::from_secs(35))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                if timeout.timed_out() {
+                    return crate::app_id_cache::cached_info(app_id);
+                }
+                if let Some(info) = crate::app_id_cache::cached_info(app_id) {
+                    return Some(info);
+                }
+                continue;
+            }
+            state.0.insert(app_id);
+            break;
+        }
+    }
+    let result = pics_app_info_inner(runtime, client, app_id);
+    {
+        let mut state = lock.lock_recover();
+        state.0.remove(&app_id);
+        if result.is_none() {
+            state.1.retain(|_, t| *t > std::time::Instant::now());
+            state.1.insert(
+                app_id,
+                std::time::Instant::now() + Duration::from_secs(5 * 60),
+            );
+        } else {
+            state.1.remove(&app_id);
+        }
+    }
+    condvar.notify_all();
+    result
+}
+
+fn pics_app_info_inner(
+    runtime: &tokio::runtime::Runtime,
+    client: Arc<SkClient>,
+    app_id: u32,
+) -> Option<(String, String)> {
     let info = block_on_fresh_thread(runtime, move |runtime| {
         runtime.block_on(async move {
             use steamkit::steam::handlers::steam_apps::steam_apps::{PICSRequest, SteamApps};
             let apps = SteamApps::new(&client);
             let tokens = tokio::time::timeout(
-                    CM_JOB_TIMEOUT,
-                    apps.pics_get_access_tokens_for_ids(&[app_id], &[]),
-                )
-                .await
-                .ok()
-                .and_then(|result| result.ok())
-                .map(|cb| cb.app_tokens().clone())
-                .unwrap_or_default();
+                CM_JOB_TIMEOUT,
+                apps.pics_get_access_tokens_for_ids(&[app_id], &[]),
+            )
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .map(|cb| cb.app_tokens().clone())
+            .unwrap_or_default();
             let request = PICSRequest::new(app_id, tokens.get(&app_id).copied().unwrap_or(0));
             let mut found: Option<(String, String)> = None;
             if let Ok(Ok(set)) = tokio::time::timeout(
@@ -1025,14 +1259,20 @@ fn pics_app_info(
                         let mut name = String::new();
                         let mut app_type = String::new();
                         for section in info.key_values().children() {
-                            if section.name().map(|n| n.eq_ignore_ascii_case("common")) == Some(true) {
+                            if section.name().map(|n| n.eq_ignore_ascii_case("common"))
+                                == Some(true)
+                            {
                                 for field in section.children() {
-                                    if field.name().map(|n| n.eq_ignore_ascii_case("name")) == Some(true) {
+                                    if field.name().map(|n| n.eq_ignore_ascii_case("name"))
+                                        == Some(true)
+                                    {
                                         if let Some(value) = field.value() {
                                             name = value.to_owned();
                                         }
                                     }
-                                    if field.name().map(|n| n.eq_ignore_ascii_case("type")) == Some(true) {
+                                    if field.name().map(|n| n.eq_ignore_ascii_case("type"))
+                                        == Some(true)
+                                    {
                                         if let Some(value) = field.value() {
                                             app_type = value.to_owned();
                                         }
@@ -1054,9 +1294,11 @@ fn pics_app_info(
     // not once per picker keystroke (this also repairs entries
     // whose type a store fetch overwrote with store vocabulary).
     let now = crate::app_id_cache::now_secs();
-    if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
+    {
+        let mut cache = crate::app_id_cache::shared().lock_recover();
         cache.put(app_id, info.0.clone(), info.1.clone(), now);
-        cache.save();
+        drop(cache);
+        crate::app_id_cache::schedule_shared_save();
     }
     Some(info)
 }
@@ -1065,14 +1307,16 @@ impl SteamClient for SteamKitClient {
     fn set_auth_code(&mut self, code: Option<String>) {
         // Also feed the in-flight slot: an Input submission during a
         // waiting logon must reach the authenticator of THIS attempt.
-        if let Ok(mut slot) = self.manual_code.lock() {
+        {
+            let mut slot = self.manual_code.lock_recover();
             *slot = code.clone();
         }
         self.auth_code = code;
     }
 
     fn set_two_factor_code(&mut self, code: Option<String>) {
-        if let Ok(mut slot) = self.manual_code.lock() {
+        {
+            let mut slot = self.manual_code.lock_recover();
             *slot = code.clone();
         }
         self.two_factor_code = code;
@@ -1100,11 +1344,119 @@ impl SteamClient for SteamKitClient {
     }
 
     fn session_tokens(&self) -> Option<SessionTokens> {
-        self.tokens.lock().ok().and_then(|t| t.clone())
+        self.tokens.lock_some().and_then(|t| t.clone())
     }
 
     fn access_token(&self) -> Option<String> {
-        self.web_access.lock().ok().and_then(|w| w.clone())
+        if let Some(token) = self.web_access.lock_some().and_then(|w| w.clone()) {
+            return Some(token);
+        }
+        // #10: remint on demand (deduped, escalating backoff
+        // 120 s cap 15 min, 30 s timeout) when the logon-time mint
+        // failed or the token was cleared.
+        if !self.connected {
+            return None;
+        }
+        let steam_id = self.state.lock_some().and_then(|s| s.steam_id)?;
+        if steam_id == 0 {
+            return None;
+        }
+        let refresh = self
+            .tokens
+            .lock_some()
+            .and_then(|slot| slot.clone().map(|t| t.refresh_token))
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.refresh_token.clone().filter(|t| !t.is_empty()))?;
+        let runtime = self.runtime.clone()?;
+        {
+            let (lock, condvar) = &*self.remint_gate;
+            let mut state = lock.lock_recover();
+            loop {
+                if let Some(token) = self.web_access.lock_some().and_then(|w| w.clone()) {
+                    return Some(token);
+                }
+                if state
+                    .next_attempt
+                    .map(|t| t > std::time::Instant::now())
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                if state.in_flight {
+                    let (guard, timeout) = condvar
+                        .wait_timeout(state, Duration::from_secs(35))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                    if timeout.timed_out() {
+                        return self.web_access.lock_some().and_then(|w| w.clone());
+                    }
+                    continue;
+                }
+                state.in_flight = true;
+                break;
+            }
+        }
+        let client = Arc::clone(&self.client);
+        let minted = block_on_fresh_thread(&runtime, move |runtime| {
+            runtime.block_on(async move {
+                let id = steamkit::types::steam_id::SteamID::from_id(steam_id);
+                match tokio::time::timeout(
+                    CM_JOB_TIMEOUT,
+                    client
+                        .authentication()
+                        .generate_access_token_for_app(id, &refresh, true),
+                )
+                .await
+                {
+                    Ok(Ok(gen)) if !gen.access_token.is_empty() => {
+                        Some((gen.access_token, gen.refresh_token))
+                    }
+                    _ => None,
+                }
+            })
+        })
+        .flatten();
+        let result = match minted {
+            Some((access, new_refresh)) => {
+                {
+                    let mut w = self.web_access.lock_recover();
+                    *w = Some(access.clone());
+                }
+                {
+                    let mut slot = self.tokens.lock_recover();
+                    let previous = slot.clone();
+                    *slot = Some(SessionTokens {
+                        refresh_token: if new_refresh.is_empty() {
+                            previous
+                                .as_ref()
+                                .map(|p| p.refresh_token.clone())
+                                .unwrap_or_default()
+                        } else {
+                            new_refresh
+                        },
+                        access_token: access.clone(),
+                        new_guard_data: previous.and_then(|p| p.new_guard_data),
+                    });
+                }
+                Some(access)
+            }
+            None => None,
+        };
+        {
+            let (lock, condvar) = &*self.remint_gate;
+            let mut state = lock.lock_recover();
+            state.in_flight = false;
+            if result.is_some() {
+                state.failures = 0;
+                state.next_attempt = None;
+            } else {
+                state.failures = state.failures.saturating_add(1);
+                state.next_attempt =
+                    Some(std::time::Instant::now() + escalating_backoff(state.failures));
+            }
+            condvar.notify_all();
+        }
+        result
     }
 
     fn log_on(&mut self, login: &str, password: &str) -> Result<LoggedOn, LogOnError> {
@@ -1117,67 +1469,77 @@ impl SteamClient for SteamKitClient {
         // after N reconnects, every callback fired N times).
         if !self.callbacks_registered {
             self.callbacks_registered = true;
-        let flag = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<ConnectedCallback>(Box::new(move |_cb| {
-            flag.store(true, Ordering::SeqCst);
-        }));
-        let dflag = Arc::clone(&self.disconnected_flag);
-        let cflag = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<steamkit::steam::steam_client::callbacks::DisconnectedCallback>(
-            Box::new(move |cb| {
-                note_disconnect(&dflag, &cflag, cb.user_initiated());
-            }),
-        );
-        let licenses = Arc::clone(&self.licenses);
-        let licenses_received = Arc::clone(&self.licenses_received);
-        let gate = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<steamkit::steam::handlers::steam_apps::callbacks::LicenseListCallback>(
-            Box::new(move |cb| {
-                if !callback_is_current(&gate) {
-                    return;
-                }
-                if let Ok(mut l) = licenses.lock() {
-                    *l = cb.license_list().iter().map(|lic| lic.package_id()).collect();
-                }
-                licenses_received.store(true, Ordering::SeqCst);
-            }),
-        );
-        let wallet = Arc::clone(&self.wallet);
-        let gate = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<steamkit::steam::handlers::steam_user::callbacks::WalletInfoCallback>(
-            Box::new(move |cb| {
-                if !callback_is_current(&gate) {
-                    return;
-                }
-                if cb.has_wallet() {
-                    if let Ok(mut w) = wallet.lock() {
-                        *w = Some((cb.balance().into(), cb.currency() as i32));
-                    }
-                }
-            }),
-        );
-        // Playing-session state (ASF's OnPlayingSessionState): Steam
-        // reports when another client on the account — the user
-        // playing on their PC — takes or releases the account's one
-        // playing session. While blocked, sending ClientGamesPlayed
-        // logs the bot off with LoggedInElsewhere, so the core
-        // gates every games-played send on this state.
-        let playing_session = Arc::clone(&self.playing_session);
-        let gate = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<
+            let flag = Arc::clone(&self.connected_flag);
+            self.client
+                .subscribe::<ConnectedCallback>(Box::new(move |_cb| {
+                    flag.store(true, Ordering::SeqCst);
+                }));
+            let dflag = Arc::clone(&self.disconnected_flag);
+            let cflag = Arc::clone(&self.connected_flag);
+            self.client
+                .subscribe::<steamkit::steam::steam_client::callbacks::DisconnectedCallback>(
+                    Box::new(move |cb| {
+                        note_disconnect(&dflag, &cflag, cb.user_initiated());
+                    }),
+                );
+            let licenses = Arc::clone(&self.licenses);
+            let licenses_received = Arc::clone(&self.licenses_received);
+            let gate = Arc::clone(&self.connected_flag);
+            self.client
+                .subscribe::<steamkit::steam::handlers::steam_apps::callbacks::LicenseListCallback>(
+                    Box::new(move |cb| {
+                        if !callback_is_current(&gate) {
+                            return;
+                        }
+                        {
+                            let mut l = licenses.lock_recover();
+                            *l = cb
+                                .license_list()
+                                .iter()
+                                .map(|lic| lic.package_id())
+                                .collect();
+                        }
+                        licenses_received.store(true, Ordering::SeqCst);
+                    }),
+                );
+            let wallet = Arc::clone(&self.wallet);
+            let gate = Arc::clone(&self.connected_flag);
+            self.client
+                .subscribe::<steamkit::steam::handlers::steam_user::callbacks::WalletInfoCallback>(
+                    Box::new(move |cb| {
+                        if !callback_is_current(&gate) {
+                            return;
+                        }
+                        if cb.has_wallet() {
+                            {
+                                let mut w = wallet.lock_recover();
+                                *w = Some((cb.balance().into(), cb.currency() as i32));
+                            }
+                        }
+                    }),
+                );
+            // Playing-session state (ASF's OnPlayingSessionState): Steam
+            // reports when another client on the account — the user
+            // playing on their PC — takes or releases the account's one
+            // playing session. While blocked, sending ClientGamesPlayed
+            // logs the bot off with LoggedInElsewhere, so the core
+            // gates every games-played send on this state.
+            let playing_session = Arc::clone(&self.playing_session);
+            let gate = Arc::clone(&self.connected_flag);
+            self.client.subscribe::<
             steamkit::steam::handlers::steam_user::callbacks::PlayingSessionStateCallback,
         >(Box::new(move |cb| {
             if !callback_is_current(&gate) {
                 return;
             }
-            if let Ok(mut p) = playing_session.lock() {
+            { let mut p = playing_session.lock_recover();
                 *p = Some((cb.playing_blocked(), cb.playing_app_id()));
             }
         }));
-        let personas = Arc::clone(&self.personas);
-        let personas_order = Arc::clone(&self.personas_order);
-        let gate = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<steamkit::steam::handlers::steam_friends::callbacks::PersonaStateCallback>(
+            let personas = Arc::clone(&self.personas);
+            let personas_order = Arc::clone(&self.personas_order);
+            let gate = Arc::clone(&self.connected_flag);
+            self.client.subscribe::<steamkit::steam::handlers::steam_friends::callbacks::PersonaStateCallback>(
             Box::new(move |cb| {
                 if !callback_is_current(&gate) {
                     return;
@@ -1185,9 +1547,9 @@ impl SteamClient for SteamKitClient {
                 if let Some(hash) = cb.avatar_hash() {
                     if !hash.is_empty() && hash.iter().any(|b| *b != 0) {
                         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-                        if let (Ok(mut map), Ok(mut order)) =
-                            (personas.lock(), personas_order.lock())
                         {
+                            let mut map = personas.lock_recover();
+                            let mut order = personas_order.lock_recover();
                             insert_persona_hash(
                                 &mut map,
                                 &mut order,
@@ -1199,35 +1561,38 @@ impl SteamClient for SteamKitClient {
                 }
             }),
         );
-        let state = Arc::clone(&self.state);
-        let parental = Arc::clone(&self.parental);
-        let gate = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<LoggedOnCallback>(Box::new(move |cb| {
-            if !callback_is_current(&gate) {
-                return;
-            }
-            if let Ok(mut s) = state.lock() {
-                s.result = Some(cb.result());
-                s.steam_id = cb.client_steam_id().map(|id| id.convert_to_u64());
-            }
-            if let Ok(mut slot) = parental.lock() {
-                *slot = cb.parental_settings().map(|ps| crate::ParentalSettings {
-                    is_enabled: ps.is_enabled.unwrap_or(false),
-                    password_hash: ps.passwordhash.clone().unwrap_or_default(),
-                    salt: ps.salt.clone().unwrap_or_default(),
-                    hash_type: ps.passwordhashtype.unwrap_or(0),
-                });
-            }
-        }));
-        // Guest passes (ASF's OnGuestPassList): each list update
-        // REPLACES the known set — including an empty redeem list —
-        // so a pass that disappeared (redeemed elsewhere, expired)
-        // is observed as gone and its retry state can be evicted,
-        // instead of lingering in the set forever.
-        let guest_passes = Arc::clone(&self.guest_passes);
-        let guest_pass_list_received = Arc::clone(&self.guest_pass_list_received);
-        let gate = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<
+            let state = Arc::clone(&self.state);
+            let parental = Arc::clone(&self.parental);
+            let gate = Arc::clone(&self.connected_flag);
+            self.client
+                .subscribe::<LoggedOnCallback>(Box::new(move |cb| {
+                    if !callback_is_current(&gate) {
+                        return;
+                    }
+                    {
+                        let mut s = state.lock_recover();
+                        s.result = Some(cb.result());
+                        s.steam_id = cb.client_steam_id().map(|id| id.convert_to_u64());
+                    }
+                    {
+                        let mut slot = parental.lock_recover();
+                        *slot = cb.parental_settings().map(|ps| crate::ParentalSettings {
+                            is_enabled: ps.is_enabled.unwrap_or(false),
+                            password_hash: ps.passwordhash.clone().unwrap_or_default(),
+                            salt: ps.salt.clone().unwrap_or_default(),
+                            hash_type: ps.passwordhashtype.unwrap_or(0),
+                        });
+                    }
+                }));
+            // Guest passes (ASF's OnGuestPassList): each list update
+            // REPLACES the known set — including an empty redeem list —
+            // so a pass that disappeared (redeemed elsewhere, expired)
+            // is observed as gone and its retry state can be evicted,
+            // instead of lingering in the set forever.
+            let guest_passes = Arc::clone(&self.guest_passes);
+            let guest_pass_list_received = Arc::clone(&self.guest_pass_list_received);
+            let gate = Arc::clone(&self.connected_flag);
+            self.client.subscribe::<
             steamkit::steam::handlers::steam_apps::callbacks::GuestPassListCallback,
         >(Box::new(move |cb| {
             if !callback_is_current(&gate) {
@@ -1242,18 +1607,18 @@ impl SteamClient for SteamKitClient {
                     }
                 }
             }
-            if let Ok(mut set) = guest_passes.lock() {
+            { let mut set = guest_passes.lock_recover();
                 *set = listed;
             }
             guest_pass_list_received.store(true, Ordering::SeqCst);
         }));
-        // Async result of a friend accept (ClientAddFriendResponse):
-        // correlated by the added SteamID the callback carries (the
-        // vendored callback drops the job id, so the SteamID is the
-        // honest correlation key).
-        let pending_friend_results = Arc::clone(&self.pending_friend_results);
-        let gate = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<
+            // Async result of a friend accept (ClientAddFriendResponse):
+            // correlated by the added SteamID the callback carries (the
+            // vendored callback drops the job id, so the SteamID is the
+            // honest correlation key).
+            let pending_friend_results = Arc::clone(&self.pending_friend_results);
+            let gate = Arc::clone(&self.connected_flag);
+            self.client.subscribe::<
             steamkit::steam::handlers::steam_friends::callbacks::FriendAddedCallback,
         >(Box::new(move |cb| {
             if !callback_is_current(&gate) {
@@ -1266,13 +1631,13 @@ impl SteamClient for SteamKitClient {
                 cb.result() == EResult::OK,
             );
         }));
-        // Async result of a guest-pass redeem
-        // (ClientRedeemGuestPassResponse), correlated by job id:
-        // the redeem message carries our source job id and the
-        // response callback reports it back.
-        let pending_guest_results = Arc::clone(&self.pending_guest_results);
-        let gate = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<
+            // Async result of a guest-pass redeem
+            // (ClientRedeemGuestPassResponse), correlated by job id:
+            // the redeem message carries our source job id and the
+            // response callback reports it back.
+            let pending_guest_results = Arc::clone(&self.pending_guest_results);
+            let gate = Arc::clone(&self.connected_flag);
+            self.client.subscribe::<
             steamkit::steam::handlers::steam_apps::callbacks::RedeemGuestPassResponseCallback,
         >(Box::new(move |cb| {
             if !callback_is_current(&gate) {
@@ -1286,13 +1651,13 @@ impl SteamClient for SteamKitClient {
                 cb.result() == EResult::OK,
             );
         }));
-        // Pending invites (ASF's OnFriendsList): track the
-        // RequestRecipient entries, split by account type; entries
-        // whose relationship moved on are dropped again.
-        let friend_invites = Arc::clone(&self.friend_invites);
-        let group_invites = Arc::clone(&self.group_invites);
-        let gate = Arc::clone(&self.connected_flag);
-        self.client.subscribe::<
+            // Pending invites (ASF's OnFriendsList): track the
+            // RequestRecipient entries, split by account type; entries
+            // whose relationship moved on are dropped again.
+            let friend_invites = Arc::clone(&self.friend_invites);
+            let group_invites = Arc::clone(&self.group_invites);
+            let gate = Arc::clone(&self.connected_flag);
+            self.client.subscribe::<
             steamkit::steam::handlers::steam_friends::callbacks::FriendsListCallback,
         >(Box::new(move |cb| {
             if !callback_is_current(&gate) {
@@ -1303,7 +1668,7 @@ impl SteamClient for SteamKitClient {
                 let id = friend.steam_id().convert_to_u64();
                 let is_clan = friend.steam_id().account_type() == EAccountType::Clan;
                 let set = if is_clan { &group_invites } else { &friend_invites };
-                if let Ok(mut set) = set.lock() {
+                { let mut set = set.lock_recover();
                     if friend.relationship() == EFriendRelationship::RequestRecipient {
                         set.insert(id);
                     } else {
@@ -1312,7 +1677,6 @@ impl SteamClient for SteamKitClient {
                 }
             }
         }));
-
         }
 
         let client = Arc::clone(&self.client);
@@ -1328,7 +1692,10 @@ impl SteamClient for SteamKitClient {
         // stale: it becomes this attempt's preset below, so the retry
         // takes the code path. The slot is emptied either way — a code
         // is spent by the attempt that takes it.
-        let submitted_code = self.manual_code.lock().ok().and_then(|mut slot| slot.take());
+        let submitted_code = self
+            .manual_code
+            .lock_some()
+            .and_then(|mut slot| slot.take());
         // Nor may it serve the previous session's data (licenses,
         // invites, guest passes, wallet, parental, ...): the
         // reconnect path never calls log_off, so the reset lives
@@ -1376,7 +1743,7 @@ impl SteamClient for SteamKitClient {
                 // next turn. Two pumps must never consume the same
                 // queue during a reconnect.
                 let generation = pump_generation.fetch_add(1, Ordering::SeqCst) + 1;
-                let old_pump = pump_slot.lock().ok().and_then(|mut slot| slot.take());
+                let old_pump = pump_slot.lock_some().and_then(|mut slot| slot.take());
                 if let Some(old) = old_pump {
                     old.abort();
                     let _ = tokio::time::timeout(Duration::from_secs(5), old).await;
@@ -1404,7 +1771,7 @@ impl SteamClient for SteamKitClient {
                 connected_flag.store(false, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 connected_flag.store(false, Ordering::SeqCst);
-                if let Ok(mut s) = state.lock() {
+                { let mut s = state.lock_recover();
                     s.result = None;
                     s.steam_id = None;
                 }
@@ -1540,7 +1907,7 @@ impl SteamClient for SteamKitClient {
                                         continue;
                                     }
                                     let has_code = slot
-                                        .lock()
+                                        .lock_some()
                                         .map(|s| {
                                             s.as_ref()
                                                 .is_some_and(|c| !c.trim().is_empty())
@@ -1585,7 +1952,7 @@ impl SteamClient for SteamKitClient {
                         match poll_result {
                             Ok(poll) => {
                                 awaiting_flag.store(0, Ordering::SeqCst);
-                                if let Ok(mut t) = tokens.lock() {
+                                { let mut t = tokens.lock_recover();
                                     *t = Some(SessionTokens {
                                         refresh_token: poll.refresh_token.clone(),
                                         access_token: poll.access_token.clone(),
@@ -1595,8 +1962,7 @@ impl SteamClient for SteamKitClient {
                                 if session_restarts > 0
                                     && authenticator
                                         .last_code
-                                        .lock()
-                                        .ok()
+                                        .lock_some()
                                         .and_then(|held| held.clone())
                                         .is_some()
                                 {
@@ -1665,8 +2031,7 @@ impl SteamClient for SteamKitClient {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
                 loop {
                     let got = state
-                        .lock()
-                        .ok()
+                        .lock_some()
                         .and_then(|s| s.result.map(|r| (r, s.steam_id)));
                     if let Some((result, steam_id)) = got {
                         if result == EResult::OK {
@@ -1689,10 +2054,10 @@ impl SteamClient for SteamKitClient {
                                 .await
                                 {
                                     if !gen.access_token.is_empty() {
-                                        if let Ok(mut w) = web_access.lock() {
+                                        { let mut w = web_access.lock_recover();
                                             *w = Some(gen.access_token.clone());
                                         }
-                                        if let Ok(mut slot) = tokens.lock() {
+                                        { let mut slot = tokens.lock_recover();
                                             let previous = slot.clone();
                                             *slot = Some(SessionTokens {
                                                 refresh_token: if gen.refresh_token.is_empty() {
@@ -1708,7 +2073,7 @@ impl SteamClient for SteamKitClient {
                                     }
                                 }
                             }
-                            if let Ok(mut slot) = pump_slot.lock() {
+                            { let mut slot = pump_slot.lock_recover();
                                 // The session pump outlives the logon
                                 // attempt; the next logon supersedes
                                 // it before spawning its own (above).
@@ -1782,7 +2147,8 @@ impl SteamClient for SteamKitClient {
         // token attempt never consumed it. Keep the presets for
         // exactly that next attempt; it clears them when it ends.
         if result != Err(LogOnError::TokenRejected) {
-            if let Ok(mut slot) = self.manual_code.lock() {
+            {
+                let mut slot = self.manual_code.lock_recover();
                 *slot = None;
             }
             self.auth_code = None;
@@ -1806,7 +2172,8 @@ impl SteamClient for SteamKitClient {
                 if e == LogOnError::TokenRejected {
                     self.token_rejected = true;
                     self.refresh_token = None;
-                    if let Ok(mut slot) = self.tokens.lock() {
+                    {
+                        let mut slot = self.tokens.lock_recover();
                         *slot = None;
                     }
                 }
@@ -1828,7 +2195,8 @@ impl SteamClient for SteamKitClient {
         // abort is asynchronous, and a pump inside a callback must
         // not drain the queue into the next session.
         self.pump_generation.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut slot) = self.pump.lock() {
+        {
+            let mut slot = self.pump.lock_recover();
             if let Some(pump) = slot.take() {
                 pump.abort();
             }
@@ -1844,8 +2212,7 @@ impl SteamClient for SteamKitClient {
         let client = Arc::clone(&self.client);
         self.block_on_fresh_thread(move |runtime| {
             runtime.block_on(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect())
-                    .await;
+                let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
             });
         });
     }
@@ -1863,15 +2230,21 @@ impl SteamClient for SteamKitClient {
     }
 
     fn parental_settings(&self) -> Option<crate::ParentalSettings> {
-        self.parental.lock().ok().and_then(|slot| slot.clone())
+        self.parental.lock_some().and_then(|slot| slot.clone())
     }
 
     fn friend_invites(&self) -> Vec<u64> {
-        self.friend_invites.lock().map(|set| set.iter().copied().collect()).unwrap_or_default()
+        self.friend_invites
+            .lock_some()
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     fn group_invites(&self) -> Vec<u64> {
-        self.group_invites.lock().map(|set| set.iter().copied().collect()).unwrap_or_default()
+        self.group_invites
+            .lock_some()
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     fn accept_friend_invite(&mut self, steam_id: u64) -> bool {
@@ -1884,7 +2257,8 @@ impl SteamClient for SteamKitClient {
         pending_register(&self.pending_friend_results, steam_id);
         let id = steamkit::types::steam_id::SteamID::from_id(steam_id);
         if self.friends.add_friend_by_steam_id(id).is_err() {
-            if let Ok(mut map) = self.pending_friend_results.lock() {
+            {
+                let mut map = self.pending_friend_results.lock_recover();
                 map.remove(&steam_id);
             }
             return false;
@@ -1895,7 +2269,8 @@ impl SteamClient for SteamKitClient {
             Duration::from_secs(10),
         ) {
             Some(true) => {
-                if let Ok(mut set) = self.friend_invites.lock() {
+                {
+                    let mut set = self.friend_invites.lock_recover();
                     set.remove(&steam_id);
                 }
                 true
@@ -1923,7 +2298,8 @@ impl SteamClient for SteamKitClient {
         false
     }
 
-    fn decline_group_invite(&mut self, clan_id: u64) -> bool {        // ASF's ArchiHandler.AcknowledgeClanInvite: a raw
+    fn decline_group_invite(&mut self, clan_id: u64) -> bool {
+        // ASF's ArchiHandler.AcknowledgeClanInvite: a raw
         // ClientAcknowledgeClanInvite CM message. steamkit-protos does
         // not generate that body, so it is defined locally (SteamKit2's
         // steammessages layout: fixed64 clan_id, bool accept_invite).
@@ -1957,7 +2333,7 @@ impl SteamClient for SteamKitClient {
 
     fn take_guest_passes(&mut self) -> Vec<u64> {
         self.guest_passes
-            .lock()
+            .lock_some()
             .map(|mut set| std::mem::take(&mut *set).into_iter().collect())
             .unwrap_or_default()
     }
@@ -1968,7 +2344,7 @@ impl SteamClient for SteamKitClient {
         }
         Some(
             self.guest_passes
-                .lock()
+                .lock_some()
                 .map(|set| set.iter().copied().collect())
                 .unwrap_or_default(),
         )
@@ -1990,11 +2366,13 @@ impl SteamClient for SteamKitClient {
         }
         let job_id = self.client.get_next_job_id();
         pending_register(&self.pending_guest_results, job_id.value());
-        let mut msg = ClientMsgProtobuf::<CMsgClientRedeemGuestPass>::new(EMsg::ClientRedeemGuestPass);
+        let mut msg =
+            ClientMsgProtobuf::<CMsgClientRedeemGuestPass>::new(EMsg::ClientRedeemGuestPass);
         msg.body_mut().guest_pass_id = Some(guest_pass_id);
         msg.set_source_job_id(job_id);
         if self.client.send(&msg).is_err() {
-            if let Ok(mut map) = self.pending_guest_results.lock() {
+            {
+                let mut map = self.pending_guest_results.lock_recover();
                 map.remove(&job_id.value());
             }
             return false;
@@ -2010,8 +2388,10 @@ impl SteamClient for SteamKitClient {
     }
 
     fn avatar_hash(&self) -> Option<String> {
-        let steam_id = self.state.lock().ok().and_then(|s| s.steam_id)?;
-        self.personas.lock().ok().and_then(|map| map.get(&steam_id).cloned())
+        let steam_id = self.state.lock_some().and_then(|s| s.steam_id)?;
+        self.personas
+            .lock_some()
+            .and_then(|map| map.get(&steam_id).cloned())
     }
 
     fn owned_app_ids(&self) -> Vec<u32> {
@@ -2027,17 +2407,45 @@ impl SteamClient for SteamKitClient {
             Arc::clone(&self.licenses),
             Arc::clone(&self.licenses_received),
             Arc::clone(&self.games_cache),
+            &self.owned_expansion,
         )
     }
 
     fn owned_games(&self) -> Vec<(u32, String)> {
-        if let Ok(cache) = self.games_cache.lock() {
+        {
+            let cache = self.games_cache.lock_recover();
             if !cache.is_empty() {
                 return cache.clone();
             }
         }
         let _ = self.owned_app_ids();
-        self.games_cache.lock().map(|c| c.clone()).unwrap_or_default()
+        self.games_cache
+            .lock_some()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    fn owned_games_cached(&self) -> Vec<(u32, String)> {
+        self.games_cache
+            .lock_some()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    fn invalidate_owned_games(&mut self) {
+        {
+            let mut cache = self.games_cache.lock_recover();
+            cache.clear();
+        }
+        let (lock, condvar) = &*self.owned_expansion;
+        {
+            let mut state = lock.lock_recover();
+            state.empty_until = None;
+            state.failures = 0;
+            state.next_attempt = None;
+            state.last_owned.clear();
+        }
+        condvar.notify_all();
     }
 
     fn game_app_ids(&self, ids: &[u32]) -> Vec<u32> {
@@ -2072,6 +2480,7 @@ impl SteamClient for SteamKitClient {
         let licenses = Arc::clone(&self.licenses);
         let licenses_received = Arc::clone(&self.licenses_received);
         let games_cache = Arc::clone(&self.games_cache);
+        let owned_expansion = Arc::clone(&self.owned_expansion);
         let connected = self.connected;
         let owned_games = {
             let runtime = runtime.clone();
@@ -2079,8 +2488,10 @@ impl SteamClient for SteamKitClient {
             let licenses = licenses.clone();
             let licenses_received = licenses_received.clone();
             let games_cache = games_cache.clone();
+            let owned_expansion = owned_expansion.clone();
             move || -> Vec<(u32, String)> {
-                if let Ok(cache) = games_cache.lock() {
+                {
+                    let cache = games_cache.lock_recover();
                     if !cache.is_empty() {
                         return cache.clone();
                     }
@@ -2093,10 +2504,14 @@ impl SteamClient for SteamKitClient {
                             licenses.clone(),
                             licenses_received.clone(),
                             games_cache.clone(),
+                            &owned_expansion,
                         );
                     }
                 }
-                games_cache.lock().map(|c| c.clone()).unwrap_or_default()
+                games_cache
+                    .lock_some()
+                    .map(|c| c.clone())
+                    .unwrap_or_default()
             }
         };
         let app_info = move |app_id: u32| -> Option<(String, String)> {
@@ -2117,16 +2532,18 @@ impl SteamClient for SteamKitClient {
             return;
         }
         let now = crate::app_id_cache::now_secs();
-        if let Ok(mut cache) = crate::app_id_cache::shared().lock() {
+        {
+            let mut cache = crate::app_id_cache::shared().lock_recover();
             for (id, name) in apps {
                 cache.note_name(*id, name, now);
             }
-            cache.save();
+            drop(cache);
+            crate::app_id_cache::schedule_shared_save();
         }
     }
 
     fn wallet(&self) -> Option<(i64, i32)> {
-        self.wallet.lock().ok().and_then(|w| *w)
+        self.wallet.lock_some().and_then(|w| *w)
     }
 
     fn playing_session_state(&self) -> Option<(bool, u32)> {
@@ -2136,7 +2553,7 @@ impl SteamClient for SteamKitClient {
         if self.connection_lost() {
             return None;
         }
-        self.playing_session.lock().ok().and_then(|p| *p)
+        self.playing_session.lock_some().and_then(|p| *p)
     }
 
     fn request_free_license(&mut self, app_ids: &[u32]) -> Vec<u32> {
@@ -2181,13 +2598,11 @@ impl SteamClient for SteamKitClient {
         // core re-applies the selection once the session is free.
         if !app_ids.is_empty()
             && matches!(
-                self.playing_session.lock().ok().and_then(|p| *p),
+                self.playing_session.lock_some().and_then(|p| *p),
                 Some((true, _))
             )
         {
-            eprintln!(
-                "games-played send suppressed: account occupied on another device"
-            );
+            eprintln!("games-played send suppressed: account occupied on another device");
             return;
         }
         self.send_games_played(app_ids);
@@ -2356,17 +2771,14 @@ mod guard_authenticator_tests {
             pending_wait(&pending, 42, Duration::from_secs(5)),
             Some(true)
         );
-        assert!(pending.lock().unwrap().is_empty());
+        assert!(pending.lock_recover().is_empty());
         // Unanswered registrations time out and are removed.
         pending_register(&pending, 43);
-        assert_eq!(
-            pending_wait(&pending, 43, Duration::from_millis(60)),
-            None
-        );
-        assert!(pending.lock().unwrap().is_empty());
+        assert_eq!(pending_wait(&pending, 43, Duration::from_millis(60)), None);
+        assert!(pending.lock_recover().is_empty());
         // A completion for an unregistered key is dropped, not stored.
         pending_complete(&pending, 99, true);
-        assert!(pending.lock().unwrap().is_empty());
+        assert!(pending.lock_recover().is_empty());
     }
 
     #[test]

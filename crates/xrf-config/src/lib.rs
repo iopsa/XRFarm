@@ -36,6 +36,64 @@ pub mod database;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Poison-recovering lock helpers (audit batch 3 #14): a panic while
+/// holding a lock must not wedge every later user of that lock for the
+/// process lifetime. Payloads here are plain data (maps, configs,
+/// session state) whose invariants survive a panicking writer well
+/// enough that recovering beats permanent failure.
+pub trait MutexExt<T> {
+    fn lock_recover(&self) -> std::sync::MutexGuard<'_, T>;
+    /// `Some(lock_recover())`: drop-in for `.lock().ok()` chains.
+    fn lock_some(&self) -> Option<std::sync::MutexGuard<'_, T>> {
+        Some(self.lock_recover())
+    }
+}
+impl<T> MutexExt<T> for std::sync::Mutex<T> {
+    fn lock_recover(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+pub trait RwLockExt<T> {
+    fn read_recover(&self) -> std::sync::RwLockReadGuard<'_, T>;
+    fn write_recover(&self) -> std::sync::RwLockWriteGuard<'_, T>;
+}
+impl<T> RwLockExt<T> for std::sync::RwLock<T> {
+    fn read_recover(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write_recover(&self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Read a whole file with a hard size cap (audit batch 3 #5): config,
+/// database, token and maFile reads must never allocate unboundedly on
+/// a corrupt/hostile file. Oversize is `InvalidData`, distinct from
+/// `NotFound` so callers keep their missing-file semantics.
+pub fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(cap + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file {} exceeds {cap} byte cap", path.display()),
+        ));
+    }
+    Ok(buf)
+}
+
+pub fn read_string_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
+    let bytes = read_capped(path, cap)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Cap for bot/global config and database JSON documents.
+pub const MAX_CONFIG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Cap for token / maFile JSON documents.
+pub const MAX_SECRET_FILE_BYTES: u64 = 1024 * 1024;
+
 pub type ExtraFields = BTreeMap<String, serde_json::Value>;
 
 /// Atomically replace `path` with `contents`: write a uniquely named
@@ -182,12 +240,13 @@ pub fn tighten_config_permissions(dir: &std::path::Path) -> TightenReport {
             }
             let tightened_mode = {
                 let owner = mode & 0o600;
-                if owner == 0 { 0o600 } else { owner }
+                if owner == 0 {
+                    0o600
+                } else {
+                    owner
+                }
             };
-            match std::fs::set_permissions(
-                &path,
-                std::fs::Permissions::from_mode(tightened_mode),
-            ) {
+            match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(tightened_mode)) {
                 Ok(()) => report.tightened += 1,
                 Err(_) => report.failed.push(path),
             }
@@ -591,7 +650,7 @@ impl GlobalConfig {
     /// Load from `path`; `Ok(None)` when the file does not exist, mirroring
     /// ASF's `GlobalConfig.Load` returning null for a missing file.
     pub fn load(path: &std::path::Path) -> std::io::Result<Option<Self>> {
-        match std::fs::read_to_string(path) {
+        match read_string_capped(path, MAX_CONFIG_FILE_BYTES) {
             Ok(text) => Self::from_json(&text)
                 .map(Some)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
@@ -771,7 +830,7 @@ impl BotConfig {
     /// Load from `path`; `Ok(None)` when the file does not exist, mirroring
     /// ASF's `BotConfig.Load` returning null for a missing file.
     pub fn load(path: &std::path::Path) -> std::io::Result<Option<Self>> {
-        match std::fs::read_to_string(path) {
+        match read_string_capped(path, MAX_CONFIG_FILE_BYTES) {
             Ok(text) => Self::from_json(&text)
                 .map(Some)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
@@ -796,10 +855,8 @@ mod tests {
     #[test]
     fn atomic_write_is_owner_only_and_tightens_existing_files() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "xrf-config-perms-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrf-config-perms-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bot.json");
@@ -822,31 +879,44 @@ mod tests {
     #[test]
     fn startup_tightening_covers_secret_files_only() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "xrf-config-tighten-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrf-config-tighten-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mode = |name: &str| {
-            std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777
+            std::fs::metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
         };
         for name in [
-            "Friday.json", "XRF.json", "Friday.db", "XRF.db",
-            "Friday.tokens.json", "Friday.maFile", "Friday.json.bak",
+            "Friday.json",
+            "XRF.json",
+            "Friday.db",
+            "XRF.db",
+            "Friday.tokens.json",
+            "Friday.maFile",
+            "Friday.json.bak",
             ".Friday.json.tmp.1.2.3",
         ] {
             std::fs::write(dir.join(name), "{}").unwrap();
-            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
         }
         // The public app-name cache and unrelated files stay as-is.
         for name in ["AppID.json", "notes.txt"] {
             std::fs::write(dir.join(name), "{}").unwrap();
-            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
         }
         // Owner read-only stays read-only (group/other stripped only).
         std::fs::write(dir.join("ReadOnly.json"), "{}").unwrap();
-        std::fs::set_permissions(dir.join("ReadOnly.json"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(
+            dir.join("ReadOnly.json"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
         // A symlink is never followed to its target.
         let outside = dir.join("outside.txt");
         std::fs::write(&outside, "x").unwrap();
@@ -857,8 +927,13 @@ mod tests {
         assert_eq!(report.tightened, 9, "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
         for name in [
-            "Friday.json", "XRF.json", "Friday.db", "XRF.db",
-            "Friday.tokens.json", "Friday.maFile", "Friday.json.bak",
+            "Friday.json",
+            "XRF.json",
+            "Friday.db",
+            "XRF.db",
+            "Friday.tokens.json",
+            "Friday.maFile",
+            "Friday.json.bak",
             ".Friday.json.tmp.1.2.3",
         ] {
             assert_eq!(mode(name), 0o600, "{name}");
@@ -911,10 +986,7 @@ mod tests {
         assert_eq!(cfg.user_interface_mode, e_ui_mode::VGUI);
         // ASF's non-empty set defaults: Lootable/Transferable = BoosterPack,
         // FoilTradingCard, TradingCard; Matchable = TradingCard only.
-        assert_eq!(
-            cfg.lootable_types,
-            BTreeSet::from([1, 3, 5]),
-        );
+        assert_eq!(cfg.lootable_types, BTreeSet::from([1, 3, 5]),);
         assert_eq!(cfg.transferable_types, cfg.lootable_types);
         assert_eq!(cfg.matchable_types, BTreeSet::from([5]));
         assert!(cfg.complete_types_to_send.is_empty());
@@ -1008,15 +1080,11 @@ mod tests {
     fn s_prefixed_ulong_compatibility_fields_are_accepted() {
         // ASF emits `s_SteamOwnerID`/`s_SteamMasterClanID` string twins in
         // its non-saving serialization; loading them must set the numbers.
-        let global = GlobalConfig::from_json(
-            r#"{ "s_SteamOwnerID": "76561197960265728" }"#,
-        )
-        .unwrap();
+        let global =
+            GlobalConfig::from_json(r#"{ "s_SteamOwnerID": "76561197960265728" }"#).unwrap();
         assert_eq!(global.steam_owner_id, 76561197960265728);
-        let bot = BotConfig::from_json(
-            r#"{ "s_SteamMasterClanID": "103582791429521412" }"#,
-        )
-        .unwrap();
+        let bot =
+            BotConfig::from_json(r#"{ "s_SteamMasterClanID": "103582791429521412" }"#).unwrap();
         assert_eq!(bot.steam_master_clan_id, 103582791429521412);
         // ... and the twin is not written back out.
         assert!(!global.to_json().unwrap().contains("s_SteamOwnerID"));
@@ -1052,8 +1120,14 @@ mod tests {
         assert!(!cfg.auto_restart);
         assert_eq!(cfg.blacklist, BTreeSet::from([570, 730]));
         assert_eq!(cfg.ipc_password_format, e_hashing_method::PBKDF2);
-        assert_eq!(cfg.license_id.as_deref(), Some("12345678-1234-1234-1234-123456789abc"));
-        assert_eq!(cfg.steam_protocols, protocol_types::TCP | protocol_types::WEB_SOCKET);
+        assert_eq!(
+            cfg.license_id.as_deref(),
+            Some("12345678-1234-1234-1234-123456789abc")
+        );
+        assert_eq!(
+            cfg.steam_protocols,
+            protocol_types::TCP | protocol_types::WEB_SOCKET
+        );
         assert_eq!(cfg.update_channel, e_update_channel::PRE_RELEASE);
         assert_eq!(cfg.web_proxy_text.as_deref(), Some("http://127.0.0.1:8080"));
         let text = cfg.to_json().unwrap();
@@ -1069,10 +1143,7 @@ mod tests {
 
     #[test]
     fn config_load_save_to_disk() {
-        let dir = std::env::temp_dir().join(format!(
-            "xrf-config-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("xrf-config-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("example_bot.json");
 
@@ -1095,16 +1166,16 @@ mod tests {
         assert!(GlobalConfig::from_json(r#"{ "IPCPasswordFormat": 3 }"#).is_err());
         assert!(GlobalConfig::from_json(r#"{ "IPCPasswordFormat": 255 }"#).is_err());
         for ok in [0, 1, 2] {
-            assert!(GlobalConfig::from_json(&format!(r#"{{ "IPCPasswordFormat": {ok} }}"#)).is_ok());
+            assert!(
+                GlobalConfig::from_json(&format!(r#"{{ "IPCPasswordFormat": {ok} }}"#)).is_ok()
+            );
         }
     }
 
     #[test]
     fn atomic_write_replaces_and_leaves_no_temp_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "xrf-config-atomic-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrf-config-atomic-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("XRF.json");
@@ -1136,16 +1207,17 @@ mod tests {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
-        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn corrupt_existing_config_load_is_an_error_not_defaults() {
-        let dir = std::env::temp_dir().join(format!(
-            "xrf-config-corrupt-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrf-config-corrupt-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Genuinely absent: Ok(None), the first-run setup path.

@@ -11,14 +11,40 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use xrf_config::MutexExt;
 
-/// A logged-in Steam web session for one account.
-pub struct WebSession {
+/// Body caps (audit batch 3 #5): no Steam web response may allocate
+/// unboundedly. Inventory pages are the one legitimately huge shape.
+pub const MAX_WEB_BODY_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_INVENTORY_BODY_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_APPDETAILS_BODY_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Process-wide badge-scrape turnstile shared by farming discovery
+/// and the completed-sets rescrape (audit batch 3 #1/#2): one badge
+/// walk at a time across all bots (shared public IP).
+pub fn badge_scrape_turnstile() -> std::sync::MutexGuard<'static, ()> {
+    static TURNSTILE: Mutex<()> = Mutex::new(());
+    TURNSTILE.lock_recover()
+}
+
+struct WebSessionInner {
     steam_id: u64,
     access_token: String,
     session_id: String,
     cookies: Mutex<BTreeMap<String, String>>,
     agent: ureq::Agent,
+    proxy: Option<ProxyConfig>,
+    /// Parental unlock latched once per pooled session (#8).
+    parental_unlocked: std::sync::atomic::AtomicBool,
+    /// Completed-sets badge rescrape 429 backoff deadline (#1).
+    badge_backoff_until: Mutex<Option<std::time::Instant>>,
+}
+
+/// A logged-in Steam web session for one account. Cheap to clone:
+/// clones share the pooled inner (cookie jar, agent, parental latch).
+#[derive(Clone)]
+pub struct WebSession {
+    inner: std::sync::Arc<WebSessionInner>,
 }
 
 /// Per-bot web proxy (ASF's `BotConfig.WebProxy` cluster): the proxy
@@ -52,7 +78,9 @@ pub fn build_proxy(cfg: &ProxyConfig) -> Result<ureq::Proxy, String> {
     if cfg.username.is_none() && cfg.password.is_none() {
         return Ok(base);
     }
-    let mut builder = ureq::Proxy::builder(base.protocol()).host(base.host()).port(base.port());
+    let mut builder = ureq::Proxy::builder(base.protocol())
+        .host(base.host())
+        .port(base.port());
     if let Some(username) = &cfg.username {
         builder = builder.username(username);
     }
@@ -125,44 +153,123 @@ impl WebSession {
         token: impl Into<String>,
         proxy: &ProxyConfig,
     ) -> Result<Self, String> {
-        Ok(Self::build(steam_id, token.into(), Some(build_proxy(proxy)?)))
+        Ok(Self::build(
+            steam_id,
+            token.into(),
+            Some(build_proxy(proxy)?),
+        ))
     }
 
     fn build(steam_id: u64, access_token: String, proxy: Option<ureq::Proxy>) -> Self {
-        Self {
+        Self::from_inner(WebSessionInner {
             steam_id,
             access_token,
             session_id: new_session_id(),
             cookies: Mutex::new(BTreeMap::new()),
             agent: build_agent(proxy),
+            proxy: None,
+            parental_unlocked: std::sync::atomic::AtomicBool::new(false),
+            badge_backoff_until: Mutex::new(None),
+        })
+    }
+
+    fn from_inner(inner: WebSessionInner) -> Self {
+        Self {
+            inner: std::sync::Arc::new(inner),
         }
     }
 
+    /// Pooled session per (SteamID, token, proxy) (#8): repeated
+    /// web_session() calls reuse the cookie jar/agent and the
+    /// parental-unlock latch instead of rebuilding (and re-unlocking)
+    /// on every loop tick. Weak entries: the pool never keeps a
+    /// session alive past its last user.
+    pub fn pooled(
+        steam_id: u64,
+        token: impl Into<String>,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<Self, String> {
+        let token = token.into();
+        fn fnv(parts: &[&str]) -> u64 {
+            let mut hash = 0xcbf29ce484222325u64;
+            for part in parts {
+                for byte in part.bytes().chain(std::iter::once(0)) {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+            }
+            hash
+        }
+        let proxy_key = proxy.map(|p| {
+            fnv(&[
+                p.url.as_str(),
+                p.username.as_deref().unwrap_or(""),
+                p.password.as_deref().unwrap_or(""),
+            ])
+        });
+        let key = (steam_id, fnv(&[token.as_str()]), proxy_key);
+        type Pool =
+            std::collections::HashMap<(u64, u64, Option<u64>), std::sync::Weak<WebSessionInner>>;
+        static POOL: std::sync::OnceLock<Mutex<Pool>> = std::sync::OnceLock::new();
+        let pool = POOL.get_or_init(|| Mutex::new(Pool::new()));
+        {
+            let mut pool = pool.lock_recover();
+            pool.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(inner) = pool.get(&key).and_then(|weak| weak.upgrade()) {
+                // Verify against hash collisions before reusing.
+                if inner.access_token == token && inner.proxy.as_ref() == proxy {
+                    return Ok(Self { inner });
+                }
+            }
+            if pool.len() >= 64 {
+                pool.clear();
+            }
+        }
+        let agent_proxy = match proxy {
+            Some(cfg) => Some(build_proxy(cfg)?),
+            None => None,
+        };
+        let session = Self::from_inner(WebSessionInner {
+            steam_id,
+            access_token: token,
+            session_id: new_session_id(),
+            cookies: Mutex::new(BTreeMap::new()),
+            agent: build_agent(agent_proxy),
+            proxy: proxy.cloned(),
+            parental_unlocked: std::sync::atomic::AtomicBool::new(false),
+            badge_backoff_until: Mutex::new(None),
+        });
+        pool.lock_recover()
+            .insert(key, std::sync::Arc::downgrade(&session.inner));
+        Ok(session)
+    }
+
     pub fn steam_id(&self) -> u64 {
-        self.steam_id
+        self.inner.steam_id
     }
 
     pub fn session_id(&self) -> &str {
-        &self.session_id
+        &self.inner.session_id
     }
 
     /// The access token backing this session (web API calls such as
     /// mobileconf key generation need it as a parameter). Never log it.
     pub fn access_token(&self) -> &str {
-        &self.access_token
+        &self.inner.access_token
     }
 
     fn cookie_header(&self) -> String {
         let mut parts = vec![
             format!(
                 "steamLoginSecure={}%7C%7C{}",
-                self.steam_id, self.access_token
+                self.inner.steam_id, self.inner.access_token
             ),
-            format!("sessionid={}", self.session_id),
+            format!("sessionid={}", self.inner.session_id),
             "Steam_Language=english".to_owned(),
             "timezoneOffset=25200,0".to_owned(),
         ];
-        if let Ok(cookies) = self.cookies.lock() {
+        {
+            let cookies = self.inner.cookies.lock_recover();
             for (name, value) in cookies.iter() {
                 if name != "sessionid" && name != "steamLoginSecure" {
                     parts.push(format!("{name}={value}"));
@@ -173,7 +280,8 @@ impl WebSession {
     }
 
     fn absorb_cookies(&self, response: &ureq::http::Response<impl Sized>) {
-        if let Ok(mut cookies) = self.cookies.lock() {
+        {
+            let mut cookies = self.inner.cookies.lock_recover();
             for value in response.headers().get_all("set-cookie") {
                 if let Ok(text) = value.to_str() {
                     if let Some((pair, _)) = text.split_once(';') {
@@ -190,7 +298,10 @@ impl WebSession {
     /// inventory page with the session is what clears Steam's "new
     /// items" notification (used for `DismissInventoryNotifications`).
     pub fn mark_inventory(&self) -> bool {
-        matches!(self.get("https://steamcommunity.com/my/inventory"), Ok((200, _)))
+        matches!(
+            self.get("https://steamcommunity.com/my/inventory"),
+            Ok((200, _))
+        )
     }
 
     /// ASF's `Bot.GetPossiblyCompletedBadgeAppIDs`: app IDs whose
@@ -199,12 +310,47 @@ impl WebSession {
     /// complete card sets. ASF parses the DOM; this scans the same
     /// markers in the page text. `None` on fetch failure (ASF aborts).
     pub fn badge_craftable_app_ids(&self) -> Option<std::collections::BTreeSet<u32>> {
+        self.badge_craftable_app_ids_paced(0)
+    }
+
+    /// Completed-sets badge rescrape (#1): 400 ms pacing per page,
+    /// one 429 retry honoring Retry-After (cap 120 s), then a
+    /// MinFarmingDelayAfterBlock backoff latched on the pooled
+    /// session so later rounds do not re-hit a throttling endpoint.
+    /// Callers hold [`badge_scrape_turnstile`] around this.
+    pub fn badge_craftable_app_ids_paced(
+        &self,
+        min_delay_after_block_minutes: u8,
+    ) -> Option<std::collections::BTreeSet<u32>> {
+        if let Some(until) = *self.inner.badge_backoff_until.lock_recover() {
+            if std::time::Instant::now() < until {
+                return None;
+            }
+        }
         let mut result = std::collections::BTreeSet::new();
         let mut page = 1u32;
         loop {
-            let (status, body) = self
-                .get(&format!("https://steamcommunity.com/my/badges/?l=english&p={page}"))
-                .ok()?;
+            if page > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+            let url = format!("https://steamcommunity.com/my/badges/?l=english&p={page}");
+            let mut retried = false;
+            let (status, body) = loop {
+                let (status, body, retry_after) = self.get_with_retry_after(&url).ok()?;
+                if status == 429 && !retried {
+                    retried = true;
+                    let wait = retry_after.unwrap_or(5).min(120);
+                    std::thread::sleep(std::time::Duration::from_secs(wait));
+                    continue;
+                }
+                break (status, body);
+            };
+            if status == 429 {
+                let delay = u64::from(min_delay_after_block_minutes.max(1)) * 60;
+                *self.inner.badge_backoff_until.lock_recover() =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(delay));
+                return None;
+            }
             if status != 200 {
                 return None;
             }
@@ -215,6 +361,7 @@ impl WebSession {
             }
             page += 1;
         }
+        *self.inner.badge_backoff_until.lock_recover() = None;
         Some(result)
     }
 
@@ -222,9 +369,9 @@ impl WebSession {
     /// the game's badge set has, from its game cards page (0 on
     /// failure, which makes ASF's caller abort the round).
     pub fn card_count_for_game(&self, app_id: u32) -> u8 {
-        let Ok((status, body)) = self
-            .get(&format!("https://steamcommunity.com/my/gamecards/{app_id}/?l=english"))
-        else {
+        let Ok((status, body)) = self.get(&format!(
+            "https://steamcommunity.com/my/gamecards/{app_id}/?l=english"
+        )) else {
             return 0;
         };
         if status != 200 {
@@ -253,7 +400,7 @@ impl WebSession {
     pub fn get_trade_offers(&self) -> Result<Vec<TradeOfferData>, String> {
         let url = format!(
             "https://api.steampowered.com/IEconService/GetTradeOffers/v1?access_token={}&active_only=true&time_historical_cutoff=4294967295&get_received_offers=true&get_sent_offers=false&get_descriptions=true",
-            self.access_token
+            self.inner.access_token
         );
         let (status, body) = self.get(&url)?;
         if status != 200 {
@@ -267,7 +414,7 @@ impl WebSession {
     pub fn get_trade_offer(&self, trade_offer_id: u64) -> Result<Option<TradeOfferData>, String> {
         let url = format!(
             "https://api.steampowered.com/IEconService/GetTradeOffer/v1?access_token={}&tradeofferid={trade_offer_id}&get_descriptions=true",
-            self.access_token
+            self.inner.access_token
         );
         let (status, body) = self.get(&url)?;
         if status != 200 {
@@ -290,7 +437,7 @@ impl WebSession {
         let params = vec![
             ("serverid".to_owned(), "1".to_owned()),
             ("tradeofferid".to_owned(), trade_offer_id.to_string()),
-            ("sessionid".to_owned(), self.session_id.clone()),
+            ("sessionid".to_owned(), self.inner.session_id.clone()),
         ];
         let (status, body) = self.post_form_with_referer(
             &format!("https://steamcommunity.com/tradeoffer/{trade_offer_id}/accept"),
@@ -319,7 +466,7 @@ impl WebSession {
     pub fn free_package_for_app(&self, app_id: u32) -> Option<u32> {
         let url =
             format!("https://store.steampowered.com/api/appdetails?appids={app_id}&cc=us&l=en");
-        let (status, body) = self.get(&url).ok()?;
+        let (status, body) = self.get_capped(&url, MAX_APPDETAILS_BODY_BYTES).ok()?;
         if status != 200 {
             return None;
         }
@@ -341,7 +488,7 @@ impl WebSession {
     pub fn add_free_license_package(&self, package_id: u32) -> bool {
         let params = vec![
             ("ajax".to_owned(), "true".to_owned()),
-            ("sessionid".to_owned(), self.session_id.clone()),
+            ("sessionid".to_owned(), self.inner.session_id.clone()),
         ];
         let Ok((status, body)) = self.post_form(
             &format!("https://store.steampowered.com/freelicense/addfreelicense/{package_id}"),
@@ -379,7 +526,7 @@ impl WebSession {
     }
 
     fn post_session_only(&self, url: &str) -> bool {
-        let params = vec![("sessionid".to_owned(), self.session_id.clone())];
+        let params = vec![("sessionid".to_owned(), self.inner.session_id.clone())];
         matches!(self.post_form(url, &params), Ok((200, _)))
     }
 
@@ -389,21 +536,23 @@ impl WebSession {
     /// and silently truncated larger inventories. Truncation is
     /// still possible at the page cap (or a non-advancing cursor),
     /// but it is now announced instead of silent.
-    fn inventory_pages(&self) -> Result<Vec<serde_json::Value>, String> {
-        let mut pages = Vec::new();
+    /// Page-wise inventory walk (#4): each page is processed and
+    /// dropped before the next fetch; no Vec of every page and no
+    /// envelope deep-clone. Cursor/cap semantics unchanged.
+    fn for_each_inventory_page(
+        &self,
+        mut process: impl FnMut(serde_json::Value),
+    ) -> Result<(), String> {
         let mut start: Option<String> = None;
-        // Page cap (the badge walk uses the same bound): a response
-        // that keeps claiming more_items with a non-advancing cursor
-        // must not loop forever appending duplicates.
         for _page in 0..40 {
             let mut url = format!(
                 "https://steamcommunity.com/inventory/{}/753/6?l=english&count=5000",
-                self.steam_id
+                self.inner.steam_id
             );
             if let Some(asset_id) = &start {
                 url.push_str(&format!("&start_assetid={asset_id}"));
             }
-            let (status, body) = self.get(&url)?;
+            let (status, body) = self.get_capped(&url, MAX_INVENTORY_BODY_BYTES)?;
             if status != 200 {
                 return Err(format!("Inventory fetch failed with HTTP {status}"));
             }
@@ -414,9 +563,9 @@ impl WebSession {
                 .get("last_assetid")
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
-            pages.push(value);
+            process(value);
             if !more {
-                return Ok(pages);
+                return Ok(());
             }
             match next {
                 Some(next) if start.as_deref() != Some(next.as_str()) => {
@@ -425,51 +574,48 @@ impl WebSession {
                 _ => {
                     eprintln!(
                         "inventory for {} truncated: Steam reported more items but no advancing cursor",
-                        self.steam_id
+                        self.inner.steam_id
                     );
-                    return Ok(pages);
+                    return Ok(());
                 }
             }
         }
         eprintln!(
             "inventory for {} truncated at the 40-page cap (200000 items)",
-            self.steam_id
+            self.inner.steam_id
         );
-        Ok(pages)
+        Ok(())
     }
 
-    /// The account's Steam Community inventory (app 753, context 6 —
-    /// where tradeable community items live), with ASF's description
-    /// derivations applied; ASF's `GetMyInventoryAsync` equivalent for
-    /// the trading engine.
     pub fn inventory_trade_items(&self) -> Result<Vec<TradeItem>, String> {
         let mut items = Vec::new();
-        for page in self.inventory_pages()? {
-            let descriptions = collect_descriptions(&page);
-            if let Some(assets) = page.get("assets").and_then(|v| v.as_array()) {
-                for asset in assets {
-                    items.push(trade_item_from_json(asset, &descriptions));
+        self.for_each_inventory_page(|mut page| {
+            let descriptions = collect_descriptions_owned(&mut page);
+            if let Some(assets) = take_array(&mut page, "assets") {
+                for asset in &assets {
+                    let key = (
+                        json_u64(asset.get("classid")),
+                        json_u64(asset.get("instanceid")),
+                    );
+                    items.push(trade_item_from_json(asset, descriptions.get(&key)));
                 }
             }
-        }
+        })?;
         Ok(items)
     }
 
-    /// The same paginated inventory with the description fields the
-    /// panel/loot paths need (type name, market fee app).
     pub fn inventory_detailed_items(&self) -> Result<Vec<DetailedItem>, String> {
         let mut items = Vec::new();
-        for page in self.inventory_pages()? {
-            let descriptions = collect_descriptions(&page);
-            if let Some(assets) = page.get("assets").and_then(|v| v.as_array()) {
-                for asset in assets {
+        self.for_each_inventory_page(|mut page| {
+            let descriptions = collect_descriptions_owned(&mut page);
+            if let Some(assets) = take_array(&mut page, "assets") {
+                for asset in &assets {
                     let class_id = json_u64(asset.get("classid"));
                     let instance_id = json_u64(asset.get("instanceid"));
                     let description = descriptions.get(&(class_id, instance_id));
                     items.push(DetailedItem {
                         asset_id: json_u64(asset.get("assetid")).to_string(),
-                        amount: u32::try_from(json_u64(asset.get("amount")))
-                            .unwrap_or(u32::MAX),
+                        amount: u32::try_from(json_u64(asset.get("amount"))).unwrap_or(u32::MAX),
                         market_fee_app: description.and_then(|d| {
                             let raw = json_u64(d.get("market_fee_app"));
                             u32::try_from(raw).ok().filter(|v| *v != 0)
@@ -488,7 +634,7 @@ impl WebSession {
                     });
                 }
             }
-        }
+        })?;
         Ok(items)
     }
 
@@ -498,12 +644,28 @@ impl WebSession {
     /// session's jar. ASF counts a received, non-expired response as
     /// success (it never inspects a success field), so HTTP 200 on both
     /// services is our success bar too.
+    /// Unlock once per pooled session; later calls are free.
+    pub fn unlock_parental_once(&self, code: &str) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.inner.parental_unlocked.load(Ordering::SeqCst) {
+            return true;
+        }
+        let ok = self.unlock_parental(code);
+        if ok {
+            self.inner.parental_unlocked.store(true, Ordering::SeqCst);
+        }
+        ok
+    }
+
     pub fn unlock_parental(&self, code: &str) -> bool {
         let mut ok = true;
-        for base in ["https://steamcommunity.com", "https://store.steampowered.com"] {
+        for base in [
+            "https://steamcommunity.com",
+            "https://store.steampowered.com",
+        ] {
             let params = vec![
                 ("pin".to_owned(), code.to_owned()),
-                ("sessionid".to_owned(), self.session_id.clone()),
+                ("sessionid".to_owned(), self.inner.session_id.clone()),
             ];
             match self.post_form(&format!("{base}/parental/ajaxunlock"), &params) {
                 Ok((200, _)) => {}
@@ -515,7 +677,11 @@ impl WebSession {
 
     /// GET `url` with the session cookies; returns (status, body).
     pub fn get(&self, url: &str) -> Result<(u16, String), String> {
-        let (status, body, _) = self.get_with_retry_after(url)?;
+        self.get_capped(url, MAX_WEB_BODY_BYTES)
+    }
+
+    pub fn get_capped(&self, url: &str, cap: u64) -> Result<(u16, String), String> {
+        let (status, body, _) = self.get_with_retry_after_capped(url, cap)?;
         Ok((status, body))
     }
 
@@ -524,11 +690,23 @@ impl WebSession {
     /// badge scrape uses it to back off politely on HTTP 429. The
     /// HTTP-date form is not parsed and yields None.
     pub fn get_with_retry_after(&self, url: &str) -> Result<(u16, String, Option<u64>), String> {
+        self.get_with_retry_after_capped(url, MAX_WEB_BODY_BYTES)
+    }
+
+    fn get_with_retry_after_capped(
+        &self,
+        url: &str,
+        cap: u64,
+    ) -> Result<(u16, String, Option<u64>), String> {
         let mut response = self
+            .inner
             .agent
             .get(url)
             .header("Cookie", self.cookie_header())
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
+            )
             .call()
             .map_err(|e| format!("web GET failed: {e}"))?;
         let status = response.status().as_u16();
@@ -540,8 +718,13 @@ impl WebSession {
         self.absorb_cookies(&response);
         let body = response
             .body_mut()
+            .with_config()
+            .limit(cap + 1)
             .read_to_string()
             .map_err(|e| format!("web GET body failed: {e}"))?;
+        if body.len() as u64 > cap {
+            return Err(format!("web GET body exceeds {cap} byte cap"));
+        }
         Ok((status, body, retry_after))
     }
 
@@ -586,15 +769,21 @@ impl WebSession {
             }
             out
         };
-        let body: Vec<String> =
-            params.iter().map(|(k, v)| format!("{}={}", encode(k), encode(v))).collect();
+        let body: Vec<String> = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+            .collect();
         let body = body.join("&");
         let request = self
+            .inner
             .agent
             .post(url)
             .header("Cookie", self.cookie_header())
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm");
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
+            );
         let request = match referer {
             Some(referer) => request.header("Referer", referer),
             None => request,
@@ -606,8 +795,13 @@ impl WebSession {
         self.absorb_cookies(&response);
         let text = response
             .body_mut()
+            .with_config()
+            .limit(MAX_WEB_BODY_BYTES + 1)
             .read_to_string()
             .map_err(|e| format!("web POST body failed: {e}"))?;
+        if text.len() as u64 > MAX_WEB_BODY_BYTES {
+            return Err("web POST body exceeds cap".to_owned());
+        }
         Ok((status, text))
     }
 
@@ -686,7 +880,10 @@ fn badge_page_count(body: &str) -> u32 {
         }
         let window = &rest[pos..end];
         if let Some(p) = window.find("p=") {
-            let digits: String = window[p + 2..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String = window[p + 2..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
             if let Ok(n) = digits.parse::<u32>() {
                 max_page = max_page.max(n);
             }
@@ -748,6 +945,7 @@ fn json_u64(value: Option<&serde_json::Value>) -> u64 {
 }
 
 type DescriptionMap<'a> = std::collections::HashMap<(u64, u64), &'a serde_json::Value>;
+type OwnedDescriptionMap = std::collections::HashMap<(u64, u64), serde_json::Value>;
 
 fn collect_descriptions(root: &serde_json::Value) -> DescriptionMap<'_> {
     let mut map = DescriptionMap::new();
@@ -761,6 +959,28 @@ fn collect_descriptions(root: &serde_json::Value) -> DescriptionMap<'_> {
         }
     }
     map
+}
+
+/// Move descriptions out of a page envelope (no deep clone, #4).
+fn collect_descriptions_owned(root: &mut serde_json::Value) -> OwnedDescriptionMap {
+    let mut map = OwnedDescriptionMap::new();
+    if let Some(list) = take_array(root, "descriptions") {
+        for description in list {
+            let key = (
+                json_u64(description.get("classid")),
+                json_u64(description.get("instanceid")),
+            );
+            map.insert(key, description);
+        }
+    }
+    map
+}
+
+fn take_array(root: &mut serde_json::Value, key: &str) -> Option<Vec<serde_json::Value>> {
+    match root.as_object_mut()?.remove(key)? {
+        serde_json::Value::Array(items) => Some(items),
+        _ => None,
+    }
 }
 
 /// ASF's `InventoryDescription.RealAppID`: the `app_<id>` tag of the
@@ -805,7 +1025,10 @@ fn derive_asset_type(description: &serde_json::Value) -> u8 {
     if let Some(tags) = description.get("tags").and_then(|v| v.as_array()) {
         for tag in tags {
             let category = tag.get("category").and_then(|v| v.as_str()).unwrap_or("");
-            let name = tag.get("internal_name").and_then(|v| v.as_str()).unwrap_or("");
+            let name = tag
+                .get("internal_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             match category {
                 "cardborder" => {
                     return match name {
@@ -864,11 +1087,10 @@ fn derive_rarity(description: &serde_json::Value) -> u8 {
 
 fn trade_item_from_json(
     asset: &serde_json::Value,
-    descriptions: &DescriptionMap<'_>,
+    description: Option<&serde_json::Value>,
 ) -> TradeItem {
     let class_id = json_u64(asset.get("classid"));
     let instance_id = json_u64(asset.get("instanceid"));
-    let description = descriptions.get(&(class_id, instance_id));
     TradeItem {
         app_id: u32::try_from(json_u64(asset.get("appid"))).unwrap_or(0),
         context_id: json_u64(asset.get("contextid")),
@@ -896,14 +1118,28 @@ fn trade_offer_from_json(
         offer
             .get(key)
             .and_then(|v| v.as_array())
-            .map(|list| list.iter().map(|a| trade_item_from_json(a, descriptions)).collect())
+            .map(|list| {
+                list.iter()
+                    .map(|a| {
+                        trade_item_from_json(
+                            a,
+                            descriptions
+                                .get(&(json_u64(a.get("classid")), json_u64(a.get("instanceid"))))
+                                .copied(),
+                        )
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     };
     TradeOfferData {
         id: json_u64(offer.get("tradeofferid")),
         other_id: json_u64(offer.get("accountid_other")) + 76_561_197_960_265_728,
         state: u32::try_from(json_u64(offer.get("trade_offer_state"))).unwrap_or(0),
-        is_our_offer: offer.get("is_our_offer").and_then(|v| v.as_bool()).unwrap_or(false),
+        is_our_offer: offer
+            .get("is_our_offer")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         escrow_end_date: json_u64(offer.get("escrow_end_date")),
         items_to_give: items("items_to_give"),
         items_to_receive: items("items_to_receive"),
@@ -913,14 +1149,21 @@ fn trade_offer_from_json(
 /// Parse an IEconService `GetTradeOffers` response body (ASF's
 /// `TradeOffersResponse` handling).
 pub fn parse_trade_offers(body: &str) -> Result<Vec<TradeOfferData>, String> {
-    let value: serde_json::Value =
+    let mut value: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("Invalid response: {e}"))?;
-    let response = value.get("response").cloned().unwrap_or(serde_json::Value::Null);
+    let response = value
+        .as_object_mut()
+        .and_then(|obj| obj.remove("response"))
+        .unwrap_or(serde_json::Value::Null);
     let descriptions = collect_descriptions(&response);
     let offers = response
         .get("trade_offers_received")
         .and_then(|v| v.as_array())
-        .map(|list| list.iter().map(|o| trade_offer_from_json(o, &descriptions)).collect())
+        .map(|list| {
+            list.iter()
+                .map(|o| trade_offer_from_json(o, &descriptions))
+                .collect()
+        })
         .unwrap_or_default();
     Ok(offers)
 }
@@ -940,8 +1183,12 @@ mod tests {
 
     #[test]
     fn logged_in_detection() {
-        assert!(WebSession::looks_logged_in("<div class='badge_row_inner'></div>"));
-        assert!(!WebSession::looks_logged_in("<a class='login_btn_signin'>Sign in</a>"));
+        assert!(WebSession::looks_logged_in(
+            "<div class='badge_row_inner'></div>"
+        ));
+        assert!(!WebSession::looks_logged_in(
+            "<a class='login_btn_signin'>Sign in</a>"
+        ));
     }
 
     #[test]
@@ -989,8 +1236,17 @@ mod tests {
         assert_eq!(proxy.password(), Some("s3cret"));
         // An unparseable proxy is a visible error, never a silent
         // direct connection (ASF's behaviour, deliberately not kept).
-        for url in ["not a uri", "ftp://proxy.example:21", "http://", "http://:8080"] {
-            let bad = ProxyConfig { url: url.to_owned(), username: None, password: None };
+        for url in [
+            "not a uri",
+            "ftp://proxy.example:21",
+            "http://",
+            "http://:8080",
+        ] {
+            let bad = ProxyConfig {
+                url: url.to_owned(),
+                username: None,
+                password: None,
+            };
             let err = build_proxy(&bad).unwrap_err();
             assert!(err.contains("Invalid WebProxy"), "{url}: {err}");
             assert!(validate_proxy(&bad).is_err(), "{url}");
@@ -1032,7 +1288,10 @@ mod tests {
                 }
             }
             if first_line.starts_with("CONNECT") {
-                reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                    .unwrap();
                 let mut tunneled = String::new();
                 reader.read_line(&mut tunneled).unwrap();
                 loop {
@@ -1045,7 +1304,9 @@ mod tests {
             }
             reader
                 .get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
                 .unwrap();
             first_line
         });
@@ -1059,7 +1320,9 @@ mod tests {
             },
         )
         .expect("valid proxy");
-        let (status, body) = session.get("http://example.invalid/thing").expect("proxied GET");
+        let (status, body) = session
+            .get("http://example.invalid/thing")
+            .expect("proxied GET");
         assert_eq!(status, 200);
         assert_eq!(body, "hello");
         let first_line = server.join().unwrap();
@@ -1087,7 +1350,11 @@ fn pick_free_package(appdetails: &serde_json::Value, app_id: u32) -> Option<u32>
     for group in groups {
         if let Some(subs) = group.get("subs").and_then(|s| s.as_array()) {
             for sub in subs {
-                if sub.get("price_in_cents_with_discount").and_then(|p| p.as_u64()) == Some(0) {
+                if sub
+                    .get("price_in_cents_with_discount")
+                    .and_then(|p| p.as_u64())
+                    == Some(0)
+                {
                     free.push(sub);
                 }
             }
@@ -1129,9 +1396,8 @@ mod free_package_tests {
 
     #[test]
     fn plain_free_package_and_paid_only() {
-        let value = doc(
-            r#"{"packageid": 123, "price_in_cents_with_discount": 0, "option_text": "Free"}"#,
-        );
+        let value =
+            doc(r#"{"packageid": 123, "price_in_cents_with_discount": 0, "option_text": "Free"}"#);
         assert_eq!(pick_free_package(&value, 844890), Some(123));
         let value = doc(
             r#"{"packageid": 123, "price_in_cents_with_discount": 500, "option_text": "Paid"}"#,
