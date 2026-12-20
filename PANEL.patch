@@ -1267,10 +1267,10 @@ index 0000000..84aa59b
 +});
 diff --git a/scripts/checkPanelAudit6.js b/scripts/checkPanelAudit6.js
 new file mode 100644
-index 0000000..6efdb38
+index 0000000..b3b8729
 --- /dev/null
 +++ b/scripts/checkPanelAudit6.js
-@@ -0,0 +1,695 @@
+@@ -0,0 +1,656 @@
 +// Regression checks for the audit-6 panel batch:
 +// - global save in-flight snapshot/dirty, whole-config conflict
 +//   detection (another tab must not be silently overwritten);
@@ -1609,59 +1609,20 @@ index 0000000..6efdb38
 +  );
 +}
 +
-+// --- Bot card current-game row (farming same as idle) ------------------
++// --- Bot card stays avatar + status (no small game thumbnail) --------
 +function testBotCard() {
-+  const Card = loadComponent('src/components/Bot/Card.vue');
-+  const banishers = {
-+    AppID: 1493640,
-+    GameName: 'Banishers: Ghosts of New Eden',
-+    HeaderImage: 'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1493640/header.jpg',
-+  };
-+  const yakuza = { AppID: 3937550, GameName: 'Yakuza Kiwami 3 & Dark Ties' };
-+  const farming = new Vue({
-+    ...Card,
-+    propsData: {
-+      bot: {
-+        status: 'farming',
-+        currentGamesFarming: [banishers, yakuza],
-+        currentGamesPlaying: [{ AppID: 380600, GameName: 'Fishing Planet' }],
-+      },
-+    },
-+  });
-+  check(
-+    'card farming row shows first farming game + count',
-+    farming.primaryGame === banishers && farming.extraGamesCount === 1
-+    && farming.primaryGameArtwork === banishers.HeaderImage,
-+  );
-+  const idle = new Vue({
-+    ...Card,
-+    propsData: {
-+      bot: {
-+        status: 'online',
-+        currentGamesFarming: [banishers],
-+        currentGamesPlaying: [{ AppID: 730, GameName: 'Counter-Strike 2' }],
-+      },
-+    },
-+  });
-+  check(
-+    'card idle row shows playing game, templated artwork',
-+    idle.primaryGame.AppID === 730 && idle.extraGamesCount === 0
-+    && idle.primaryGameArtwork === 'https://steamcdn-a.akamaihd.net/steam/apps/730/header.jpg',
-+  );
-+  const offline = new Vue({
-+    ...Card,
-+    propsData: { bot: { status: 'offline', currentGamesFarming: [banishers], currentGamesPlaying: [] } },
-+  });
-+  check('card offline shows no game row', offline.primaryGame === null && offline.extraGamesCount === 0);
 +  const cardSource = readSource('src/components/Bot/Card.vue');
 +  check(
-+    'card game row ellipsizes name, spans card',
-+    cardSource.includes('bot__game-name') && cardSource.includes('grid-column: 1 / -1')
-+    && cardSource.includes('text-overflow: ellipsis'),
++    'bot card has no current-game thumbnail row',
++    !cardSource.includes('bot__game')
++    && !cardSource.includes('primaryGame')
++    && !cardSource.includes('currentGamesFarming')
++    && !cardSource.includes('currentGamesPlaying'),
 +  );
-+  farming.$destroy();
-+  idle.$destroy();
-+  offline.$destroy();
++  check(
++    'bot card keeps avatar and status chip',
++    cardSource.includes('bot__avatar') && cardSource.includes('bot__chip'),
++  );
 +}
 +
 +// --- Log disconnect / retry -------------------------------------------
@@ -4970,10 +4931,10 @@ index 873a459..b42d35e 100644
    }
  </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..fd16e69 100644
+index a5425fc..e99fd4f 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
-@@ -1,105 +1,76 @@
+@@ -1,105 +1,29 @@
  <template>
 -  <div class="bot" :class="[`status--${bot.status}`]">
 -    <a v-if="bot.steamid !== '0'" target="_blank" rel="noreferrer noopener" :href="bot.profileURL">
@@ -5003,22 +4964,10 @@ index a5425fc..fd16e69 100644
  
 -      <span v-if="bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-resume', { bot: bot.name })" class="bot__action" @click="resume"><FontAwesomeIcon icon="play"></FontAwesomeIcon></span>
 -      <span v-if="!bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-pause', { bot: bot.name })" class="bot__action" @click="pause"><FontAwesomeIcon icon="pause"></FontAwesomeIcon></span>
-+      <span class="bot__chip"><span class="bot__chip-dot"></span>{{ chipText }}</span>
- 
+-
 -      <span v-if="!bot.active" v-tooltip="$t('bot-title-start', { bot: bot.name })" class="bot__action" @click="start"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
 -      <span v-if="bot.active" v-tooltip="$t('bot-title-stop', { bot: bot.name })" class="bot__action" @click="stop"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
-+      <!-- Current game row, identical for farming and idle: the
-+           farming card used to show only avatar + status while an
-+           idle bot's games were visible in its detail tiles.
-+           First/current game plus a "+N more" count keeps several
-+           simultaneous games neat in a narrow card. -->
-+      <div v-if="primaryGame" class="bot__game">
-+        <span class="bot__game-thumb">
-+          <img class="bot__game-image" loading="lazy" decoding="async" alt="" :src="primaryGameArtwork" @error="artworkError">
-+        </span>
-+        <span class="bot__game-name">{{ primaryGame.GameName || primaryGame.AppID }}</span>
-+        <span v-if="extraGamesCount" class="bot__game-more">+{{ extraGamesCount }} more</span>
-+      </div>
++      <span class="bot__chip"><span class="bot__chip-dot"></span>{{ chipText }}</span>
      </div>
 -  </div>
 +  </router-link>
@@ -5047,11 +4996,7 @@ index a5425fc..fd16e69 100644
 -      }),
 -      isPauseButtonSelected() {
 -        return this.selectedButtons.filter(e => e.name === 'pause').length > 0;
-+      chipText() {
-+        if (this.bot.lifecycleTransitional) return this.$t(`bot-status-${this.bot.lifecycleState}`);
-+        if (this.bot.paused && this.bot.lifecycleRunning) return this.$t('bot-status-paused');
-+        return this.$t(`bot-status-${this.bot.status}`);
-       },
+-      },
 -      selectedButtons() {
 -        return Array.from(this.favButtons.toString(2))
 -          .reverse()
@@ -5059,14 +5004,7 @@ index a5425fc..fd16e69 100644
 -            if (enabled === '1') activeButtons.push(quickActionButtons[index]);
 -            return activeButtons;
 -          }, []);
-+      // Same source split as Bot.statusText: farming shows the
-+      // games being farmed, online/idle shows the games being
-+      // played. Names arrive cleaned by the Bot model boundary.
-+      currentGames() {
-+        if (this.bot.status === 'farming') return this.bot.currentGamesFarming || [];
-+        if (this.bot.status === 'online') return this.bot.currentGamesPlaying || [];
-+        return [];
-       },
+-      },
 -    },
 -    methods: {
 -      async pause() {
@@ -5076,9 +5014,7 @@ index a5425fc..fd16e69 100644
 -        } catch (err) {
 -          this.$error(err.message);
 -        }
-+      primaryGame() {
-+        return this.currentGames[0] || null;
-       },
+-      },
 -      async resume() {
 -        try {
 -          await this.$http.botAction(this.bot.name, 'resume');
@@ -5086,9 +5022,7 @@ index a5425fc..fd16e69 100644
 -        } catch (err) {
 -          this.$error(err.message);
 -        }
-+      extraGamesCount() {
-+        return Math.max(this.currentGames.length - 1, 0);
-       },
+-      },
 -      async start() {
 -        try {
 -          const inputType = getUserInputType(this.bot.requiredInput);
@@ -5103,35 +5037,22 @@ index a5425fc..fd16e69 100644
 -        } catch (err) {
 -          this.$error(err.message);
 -        }
-+      primaryGameArtwork() {
-+        if (!this.primaryGame) return '';
-+        return this.primaryGame.HeaderImage
-+          || `https://steamcdn-a.akamaihd.net/steam/apps/${this.primaryGame.AppID}/header.jpg`;
-       },
+-      },
 -      async stop() {
 -        try {
 -          await this.$http.botAction(this.bot.name, 'stop');
 -          await this.$store.dispatch('bots/updateBot', { name: this.bot.name, active: false });
 -        } catch (err) {
 -          this.$error(err.message);
-+    },
-+    methods: {
-+      // Same artwork fallback as the detail tiles (Bot/Games.vue):
-+      // a failed HeaderImage retries the templated capsule once,
-+      // then the thumb keeps its placeholder background and the
-+      // game name beside it — never a broken-image icon.
-+      artworkError(event) {
-+        const fallback = `https://steamcdn-a.akamaihd.net/steam/apps/${this.primaryGame.AppID}/header.jpg`;
-+        if (!event.target.dataset.fallbackTried && event.target.src !== fallback) {
-+          event.target.dataset.fallbackTried = '1';
-+          event.target.src = fallback;
-+          return;
-         }
-+        event.target.style.display = 'none';
+-        }
++      chipText() {
++        if (this.bot.lifecycleTransitional) return this.$t(`bot-status-${this.bot.lifecycleState}`);
++        if (this.bot.paused && this.bot.lifecycleRunning) return this.$t('bot-status-paused');
++        return this.$t(`bot-status-${this.bot.status}`);
        },
      },
    };
-@@ -107,28 +78,103 @@
+@@ -107,28 +31,103 @@
  
  <style lang="scss" scoped>
    .bot {
@@ -5245,7 +5166,7 @@ index a5425fc..fd16e69 100644
      overflow: hidden;
    }
  
-@@ -140,34 +186,127 @@
+@@ -140,34 +139,69 @@
    }
  
    .bot__status-property--name {
@@ -5259,10 +5180,14 @@ index a5425fc..fd16e69 100644
 -    font-style: italic;
 +    color: var(--color-text-secondary);
 +    font-size: 0.78em;
-+  }
-+
+   }
+ 
+-  .bot__actions {
 +  .bot__chip {
-+    align-items: center;
+     align-items: center;
+-    display: flex;
+-    grid-area: buttons;
+-    justify-content: space-around;
 +    background: var(--color-input);
 +    border-radius: 999px;
 +    display: inline-flex;
@@ -5273,7 +5198,12 @@ index a5425fc..fd16e69 100644
 +    white-space: nowrap;
    }
  
--  .bot__actions {
+-  .bot__action {
+-    color: var(--color-text-disabled);
+-    cursor: pointer;
+-    display: block;
+-    padding: 0.5em;
+-    transition: color .3s;
 +  .bot__chip-dot {
 +    background: var(--color-status);
 +    border-radius: 50%;
@@ -5281,73 +5211,6 @@ index a5425fc..fd16e69 100644
 +    height: 0.55em;
 +    position: relative;
 +    width: 0.55em;
-+  }
-+
-+  /* Current game row (farming and idle alike): capsule thumbnail,
-+     clean game name, "+N more" for simultaneous games. Spans the
-+     full card under avatar/status/chip; every piece can shrink so
-+     a long name ellipsizes instead of overflowing narrow cards. */
-+  .bot__game {
-     align-items: center;
-     display: flex;
--    grid-area: buttons;
--    justify-content: space-around;
-+    gap: 0.6em;
-+    grid-column: 1 / -1;
-+    min-width: 0;
-   }
- 
--  .bot__action {
--    color: var(--color-text-disabled);
--    cursor: pointer;
-+  .bot__game-thumb {
-+    background: var(--color-input);
-+    border-radius: 8px;
-     display: block;
--    padding: 0.5em;
--    transition: color .3s;
-+    flex: 0 0 auto;
-+    height: 2.1em;
-+    line-height: 0;
-+    overflow: hidden;
-+    width: 4.5em;
-+  }
-+
-+  .bot__game-image {
-+    display: block;
-+    height: 100%;
-+    object-fit: cover;
-+    width: 100%;
-+  }
- 
--    &:hover {
--      color: var(--color-text-dark);
-+  .bot__game-name {
-+    color: var(--color-text-secondary);
-+    flex: 1 1 auto;
-+    font-size: 0.8em;
-+    font-weight: 600;
-+    min-width: 0;
-+    overflow: hidden;
-+    text-overflow: ellipsis;
-+    white-space: nowrap;
-+  }
-+
-+  .bot__game-more {
-+    background: var(--color-input);
-+    border-radius: 999px;
-+    flex: 0 0 auto;
-+    font-size: 0.7em;
-+    font-weight: 600;
-+    padding: 0.25em 0.65em;
-+    white-space: nowrap;
-+  }
-+
-+  @media screen and (max-width: 700px) {
-+    .bot__game-thumb {
-+      height: 1.9em;
-+      width: 4em;
-+    }
 +  }
 +
 +  /* Breathing status pulse for live bots (user-approved preview
@@ -5361,7 +5224,9 @@ index a5425fc..fd16e69 100644
 +    inset: -4px;
 +    position: absolute;
 +  }
-+
+ 
+-    &:hover {
+-      color: var(--color-text-dark);
 +  @keyframes bot-status-pulse {
 +    0% {
 +      opacity: 0.75;
