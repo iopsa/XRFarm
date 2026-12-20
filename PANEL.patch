@@ -5279,7 +5279,7 @@ index 1f5316c..7b1cb16 100644
    }
  </style>
 diff --git a/src/components/Bot/Games.vue b/src/components/Bot/Games.vue
-index 59fd051..13959a8 100644
+index 59fd051..b2756af 100644
 --- a/src/components/Bot/Games.vue
 +++ b/src/components/Bot/Games.vue
 @@ -1,21 +1,28 @@
@@ -5290,21 +5290,22 @@ index 59fd051..13959a8 100644
 -      <div v-html="games"></div>
 +      <div>
 +        <template v-for="(game, i) in visibleGames">
-+          <a :key="game.AppID" class="text-dark" target="_blank" rel="noreferrer noopener" :href="`https://store.steampowered.com/app/${game.AppID}/`">{{ game.GameName }}</a><span v-if="i < visibleGames.length - 1" :key="`sep-${game.AppID}`">, </span>
++          <a :key="game.AppID" class="text-dark" target="_blank" rel="noreferrer noopener" :href="`https://store.steampowered.com/app/${game.AppID}/`">{{ game.GameName || game.AppID }}</a><span v-if="i < visibleGames.length - 1" :key="`sep-${game.AppID}`">, </span>
 +        </template>
 +      </div>
      </template>
  
      <template v-else>
 -      <div v-for="(game, i) in bot.games" :key="i" v-tooltip="game.GameName" class="bot-game" :class="[game.farming ? 'status--farming' : 'status--disabled']">
-+      <div v-for="(game, i) in visibleGames" :key="i" v-tooltip="game.GameName" class="bot-game" :class="[game.farming ? 'status--farming' : (game.idle ? 'status--online' : 'status--disabled')]">
++      <div v-for="(game, i) in visibleGames" :key="i" v-tooltip="game.GameName || game.AppID" class="bot-game" :class="[game.farming ? 'status--farming' : (game.idle ? 'status--online' : 'status--disabled')]">
          <a target="_blank" rel="noreferrer noopener" :href="`https://store.steampowered.com/app/${game.AppID}/`">
            <div class="bot-game__info">
-             <span class="bot-game__name">{{ game.GameName }}</span>
+-            <span class="bot-game__name">{{ game.GameName }}</span>
++            <span class="bot-game__name">{{ game.GameName || game.AppID }}</span>
            </div>
            <div class="bot-game__background">
 -            <img class="bot-game__image" :src="`https://steamcdn-a.akamaihd.net/steam/apps/${game.AppID}/header.jpg`">
-+            <img class="bot-game__image" loading="lazy" decoding="async" alt="" :src="game.HeaderImage || `https://steamcdn-a.akamaihd.net/steam/apps/${game.AppID}/header.jpg`" @error="hideBrokenArtwork">
++            <img class="bot-game__image" loading="lazy" decoding="async" alt="" :src="game.HeaderImage || `https://steamcdn-a.akamaihd.net/steam/apps/${game.AppID}/header.jpg`" @error="artworkError($event, game)">
            </div>
          </a>
        </div>
@@ -5315,7 +5316,7 @@ index 59fd051..13959a8 100644
    </div>
  </template>
  
-@@ -27,20 +34,39 @@
+@@ -27,20 +34,47 @@
      props: {
        bot: Object,
      },
@@ -5355,14 +5356,22 @@ index 59fd051..13959a8 100644
 +      },
 +    },
 +    methods: {
-+      // A game with no usable store artwork keeps its bordered tile
-+      // and name, never a broken-image icon.
-+      hideBrokenArtwork(event) {
++      // A resolved HeaderImage that fails (stale hashed path, CDN
++      // hiccup) retries the templated capsule once; a game with no
++      // usable artwork at all keeps its bordered tile and name,
++      // never a broken-image icon.
++      artworkError(event, game) {
++        const fallback = `https://steamcdn-a.akamaihd.net/steam/apps/${game.AppID}/header.jpg`;
++        if (!event.target.dataset.fallbackTried && event.target.src !== fallback) {
++          event.target.dataset.fallbackTried = '1';
++          event.target.src = fallback;
++          return;
++        }
 +        event.target.style.display = 'none';
        },
      },
    };
-@@ -49,38 +75,33 @@
+@@ -49,38 +83,33 @@
  <style lang="scss">
    .bot-games {
      display: grid;
@@ -5409,7 +5418,7 @@ index 59fd051..13959a8 100644
      position: absolute;
      top: 0;
      width: 100%;
-@@ -88,29 +109,41 @@
+@@ -88,29 +117,41 @@
    }
  
    .bot-game__name {
@@ -21395,10 +21404,10 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..f51469f 100644
+index a23a71d..3d7e087 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
-@@ -10,8 +10,55 @@ export const BotStatus = {
+@@ -10,8 +10,74 @@ export const BotStatus = {
    FARMING: 'farming',
  };
  
@@ -21438,6 +21447,25 @@ index a23a71d..f51469f 100644
 +
 +/* eslint-enable no-bitwise */
 +
++// Game names can arrive with badge-page HTML residue
++// ("Banishers...\t\t\t&nbsp;") from older servers/caches. Clean at
++// the model boundary so cards, tiles, and status text never show
++// entities or tab runs, whatever the server sent.
++export function cleanGameName(name) {
++  if (typeof name !== 'string') return '';
++  return name
++    .replace(/&nbsp;|&#160;|&#xA0;/gi, ' ')
++    .replace(/\s+/g, ' ')
++    .trim();
++}
++
++function cleanGames(games) {
++  if (!Array.isArray(games)) return [];
++  return games
++    .filter(game => game && typeof game === 'object')
++    .map(game => ({ ...game, GameName: cleanGameName(game.GameName) }));
++}
++
  export class Bot {
    constructor(data) {
 +    // Non-enumerable fingerprint of the raw payload, so the bots
@@ -21454,7 +21482,7 @@ index a23a71d..f51469f 100644
      this.name = data.BotName;
      this.nickname = data.Nickname;
      this.steamid = data.s_SteamID;
-@@ -20,20 +67,61 @@ export class Bot {
+@@ -20,20 +86,58 @@ export class Bot {
      this.walletBalance = data.WalletBalance;
      this.walletBalanceDelayed = data.WalletBalanceDelayed;
      this.walletCurrency = data.WalletCurrency;
@@ -21476,34 +21504,31 @@ index a23a71d..f51469f 100644
 +    // servers without the fields read as not occupied.
 +    this.playingBlocked = data.PlayingBlocked || false;
 +    this.playingBlockedAppID = data.PlayingBlockedAppID || 0;
-+    this.playingBlockedGameName = data.PlayingBlockedGameName || '';
++    this.playingBlockedGameName = cleanGameName(data.PlayingBlockedGameName);
 +
 +    // Badge discovery throttled by Steam (HTTP 429): the server
 +    // reports the flag plus the epoch second the next discovery is
 +    // due. Older servers without the fields read as not blocked.
 +    this.badgeRateLimited = data.BadgeRateLimited || false;
 +    this.badgeDiscoveryBlockedUntil = data.BadgeDiscoveryBlockedUntil || null;
-+
+ 
+-    this.paused = data.CardsFarmer.Paused;
+-    this.gamesToFarm = data.CardsFarmer.GamesToFarm;
+-    this.timeRemaining = data.CardsFarmer.TimeRemaining;
+-    this.currentGamesFarming = data.CardsFarmer.CurrentGamesFarming;
 +    // Defensive: one malformed payload (missing CardsFarmer,
 +    // non-array games) must not throw and take the whole poll
 +    // down with it. Missing pieces read as idle/empty.
 +    const cardsFarmer = (data.CardsFarmer && typeof data.CardsFarmer === 'object')
 +      ? data.CardsFarmer : {};
 +    this.paused = cardsFarmer.Paused || false;
-+    this.gamesToFarm = Array.isArray(cardsFarmer.GamesToFarm)
-+      ? cardsFarmer.GamesToFarm.filter(game => game && typeof game === 'object') : [];
++    this.gamesToFarm = cleanGames(cardsFarmer.GamesToFarm);
 +    this.timeRemaining = (typeof cardsFarmer.TimeRemaining === 'string')
 +      ? cardsFarmer.TimeRemaining : '00:00:00';
-+    this.currentGamesFarming = Array.isArray(cardsFarmer.CurrentGamesFarming)
-+      ? cardsFarmer.CurrentGamesFarming.filter(game => game && typeof game === 'object') : [];
-+    this.currentGamesPlaying = Array.isArray(cardsFarmer.CurrentGamesPlaying)
-+      ? cardsFarmer.CurrentGamesPlaying.filter(game => game && typeof game === 'object') : [];
++    this.currentGamesFarming = cleanGames(cardsFarmer.CurrentGamesFarming);
++    this.currentGamesPlaying = cleanGames(cardsFarmer.CurrentGamesPlaying);
 +  }
- 
--    this.paused = data.CardsFarmer.Paused;
--    this.gamesToFarm = data.CardsFarmer.GamesToFarm;
--    this.timeRemaining = data.CardsFarmer.TimeRemaining;
--    this.currentGamesFarming = data.CardsFarmer.CurrentGamesFarming;
++
 +  get lifecycleTransitional() {
 +    return ['queued', 'starting', 'stopping'].includes(this.lifecycleState);
 +  }
@@ -21522,7 +21547,7 @@ index a23a71d..f51469f 100644
      if (!this.active) return BotStatus.DISABLED;
      if (!this.isConnected) return BotStatus.OFFLINE;
      if (this.paused || this.timeRemaining === '00:00:00') return BotStatus.ONLINE;
-@@ -42,15 +130,47 @@ export class Bot {
+@@ -42,15 +146,47 @@ export class Bot {
    }
  
    get statusText() {
@@ -21572,7 +21597,7 @@ index a23a71d..f51469f 100644
    get avatarURL() {
      if (!this.avatarHash) return (window.__BASE_PATH__) ? `${window.__BASE_PATH__}images/defaultAvatar.jpg` : '/images/defaultAvatar.jpg';
      return `https://avatars.akamai.steamstatic.com/${this.avatarHash}_full.jpg`;
-@@ -61,11 +181,16 @@ export class Bot {
+@@ -61,11 +197,16 @@ export class Bot {
    }
  
    get cardsRemaining() {
@@ -21591,7 +21616,7 @@ index a23a71d..f51469f 100644
  
      let time = 0;
  
-@@ -128,6 +253,6 @@ export class Bot {
+@@ -128,6 +269,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
