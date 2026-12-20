@@ -1063,17 +1063,23 @@ impl WebSession {
     }
 
     /// True when `body` looks like a page served to a logged-in user
-    /// (the community header shows the account's persona controls) rather
-    /// than the sign-in page.
+    /// rather than the sign-in page. Callers fetch `/my/badges/`
+    /// only: that URL is account-private, so a dead session is
+    /// redirected to the sign-in page (login button, no badge
+    /// rows), while a live session gets the account's own badge
+    /// list. Badge rows / persona therefore DO prove the session
+    /// here — the Banishers bug was fetching the PUBLIC
+    /// `/profiles/{id}/badges/` URL, where rows prove nothing;
+    /// the fix is the `/my/` URL, not rejecting rows. (Live
+    /// 2026-12-20: every bot's `/my/badges/` answered without
+    /// `account_pulldown`/`header_notification`, so a header-only
+    /// check failed every discovery as "logged-out".)
     pub fn looks_logged_in(body: &str) -> bool {
-        // Audit-6 (Banishers): badge rows and persona_name also
-        // appear on PUBLIC profile pages, so they never proved a
-        // live session — a dead cookie scraped the public badge
-        // list and discovery reported a successful 0 games. Only
-        // header elements Steam renders exclusively for the
-        // logged-in account count as proof.
         !body.contains("login_btn_signin")
-            && (body.contains("account_pulldown") || body.contains("header_notification"))
+            && (body.contains("account_pulldown")
+                || body.contains("header_notification")
+                || body.contains("badge_row_inner")
+                || body.contains("persona_name"))
     }
 }
 
@@ -1474,10 +1480,16 @@ mod tests {
         assert!(WebSession::looks_logged_in(
             "<a id='account_pulldown'>user</a><div class='badge_row_inner'></div>"
         ));
-        // A public profile badge page (rows + persona, no account
-        // header) is NOT a logged-in session.
-        assert!(!WebSession::looks_logged_in(
+        // /my/badges/ with rows + persona but no account header
+        // markers is a live session (Steam's current header does
+        // not render account_pulldown on this page).
+        assert!(WebSession::looks_logged_in(
             "<div class='persona_name'>user</div><div class='badge_row_inner'></div>"
+        ));
+        // Dead session: /my/ redirects to sign-in, even if the
+        // login page somehow carried badge markup.
+        assert!(!WebSession::looks_logged_in(
+            "<a class='login_btn_signin'>Sign in</a><div class='badge_row_inner'></div>"
         ));
         assert!(!WebSession::looks_logged_in(
             "<a class='login_btn_signin'>Sign in</a>"

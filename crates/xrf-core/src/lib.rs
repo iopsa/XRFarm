@@ -1103,9 +1103,23 @@ impl<C: SteamClient> Bot<C> {
                 ));
             }
             if !xrf_steam::web::WebSession::looks_logged_in(&body) {
+                // Marker stats only (never body/cookies): tells a
+                // dead session (login button, 0 rows) apart from a
+                // Steam markup change (rows, no login button).
                 return Err((
                     BadgeFailureKind::Other,
-                    "badge page did not recognize the web session (logged-out page)".to_owned(),
+                    format!(
+                        "badge page did not recognize the web session \
+                         (logged-out page; bytes={}, badge_rows={}, \
+                         login_button={}, account_pulldown={}, \
+                         header_notification={}, persona_name={})",
+                        body.len(),
+                        body.matches("badge_row_inner").count(),
+                        body.contains("login_btn_signin"),
+                        body.contains("account_pulldown"),
+                        body.contains("header_notification"),
+                        body.contains("persona_name"),
+                    ),
                 ));
             }
             pages_scanned = page;
