@@ -265,6 +265,12 @@ pub struct Bot<C: SteamClient> {
     /// Discovery generation (#2): bumped by begin/apply_config/stop;
     /// a scrape finishing with a stale generation is discarded.
     discovery_generation: u64,
+    /// When the account 429 latch that deferred the latest
+    /// discovery expires (audit-6): the next periodic scrape is
+    /// scheduled at that expiry, not a full doubled interval
+    /// after the deferred attempt. Cleared by any real scrape
+    /// outcome.
+    discovery_deferred_until: Option<std::time::Instant>,
 }
 
 /// Outcome of ASF's `Bot.ValidateSteamParental` for the current logon:
@@ -370,11 +376,8 @@ fn resolve_parental(
             };
         }
     }
-    let code = xrf_config::crypto::recover_parental_code(
-        &settings.password_hash,
-        &settings.salt,
-        method,
-    );
+    let code =
+        xrf_config::crypto::recover_parental_code(&settings.password_hash, &settings.salt, method);
     ParentalResolution { active: true, code }
 }
 
@@ -396,22 +399,22 @@ impl WebSessionJob {
     pub fn build(&self) -> Option<xrf_steam::web::WebSession> {
         let steam_id = self.steam_id?;
         let token = (self.token_source)()?;
-        let session =
-            match xrf_steam::web::WebSession::pooled(steam_id, token, self.proxy.as_ref()) {
-                Ok(session) => session,
-                Err(e) => {
-                    if !self
-                        .proxy_error_logged
-                        .swap(true, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        eprintln!(
+        let session = match xrf_steam::web::WebSession::pooled(steam_id, token, self.proxy.as_ref())
+        {
+            Ok(session) => session,
+            Err(e) => {
+                if !self
+                    .proxy_error_logged
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    eprintln!(
                             "bot {}: {e} Web session refused; fix WebProxy in the bot config (traffic is NOT sent direct).",
                             self.name
                         );
-                    }
-                    return None;
                 }
-            };
+                return None;
+            }
+        };
         let resolution = self.parental.resolution();
         if resolution.active {
             match &resolution.code {
@@ -425,6 +428,19 @@ impl WebSessionJob {
         }
         Some(session)
     }
+}
+
+/// Log reason for a latch-deferred discovery, quoting the actual
+/// wait until the latch expires (audit-6 message consistency:
+/// the app loop's "next discovery in N minutes" and this line
+/// must agree, and neither may claim a fresh HTTP 429).
+fn deferred_reason(until: std::time::Instant) -> String {
+    let minutes = until
+        .saturating_duration_since(std::time::Instant::now())
+        .as_secs()
+        .div_ceil(60)
+        .max(1);
+    format!("badge scrape deferred by the account 429 backoff latch; retry in ~{minutes} minute(s)")
 }
 
 /// Snapshot taken under the bot mutex for a lock-free badge scrape
@@ -452,14 +468,25 @@ pub struct DiscoveryJob {
     min_delay_after_block_minutes: u8,
 }
 
+/// (games with drops, hit the page cap, pages scanned, badge
+/// rows scanned) — the scan stats make a false-empty discovery
+/// diagnosable from the log alone (audit-6 Banishers).
+type BadgeScrapeResult =
+    Result<(Vec<crate::cards::FarmGame>, bool, u32, usize), (BadgeFailureKind, String)>;
+
 /// Result of the lock-free scrape, applied under the bot mutex by
 /// `finish_discovery` (discarded when its generation is stale).
 pub struct DiscoveryOutcome {
     pub generation: u64,
-    result: Result<(Vec<crate::cards::FarmGame>, bool), (BadgeFailureKind, String)>,
+    result: BadgeScrapeResult,
     /// Owned-games fallback queue resolved lock-free by the
     /// scrape when discovery failed ordinarily.
     fallback_ids: Option<Vec<u32>>,
+    /// `Some(expiry)` when the scrape never ran because the
+    /// account 429 latch was live (audit-6): no new 429 happened,
+    /// so neither streak may advance, and the next scrape is due
+    /// at the latch expiry.
+    deferred_until: Option<std::time::Instant>,
 }
 
 impl<C: SteamClient> Bot<C> {
@@ -494,6 +521,7 @@ impl<C: SteamClient> Bot<C> {
             parental_shared: std::sync::Arc::new(ParentalShared::default()),
             proxy_error_logged: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             discovery_generation: 0,
+            discovery_deferred_until: None,
         }
     }
 
@@ -510,10 +538,7 @@ impl<C: SteamClient> Bot<C> {
     /// Forward a fresh-code source (maFile) to the client: the
     /// code is generated when the auth session asks, not armed
     /// ahead of time to expire in the slot (audit-4).
-    pub fn set_two_factor_code_source(
-        &mut self,
-        source: Option<xrf_steam::TwoFactorCodeSource>,
-    ) {
+    pub fn set_two_factor_code_source(&mut self, source: Option<xrf_steam::TwoFactorCodeSource>) {
         self.client.set_two_factor_code_source(source);
     }
 
@@ -857,6 +882,17 @@ impl<C: SteamClient> Bot<C> {
     /// FarmingDelay cadence otherwise. A successful discovery
     /// clears the rate-limited state, restoring normal cadence.
     pub fn next_discovery_delay_minutes(&self) -> u64 {
+        // Audit-6: a deferred discovery retries when the latch
+        // expires. The old path also counted the deferral as a
+        // fresh 429, doubling the farmer streak each time, so the
+        // schedule (and the log line quoting it) drifted far past
+        // the actual latch expiry.
+        if let Some(until) = self.discovery_deferred_until {
+            let remaining = until.saturating_duration_since(std::time::Instant::now());
+            if !remaining.is_zero() {
+                return remaining.as_secs().div_ceil(60).max(1);
+            }
+        }
         discovery_delay_minutes(
             self.farming.rate_limited(),
             self.farming_delay_minutes,
@@ -899,6 +935,18 @@ impl<C: SteamClient> Bot<C> {
     fn note_badge_failure(&mut self, kind: BadgeFailureKind, reason: &str) {
         eprintln!("badge discovery for {} failed: {reason}", self.name);
         self.farming.note_discovery_failure(kind);
+        if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
+            self.apply_play_selection();
+        }
+    }
+
+    /// Record a discovery deferred by the account 429 latch: the
+    /// rate-limited posture applies, but no scrape ran and no new
+    /// 429 arrived, so the streak must not advance (audit-6).
+    fn note_badge_deferred(&mut self, until: std::time::Instant, reason: &str) {
+        eprintln!("badge discovery for {} deferred: {reason}", self.name);
+        self.discovery_deferred_until = Some(until);
+        self.farming.note_discovery_deferred();
         if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
             self.apply_play_selection();
         }
@@ -979,9 +1027,8 @@ impl<C: SteamClient> Bot<C> {
     /// a dead farming loop silently stops reconnects, trades and
     /// every later discovery for the process lifetime.
     pub fn scrape_discovery_guarded(job: &DiscoveryJob) -> DiscoveryOutcome {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::scrape_discovery(job)
-        })) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::scrape_discovery(job)))
+        {
             Ok(outcome) => outcome,
             Err(_) => {
                 eprintln!(
@@ -990,26 +1037,24 @@ impl<C: SteamClient> Bot<C> {
                 );
                 DiscoveryOutcome {
                     generation: job.generation,
-                    result: Err((
-                        BadgeFailureKind::Other,
-                        "discovery panicked".to_owned(),
-                    )),
+                    result: Err((BadgeFailureKind::Other, "discovery panicked".to_owned())),
                     fallback_ids: None,
+                    deferred_until: None,
                 }
             }
         }
     }
 
     /// The serialized badge-page walk itself: fetch pages until an
-    /// empty/repeated page (at most 100), returning the raw games or
-    /// the failure kind + reason. Runs under the badge-scrape
+    /// empty/repeated page (at most 100), returning the raw games
+    /// plus scan stats, or the failure kind + reason. Runs under the badge-scrape
     /// turnstile (see scrape_discovery); everything else discovery does —
     /// session creation, failure handling, cache save, play
     /// selection — runs outside that lock.
     fn scrape_badge_pages(
         name: &str,
         session: &xrf_steam::web::WebSession,
-    ) -> Result<(Vec<crate::cards::FarmGame>, bool), (BadgeFailureKind, String)> {
+    ) -> BadgeScrapeResult {
         let mut games = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         // Every badge AppID seen on any page, drops or not: this is
@@ -1024,6 +1069,12 @@ impl<C: SteamClient> Bot<C> {
         // the list short — the caller announces that instead of
         // silently farming a partial library.
         let mut ended_naturally = false;
+        let mut pages_scanned = 0u32;
+        let mut rows_scanned = 0usize;
+        // Total pages per Steam's own pagination links, learned
+        // from page 1: the walk never stops short of it on a
+        // heuristic (audit-6), and never walks past it either.
+        let mut total_pages: Option<u32> = None;
         for page in 1..=BADGE_PAGE_CAP {
             if page > 1 {
                 // Pacing between consecutive page fetches (see
@@ -1031,10 +1082,18 @@ impl<C: SteamClient> Bot<C> {
                 // large scrapes rate-limited in the first place.
                 std::thread::sleep(BADGE_PAGE_PACING);
             }
-            let url = format!(
-                "https://steamcommunity.com/profiles/{}/badges/?l=english&p={page}",
-                session.steam_id()
-            );
+            // Audit-6 (Banishers): /my/badges/, exactly like ASF
+            // and the completed-sets rescrape — never
+            // /profiles/{id}/badges/. The profile URL is a PUBLIC
+            // page: with a dead/expired web session Steam serves
+            // the public badge list (earned badges only, no
+            // card-drop dialogs), which parsed as a successful
+            // discovery of 0 games with drops, forever, while the
+            // account's own page showed drops remaining. /my/
+            // redirects a dead session to the login page, which
+            // the logged-in check below rejects as a failure
+            // (fallback/idle posture) instead of a false empty.
+            let url = format!("https://steamcommunity.com/my/badges/?l=english&p={page}");
             let (status, body) =
                 Self::fetch_badge_page(name, session, &url, page, &mut wait_budget_secs)?;
             if status != 200 {
@@ -1049,7 +1108,16 @@ impl<C: SteamClient> Bot<C> {
                     "badge page did not recognize the web session (logged-out page)".to_owned(),
                 ));
             }
+            pages_scanned = page;
+            // Only a stated count above 1 is trusted: 1 is also
+            // the no-pagination-links answer, and truncating the
+            // walk there would hide every badge past page 1.
+            let stated = xrf_steam::web::badge_page_count(&body);
+            if stated > 1 {
+                total_pages = Some(total_pages.map_or(stated, |t| t.max(stated)));
+            }
             let rows_on_page = body.matches("badge_row_inner").count();
+            rows_scanned += rows_on_page;
             for game in crate::cards::parse_badge_page(&body) {
                 if seen.insert(game.app_id) {
                     games.push(game);
@@ -1069,6 +1137,10 @@ impl<C: SteamClient> Bot<C> {
             // stopping there (the old `added == 0` rule) meant games
             // on later pages never farmed. The 100-page cap and the
             // 429 pacing/retry budget above still bound the walk.
+            if total_pages.is_some_and(|total| page >= total) {
+                ended_naturally = true;
+                break;
+            }
             if rows_on_page == 0 {
                 ended_naturally = true;
                 break;
@@ -1081,11 +1153,19 @@ impl<C: SteamClient> Bot<C> {
                 // pages so a pathological response cannot walk the
                 // full 100 pages every discovery).
                 if !page_badge_ids.is_empty() {
+                    // A repeated page before Steam's stated last
+                    // page means the p parameter is not being
+                    // honored; walking on would only re-scrape
+                    // page 1 into the rate limiter.
                     ended_naturally = true;
                     break;
                 }
                 idless_pages += 1;
-                if idless_pages > 3 {
+                // Non-game badge pages carry no dialog ids. When
+                // Steam stated a page count, trust it and walk
+                // them all; the consecutive-idless bound only
+                // guards the no-pagination-links shape.
+                if total_pages.is_none() && idless_pages > 3 {
                     ended_naturally = true;
                     break;
                 }
@@ -1093,7 +1173,7 @@ impl<C: SteamClient> Bot<C> {
                 idless_pages = 0;
             }
         }
-        Ok((games, !ended_naturally))
+        Ok((games, !ended_naturally, pages_scanned, rows_scanned))
     }
 
     /// Begin a discovery under the bot mutex (#2): snapshot only.
@@ -1128,17 +1208,16 @@ impl<C: SteamClient> Bot<C> {
     /// The lock-free scrape: session build + parental unlock +
     /// turnstile-serialized badge walk. No bot mutex held.
     pub fn scrape_discovery(job: &DiscoveryJob) -> DiscoveryOutcome {
+        let mut deferred_until: Option<std::time::Instant> = None;
         let result = (|| {
             // Audit-5 Tuesday latch: if a recent badge scrape for
             // this account was 429ed (either path), do not walk
             // the badges again until the latch expires — report
             // the rate-limited posture without touching Steam.
             if let Some(steam_id) = job.steam_id {
-                if xrf_steam::web::badge_backoff_until(steam_id).is_some() {
-                    return Err((
-                        BadgeFailureKind::RateLimited,
-                        "badge scrape deferred by the account 429 backoff latch".to_owned(),
-                    ));
+                if let Some(until) = xrf_steam::web::badge_backoff_until(steam_id) {
+                    deferred_until = Some(until);
+                    return Err((BadgeFailureKind::RateLimited, deferred_reason(until)));
                 }
             }
             let (Some(steam_id), Some(token)) = (job.steam_id, (job.token_source)()) else {
@@ -1174,11 +1253,9 @@ impl<C: SteamClient> Bot<C> {
             let _turn = xrf_steam::web::badge_scrape_turnstile();
             // Re-check the latch inside the turnstile: another
             // bot/path may have latched this account while queued.
-            if xrf_steam::web::badge_backoff_until(steam_id).is_some() {
-                return Err((
-                    BadgeFailureKind::RateLimited,
-                    "badge scrape deferred by the account 429 backoff latch".to_owned(),
-                ));
+            if let Some(until) = xrf_steam::web::badge_backoff_until(steam_id) {
+                deferred_until = Some(until);
+                return Err((BadgeFailureKind::RateLimited, deferred_reason(until)));
             }
             Self::scrape_badge_pages(&job.name, &session)
         })();
@@ -1194,10 +1271,14 @@ impl<C: SteamClient> Bot<C> {
             }
             Err((BadgeFailureKind::RateLimited, _)) => {
                 if let Some(steam_id) = job.steam_id {
-                    // Only latch on a real scrape 429; the deferred
-                    // path above already has a live latch and must
-                    // not extend it by re-noting.
-                    if xrf_steam::web::badge_backoff_until(steam_id).is_none() {
+                    // Only latch on a real scrape 429. A deferred
+                    // outcome must never re-note — not even when
+                    // the latch expired in the meantime, which the
+                    // old is_none() check alone allowed, doubling
+                    // the backoff without any scrape (audit-6).
+                    if deferred_until.is_none()
+                        && xrf_steam::web::badge_backoff_until(steam_id).is_none()
+                    {
                         xrf_steam::web::note_badge_rate_limited(
                             steam_id,
                             job.min_delay_after_block_minutes,
@@ -1216,6 +1297,7 @@ impl<C: SteamClient> Bot<C> {
             generation: job.generation,
             result,
             fallback_ids,
+            deferred_until,
         }
     }
 
@@ -1229,8 +1311,11 @@ impl<C: SteamClient> Bot<C> {
             );
             return false;
         }
-        let (mut games, capped) = match outcome.result {
-            Ok(result) => result,
+        let (mut games, capped, pages_scanned, rows_scanned) = match outcome.result {
+            Ok(result) => {
+                self.discovery_deferred_until = None;
+                result
+            }
             Err((kind, reason)) => {
                 // Fallback queue was resolved lock-free by the
                 // scrape (audit-5); arm it before the play
@@ -1242,12 +1327,18 @@ impl<C: SteamClient> Bot<C> {
                         }
                     }
                 }
-                self.note_badge_failure(kind, &reason);
+                match outcome.deferred_until {
+                    Some(until) => self.note_badge_deferred(until, &reason),
+                    None => {
+                        self.discovery_deferred_until = None;
+                        self.note_badge_failure(kind, &reason);
+                    }
+                }
                 return false;
             }
         };
         eprintln!(
-            "badge discovery for {}: {} game(s) with card drops remaining",
+            "badge discovery for {}: {} game(s) with card drops remaining ({pages_scanned} page(s), {rows_scanned} badge row(s) scanned)",
             self.name,
             games.len()
         );
@@ -1943,6 +2034,13 @@ impl CardsFarmer {
         } else {
             self.rate_limit_idle = false;
         }
+    }
+
+    /// A discovery deferred by the account latch: rate-limited
+    /// posture without a streak step — only a real scrape 429
+    /// advances the doubling (audit-6).
+    fn note_discovery_deferred(&mut self) {
+        self.last_failure = Some(BadgeFailureKind::RateLimited);
     }
 
     fn rate_limit_streak(&self) -> u32 {
@@ -3087,10 +3185,31 @@ mod tests {
     }
 
     #[test]
+    fn audit6_deferred_discovery_keeps_streak_and_schedules_at_latch_expiry() {
+        let mut bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
+        bot.set_farming_limits(10, 15, 60);
+        // One real 429: streak 1, normal block delay 60.
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
+        assert_eq!(bot.farming.rate_limit_streak(), 1);
+        // Deferred attempts (latch live, no scrape) must not
+        // advance the streak, and the next scrape is due at the
+        // latch expiry (~42 min), not a doubled interval later.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(42 * 60);
+        bot.note_badge_deferred(until, "deferred");
+        bot.note_badge_deferred(until, "deferred");
+        assert!(bot.badge_rate_limited());
+        assert_eq!(bot.farming.rate_limit_streak(), 1);
+        assert_eq!(bot.next_discovery_delay_minutes(), 42);
+    }
+
+    #[test]
     fn audit5_reset_preserves_rate_limit_streak() {
         let mut bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
-        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
-        bot.farming.note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
         assert_eq!(bot.farming.rate_limit_streak(), 2);
         let _job = bot.begin_reset();
         assert_eq!(bot.farming.rate_limit_streak(), 2);

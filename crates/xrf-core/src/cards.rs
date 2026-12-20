@@ -28,7 +28,10 @@ pub struct FarmGame {
 fn element_text(html: &str, marker: &str) -> Option<String> {
     let start = html.find(marker)?;
     let tag_end = html[start..].find('>')? + start + 1;
-    let end = html[tag_end..].find('<').map(|i| i + tag_end).unwrap_or(html.len());
+    let end = html[tag_end..]
+        .find('<')
+        .map(|i| i + tag_end)
+        .unwrap_or(html.len());
     Some(decode_entities(html[tag_end..end].trim()))
 }
 
@@ -36,7 +39,10 @@ fn element_text(html: &str, marker: &str) -> Option<String> {
 fn last_element_text(html: &str, marker: &str) -> Option<String> {
     let start = html.rfind(marker)?;
     let tag_end = html[start..].find('>')? + start + 1;
-    let end = html[tag_end..].find('<').map(|i| i + tag_end).unwrap_or(html.len());
+    let end = html[tag_end..]
+        .find('<')
+        .map(|i| i + tag_end)
+        .unwrap_or(html.len());
     Some(decode_entities(html[tag_end..end].trim()))
 }
 
@@ -92,21 +98,60 @@ fn first_number(text: &str) -> Option<f32> {
     }
 }
 
-/// The AppID of one badge block (the card_drop_info_dialog element
-/// id), whether or not the game still has card drops.
+/// The AppID of one badge block, whether or not the game still
+/// has card drops: the card_drop_info_dialog element id first,
+/// then the row overlay's gamecards link (audit-6: a row whose
+/// dialog markup shifts must not vanish from discovery — and
+/// from the pagination id set — entirely).
 fn badge_block_app_id(block: &str) -> Option<u32> {
-    let dialog = block.find("card_drop_info_dialog")?;
-    let id_pos = block[dialog..].find("id=\"")?;
-    let id_start = dialog + id_pos + 4;
-    let id_end = block[id_start..].find('"')?;
-    let id_text = &block[id_start..id_start + id_end];
-    let parts: Vec<&str> = id_text.split('_').collect();
-    let app_id = if parts.len() >= 5 {
-        parts[4].parse::<u32>().ok()
-    } else {
-        parts.iter().rev().find_map(|p| p.parse::<u32>().ok())
+    if let Some(dialog) = block.find("card_drop_info_dialog") {
+        if let Some(id_pos) = block[dialog..].find("id=\"") {
+            let id_start = dialog + id_pos + 4;
+            if let Some(id_end) = block[id_start..].find('"') {
+                let id_text = &block[id_start..id_start + id_end];
+                let parts: Vec<&str> = id_text.split('_').collect();
+                let app_id = if parts.len() >= 5 {
+                    parts[4].parse::<u32>().ok()
+                } else {
+                    parts.iter().rev().find_map(|p| p.parse::<u32>().ok())
+                };
+                if let Some(id) = app_id.filter(|id| *id > 0) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    // A gamecards link inside this row's title area:
+    // .../gamecards/{appID}/... Restricted to before the stats
+    // block: the NEXT row's overlay anchor trails this block
+    // (blocks split on badge_row_inner, the overlay precedes it),
+    // and taking that id would farm the wrong game.
+    let title_area = match block.find("badge_title_stats") {
+        Some(at) => &block[..at],
+        None => block,
     };
-    app_id.filter(|id| *id > 0)
+    let pos = title_area.find("/gamecards/")? + "/gamecards/".len();
+    let digits: String = title_area[pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok().filter(|id| *id > 0)
+}
+
+/// The number immediately before `phrase` ("3 card drops
+/// remaining", "get 3 more trading cards"), when present.
+fn number_before(text: &str, phrase: &str) -> Option<u16> {
+    let at = text.find(phrase)?;
+    let before = text[..at].trim_end();
+    let digits: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse().ok()
 }
 
 /// Every badge AppID on one badges page, including games with no
@@ -128,12 +173,20 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
     // Each badge block starts with the badge_row_inner div; the first
     // split segment is the page preamble.
     for block in html.split("badge_row_inner").skip(1) {
-        let Some(app_id) = badge_block_app_id(block) else { continue };
+        let Some(app_id) = badge_block_app_id(block) else {
+            continue;
+        };
 
-        // Cards remaining: digits inside progress_info_bold (absent = 0).
+        // Cards remaining: digits inside progress_info_bold,
+        // falling back to the drops phrasing around it (audit-6:
+        // markup drift in that one span must not zero a game
+        // Steam says still has drops).
         let cards_remaining = element_text(block, "progress_info_bold")
             .and_then(|t| first_number(&t))
             .map(|n| n.min(f32::from(u16::MAX)) as u16)
+            .filter(|n| *n > 0)
+            .or_else(|| number_before(block, "card drops remaining"))
+            .or_else(|| number_before(block, "more trading cards"))
             .unwrap_or(0);
         if cards_remaining == 0 {
             continue;
@@ -144,9 +197,20 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
             .and_then(|t| first_number(&t))
             .unwrap_or(0.0);
 
-        // Name: last card_drop_info_body, "… by playing <name>."
-        let Some(body) = last_element_text(block, "card_drop_info_body") else { continue };
-        let name = if let Some(i) = body.find(" by playing ") {
+        // Name: last card_drop_info_body, "… by playing <name>.",
+        // falling back to the badge title (audit-6: a dialog-body
+        // wording/markup change used to drop the game silently
+        // even though its drops parsed fine).
+        let body = last_element_text(block, "card_drop_info_body").unwrap_or_default();
+        // The badge title is the authoritative name; the dialog
+        // body is the fallback (its "by playing <name>" phrasing
+        // also matches generic text like "by playing this game").
+        let title = element_text(block, "class=\"badge_title\"")
+            .map(|t| t.trim_end_matches("View details").trim().to_owned())
+            .filter(|t| !t.is_empty());
+        let name = if let Some(title) = title {
+            title
+        } else if let Some(i) = body.find(" by playing ") {
             let start = i + " by playing ".len();
             body[start..].trim_end_matches('.').trim().to_owned()
         } else if let Some(i) = body.find("You don't have any more drops remaining for ") {
@@ -167,7 +231,13 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
             .map(|n| n.min(f32::from(u8::MAX)) as u8)
             .unwrap_or(0);
 
-        games.push(FarmGame { app_id, name, hours_played, cards_remaining, badge_level });
+        games.push(FarmGame {
+            app_id,
+            name,
+            hours_played,
+            cards_remaining,
+            badge_level,
+        });
     }
     games
 }
@@ -182,8 +252,8 @@ pub fn order_games(
     farming_orders: &[u8],
     priority: &BTreeSet<u32>,
 ) -> Vec<FarmGame> {
-    use xrf_config::e_farming_order as o;
     use std::cmp::Ordering;
+    use xrf_config::e_farming_order as o;
     // ASF's SortGamesToFarm: OrderByDescending(IsPriorityIdling) first,
     // then every FarmingOrder as a ThenBy tiebreaker.
     games.sort_by(|a, b| {
@@ -215,8 +285,7 @@ pub fn order_games(
         // non-tied keys are already decided, so shuffle only exact ties by
         // shuffling wholesale when Random is the sole effective order —
         // simplest faithful approximation: full deterministic shuffle.
-        let mut seed = (games.len() as u64)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        let mut seed = (games.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ games.iter().map(|g| u64::from(g.app_id)).sum::<u64>();
         for i in (1..games.len()).rev() {
             seed ^= seed << 13;
@@ -296,6 +365,76 @@ mod tests {
     }
 
     #[test]
+    fn audit6_banishers_unplayed_game_with_drops_is_discovered() {
+        // Representative row (audit-6, Main): Banishers: Ghosts of
+        // New Eden (AppID 1493640), never played, 0 of 6 cards
+        // collected, 3 card drops remaining, badge level 0. A
+        // discovery that returns 0 games for an account holding
+        // this row is the reported bug; the row must parse.
+        const BANISHERS: &str = r#"
+        <div class="badge_row is_link">
+          <a class="badge_row_overlay" href="https://steamcommunity.com/profiles/76561198000000000/gamecards/1493640/"></a>
+          <div class="badge_row_inner">
+            <div class="badge_title_row">
+              <div class="badge_title">Banishers: Ghosts of New Eden <span class="badge_view_details">View details</span></div>
+            </div>
+            <div class="badge_content">
+              <div class="badge_current">
+                <div class="badge_info">
+                  <div class="badge_info_description">
+                    <div>Banishers: Ghosts of New Eden</div>
+                    <div>Level 0, 0 XP</div>
+                  </div>
+                </div>
+              </div>
+              <div class="badge_title_stats">
+                <div class="badge_title_stats_content">
+                  <div class="badge_title_stats_drops">
+                    <span class="progress_info_bold">3</span>
+                    <span class="progress_info">card drops remaining</span>
+                    <span class="card_drop_info_dialog_ctn">
+                      <div class="card_drop_info_dialog" id="card_drop_info_gamebadge_1493640_1_0" style="display: none;">
+                        <div class="card_drop_info_header">Card drops earned: 0</div>
+                        <div class="card_drop_info_body">You can get 3 more trading cards by playing Banishers: Ghosts of New Eden.</div>
+                      </div>
+                    </span>
+                  </div>
+                  <div class="badge_title_stats_playtime">0 hrs on record</div>
+                  <div class="badge_title_stats_cards">0 of 6 cards collected</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>"#;
+        let games = parse_badge_page(BANISHERS);
+        assert_eq!(games.len(), 1, "Banishers row must be discovered");
+        assert_eq!(games[0].app_id, 1493640);
+        assert_eq!(games[0].name, "Banishers: Ghosts of New Eden");
+        assert_eq!(games[0].cards_remaining, 3);
+        assert_eq!(games[0].hours_played, 0.0);
+        assert_eq!(games[0].badge_level, 0);
+        assert_eq!(badge_page_app_ids(BANISHERS), vec![1493640]);
+
+        // Markup-drift variant: no progress_info_bold number and a
+        // dialog body that does not carry the "by playing" phrase.
+        // The drops phrasing + badge title must still yield the game.
+        let drifted = BANISHERS
+            .replace(
+                "<span class=\"progress_info_bold\">3</span>\n                    <span class=\"progress_info\">card drops remaining</span>",
+                "<span class=\"progress_info\">3 card drops remaining</span>",
+            )
+            .replace(
+                "You can get 3 more trading cards by playing Banishers: Ghosts of New Eden.",
+                "Card drops are earned by playing this game.",
+            );
+        let games = parse_badge_page(&drifted);
+        assert_eq!(games.len(), 1, "drifted row must still be discovered");
+        assert_eq!(games[0].app_id, 1493640);
+        assert_eq!(games[0].cards_remaining, 3);
+        assert_eq!(games[0].name, "Banishers: Ghosts of New Eden");
+    }
+
+    #[test]
     fn badge_page_app_ids_include_exhausted_games() {
         // Discovery pagination keys on this: a page whose games all
         // exhausted their drops still reports its badge AppIDs, so
@@ -308,13 +447,34 @@ mod tests {
     #[test]
     fn ordering_applies_priority_then_orders() {
         let games = vec![
-            FarmGame { app_id: 10, name: "B".into(), hours_played: 1.0, cards_remaining: 5, badge_level: 0 },
-            FarmGame { app_id: 20, name: "A".into(), hours_played: 9.0, cards_remaining: 1, badge_level: 0 },
-            FarmGame { app_id: 30, name: "C".into(), hours_played: 0.0, cards_remaining: 3, badge_level: 0 },
+            FarmGame {
+                app_id: 10,
+                name: "B".into(),
+                hours_played: 1.0,
+                cards_remaining: 5,
+                badge_level: 0,
+            },
+            FarmGame {
+                app_id: 20,
+                name: "A".into(),
+                hours_played: 9.0,
+                cards_remaining: 1,
+                badge_level: 0,
+            },
+            FarmGame {
+                app_id: 30,
+                name: "C".into(),
+                hours_played: 0.0,
+                cards_remaining: 3,
+                badge_level: 0,
+            },
         ];
         let priority = BTreeSet::from([30]);
         let ordered = order_games(games, &[7], &priority); // NamesAscending
-        // Priority first (30), then the rest by name: A(20), B(10)
-        assert_eq!(ordered.iter().map(|g| g.app_id).collect::<Vec<_>>(), vec![30, 20, 10]);
+                                                           // Priority first (30), then the rest by name: A(20), B(10)
+        assert_eq!(
+            ordered.iter().map(|g| g.app_id).collect::<Vec<_>>(),
+            vec![30, 20, 10]
+        );
     }
 }

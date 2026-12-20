@@ -184,8 +184,8 @@ struct WebSessionInner {
 /// persistently throttled account (Tuesday) kept getting badge
 /// walks from both paths at base cadence. One latch per account,
 /// shared by both scrapers, survives remints and handle swaps.
-fn badge_backoff_map(
-) -> &'static Mutex<std::collections::HashMap<u64, (std::time::Instant, u32)>> {
+fn badge_backoff_map() -> &'static Mutex<std::collections::HashMap<u64, (std::time::Instant, u32)>>
+{
     static MAP: std::sync::OnceLock<
         Mutex<std::collections::HashMap<u64, (std::time::Instant, u32)>>,
     > = std::sync::OnceLock::new();
@@ -200,20 +200,43 @@ pub fn badge_backoff_until(steam_id: u64) -> Option<std::time::Instant> {
         .filter(|until| *until > std::time::Instant::now())
 }
 
+/// How long an expired latch entry keeps its 429 streak
+/// (audit-6): the deferred path only scrapes again AFTER the
+/// latch expires, so pruning expired entries before reading the
+/// streak reset it on every cycle — a persistently throttled
+/// account (Tuesday) scraped at the base cadence forever and the
+/// doubling never engaged. The streak now survives expiry for a
+/// day; a scrape that succeeds clears it outright, and an account
+/// left alone longer than the grace starts fresh.
+const BADGE_STREAK_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Ceiling for the latched badge-scrape backoff: 6 hours.
+const MAX_BADGE_BACKOFF_MINUTES: u64 = 360;
+
 /// Latch/extend the badge-scrape backoff after a 429: base
 /// `base_minutes`, doubling per consecutive 429, cap 6 h (never
 /// below the base). Returns the latched delay.
 pub fn note_badge_rate_limited(steam_id: u64, base_minutes: u8) -> std::time::Duration {
     let mut map = badge_backoff_map().lock_recover();
-    // Bound the map: expired latches are dead weight.
-    let now = std::time::Instant::now();
-    map.retain(|_, (until, _)| *until > now);
+    note_badge_rate_limited_in(&mut map, steam_id, base_minutes, std::time::Instant::now())
+}
+
+fn note_badge_rate_limited_in(
+    map: &mut std::collections::HashMap<u64, (std::time::Instant, u32)>,
+    steam_id: u64,
+    base_minutes: u8,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    // Bound the map without losing live streaks: an entry is dead
+    // weight only once its latch expired more than the grace ago.
+    map.retain(|_, (until, _)| *until + BADGE_STREAK_GRACE > now);
     let streak = map
         .get(&steam_id)
         .map(|(_, streak)| streak.saturating_add(1).min(16))
         .unwrap_or(1);
     let base = u64::from(base_minutes.max(1));
-    let delay_minutes = (base << streak.saturating_sub(1).min(4)).min(360.max(base));
+    let delay_minutes =
+        (base << streak.saturating_sub(1).min(4)).min(MAX_BADGE_BACKOFF_MINUTES.max(base));
     let delay = std::time::Duration::from_secs(delay_minutes.saturating_mul(60));
     map.insert(steam_id, (now + delay, streak));
     delay
@@ -321,6 +344,45 @@ fn new_session_id() -> String {
     }
     out.truncate(24);
     out
+}
+
+/// Cookie-jar bounds (audit-6): Steam sets a handful of small
+/// cookies; an unbounded jar let a hostile or broken endpoint
+/// grow it (and every later Cookie header) without limit. New
+/// names past the cap are refused; refreshing an existing cookie
+/// always works, so the session cookies Steam rotates keep
+/// updating. The two cookies the header builds itself are never
+/// stored from the wire.
+const MAX_COOKIES: usize = 64;
+const MAX_COOKIE_NAME_BYTES: usize = 128;
+const MAX_COOKIE_VALUE_BYTES: usize = 4096;
+
+fn absorb_cookie(cookies: &mut BTreeMap<String, String>, set_cookie: &str) {
+    // `name=value; Path=/; ...` — attributes after the first ';'
+    // are not part of the pair (and a bare pair is legal too).
+    let pair = set_cookie.split(';').next().unwrap_or_default();
+    let Some((name, value)) = pair.split_once('=') else {
+        return;
+    };
+    let (name, value) = (name.trim(), value.trim());
+    if name.is_empty()
+        || name.len() > MAX_COOKIE_NAME_BYTES
+        || value.len() > MAX_COOKIE_VALUE_BYTES
+        || name == "sessionid"
+        || name == "steamLoginSecure"
+        // A name carrying separators/control bytes could break the
+        // Cookie header apart when echoed back.
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'=' | b';' | b','))
+        || value.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
+    {
+        return;
+    }
+    if !cookies.contains_key(name) && cookies.len() >= MAX_COOKIES {
+        return;
+    }
+    cookies.insert(name.to_owned(), value.to_owned());
 }
 
 impl WebSession {
@@ -462,16 +524,10 @@ impl WebSession {
     }
 
     fn absorb_cookies(&self, response: &ureq::http::Response<impl Sized>) {
-        {
-            let mut cookies = self.inner.cookies.lock_recover();
-            for value in response.headers().get_all("set-cookie") {
-                if let Ok(text) = value.to_str() {
-                    if let Some((pair, _)) = text.split_once(';') {
-                        if let Some((name, val)) = pair.split_once('=') {
-                            cookies.insert(name.trim().to_owned(), val.trim().to_owned());
-                        }
-                    }
-                }
+        let mut cookies = self.inner.cookies.lock_recover();
+        for value in response.headers().get_all("set-cookie") {
+            if let Ok(text) = value.to_str() {
+                absorb_cookie(&mut cookies, text);
             }
         }
     }
@@ -529,7 +585,10 @@ impl WebSession {
                 note_badge_rate_limited(self.inner.steam_id, min_delay_after_block_minutes);
                 return None;
             }
-            if status != 200 {
+            if status != 200 || !Self::looks_logged_in(&body) {
+                // A dead session redirects /my/ to the login page:
+                // that is a failure, not an empty craftable set
+                // (and must not clear the 429 latch below).
                 return None;
             }
             extract_craftable_app_ids(&body, &mut result);
@@ -1007,11 +1066,14 @@ impl WebSession {
     /// (the community header shows the account's persona controls) rather
     /// than the sign-in page.
     pub fn looks_logged_in(body: &str) -> bool {
+        // Audit-6 (Banishers): badge rows and persona_name also
+        // appear on PUBLIC profile pages, so they never proved a
+        // live session — a dead cookie scraped the public badge
+        // list and discovery reported a successful 0 games. Only
+        // header elements Steam renders exclusively for the
+        // logged-in account count as proof.
         !body.contains("login_btn_signin")
-            && (body.contains("badge_row_inner")
-                || body.contains("persona_name")
-                || body.contains("header_notification")
-                || body.contains("account_pulldown"))
+            && (body.contains("account_pulldown") || body.contains("header_notification"))
     }
 }
 
@@ -1065,7 +1127,10 @@ fn extract_craftable_app_ids(body: &str, out: &mut std::collections::BTreeSet<u3
     }
 }
 
-fn badge_page_count(body: &str) -> u32 {
+/// Total badge pages per Steam's pagination links (1 when the
+/// page carries none — callers must not treat that as proof the
+/// list ends there; see the discovery walk).
+pub fn badge_page_count(body: &str) -> u32 {
     let mut max_page = 1u32;
     let mut rest = body;
     while let Some(pos) = rest.find("pagelink") {
@@ -1407,7 +1472,12 @@ mod tests {
     #[test]
     fn logged_in_detection() {
         assert!(WebSession::looks_logged_in(
-            "<div class='badge_row_inner'></div>"
+            "<a id='account_pulldown'>user</a><div class='badge_row_inner'></div>"
+        ));
+        // A public profile badge page (rows + persona, no account
+        // header) is NOT a logged-in session.
+        assert!(!WebSession::looks_logged_in(
+            "<div class='persona_name'>user</div><div class='badge_row_inner'></div>"
         ));
         assert!(!WebSession::looks_logged_in(
             "<a class='login_btn_signin'>Sign in</a>"
@@ -1689,5 +1759,57 @@ mod badge_page_count_tests {
         assert!(super::badge_backoff_until(id + 1).is_none());
         super::clear_badge_backoff(id);
         assert!(super::badge_backoff_until(id).is_none());
+    }
+
+    #[test]
+    fn audit6_badge_streak_survives_latch_expiry_and_caps_at_six_hours() {
+        // The deferred path (Tuesday): each scrape happens only
+        // after the previous latch expired. The streak must still
+        // double 60 -> 120 -> 240 -> 360 (cap), not reset to 60.
+        let mut map = std::collections::HashMap::new();
+        let t0 = std::time::Instant::now();
+        let mut now = t0;
+        for expected_minutes in [60u64, 120, 240, 360, 360] {
+            let delay = super::note_badge_rate_limited_in(&mut map, 42, 60, now);
+            assert_eq!(
+                delay,
+                std::time::Duration::from_secs(expected_minutes * 60),
+                "streak step at {now:?}"
+            );
+            // Next scrape just after this latch expires.
+            now += delay + std::time::Duration::from_secs(60);
+        }
+        // Left alone past the grace, the streak starts fresh.
+        now += super::BADGE_STREAK_GRACE + std::time::Duration::from_secs(60);
+        assert_eq!(
+            super::note_badge_rate_limited_in(&mut map, 42, 60, now),
+            std::time::Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn audit6_cookie_jar_is_capped_and_sanitized() {
+        let mut jar = std::collections::BTreeMap::new();
+        super::absorb_cookie(&mut jar, "steamCountry=ID; Path=/; Secure");
+        super::absorb_cookie(&mut jar, "bare=value");
+        assert_eq!(jar.get("steamCountry").map(String::as_str), Some("ID"));
+        assert_eq!(jar.get("bare").map(String::as_str), Some("value"));
+        // Session cookies are built by the header, never absorbed.
+        super::absorb_cookie(&mut jar, "sessionid=forged; Path=/");
+        super::absorb_cookie(&mut jar, "steamLoginSecure=forged; Path=/");
+        assert!(!jar.contains_key("sessionid"));
+        assert!(!jar.contains_key("steamLoginSecure"));
+        // Oversized / header-breaking pairs are refused.
+        super::absorb_cookie(&mut jar, &format!("big={}", "x".repeat(5000)));
+        super::absorb_cookie(&mut jar, "bad name=v; Path=/");
+        assert!(!jar.contains_key("big"));
+        assert_eq!(jar.len(), 2);
+        // Count cap: new names refused, refresh still works.
+        for i in 0..200 {
+            super::absorb_cookie(&mut jar, &format!("c{i}=v; Path=/"));
+        }
+        assert_eq!(jar.len(), super::MAX_COOKIES);
+        super::absorb_cookie(&mut jar, "steamCountry=US; Path=/");
+        assert_eq!(jar.get("steamCountry").map(String::as_str), Some("US"));
     }
 }

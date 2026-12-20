@@ -167,9 +167,24 @@ impl DiscoverySchedule {
     }
 }
 
+/// Creation-rollback identity claim (audit-6): a gated creation
+/// and a manual Start/Stop/config-save takeover race on the same
+/// handle. Exactly one side wins this claim — rollback may only
+/// delete files while it holds `RollbackClaimed`, and a manual
+/// takeover that wins first makes rollback keep the bot (and its
+/// files) untouched. A manual Start after rollback claimed is
+/// refused before it can touch any file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreationClaim {
+    Open,
+    TakenOver,
+    RollbackClaimed,
+}
+
 struct BotHandle {
     name: String,
     inner: Inner,
+    creation_claim: Mutex<CreationClaim>,
     paused: Mutex<bool>,
     /// Set when this handle was rolled back or deleted while a start
     /// may still be in flight: a retired handle persists nothing and
@@ -413,6 +428,7 @@ impl BotHandle {
                 config,
                 FakeSteamClient::default(),
             ))),
+            creation_claim: Mutex::new(CreationClaim::Open),
             paused: Mutex::new(false),
             retired: std::sync::atomic::AtomicBool::new(false),
             pause_gen: std::sync::atomic::AtomicU64::new(0),
@@ -460,6 +476,7 @@ impl BotHandle {
         Arc::new_cyclic(|weak| Self {
             name: name.clone(),
             inner: Inner::Live(Mutex::new(Bot::new(name, config, client))),
+            creation_claim: Mutex::new(CreationClaim::Open),
             paused: Mutex::new(false),
             retired: std::sync::atomic::AtomicBool::new(false),
             pause_gen: std::sync::atomic::AtomicU64::new(0),
@@ -662,14 +679,9 @@ impl BotHandle {
     }
 
     /// The lock-free, panic-guarded badge scrape for a job snapshot.
-    fn scrape_discovery(
-        &self,
-        job: &xrf_core::DiscoveryJob,
-    ) -> xrf_core::DiscoveryOutcome {
+    fn scrape_discovery(&self, job: &xrf_core::DiscoveryJob) -> xrf_core::DiscoveryOutcome {
         match &self.inner {
-            Inner::Fake(_) => {
-                xrf_core::Bot::<FakeSteamClient>::scrape_discovery_guarded(job)
-            }
+            Inner::Fake(_) => xrf_core::Bot::<FakeSteamClient>::scrape_discovery_guarded(job),
             #[cfg(feature = "steamkit")]
             Inner::Live(_) => {
                 xrf_core::Bot::<xrf_steam::SteamKitClient>::scrape_discovery_guarded(job)
@@ -797,11 +809,9 @@ impl BotHandle {
         let mut offer_ids: Vec<String> = Vec::new();
         let mut total: u64 = 0;
         for chunk in items.chunks(xrf_core::trading::MAX_ITEMS_PER_TRADE as usize) {
-            total = total.saturating_add(
-                chunk
-                    .iter()
-                    .fold(0u64, |acc, (_, amount)| acc.saturating_add(u64::from(*amount))),
-            );
+            total = total.saturating_add(chunk.iter().fold(0u64, |acc, (_, amount)| {
+                acc.saturating_add(u64::from(*amount))
+            }));
             let offer = build_trade_offer(chunk);
             let mut params = vec![
                 ("sessionid".to_owned(), session.session_id().to_owned()),
@@ -1473,7 +1483,7 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
         ));
         if handle.badge_rate_limited() {
             elog(&format!(
-                    "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {} minutes (MinFarmingDelayAfterBlock).",
+                    "Bot {}: badge discovery rate-limited; next discovery in {} minute(s) (429 backoff).",
                     handle.name,
                     handle.next_discovery_delay_minutes()
                 ));
@@ -1531,7 +1541,7 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
                         let interval = handle.discovery_note_result();
                         if handle.badge_rate_limited() {
                             elog(&format!(
-                                    "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {interval} minutes (MinFarmingDelayAfterBlock).",
+                                    "Bot {}: badge discovery rate-limited; next discovery in {interval} minute(s) (429 backoff).",
                                     handle.name
                                 ));
                         }
@@ -1589,7 +1599,7 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
                 let interval = handle.discovery_note_result();
                 if handle.badge_rate_limited() {
                     elog(&format!(
-                            "Bot {}: badge discovery rate-limited (HTTP 429); next discovery delayed {interval} minutes (MinFarmingDelayAfterBlock).",
+                            "Bot {}: badge discovery rate-limited; next discovery in {interval} minute(s) (429 backoff).",
                             handle.name
                         ));
                 }
@@ -1601,6 +1611,28 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
 /// Record a store-artwork miss, bounded: entries older than a day
 /// expire (the store may describe the app by then) and the map is
 /// capped oldest-first, so details polling cannot grow it forever.
+/// Claim artwork fetches for this call (audit-6 dedup):
+/// concurrent details polls for several bots used to fetch the
+/// same uncached app in parallel. Claimed ids are skipped by
+/// other calls (their artwork fills in on a later poll, from
+/// the cache) and released when this call's batch finishes.
+fn claim_image_fetches(
+    inflight: &mut std::collections::HashSet<u32>,
+    ids: impl IntoIterator<Item = u32>,
+    limit: usize,
+) -> Vec<u32> {
+    let mut claimed = Vec::new();
+    for id in ids {
+        if claimed.len() >= limit {
+            break;
+        }
+        if inflight.insert(id) {
+            claimed.push(id);
+        }
+    }
+    claimed
+}
+
 fn note_image_miss(misses: &mut std::collections::HashMap<u32, std::time::Instant>, app_id: u32) {
     const MAX_IMAGE_MISSES: usize = 4096;
     let now = std::time::Instant::now();
@@ -1843,7 +1875,15 @@ impl BotHandle {
             // serializes minutes of store fetches into its first
             // details calls after every restart), and the batch runs
             // in parallel so one slow app cannot serialize the rest.
-            let batch: Vec<u32> = miss_ids.into_iter().take(8).collect();
+            static IMAGE_INFLIGHT: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<u32>>,
+            > = std::sync::OnceLock::new();
+            let inflight = IMAGE_INFLIGHT
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let batch: Vec<u32> = {
+                let mut set = inflight.lock_recover();
+                claim_image_fetches(&mut set, miss_ids, 8)
+            };
             let results: Vec<(u32, Option<(String, String, String)>)> =
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = batch
@@ -1880,6 +1920,12 @@ impl BotHandle {
             }
             if fetched_any {
                 xrf_steam::app_id_cache::schedule_shared_save();
+            }
+            {
+                let mut set = inflight.lock_recover();
+                for id in &batch {
+                    set.remove(id);
+                }
             }
         }
         // The farming-game shape again, now with artwork (the plain
@@ -2105,6 +2151,10 @@ impl BotHandle {
     /// Bot::apply_config): used by config saves that changed nothing
     /// the logon depends on.
     fn apply_config(&self, cfg: xrf_config::BotConfig) {
+        // An in-place config save during a creation gate is a
+        // manual takeover: rollback must not delete the edited
+        // bot afterwards (audit-6).
+        let _ = self.claim_manual_takeover();
         // Only a credential-relevant change is a way out of the
         // InvalidPassword terminal state (the other is a manual
         // Start): an unrelated in-place save (idle games, persona)
@@ -2159,8 +2209,7 @@ impl BotHandle {
             .ok()
             .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
         if let Some((mtime, len)) = stamp {
-            if let Some((cached_mtime, cached_len, count)) = *self.bgr_count_cache.lock_recover()
-            {
+            if let Some((cached_mtime, cached_len, count)) = *self.bgr_count_cache.lock_recover() {
                 if cached_mtime == mtime && cached_len == len {
                     return count;
                 }
@@ -2894,10 +2943,8 @@ impl BotHandle {
                     }
                     if self.save_db(&db).is_ok() {
                         if let Some(tokens) = &tokens {
-                            *self.persisted_tokens.lock_recover() = Some((
-                                tokens.refresh_token.clone(),
-                                tokens.access_token.clone(),
-                            ));
+                            *self.persisted_tokens.lock_recover() =
+                                Some((tokens.refresh_token.clone(), tokens.access_token.clone()));
                         }
                     }
                 }
@@ -3048,6 +3095,39 @@ impl BotHandle {
         self.retired.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Claim this handle for a manual takeover (Start/Stop/
+    /// in-place config save). False when a creation rollback
+    /// already claimed it: the caller must not touch its files.
+    fn claim_manual_takeover(&self) -> bool {
+        let mut claim = self.creation_claim.lock_recover();
+        match *claim {
+            CreationClaim::RollbackClaimed => false,
+            _ => {
+                *claim = CreationClaim::TakenOver;
+                true
+            }
+        }
+    }
+
+    /// Claim this handle for creation rollback. False when a
+    /// manual takeover (or an earlier rollback) already owns it.
+    fn claim_rollback(&self) -> bool {
+        let mut claim = self.creation_claim.lock_recover();
+        match *claim {
+            CreationClaim::Open => {
+                *claim = CreationClaim::RollbackClaimed;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Undo a rollback claim because the bot turned out to be
+    /// logged on: it is kept, as a manual takeover would keep it.
+    fn keep_after_rollback_claim(&self) {
+        *self.creation_claim.lock_recover() = CreationClaim::TakenOver;
+    }
+
     fn set_stopped_by_user(&self, stopped: bool) {
         let _db_guard = self.db_guard();
         let mut db = self.load_db();
@@ -3065,6 +3145,15 @@ impl BotHandle {
     /// Explicit user Start (IPC/XRF-ui Start, or the START command):
     /// clears the marker, then starts like any other start.
     fn start_by_user(&self) -> Result<String, String> {
+        // Audit-6: win the creation claim before touching any
+        // file, or a creation rollback in flight could delete a
+        // bot this Start just logged on.
+        if !self.claim_manual_takeover() {
+            return Err(format!(
+                "Bot {} creation is being rolled back because it could not connect; create it again to retry.",
+                self.name
+            ));
+        }
         self.set_stopped_by_user(false);
         // A manual Start is an explicit retry request: it also
         // clears the InvalidPassword terminal latch. Bumping the
@@ -3079,6 +3168,11 @@ impl BotHandle {
     /// stops the bot, then records the marker so the bot stays down
     /// across process restarts until it is started again.
     fn stop_by_user(&self) -> Result<String, String> {
+        // A manual Stop is a takeover too (the watcher already
+        // treated it as one; the gate path now agrees). When a
+        // rollback already claimed the bot, still stop it, but
+        // do not write the marker into files being deleted.
+        let taken_over = self.claim_manual_takeover();
         // Record the intent FIRST (marker + epoch bump): a
         // background start spawned just before this Stop rechecks
         // both inside the start and must not override it, and the
@@ -3086,7 +3180,9 @@ impl BotHandle {
         // an in-flight Guard-parked logon to conclude.
         self.start_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.set_stopped_by_user(true);
+        if taken_over {
+            self.set_stopped_by_user(true);
+        }
         self.stop_inner()
     }
 
@@ -3603,6 +3699,14 @@ impl BotHandle {
             let _db_guard = self.db_guard();
             let mut db = self.load_db();
             for key in keys {
+                if key.len() > MAX_BGR_KEY_BYTES {
+                    return Err("Invalid key: too long.".into());
+                }
+                if db.games_to_redeem_in_background.len() >= MAX_BGR_QUEUE {
+                    return Err(format!(
+                        "Background redeemer queue is full ({MAX_BGR_QUEUE} keys); clear it before queueing more."
+                    ));
+                }
                 if !db
                     .games_to_redeem_in_background
                     .iter()
@@ -3886,9 +3990,7 @@ impl BotHandle {
             && self.config_snapshot().enabled
         {
             let guard = STEAM_LOGIN_CLAIM_LOCK.lock_recover();
-            if let Some(owner) =
-                duplicate_steam_login_owner(&self.config_dir, &self.name, value)
-            {
+            if let Some(owner) = duplicate_steam_login_owner(&self.config_dir, &self.name, value) {
                 return Err(format!(
                     "SteamLogin {value} is already used by bot {owner}; two bots cannot share one Steam account."
                 ));
@@ -5063,7 +5165,8 @@ fn elog(message: &str) {
 }
 
 /// Process-level action requested over IPC (ASF's Exit/Restart):
-/// 0 = none, 1 = exit, 2 = restart (re-exec self, then exit).
+/// 0 = none, 1 = exit, 2 = restart (re-exec self, then exit),
+/// 3 = IPC server failure (clean shutdown, exit nonzero).
 static PROCESS_ACTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn request_process_action(action: u8) {
@@ -5194,11 +5297,7 @@ static STEAM_LOGIN_CLAIM_LOCK: Mutex<()> = Mutex::new(());
 /// runtime. A disabled duplicate stays allowed: the panel copy
 /// flow parks a copy under a new name before its login is edited,
 /// and only enabling it (login still duplicated) is harmful.
-fn duplicate_steam_login_owner(
-    config_dir: &Path,
-    self_name: &str,
-    login: &str,
-) -> Option<String> {
+fn duplicate_steam_login_owner(config_dir: &Path, self_name: &str, login: &str) -> Option<String> {
     let login = login.trim();
     if login.is_empty() {
         return None;
@@ -5259,7 +5358,66 @@ fn mask_secret_fields(value: &mut serde_json::Value, fields: &[&str]) {
                 }
             }
         }
+        // Audit-6: WebProxy itself can embed credentials
+        // (http://user:pass@host:port) — mask the userinfo too,
+        // keeping scheme/host/port visible for the config editor.
+        if let Some(slot) = obj.get_mut("WebProxy") {
+            if let Some(url) = slot.as_str() {
+                let masked = mask_proxy_userinfo(url);
+                if masked != url {
+                    *slot = serde_json::Value::String(masked);
+                }
+            }
+        }
     }
+}
+
+/// Byte range of the userinfo (`user[:pass]@`) in a proxy URL,
+/// when present. The authority ends at the first `/`, `?` or
+/// `#`; userinfo is everything before its last `@`.
+fn proxy_userinfo_range(url: &str) -> Option<(usize, usize)> {
+    let authority_start = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map(|i| authority_start + i)
+        .unwrap_or(url.len());
+    let authority = &url[authority_start..authority_end];
+    let at = authority.rfind('@')?;
+    if at == 0 {
+        return None;
+    }
+    Some((authority_start, authority_start + at))
+}
+
+fn mask_proxy_userinfo(url: &str) -> String {
+    match proxy_userinfo_range(url) {
+        Some((start, end)) => format!("{}{}{}", &url[..start], MASKED_SECRET, &url[end..]),
+        None => url.to_owned(),
+    }
+}
+
+/// True when a posted WebProxy carries the masked-userinfo
+/// placeholder (a config-editor round-trip).
+fn proxy_userinfo_masked(url: &str) -> bool {
+    proxy_userinfo_range(url)
+        .map(|(start, end)| &url[start..end] == MASKED_SECRET)
+        .unwrap_or(false)
+}
+
+/// Substitute the stored userinfo back into a posted WebProxy
+/// whose userinfo is the mask. `None` when the stored value has
+/// no userinfo to restore (the placeholder must never be saved
+/// as a real credential).
+fn restore_proxy_userinfo(posted: &str, stored: Option<&str>) -> Option<String> {
+    let (start, end) = proxy_userinfo_range(posted)?;
+    let stored = stored?;
+    let (s_start, s_end) = proxy_userinfo_range(stored)?;
+    Some(format!(
+        "{}{}{}",
+        &posted[..start],
+        &stored[s_start..s_end],
+        &posted[end..]
+    ))
 }
 
 fn is_masked(value: Option<&serde_json::Value>) -> bool {
@@ -5311,6 +5469,32 @@ fn stored_bot_config_by_login(config_dir: &Path, login: &str) -> Option<xrf_conf
         }
     }
     None
+}
+
+/// Background-redeemer queue bounds (audit-6): the panel save
+/// accepted an unbounded queue of unbounded strings into the
+/// bot database. Product keys and game names are short; the
+/// caps are generous for any real queue.
+const MAX_BGR_QUEUE: usize = 10_000;
+const MAX_BGR_KEY_BYTES: usize = 128;
+const MAX_BGR_NAME_BYTES: usize = 512;
+
+fn validate_bgr_queue(games: &[(String, String)]) -> Result<(), String> {
+    if games.len() > MAX_BGR_QUEUE {
+        return Err(format!(
+            "Too many queued keys: {} given, at most {MAX_BGR_QUEUE} in the background redeemer queue.",
+            games.len()
+        ));
+    }
+    for (key, name) in games {
+        if key.is_empty() || key.len() > MAX_BGR_KEY_BYTES {
+            return Err("Invalid queued key: empty or too long.".into());
+        }
+        if name.len() > MAX_BGR_NAME_BYTES {
+            return Err("Invalid queued game name: too long.".into());
+        }
+    }
+    Ok(())
 }
 
 /// ASF's release version, for the IPC version field (crate version).
@@ -5422,19 +5606,54 @@ fn refresh_token_bound_to(bound_account: Option<&str>, login: Option<&str>) -> b
     }
 }
 
+/// What a creation rollback did (audit-6): callers must not
+/// report "not added" for a bot that was kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RollbackOutcome {
+    /// Files removed (or a newer bot owns the name): not added.
+    RolledBack,
+    /// A manual Start/Stop/save took over, or the bot is logged
+    /// on: kept untouched, files included.
+    Kept,
+    /// Already retired by delete/replace/rename: that operation
+    /// owns the files; rollback touched nothing.
+    Superseded,
+}
+
 /// Undo a gated bot creation that never connected: stop the bot,
 /// unregister it and delete its config/token/database files, so the
 /// bot list and the config directory look like it was never added.
+/// Identity/generation guard (audit-6): never delete a bot a
+/// manual Start restarted or that is already logged on — the
+/// creation claim decides the race atomically.
 fn rollback_new_bot(
     handles: &std::sync::Mutex<Vec<std::sync::Arc<BotHandle>>>,
     config_dir: &std::path::Path,
     name: &str,
     handle: &BotHandle,
-) {
+) -> RollbackOutcome {
     // Serialize against a recreate/upsert/delete of the same name
     // so file removal cannot race the new bot files.
     let name_lock = bot_name_lock(name);
     let _name_guard = name_lock.lock_recover();
+    if handle.is_retired() {
+        return RollbackOutcome::Superseded;
+    }
+    if !handle.claim_rollback() {
+        elog(&format!(
+            "Bot {name} creation rollback skipped: the bot was started, stopped or edited manually meanwhile; it is kept."
+        ));
+        return RollbackOutcome::Kept;
+    }
+    if handle.is_running() {
+        // The gate start (or a manual one) connected after all:
+        // a logged-on bot's files are never rollback fodder.
+        handle.keep_after_rollback_claim();
+        elog(&format!(
+            "Bot {name} creation rollback skipped: the bot connected meanwhile; it is kept."
+        ));
+        return RollbackOutcome::Kept;
+    }
     // Retire first: a start still in flight for this bot must not
     // persist session files or arm its loop once it finishes (the
     // start path checks the flag, under the db lock taken below).
@@ -5462,7 +5681,7 @@ fn rollback_new_bot(
             elog(&format!(
                 "Bot {name} creation rolled back, but a new bot already owns the name; its files were left untouched."
             ));
-            return;
+            return RollbackOutcome::RolledBack;
         }
     }
     let _db_guard = handle.db_guard();
@@ -5480,6 +5699,7 @@ fn rollback_new_bot(
     elog(&format!(
         "Bot {name} creation rolled back: it could not connect, so it was not added."
     ));
+    RollbackOutcome::RolledBack
 }
 
 /// The BotConfig fields a Steam logon itself is built from: the
@@ -5609,7 +5829,13 @@ impl IpcBotApi for IpcBots {
         // for a panel copy under a new name, the stored bot with
         // the same SteamLogin. A mask with no source is an error:
         // the placeholder itself must never be saved as a secret.
-        if BOT_SECRET_FIELDS.iter().any(|f| is_masked(config.get(f))) {
+        if BOT_SECRET_FIELDS.iter().any(|f| is_masked(config.get(f)))
+            || config
+                .get("WebProxy")
+                .and_then(|v| v.as_str())
+                .map(proxy_userinfo_masked)
+                .unwrap_or(false)
+        {
             let login = config
                 .get("SteamLogin")
                 .and_then(|v| v.as_str())
@@ -5634,6 +5860,28 @@ impl IpcBotApi for IpcBots {
                 ("SteamTradeToken", &source.steam_trade_token),
                 ("WebProxyPassword", &source.web_proxy_password),
             ];
+            // Masked WebProxy userinfo restores from the source
+            // bot's stored proxy URL (audit-6).
+            if let Some(posted) = config
+                .get("WebProxy")
+                .and_then(|v| v.as_str())
+                .filter(|url| proxy_userinfo_masked(url))
+                .map(str::to_owned)
+            {
+                match restore_proxy_userinfo(&posted, source.web_proxy_text.as_deref()) {
+                    Some(restored) => {
+                        if let Some(obj) = config.as_object_mut() {
+                            obj.insert("WebProxy".into(), serde_json::Value::String(restored));
+                        }
+                    }
+                    None => {
+                        return Err(
+                            "Masked WebProxy credentials were posted but no existing bot config holds the real values; enter the actual proxy URL."
+                                .into(),
+                        );
+                    }
+                }
+            }
             if let Some(obj) = config.as_object_mut() {
                 for (field, value) in secrets {
                     if is_masked(obj.get(field)) {
@@ -5751,19 +5999,15 @@ impl IpcBotApi for IpcBots {
             {
                 let _claim_guard = STEAM_LOGIN_CLAIM_LOCK.lock_recover();
                 if let Some(login) = cfg.steam_login.as_deref().filter(|_| cfg.enabled) {
-                    if let Some(owner) =
-                        duplicate_steam_login_owner(&self.config_dir, name, login)
+                    if let Some(owner) = duplicate_steam_login_owner(&self.config_dir, name, login)
                     {
                         return Err(format!(
                             "SteamLogin {login} is already used by bot {owner}; two bots cannot share one Steam account."
                         ));
                     }
                 }
-                xrf_config::atomic_write(
-                    &self.config_dir.join(format!("{name}.json")),
-                    &save_text,
-                )
-                .map_err(|e| format!("Couldn't save the config for {name}: {e}"))?;
+                xrf_config::atomic_write(&self.config_dir.join(format!("{name}.json")), &save_text)
+                    .map_err(|e| format!("Couldn't save the config for {name}: {e}"))?;
             }
             // A brand-new bot (no handle registered under this name) is
             // gated on its first logon, per the user's request: the create
@@ -6031,7 +6275,12 @@ impl IpcBotApi for IpcBots {
                                             elog(&format!(
                                             "Bot {name} first logon failed after the Steam Guard wait ({reason}); rolling the creation back."
                                         ));
-                                            rollback_new_bot(&handles, &config_dir, &name, &handle);
+                                            let _ = rollback_new_bot(
+                                                &handles,
+                                                &config_dir,
+                                                &name,
+                                                &handle,
+                                            );
                                             return;
                                         }
                                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -6039,7 +6288,7 @@ impl IpcBotApi for IpcBots {
                                                 && !handle.is_stopped_by_user()
                                                 && !handle.is_running()
                                             {
-                                                rollback_new_bot(
+                                                let _ = rollback_new_bot(
                                                     &handles,
                                                     &config_dir,
                                                     &name,
@@ -6059,7 +6308,7 @@ impl IpcBotApi for IpcBots {
                                                 elog(&format!(
                                                 "Bot {name} Steam Guard wait abandoned; rolling the creation back."
                                             ));
-                                                rollback_new_bot(
+                                                let _ = rollback_new_bot(
                                                     &handles,
                                                     &config_dir,
                                                     &name,
@@ -6075,14 +6324,27 @@ impl IpcBotApi for IpcBots {
                         Ok(true)
                     }
                     Err(reason) if reason == "timeout" => {
-                        rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
-                        Err(format!(
-                        "Timed out waiting for bot {name} to connect (Steam Guard not completed in time). The bot was not added."
-                    ))
+                        // Kept = manual takeover / connected
+                        // meanwhile: the bot exists, so the create
+                        // call must not claim it was not added.
+                        if rollback_new_bot(&self.handles, &self.config_dir, name, &handle)
+                            == RollbackOutcome::Kept
+                        {
+                            Ok(true)
+                        } else {
+                            Err(format!(
+                                "Timed out waiting for bot {name} to connect (Steam Guard not completed in time). The bot was not added."
+                            ))
+                        }
                     }
                     Err(reason) => {
-                        rollback_new_bot(&self.handles, &self.config_dir, name, &handle);
-                        Err(reason)
+                        if rollback_new_bot(&self.handles, &self.config_dir, name, &handle)
+                            == RollbackOutcome::Kept
+                        {
+                            Ok(true)
+                        } else {
+                            Err(reason)
+                        }
                     }
                 }
             }
@@ -6195,11 +6457,12 @@ impl IpcBotApi for IpcBots {
     fn log_entries(&self) -> Vec<(u64, u64, String)> {
         LOG_BUFFER.lock_recover().iter().cloned().collect()
     }
-    fn log_entries_since(&self, seq: u64) -> Vec<(u64, u64, String)> {
+    fn log_entries_since(&self, seq: u64, limit: usize) -> Vec<(u64, u64, String)> {
         LOG_BUFFER
             .lock_recover()
             .iter()
             .filter(|e| e.0 > seq)
+            .take(limit)
             .cloned()
             .collect()
     }
@@ -6256,6 +6519,11 @@ impl IpcBotApi for IpcBots {
         if GLOBAL_SECRET_FIELDS
             .iter()
             .any(|f| is_masked(config.get(f)))
+            || config
+                .get("WebProxy")
+                .and_then(|v| v.as_str())
+                .map(proxy_userinfo_masked)
+                .unwrap_or(false)
         {
             let stored = {
                 let cache = self.global_config.lock_recover();
@@ -6294,6 +6562,27 @@ impl IpcBotApi for IpcBots {
                         "Enter the actual IPC password to change IPCPasswordFormat; a masked password cannot be rehashed."
                             .into(),
                     );
+                }
+            }
+            if let Some(posted) = config
+                .get("WebProxy")
+                .and_then(|v| v.as_str())
+                .filter(|url| proxy_userinfo_masked(url))
+                .map(str::to_owned)
+            {
+                let stored_proxy = stored.get("WebProxy").and_then(|v| v.as_str());
+                match restore_proxy_userinfo(&posted, stored_proxy) {
+                    Some(restored) => {
+                        if let Some(obj) = config.as_object_mut() {
+                            obj.insert("WebProxy".into(), serde_json::Value::String(restored));
+                        }
+                    }
+                    None => {
+                        return Err(
+                            "Masked WebProxy credentials were posted but no stored global config holds the real values; enter the actual proxy URL."
+                                .into(),
+                        );
+                    }
                 }
             }
             if let Some(obj) = config.as_object_mut() {
@@ -6650,6 +6939,7 @@ impl IpcBotApi for IpcBots {
         name: &str,
         games: Vec<(String, String)>,
     ) -> Result<bool, String> {
+        validate_bgr_queue(&games)?;
         let h = self
             .find(name)
             .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
@@ -6704,11 +6994,7 @@ struct MaData {
 /// account. Unknown on either side is not a mismatch: minimal
 /// maFiles without account fields, and bots whose login/SteamID
 /// is not known yet, keep working as before.
-fn ma_binding_error(
-    ma: &MaData,
-    login: Option<&str>,
-    steam_id: Option<u64>,
-) -> Option<String> {
+fn ma_binding_error(ma: &MaData, login: Option<&str>, steam_id: Option<u64>) -> Option<String> {
     if let (Some(ma_account), Some(login)) = (&ma.account_name, login) {
         let login = login.trim();
         if !login.is_empty() && !ma_account.eq_ignore_ascii_case(login) {
@@ -6867,7 +7153,7 @@ fn early_exit_text(args: &[String]) -> Option<String> {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         return Some(format!(
-            "XinuRustyFarm {VERSION}\n\nUsage: xrfarm [--live] [--config <dir>] [--dry-run] [--once] [--guard-code <code>]\n  --live          connect bots to Steam (default: dry-run posture)\n  --config <dir>  config directory (default: ./config)\n  --dry-run       never connect, even with --live\n  --once          start, report status, exit\n  --version       print version and exit"
+            "XinuRustyFarm {VERSION}\n\nUsage: xrfarm [--live] [--config <dir>] [--dry-run] [--once] [--guard-code <code>]\n  --live          connect bots to Steam (default: dry-run posture)\n  --config <dir>  config directory (default: ./config)\n  --dry-run       never connect, even with --live\n  --once          start, report status, exit\n  --guard-code    Steam Guard code (visible in ps; prefer XRF_GUARD_CODE_FILE)\n  --version       print version and exit"
         ));
     }
     None
@@ -6887,6 +7173,13 @@ async fn main() {
     let once = args.iter().any(|a| a == "--once");
     let live = args.iter().any(|a| a == "--live") && !dry_run;
     let guard_code = arg_value(&args, "--guard-code");
+    if guard_code.is_some() {
+        // Audit-6: argv is world-readable via ps//proc on Linux.
+        // The code-file alternative already exists; point at it.
+        eprintln!(
+            "WARNING: --guard-code puts the Steam Guard code in the process argument list, visible to other local users (ps). Prefer XRF_GUARD_CODE_FILE=<path> (the file may contain {{login}}) or entering the code in the panel."
+        );
+    }
 
     let _ = PROCESS_START.set(std::time::Instant::now());
     if let Err(e) = ensure_config_dir(&config_dir) {
@@ -7063,11 +7356,40 @@ async fn main() {
                 "IPC listening on {bind_addr} (loopback only: no IPC password set). Set an IPC password in the panel and restart XRFarm to allow remote access."
             );
         }
-        Some(tokio::spawn(async move {
-            if let Err(e) = xrf_ipc::serve(bind_addr, state).await {
-                eprintln!("IPC server error: {e}");
-            }
-        }))
+        // Audit-6: bind BEFORE any bot starts and exit nonzero
+        // on failure. The old spawn-and-log shape left a
+        // panel-less process that systemd saw as healthy, so
+        // nothing ever restarted it. --once keeps the old
+        // background shape: it is a one-shot diagnostic that
+        // must not wait out the bind retry or die because a
+        // real instance already holds the port.
+        if once {
+            Some(tokio::spawn(async move {
+                if let Err(e) = xrf_ipc::serve(bind_addr, state).await {
+                    eprintln!("IPC server error: {e}");
+                }
+            }))
+        } else {
+            let listener = match xrf_ipc::bind_ipc(bind_addr).await {
+                Ok(listener) => listener,
+                Err(e) => {
+                    eprintln!(
+                        "FATAL: couldn't bind the IPC panel on {bind_addr}: {e}. Refusing to start panel-less; is another XRFarm already running?"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            spawn_service_watchdog();
+            Some(tokio::spawn(async move {
+                if let Err(e) = xrf_ipc::serve_listener(listener, state).await {
+                    eprintln!("IPC server error: {e}");
+                    // A dead panel is a dead service: shut down
+                    // (bots stopped cleanly) and exit nonzero so
+                    // the supervisor restarts us.
+                    request_process_action(3);
+                }
+            }))
+        }
     };
     let mut starters: Vec<(String, Arc<BotHandle>)> = Vec::new();
     for (name, mut cfg) in load_bots(&config_dir) {
@@ -7196,6 +7518,10 @@ async fn main() {
     for h in &shutdown_handles {
         let _ = h.stop_inner();
     }
+    if process_action == 3 {
+        elog("IPC server failed; exiting nonzero for the supervisor to restart the service.");
+        std::process::exit(1);
+    }
     if process_action == 2 {
         // Under systemd (INVOCATION_ID is set), a spawned child dies with
         // this process's cgroup when we exit, so Restart would kill the
@@ -7222,6 +7548,56 @@ async fn main() {
     let _ = BotState::Stopped;
 }
 
+/// systemd service watchdog (audit-6): when the unit sets
+/// WatchdogSec (WATCHDOG_USEC + NOTIFY_SOCKET in the
+/// environment), ping WATCHDOG=1 at half the interval and
+/// announce READY=1 once the IPC panel is bound. Without those
+/// variables this is a no-op — no unit file ships in the repo,
+/// so nothing changes for installs that do not opt in.
+fn spawn_service_watchdog() {
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let watchdog_usec = std::env::var("WATCHDOG_USEC")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|usec| *usec > 0);
+    std::thread::spawn(move || {
+        sd_notify(&socket, "READY=1");
+        let Some(usec) = watchdog_usec else { return };
+        let interval = std::time::Duration::from_micros((usec / 2).max(1_000_000));
+        loop {
+            std::thread::sleep(interval);
+            sd_notify(&socket, "WATCHDOG=1");
+        }
+    });
+}
+
+/// One sd_notify datagram (filesystem or abstract socket path).
+fn sd_notify(socket: &std::ffi::OsStr, message: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(datagram) = std::os::unix::net::UnixDatagram::unbound() else {
+            return;
+        };
+        let bytes = socket.as_bytes();
+        let addr = if let Some(name) = bytes.strip_prefix(b"@") {
+            std::os::unix::net::SocketAddr::from_abstract_name(name)
+        } else {
+            std::os::unix::net::SocketAddr::from_pathname(socket)
+        };
+        if let Ok(addr) = addr {
+            let _ = datagram.send_to_addr(message.as_bytes(), &addr);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, message);
+    }
+}
+
 /// Wait for Ctrl-C or an IPC-requested process action (Exit/Restart).
 /// Returns the PROCESS_ACTION value (0 = plain Ctrl-C shutdown).
 async fn wait_for_shutdown() -> u8 {
@@ -7244,9 +7620,8 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        discovery_offset_secs, early_exit_text, ensure_config_dir, redeem_switches, BotHandle,
-        DiscoverySchedule, VERSION,
-        LifecycleState,
+        discovery_offset_secs, early_exit_text, ensure_config_dir, redeem_switches,
+        rollback_new_bot, BotHandle, DiscoverySchedule, LifecycleState, RollbackOutcome, VERSION,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -7339,12 +7714,8 @@ mod tests {
         assert!(crate::ma_binding_error(&ma, Some("alice"), None).is_none());
         assert!(crate::ma_binding_error(&ma, Some("ALICE"), None).is_none());
         assert!(crate::ma_binding_error(&ma, Some("bob"), None).is_some());
-        assert!(
-            crate::ma_binding_error(&ma, None, Some(76561198000000001)).is_some()
-        );
-        assert!(
-            crate::ma_binding_error(&ma, None, Some(76561198000000000)).is_none()
-        );
+        assert!(crate::ma_binding_error(&ma, None, Some(76561198000000001)).is_some());
+        assert!(crate::ma_binding_error(&ma, None, Some(76561198000000000)).is_none());
         // Minimal maFile without account fields binds to anything.
         let bare = crate::ma_data_from_json(&serde_json::json!({
             "shared_secret": "c2VjcmV0"
@@ -7433,6 +7804,38 @@ mod tests {
         // The marker is really on disk, in the bot database.
         let db = xrf_config::database::BotDatabase::load(&dir.join("StopMark.db")).unwrap();
         assert!(db.stopped_by_user);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit6_rollback_never_deletes_manually_started_or_logged_bot() {
+        // Manual Start wins the claim: rollback keeps bot + files.
+        let (handle, dir) = temp_handle("RollbackKept");
+        std::fs::write(dir.join("RollbackKept.json"), "{}").unwrap();
+        handle.start_by_user().unwrap();
+        assert!(handle.is_running());
+        let handles = std::sync::Mutex::new(vec![handle.clone()]);
+        assert_eq!(
+            rollback_new_bot(&handles, &dir, "RollbackKept", &handle),
+            RollbackOutcome::Kept
+        );
+        assert!(dir.join("RollbackKept.json").exists());
+        assert_eq!(handles.lock_recover().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Rollback wins the claim: files go, and a manual Start
+        // afterwards is refused instead of resurrecting files.
+        let (handle, dir) = temp_handle("RollbackGone");
+        std::fs::write(dir.join("RollbackGone.json"), "{}").unwrap();
+        let handles = std::sync::Mutex::new(vec![handle.clone()]);
+        assert_eq!(
+            rollback_new_bot(&handles, &dir, "RollbackGone", &handle),
+            RollbackOutcome::RolledBack
+        );
+        assert!(!dir.join("RollbackGone.json").exists());
+        assert!(handles.lock_recover().is_empty());
+        assert!(handle.start_by_user().is_err());
+        assert!(!dir.join("RollbackGone.db").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8330,10 +8733,8 @@ mod tests {
         // Audit-4 lockout: posting the internal stored-form flag
         // with a plain password and a hashed format used to store
         // the password unhashed, after which nothing could verify.
-        let dir = std::env::temp_dir().join(format!(
-            "xrfarm-global-flag-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-global-flag-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ipc = ipc_bots(dir.clone(), Vec::new());
@@ -8385,6 +8786,56 @@ mod tests {
         assert!(!crate::refresh_token_bound_to(Some("pemboy004"), None));
         // Legacy unbound token: presented once, bound on success.
         assert!(crate::refresh_token_bound_to(None, Some("anyone")));
+    }
+
+    #[test]
+    fn audit6_webproxy_userinfo_masked_and_restored() {
+        let url = "http://alice:s3cret@proxy.example:8080";
+        let masked = crate::mask_proxy_userinfo(url);
+        assert_eq!(
+            masked,
+            format!("http://{}@proxy.example:8080", crate::MASKED_SECRET)
+        );
+        assert!(crate::proxy_userinfo_masked(&masked));
+        assert_eq!(
+            crate::restore_proxy_userinfo(&masked, Some(url)).as_deref(),
+            Some(url)
+        );
+        // No userinfo: untouched; no stored userinfo: no restore.
+        assert_eq!(
+            crate::mask_proxy_userinfo("http://proxy.example:8080"),
+            "http://proxy.example:8080"
+        );
+        assert_eq!(
+            crate::restore_proxy_userinfo(&masked, Some("http://proxy.example:8080")),
+            None
+        );
+        // Config output masking covers the WebProxy field itself.
+        let mut value = serde_json::json!({"WebProxy": url});
+        crate::mask_secret_fields(&mut value, crate::BOT_SECRET_FIELDS);
+        assert_eq!(value["WebProxy"], masked);
+    }
+
+    #[test]
+    fn audit6_bgr_queue_and_artwork_claim_are_bounded() {
+        assert!(crate::validate_bgr_queue(&[("ABCDE-12345".into(), "Game".into())]).is_ok());
+        assert!(crate::validate_bgr_queue(&[("".into(), "Game".into())]).is_err());
+        assert!(crate::validate_bgr_queue(&[("k".repeat(129), "Game".into())]).is_err());
+        let huge: Vec<(String, String)> = (0..=crate::MAX_BGR_QUEUE)
+            .map(|i| (format!("key{i}"), "Game".into()))
+            .collect();
+        assert!(crate::validate_bgr_queue(&huge).is_err());
+
+        let mut inflight = std::collections::HashSet::new();
+        assert_eq!(
+            crate::claim_image_fetches(&mut inflight, [1, 2, 3], 2),
+            vec![1, 2]
+        );
+        // Already-claimed ids are skipped by the next caller.
+        assert_eq!(
+            crate::claim_image_fetches(&mut inflight, [1, 2, 3], 2),
+            vec![3]
+        );
     }
 
     #[test]

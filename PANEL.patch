@@ -112,10 +112,10 @@ index 9bd88fb..98695f9 100644
        "version": "1.2.0",
        "resolved": "https://registry.npmjs.org/hyperdyperid/-/hyperdyperid-1.2.0.tgz",
 diff --git a/package.json b/package.json
-index 4c4e826..d1b9906 100644
+index 4c4e826..ab5dac7 100644
 --- a/package.json
 +++ b/package.json
-@@ -1,15 +1,19 @@
+@@ -1,15 +1,20 @@
  {
 -  "name": "asf-ui",
 +  "name": "xrf-ui",
@@ -133,12 +133,13 @@ index 4c4e826..d1b9906 100644
 -    "deploy": "webpack --config webpack/config.deploy.js"
 +    "deploy": "webpack --config webpack/config.deploy.js",
 +    "test:panel-audit4": "node scripts/checkPanelAudit4.js",
-+    "test": "npm run test:mass-editor && npm run test:panel-audit4 && npm run test:panel-audit5",
-+    "test:panel-audit5": "node scripts/checkPanelAudit5.js"
++    "test": "npm run test:mass-editor && npm run test:panel-audit4 && npm run test:panel-audit5 && npm run test:panel-audit6",
++    "test:panel-audit5": "node scripts/checkPanelAudit5.js",
++    "test:panel-audit6": "node scripts/checkPanelAudit6.js"
    },
    "private": true,
    "devDependencies": {
-@@ -41,14 +45,12 @@
+@@ -41,14 +46,12 @@
    },
    "dependencies": {
      "@fortawesome/fontawesome-svg-core": "6.7.2",
@@ -582,10 +583,10 @@ index 0000000..0b7b1f3
 +});
 diff --git a/scripts/checkPanelAudit5.js b/scripts/checkPanelAudit5.js
 new file mode 100644
-index 0000000..2c78bb4
+index 0000000..84aa59b
 --- /dev/null
 +++ b/scripts/checkPanelAudit5.js
-@@ -0,0 +1,674 @@
+@@ -0,0 +1,678 @@
 +// Regression checks for the audit-5 panel batch:
 +// - HTTP timeouts on every request path;
 +// - unsaved-edits guard on modal close/Escape/nav, non-mutating
@@ -731,7 +732,7 @@ index 0000000..2c78bb4
 +async function testFields() {
 +  const Input = loadComponent(
 +    'src/components/Config/Fields/Input.vue',
-+    'const InputLabel = {}; const InputDescription = {}; const validator = {};',
++    'const InputLabel = {}; const InputDescription = {}; const validateFieldValue = () => [];',
 +  );
 +  global.__Input = Input;
 +  const InputString = loadComponent(
@@ -757,7 +758,7 @@ index 0000000..2c78bb4
 +  check('field resyncs to default when key removed', field.value === '');
 +  field.$destroy();
 +
-+  const validatorStub = 'const validator = { uint32: () => [], string: () => [] };';
++  const validatorStub = 'const validateFieldValue = () => [];';
 +  const InputTag = loadComponent(
 +    'src/components/Config/Fields/InputTag.vue',
 +    `const Input = global.__Input; ${validatorStub}`,
@@ -785,9 +786,13 @@ index 0000000..2c78bb4
 +  check('InputTag Tab on empty field moves focus', !prevented);
 +  tag.$destroy();
 +
++  global.__flags = loadModule('src/utils/flags.js', '', [
++    'hasFlagValue', 'addFlagValue', 'removeFlagValue', 'selectedFlagEntries',
++  ]);
 +  const InputFlag = loadComponent(
 +    'src/components/Config/Fields/InputFlag.vue',
-+    'const Input = global.__Input; const EnumDropdown = {};',
++    `const Input = global.__Input; const EnumDropdown = {};
++     const { hasFlagValue, addFlagValue, removeFlagValue } = global.__flags;`,
 +  );
 +  const flag = new (Vue.extend(InputFlag))({
 +    propsData: {
@@ -814,7 +819,7 @@ index 0000000..2c78bb4
 +async function testPendingNoMutation() {
 +  const Input = loadComponent(
 +    'src/components/Config/Fields/Input.vue',
-+    'const InputLabel = {}; const InputDescription = {}; const validator = {};',
++    'const InputLabel = {}; const InputDescription = {}; const validateFieldValue = () => [];',
 +  );
 +  global.__Input = Input;
 +  const InputSelect = loadComponent('src/components/Config/Fields/InputSelect.vue', `
@@ -1260,8 +1265,621 @@ index 0000000..2c78bb4
 +  console.error(err);
 +  process.exit(1);
 +});
+diff --git a/scripts/checkPanelAudit6.js b/scripts/checkPanelAudit6.js
+new file mode 100644
+index 0000000..58f4e0d
+--- /dev/null
++++ b/scripts/checkPanelAudit6.js
+@@ -0,0 +1,607 @@
++// Regression checks for the audit-6 panel batch:
++// - global save in-flight snapshot/dirty, whole-config conflict
++//   detection (another tab must not be silently overwritten);
++// - BotInput type mismatch never submits or starts;
++// - composite flag (All) math, label/control association;
++// - malformed bot payload isolation, log disconnect status/retry;
++// - schema minimum/maximum/validValues/maxItems enforcement;
++// - minors: clear terminal, empty-field default, dropdown clip,
++//   InputTag edges, MassEditor filtered select-all + SteamPassword
++//   mass-assign confirm, farming totals, BGR parsing, IP-ban
++//   remove-all confirm, footer pill on login, modal accessible
++//   name, font scaling, custom accent contrast, reduced motion,
++//   bundle budget.
++const fs = require('fs');
++const path = require('path');
++const Vue = require('vue');
++
++Vue.config.productionTip = false;
++Vue.config.devtools = false;
++
++let failures = 0;
++function check(label, condition) {
++  if (condition) console.log(`PASS ${label}`);
++  else {
++    failures += 1;
++    console.error(`FAIL ${label}`);
++  }
++}
++
++function readSource(relativePath) {
++  return fs.readFileSync(path.join(__dirname, '..', relativePath), 'utf8');
++}
++
++function loadComponent(relativePath, stubs) {
++  const source = readSource(relativePath);
++  const script = source.match(/<script>([\s\S]*?)<\/script>/)[1]
++    .replace(/^.*import .*$/gm, '')
++    .replace('export default', 'module.exports =');
++  const moduleShim = { exports: {} };
++  // eslint-disable-next-line no-new-func
++  new Function('module', 'Vue', `${stubs || ''}\n${script}`)(moduleShim, Vue);
++  const component = moduleShim.exports;
++  component.render = h => h('div');
++  return component;
++}
++
++function loadModule(relativePath, stubs, exportNames) {
++  const source = readSource(relativePath)
++    .replace(/^.*import .*$/gm, '')
++    .replace(/export const /g, 'const ')
++    .replace(/export function /g, 'function ')
++    .replace(/export class /g, 'class ')
++    .replace(/export default /g, 'const __default = ');
++  const moduleShim = { exports: {} };
++  const names = exportNames.map(name => (name === 'default' ? 'default: __default' : name)).join(', ');
++  // eslint-disable-next-line no-new-func
++  new Function('module', 'Vue', `${stubs || ''}\n${source}\nmodule.exports = { ${names} };`)(moduleShim, Vue);
++  return moduleShim.exports;
++}
++
++Vue.prototype.$t = (key, params) => (params ? `${key}:${JSON.stringify(params)}` : key);
++Vue.prototype.$error = () => {};
++Vue.prototype.$info = () => {};
++Vue.prototype.$success = () => {};
++Vue.prototype.$route = { name: 'config', params: {} };
++Vue.prototype.$router = { push: () => {}, replace: () => {} };
++Vue.prototype.$i18n = { locale: 'en' };
++
++const deepEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
++global.__deepEqual = deepEqual;
++
++// --- Flags ---------------------------------------------------------
++function testFlags() {
++  const flags = loadModule('src/utils/flags.js', '', [
++    'hasFlagValue', 'addFlagValue', 'removeFlagValue', 'selectedFlagEntries',
++  ]);
++  check('flag All not present with one bit', !flags.hasFlagValue(1, 15));
++  check('flag All present with all bits', flags.hasFlagValue(15, 15));
++  check('flag add All from 1 sets missing bits only', flags.addFlagValue(1, 15) === 15);
++  check('flag add All from 0', flags.addFlagValue(0, 15) === 15);
++  check('flag add bit inside All is no-op', flags.addFlagValue(15, 4) === 15);
++  check('flag remove All clears its bits, keeps others', flags.removeFlagValue(31, 15) === 16);
++  check('flag remove one bit from All', flags.removeFlagValue(15, 4) === 11);
++  check(
++    'flag >= 2^31 add/has/remove',
++    flags.hasFlagValue(flags.addFlagValue(1, 2147483648), 2147483648)
++    && flags.removeFlagValue(2147483649, 2147483648) === 1,
++  );
++  const values = {
++    None: 0, Time: 1, Process: 2, Level: 4, Logger: 8, All: 15,
++  };
++  const names = flags.selectedFlagEntries(values, 15).map(entry => entry.name);
++  check('flag summary lists All once', names.length === 1 && names[0] === 'All');
++  const partial = flags.selectedFlagEntries(values, 7).map(entry => entry.name).sort();
++  check('flag summary partial lists bits', partial.join(',') === 'Level,Process,Time');
++}
++
++// --- Validator / schema constraints --------------------------------
++function testValidator() {
++  const validator = loadModule('src/utils/validator.js', '', ['validateFieldValue', 'default']);
++  const { validateFieldValue } = validator;
++  global.__validateFieldValue = validateFieldValue;
++  check('schema minimum enforced', validateFieldValue(0, { type: 'uint32', minimum: 1 }).length > 0);
++  check('schema maximum enforced', validateFieldValue(99, { type: 'uint32', maximum: 10 }).length > 0);
++  check('schema min/max in range ok', validateFieldValue(5, { type: 'uint32', minimum: 1, maximum: 10 }).length === 0);
++  check('type range still enforced', validateFieldValue(300, { type: 'byte', maximum: 1000 }).length > 0);
++  check('validValues enforced (number)', validateFieldValue(3, { type: 'uint32', validValues: [1, 2] }).length > 0);
++  check('validValues enforced (string)', validateFieldValue('x', { type: 'string', validValues: ['a', 'b'] }).length > 0);
++  check('validValues ok', validateFieldValue('a', { type: 'string', validValues: ['a', 'b'] }).length === 0);
++  check(
++    'validValues uint64 string/number twin',
++    validateFieldValue('123', { type: 'uint64', validValues: [123] }).length === 0,
++  );
++  check(
++    'maxItems enforced',
++    validateFieldValue([1, 2, 3], { type: 'list', maxItems: 2, values: { type: 'uint32' } }).length > 0,
++  );
++  check(
++    'element minimum enforced',
++    validateFieldValue([0], { type: 'hashSet', values: { type: 'uint32', minimum: 1 } }).length > 0,
++  );
++  check(
++    'dictionary value validValues enforced',
++    validateFieldValue({ a: 9 }, {
++      type: 'dictionary', key: { type: 'string' }, value: { type: 'uint32', validValues: [1] },
++    }).length > 0,
++  );
++  check(
++    'uint64 schema maximum enforced',
++    validateFieldValue('9999999999999999999', { type: 'uint64', maximum: '100' }).length > 0,
++  );
++  const schemaSource = readSource('src/utils/fetchConfigSchema.js');
++  check(
++    'nested element constraints carried through schema',
++    schemaSource.includes('resolvePassthrough(schema.items'),
++  );
++  const editor = readSource('src/components/Config/Editor.vue');
++  check('editor blocks save on validateFieldValue', editor.includes('validateFieldValue(value, field)'));
++}
++
++// --- Accent contrast -------------------------------------------------
++function testAccent() {
++  const accent = loadModule('src/utils/accentContrast.js', '', [
++    'accentTextColors', 'contrastRatio', 'parseHexColor',
++  ]);
++  const light = [0xff, 0xfd, 0xf8];
++  const dark = [0x2e, 0x2e, 0x2e];
++  ['#ffffff', '#ffff00', '#e86a2c', '#000000', '#123456', 'not-a-color', null].forEach(value => {
++    const colors = accent.accentTextColors(value);
++    const lightRgb = accent.parseHexColor(colors.light);
++    const darkRgb = accent.parseHexColor(colors.dark);
++    check(`accent ${value} text AA on light`, accent.contrastRatio(lightRgb, light) >= 4.5);
++    check(`accent ${value} text AA on dark`, accent.contrastRatio(darkRgb, dark) >= 4.5);
++    check(`accent ${value} rgb channels numeric`, !colors.rgb.includes('NaN'));
++  });
++}
++
++// --- Global save snapshot + conflict ---------------------------------
++async function testGlobalSave() {
++  const isSame = loadModule(
++    'src/utils/isSameConfig.js',
++    'const isEqual = global.__deepEqual;',
++    ['default'],
++  ).default;
++  global.__isSameConfig = isSame;
++  const stubs = `
++    const mapGetters = () => ({});
++    const ConfigEditor = {};
++    const loadParameterDescriptions = async () => ({});
++    const fetchConfigSchema = async () => ({ body: {} });
++    const downloadConfig = () => {};
++    const asfCategories = [];
++    const isSameConfig = global.__isSameConfig;
++    const stashDraft = global.__stashDraft;
++    const takeDraft = () => null;
++    const clearDraft = () => {};
++    const stripNumericUint64Twins = config => ({ ...config });
++  `;
++  let stashed = null;
++  global.__stashDraft = (key, model) => { stashed = { key, model: { ...model } }; };
++  const component = loadComponent('src/views/XRFConfig.vue', stubs);
++
++  function makeVm(serverConfig) {
++    const vm = new Vue(component);
++    vm.isLoaded = true;
++    vm.loading = false;
++    vm.model = { ...serverConfig };
++    vm.loadedSnapshot = JSON.stringify(serverConfig);
++    vm.dirty = false;
++    vm.$refs.editor = { flushPending: () => true, isValid: true };
++    vm.posts = [];
++    vm.errors = [];
++    vm.$error = message => vm.errors.push(message);
++    vm.$info = () => {};
++    vm.$router = { push: () => {} };
++    vm.$http = {
++      get: async () => ({ GlobalConfig: { ...serverConfig } }),
++      post: async (url, body) => {
++        vm.posts.push(body);
++        // Edit while the post is in flight.
++        vm.model.B = 99;
++      },
++    };
++    return vm;
++  }
++
++  // In-flight edit: post carries the snapshot, later edit stays dirty.
++  const vm = makeVm({ A: 1, B: 2 });
++  vm.model.A = 10;
++  vm.dirty = true;
++  const result = await vm.onSave();
++  check(
++    'global save posts snapshot not in-flight edit',
++    result === 'saved' && vm.posts.length === 1
++    && vm.posts[0].globalConfig.A === 10 && vm.posts[0].globalConfig.B === 2,
++  );
++  check('global in-flight edit stays dirty', vm.dirty === true);
++  check('global in-flight edit stashed for restart', !!stashed && stashed.model.B === 99);
++  check(
++    'global snapshot is the posted model',
++    JSON.parse(vm.loadedSnapshot).B === 2,
++  );
++  vm.$destroy();
++
++  // Conflict: server changed since load, our edit must not post.
++  const conflict = makeVm({ A: 5, B: 2 });
++  conflict.model = { A: 10, B: 2 };
++  conflict.loadedSnapshot = JSON.stringify({ A: 1, B: 2 });
++  conflict.dirty = true;
++  const conflictResult = await conflict.onSave();
++  check(
++    'global conflict refuses to overwrite',
++    conflictResult === 'failed' && conflict.posts.length === 0
++    && conflict.errors.some(message => message.includes('config-conflict')),
++  );
++  check('global conflict keeps edits dirty', conflict.dirty === true);
++  conflict.$destroy();
++
++  const botConfig = readSource('src/views/modals/BotConfig.vue');
++  check('bot config conflict detection present', botConfig.includes("this.$t('config-conflict')"));
++}
++
++// --- BotInput mismatch ------------------------------------------------
++async function testBotInput() {
++  const stubs = `
++    const getUserInputType = id => ({ 0: 'None', 3: 'SteamGuard', 5: 'TwoFactorAuthentication' })[id];
++    const botModal = {};
++  `;
++  const component = loadComponent('src/views/modals/BotInput.vue', stubs);
++  Vue.prototype.$route = { params: { bot: 'Friday', type: 'SteamGuard' } };
++  const bot = { name: 'Friday', requiredInput: 5 };
++  Vue.prototype.$store = { getters: { 'bots/bot': () => bot } };
++  const vm = new Vue(component);
++  vm.code = '12345';
++  vm.$route = { params: { bot: 'Friday', type: 'SteamGuard' } };
++  const calls = [];
++  vm.$http = {
++    post: async () => calls.push('post'),
++    botAction: async () => calls.push('start'),
++  };
++  vm.$store = { getters: { 'bots/bot': () => bot }, dispatch: async () => calls.push('dispatch') };
++  vm.$router = { push: () => calls.push('push'), replace: () => {} };
++  const errors = [];
++  vm.$error = message => errors.push(message);
++  await vm.submit();
++  check(
++    'BotInput mismatch does not submit/start',
++    calls.length === 0 && errors.some(message => message.includes('input-type-mismatch')),
++  );
++
++  vm.$route = { params: { bot: 'Friday', type: 'TwoFactorAuthentication' } };
++  // $route is reactive in the real app; force computed refresh here.
++  Object.values(vm._computedWatchers).forEach(watcher => { watcher.dirty = true; });
++  await vm.submit();
++  check(`BotInput match submits then starts (${calls.join(',')}; ${errors.join('|')})`, calls.join(',') === 'post,start,dispatch,push');
++  vm.$destroy();
++}
++
++// --- Malformed bot / farming totals -----------------------------------
++function testBotModel() {
++  Vue.i18n = { translate: key => key, locale: 'en' };
++  const stubs = "const store = { getters: { 'settings/nicknames': false, 'xrf/currencyCodes': {} } };";
++  const { Bot } = loadModule('src/models/Bot.js', stubs, ['Bot', 'BotStatus']);
++  const bot = new Bot({ BotName: 'Broken' });
++  check(
++    'malformed bot payload does not throw',
++    bot.name === 'Broken' && bot.gamesToFarm.length === 0 && bot.cardsRemaining === 0
++    && bot.timeRemainingSeconds === 0 && bot.status === 'disabled',
++  );
++  const bot2 = new Bot({
++    BotName: 'Odd',
++    KeepRunning: true,
++    IsConnectedAndLoggedOn: true,
++    CardsFarmer: {
++      Paused: false,
++      GamesToFarm: [null, { AppID: 1, CardsRemaining: 'x' }, { AppID: 2, CardsRemaining: 3 }],
++      TimeRemaining: 'garbage',
++      CurrentGamesFarming: 'nope',
++      CurrentGamesPlaying: null,
++    },
++  });
++  check(
++    'malformed CardsFarmer fields normalized',
++    bot2.gamesToFarm.length === 2 && bot2.cardsRemaining === 3
++    && bot2.currentGamesFarming.length === 0 && bot2.timeRemainingSeconds === 0,
++  );
++
++  const botsSource = readSource('src/store/modules/bots.js');
++  check(
++    'poll isolates malformed bot entries',
++    botsSource.includes('Skipping malformed bot payload')
++    && botsSource.includes('malformed bot payload'),
++  );
++
++  const { getters } = loadModule(
++    'src/store/modules/bots.js',
++    'const http = {}; class Bot {}',
++    ['getters'],
++  );
++  const farming = {
++    status: 'farming', gamesToFarm: [1, 2], cardsRemaining: 5, timeRemainingSeconds: 100,
++  };
++  const paused = {
++    status: 'online', gamesToFarm: [1, 2, 3], cardsRemaining: 50, timeRemainingSeconds: 9999,
++  };
++  const fakeGetters = { bots: [farming, paused] };
++  check(
++    'farming totals exclude non-farming bots',
++    getters.gamesRemaining(null, fakeGetters) === 2
++    && getters.cardsRemaining(null, fakeGetters) === 5
++    && getters.timeRemaining(null, fakeGetters) === 100,
++  );
++  check(
++    'farming time with no bots is 0',
++    getters.timeRemaining(null, { bots: [] }) === 0,
++  );
++}
++
++// --- Log disconnect / retry -------------------------------------------
++function testLog() {
++  const stubs = `
++    const mapGetters = () => ({});
++    const downloadLog = () => ({ downloaded: 0 });
++  `;
++  const component = loadComponent('src/components/XRF/Log.vue', stubs);
++  // Avoid created() opening a real socket.
++  const { methods } = component;
++  const ctx = {
++    destroyed: false,
++    reconnectDelay: 8000,
++    reconnectTimer: null,
++    connectionState: 'connected',
++    $store: { dispatch: () => {} },
++    $t: key => key,
++    stopHeartbeat() {},
++    closeSocket() { this.closed = true; },
++    connect() { this.connected = true; this.connectionState = 'connecting'; },
++  };
++  methods.onClose.call(ctx, { code: 1006 });
++  check('log disconnect sets status', ctx.connectionState === 'disconnected');
++  check('log disconnect schedules reconnect', !!ctx.reconnectTimer);
++  methods.retryNow.call(ctx);
++  check(
++    'log retry reconnects immediately',
++    ctx.closed === true && ctx.connected === true && ctx.reconnectDelay === 1000,
++  );
++  const authCtx = { ...ctx, connectionState: 'connected', reconnectTimer: null };
++  methods.onClose.call(authCtx, { code: 4401 });
++  check(
++    'log auth rejection status, no retry loop',
++    authCtx.connectionState === 'auth-error' && !authCtx.reconnectTimer,
++  );
++  clearTimeout(ctx.reconnectTimer);
++  const source = readSource('src/components/XRF/Log.vue');
++  check(
++    'log status + retry rendered',
++    source.includes('log-status') && source.includes("$t('log-retry')"),
++  );
++}
++
++// --- Minors -------------------------------------------------------------
++async function testMinors() {
++  // Clear terminal
++  const commands = loadComponent('src/views/Commands.vue', `
++    const mapGetters = () => ({});
++    const storage = { remove: () => {} };
++    const getSelectedText = () => '';
++    const commandsList = [];
++    const isSensitiveCommand = () => false;
++    const maskCommand = command => command;
++  `);
++  const ctx = { log: [{ type: 'in' }], commandHistory: { clear() {} }, $t: key => key };
++  const cleared = await commands.methods.executeCommand.call(ctx, 'clear');
++  check(
++    'clear terminal returns string, empties log',
++    cleared === '' && ctx.log.length === 0 && cleared.trim() === '',
++  );
++
++  // Empty field default
++  const inputString = loadComponent(
++    'src/components/Config/Fields/InputString.vue',
++    'const Input = {};',
++  );
++  const stringCtx = { value: '', defaultValue: 'fallback', schema: {} };
++  inputString.methods.onBlur.call(stringCtx);
++  check('empty string field stays empty, not default', stringCtx.value === '');
++  const nullableCtx = { value: '', defaultValue: 'fallback', schema: { nullable: true } };
++  inputString.methods.onBlur.call(nullableCtx);
++  check('empty nullable string field becomes null', nullableCtx.value === null);
++  const inputNumber = loadComponent(
++    'src/components/Config/Fields/InputNumber.vue',
++    'const Input = {};',
++  );
++  const numberCtx = { value: '', defaultValue: 7, schema: {} };
++  inputNumber.methods.onBlur.call(numberCtx);
++  check('empty number field stays empty for validation', numberCtx.value === '');
++
++  // InputTag edges
++  const inputTag = loadComponent('src/components/Config/Fields/InputTag.vue', `
++    const Input = {};
++    const validateFieldValue = global.__validateFieldValue;
++  `);
++  const tagCtx = {
++    value: [],
++    element: '5',
++    schema: { type: 'hashSet', values: { type: 'byte' } },
++    isNumber: inputTag.computed.isNumber.call({ schema: { values: { type: 'byte' } } }),
++    isString: false,
++  };
++  tagCtx.pendingElement = () => inputTag.methods.pendingElement.call(tagCtx);
++  Object.defineProperty(tagCtx, 'hasErrors', {
++    get() { return inputTag.computed.errors.call(tagCtx).length > 0; },
++  });
++  tagCtx.addElement = () => inputTag.methods.addElement.call(tagCtx);
++  tagCtx.addElement();
++  check('byte tag stored as number', tagCtx.value.length === 1 && tagCtx.value[0] === 5);
++  tagCtx.element = '300';
++  check('byte tag over range flagged', tagCtx.hasErrors === true);
++  const pasteCtx = {
++    value: [],
++    element: '',
++    schema: { type: 'hashSet', values: { type: 'uint32' }, maxItems: 2 },
++    isNumber: true,
++    isString: false,
++  };
++  pasteCtx.pendingElement = () => inputTag.methods.pendingElement.call(pasteCtx);
++  Object.defineProperty(pasteCtx, 'hasErrors', {
++    get() { return inputTag.computed.errors.call(pasteCtx).length > 0; },
++  });
++  pasteCtx.addElement = () => inputTag.methods.addElement.call(pasteCtx);
++  let prevented = false;
++  inputTag.methods.onPaste.call(pasteCtx, {
++    clipboardData: { getData: () => '10, 20, 30' },
++    preventDefault: () => { prevented = true; },
++  });
++  check(
++    'tag paste splits and respects maxItems',
++    prevented && pasteCtx.value.join(',') === '10,20',
++  );
++
++  // MassEditor filtered select-all
++  const mass = loadComponent('src/views/MassEditor.vue', `
++    const mapGetters = () => ({});
++    const MassEditorSteps = {}; const MassEditorBots = {}; const MassEditorValue = {};
++    const MassEditorCheck = {}; const MassEditorSelect = {};
++    const fetchConfigSchema = async () => ({ body: {} });
++    const loadParameterDescriptions = async () => ({});
++    const isSameConfig = () => true;
++    const botCategories = [];
++    const BotStatus = { DISABLED: 'disabled', FARMING: 'farming', ONLINE: 'online' };
++    const stripNumericUint64Twins = config => config;
++  `);
++  const bots = [{ name: 'A' }, { name: 'B' }, { name: 'C' }];
++  const massCtx = { bots, selectedBots: [bots[2]] };
++  mass.methods.selectAllBots.call(massCtx, [bots[0], bots[1]]);
++  check(
++    'mass select-all scoped to filter, keeps outside selection',
++    massCtx.selectedBots.map(bot => bot.name).join(',') === 'C,A,B',
++  );
++  mass.methods.deselectAllBots.call(massCtx, [bots[0], bots[1]]);
++  check(
++    'mass deselect scoped to filter',
++    massCtx.selectedBots.map(bot => bot.name).join(',') === 'C',
++  );
++  const massSource = readSource('src/views/MassEditor.vue');
++  check(
++    'SteamPassword mass assign confirms',
++    massSource.includes('mass-editor-password-confirm'),
++  );
++
++  // BGR parsing
++  const bgr = loadComponent('src/components/BGR/Input.vue', '');
++  const bgrCtx = { userDelimiter: '' };
++  bgrCtx.detectKeyNamePair = line => bgr.methods.detectKeyNamePair.call(bgrCtx, line);
++  const parse = lines => bgr.methods.parseKeys.call(bgrCtx, lines);
++  check(
++    'BGR lowercase key normalized',
++    parse(['aaaaa-bbbbb-ccccc'])['AAAAA-BBBBB-CCCCC'] === 'AAAAA-BBBBB-CCCCC',
++  );
++  check(
++    'BGR name before key with colon',
++    parse(['Turbo Pug: AAAAA-BBBBB-CCCC0'])['AAAAA-BBBBB-CCCC0'] === 'Turbo Pug',
++  );
++  check(
++    'BGR key tab name',
++    parse(['AAAAA-BBBBB-CCCC1\tBad Rats'])['AAAAA-BBBBB-CCCC1'] === 'Bad Rats',
++  );
++  const paired = parse(['AAAAA-BBBBB-CCCC2', 'Game One', 'AAAAA-BBBBB-CCCC3', 'Game Two']);
++  check(
++    'BGR key/name line pairs consumed once',
++    paired['AAAAA-BBBBB-CCCC2'] === 'Game One' && paired['AAAAA-BBBBB-CCCC3'] === 'Game Two'
++    && Object.keys(paired).length === 2,
++  );
++  const nameFirst = parse(['Game One', 'AAAAA-BBBBB-CCCC2']);
++  check('BGR name-first pairing', nameFirst['AAAAA-BBBBB-CCCC2'] === 'Game One');
++  check(
++    'BGR duplicate key keeps first name',
++    parse(['First: AAAAA-BBBBB-CCCC2', 'Second: AAAAA-BBBBB-CCCC2'])['AAAAA-BBBBB-CCCC2'] === 'First',
++  );
++  check(
++    'BGR no key inside longer word',
++    Object.keys(parse(['AAAAAAAAAA-BBBBB-CCCCC'])).length === 0,
++  );
++
++  // IP bans remove-all confirm
++  const bans = loadComponent('src/views/XRFBans.vue', 'const copy = async () => {};');
++  let deleted = 0;
++  const banCtx = {
++    removing: false,
++    removingAll: false,
++    bannedIps: ['1.2.3.4', '5.6.7.8'],
++    $t: key => key,
++    $success: () => {},
++    $error: () => {},
++    $http: { del: async () => { deleted += 1; } },
++    refresh: () => {},
++  };
++  global.window = { confirm: () => false };
++  await bans.methods.removeBan.call(banCtx);
++  check('IP bans remove-all cancelled by confirm', deleted === 0);
++  global.window = { confirm: () => true };
++  await bans.methods.removeBan.call(banCtx);
++  check('IP bans remove-all proceeds after confirm', deleted === 1);
++  delete global.window;
++
++  // Source-level minors
++  const footer = readSource('src/components/App/Footer.vue');
++  check(
++    'footer version pill hidden when logged out',
++    footer.includes('<footer v-if="authenticated && version && buildVariant" class="footer footer--version">'),
++  );
++  const modal = readSource('src/components/App/Modal.vue');
++  check('modal has accessible name', modal.includes(':aria-label="dialogLabel"'));
++  const app = readSource('src/App.vue');
++  check(
++    'font scaling uses percentages',
++    app.includes('font-size: 100%') && app.includes('font-size: 87.5%')
++    && !app.includes('font-size: 16px'),
++  );
++  check(
++    'reduced motion panel-wide',
++    app.includes('@media (prefers-reduced-motion: reduce)')
++    && app.includes('animation-iteration-count: 1 !important'),
++  );
++  check(
++    'dot-grid locked strength/radius unchanged',
++    app.includes('rgba(var(--accent-rgb), 0.30)') && app.includes('140px'),
++  );
++  const dropdown = readSource('src/components/Config/Fields/EnumDropdown.vue');
++  check(
++    'dropdown menu height capped to viewport space',
++    dropdown.includes('maxHeight') && dropdown.includes('spaceBelow'),
++  );
++  const label = readSource('src/components/Config/Fields/InputLabel.vue');
++  check(
++    'label buttons are siblings, not nested',
++    label.includes('<div class="form-item__label">') && label.includes(':for="field"'),
++  );
++  const input = readSource('src/components/Config/Fields/Input.vue');
++  check('control ids unique per field instance', input.includes('controlId()'));
++  const prod = readSource('webpack/config.prod.js');
++  check(
++    'bundle budget enforced as error',
++    prod.includes("hints: 'error'") && prod.includes('maxEntrypointSize'),
++  );
++}
++
++async function main() {
++  testFlags();
++  testValidator();
++  testAccent();
++  await testGlobalSave();
++  await testBotInput();
++  testBotModel();
++  testLog();
++  await testMinors();
++  if (failures) {
++    console.error(`${failures} check(s) failed`);
++    process.exit(1);
++  }
++  console.log('All panel audit-6 checks passed');
++}
++
++main().catch(err => {
++  console.error(err);
++  process.exit(1);
++});
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..b1969e8 100644
+index 0fd55f4..bc08fa7 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -1,12 +1,16 @@
@@ -1286,7 +1904,7 @@ index 0fd55f4..b1969e8 100644
      </section>
  
      <AppModal></AppModal>
-@@ -15,44 +19,42 @@
+@@ -15,44 +19,43 @@
  </template>
  
  <script>
@@ -1298,6 +1916,7 @@ index 0fd55f4..b1969e8 100644
 -  import AppSideMenu from './components/App/SideMenu.vue';
    import AppModal from './components/App/Modal.vue';
    import { STATUS } from './utils/getStatus';
++  import { accentTextColors } from './utils/accentContrast';
  
    export default {
      name: 'App',
@@ -1345,16 +1964,22 @@ index 0fd55f4..b1969e8 100644
          },
        },
        $route: {
-@@ -61,36 +63,134 @@
+@@ -61,36 +64,143 @@
            document.body.style.overflowY = (value.meta.modal) ? 'hidden' : 'auto';
          },
        },
 +      accent: {
 +        immediate: true,
 +        handler(value) {
-+          const rgb = [1, 3, 5].map(offset => parseInt(value.slice(offset, offset + 2), 16)).join(', ');
-+          document.documentElement.style.setProperty('--accent', value);
-+          document.documentElement.style.setProperty('--accent-rgb', rgb);
++          // Validated + contrast-adjusted: a malformed stored
++          // accent used to produce NaN rgb channels, and pale /
++          // near-black custom accents were unreadable as text.
++          const colors = accentTextColors(value);
++          const root = document.documentElement.style;
++          root.setProperty('--accent', colors.hex);
++          root.setProperty('--accent-rgb', colors.rgb);
++          root.setProperty('--accent-text-light', colors.light);
++          root.setProperty('--accent-text-dark', colors.dark);
 +        },
 +      },
 +      bots: {
@@ -1396,6 +2021,9 @@ index 0fd55f4..b1969e8 100644
 +      // the cursor glow orange. Large layouts with a fine pointer only;
 +      // radius 140px (20% of the preview slider), strength 0.30 (lowest).
 +      if (!window.matchMedia('(hover: hover) and (pointer: fine) and (min-width: 701px)').matches) return;
++      // Reduced motion: no cursor-following glow loop. (The
++      // locked radius/strength are unchanged for everyone else.)
++      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 +      const root = this.$el;
 +      let tx = window.innerWidth / 2;
 +      let ty = window.innerHeight * 0.4;
@@ -1494,7 +2122,7 @@ index 0fd55f4..b1969e8 100644
        },
      },
    };
-@@ -101,35 +201,40 @@
+@@ -101,36 +211,44 @@
    @import './style/components';
  
    :root {
@@ -1526,7 +2154,7 @@ index 0fd55f4..b1969e8 100644
 +    /* Accent as TEXT on light surfaces: the raw accent is
 +       ~2.8:1 there. Darkened toward black it clears AA while
 +       glows/borders keep the pure accent. */
-+    --accent-text: color-mix(in srgb, var(--accent) 68%, black);
++    --accent-text: var(--accent-text-light, #9a4416);
 +    --color-border: #e3dac8;
 +    --color-background: #f4efe6;
 +    --color-background-modal: #fffdf8;
@@ -1549,11 +2177,28 @@ index 0fd55f4..b1969e8 100644
  
    html {
 -    font-family: "Source Sans Pro", "Helvetica Neue", Helvetica, Arial, sans-serif;
+-    font-size: 16px;
 +    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-     font-size: 16px;
++    /* Percentage, not px: a fixed 16px (dropping to 12px on
++       small screens) overrode the user's browser font-size
++       setting, so text scaling did nothing. */
++    font-size: 100%;
      height: 100%;
    }
-@@ -152,93 +257,73 @@
+ 
+@@ -142,103 +260,83 @@
+ 
+   @media screen and (max-height: 835px), screen and (max-width: 1366px) {
+     html {
+-      font-size: 14px;
++      font-size: 87.5%;
+     }
+   }
+ 
+   @media screen and (max-height: 720px), screen and (max-width: 1000px) {
+     html {
+-      font-size: 12px;
++      font-size: 75%;
      }
    }
  
@@ -1566,33 +2211,29 @@ index 0fd55f4..b1969e8 100644
 -  ::-webkit-scrollbar-thumb {
 -    background: #333;
 -    border-radius: 2px;
+-  }
+-
+-  a {
+-    text-decoration: none;
+-  }
+-
+-  .app {
+-    background: var(--color-background);
+-    color: var(--color-text-dark);
+-    width: 100%;
+-    -webkit-overflow-scrolling: touch;
 +  /* Polish pack (user-approved preview 2026-12-13): brand selection,
 +     focus glow, slim rounded scrollbar. */
 +  ::selection {
 +    background: rgba(var(--accent-rgb), 0.28);
    }
  
--  a {
--    text-decoration: none;
+-  .app--small-navigation {
+-    --navigation-width: #{$size-navigation-small};
 +  input:focus:not(.terminal__input), textarea:focus, select:focus {
 +    box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.45);
 +    outline: none;
 +    transition: box-shadow 0.25s;
-   }
- 
--  .app {
--    background: var(--color-background);
--    color: var(--color-text-dark);
--    width: 100%;
--    -webkit-overflow-scrolling: touch;
--  }
--
--  .app--small-navigation {
--    --navigation-width: #{$size-navigation-small};
-+  ::-webkit-scrollbar {
-+    background-color: transparent;
-+    height: 6px;
-+    width: 6px;
    }
  
 -  .app--boxed-layout {
@@ -1603,8 +2244,10 @@ index 0fd55f4..b1969e8 100644
 -      overflow-x: hidden;
 -      position: relative;
 -    }
-+  ::-webkit-scrollbar-track {
-+    background: transparent;
++  ::-webkit-scrollbar {
++    background-color: transparent;
++    height: 6px;
++    width: 6px;
    }
  
 -  .app--dark-mode {
@@ -1620,8 +2263,10 @@ index 0fd55f4..b1969e8 100644
 -    --color-button-default: #4f5454;
 -    --color-releases-pre: var(--color-text-dark);
 -    --color-releases-code: rgb(205 217 229 / 15%);
--  }
--
++  ::-webkit-scrollbar-track {
++    background: transparent;
+   }
+ 
 -  .theme-blue {
 -    --color-theme: #{$color-theme-blue};
 -    --color-theme-dark: #{darken($color-theme-blue, 5)};
@@ -1683,7 +2328,7 @@ index 0fd55f4..b1969e8 100644
 +    --color-text: #fff;
 +    --color-text-dark: #fff;
 +    --color-text-info: #ffa500;
-+    --accent-text: color-mix(in srgb, var(--accent) 72%, white);
++    --accent-text: var(--accent-text-dark, #f0a06a);
 +    --color-border: rgba(255, 255, 255, .1);
 +    --color-text-secondary: #a8a29a;
 +    --color-text-disabled: #8a857c;
@@ -1696,7 +2341,7 @@ index 0fd55f4..b1969e8 100644
    }
  
    .content {
-@@ -247,8 +332,7 @@
+@@ -247,8 +345,7 @@
      grid-template-rows: 1fr auto;
      grid-template-areas: 'main' 'footer';
      min-height: 100vh;
@@ -1706,7 +2351,7 @@ index 0fd55f4..b1969e8 100644
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +342,133 @@
+@@ -258,12 +355,152 @@
        min-width: 0;
  
        &.main-container--fullheight {
@@ -1836,9 +2481,28 @@ index 0fd55f4..b1969e8 100644
 +    transform: translateY(-6px);
 +  }
 +
++  /* Reduced motion, panel-wide: decorative animation and
++     transitions stop instead of only the page transition.
++     Loading spinners keep turning (they carry status), slower. */
 +  @media (prefers-reduced-motion: reduce) {
 +    .page-enter-active, .page-leave-active {
 +      transition: none;
++    }
++
++    *, *::before, *::after {
++      animation-duration: 0.01ms !important;
++      animation-iteration-count: 1 !important;
++      scroll-behavior: auto !important;
++      transition-duration: 0.01ms !important;
++    }
++
++    .fa-spin {
++      animation-duration: 2s !important;
++      animation-iteration-count: infinite !important;
++    }
++
++    .dot-glow, .dot-halo {
++      display: none !important;
      }
    }
  </style>
@@ -2676,7 +3340,7 @@ index f9a2f92..0000000
 -  }
 -</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..b4fa3f6 100644
+index 67648d2..c0c610d 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
 @@ -1,109 +1,113 @@
@@ -2702,7 +3366,7 @@ index 67648d2..b4fa3f6 100644
 +      <span class="footer__statistic-name">Uptime</span>
 +      <span class="footer__statistic-value">{{ uptime }}</span>
 +    </footer>
-+    <footer class="footer footer--version">
++    <footer v-if="authenticated && version && buildVariant" class="footer footer--version">
 +      <div v-if="authenticated && version && buildVariant" class="footer__statistic">
 +        <span class="footer__statistic-name">XRF</span>
 +        <span class="footer__statistic-value">{{ versionString }}</span>
@@ -3177,7 +3841,7 @@ index 4f27b44..1dff3c3 100644
    }
  </style>
 diff --git a/src/components/App/Modal.vue b/src/components/App/Modal.vue
-index 6036a5d..782ba94 100644
+index 6036a5d..13e2739 100644
 --- a/src/components/App/Modal.vue
 +++ b/src/components/App/Modal.vue
 @@ -1,11 +1,11 @@
@@ -3185,7 +3849,7 @@ index 6036a5d..782ba94 100644
 -  <transition name="modal" duration="200" appear>
 -    <div v-if="isShown" class="modal">
 +  <transition name="modal" duration="340" appear>
-+    <div v-if="isShown" ref="modalRoot" class="modal" role="dialog" aria-modal="true">
++    <div v-if="isShown" ref="modalRoot" class="modal" role="dialog" aria-modal="true" :aria-label="dialogLabel">
        <div class="modal__background" @click.self="close"></div>
        <div class="modal__body">
 -        <FontAwesomeIcon icon="times" class="modal__close" @click="close"></FontAwesomeIcon>
@@ -3217,10 +3881,28 @@ index 6036a5d..782ba94 100644
      computed: {
        ...mapGetters({
          bots: 'bots/bots',
-@@ -30,41 +39,163 @@
+@@ -29,42 +38,181 @@
+       showArrows() {
          return !!this.$route.meta.arrows && this.bots.length > 1;
        },
-     },
++      // Accessible name for the dialog: route + bot, instead of
++      // an unnamed dialog announced as just "dialog".
++      dialogLabel() {
++        const names = {
++          'bot': this.$t('modal-bot'),
++          'bot-create': this.$t('modal-bot-create'),
++          'bot-copy': this.$t('bot-copy'),
++          'bot-delete': this.$t('modal-bot-delete'),
++          'bot-config': this.$t('modal-bot-config'),
++          'bot-bgr': this.$t('modal-bot-bgr'),
++          'bot-input': this.$t('modal-bot-input'),
++          'password-hash': this.$t('modal-password-hash'),
++          'password-encrypt': this.$t('modal-password-encrypt'),
++        };
++        const base = names[this.$route.name] || this.$route.name || 'Dialog';
++        return this.$route.params.bot ? `${base}: ${this.$route.params.bot}` : base;
++      },
++    },
 +    watch: {
 +      isShown(shown) {
 +        if (shown) {
@@ -3238,7 +3920,7 @@ index 6036a5d..782ba94 100644
 +          this.previouslyFocused = null;
 +        }
 +      },
-+    },
+     },
      created() {
        document.addEventListener('keyup', this.onKeyPress);
 +      document.addEventListener('keydown', this.onKeyDown);
@@ -3393,7 +4075,7 @@ index 6036a5d..782ba94 100644
          let targetIndex = currentIndex + ((direction === 'left') ? -1 : 1);
  
          if (targetIndex > this.bots.length - 1) targetIndex = 0;
-@@ -90,7 +221,7 @@
+@@ -90,7 +238,7 @@
    }
  
    .modal__background {
@@ -3402,7 +4084,7 @@ index 6036a5d..782ba94 100644
      bottom: 0;
      left: 0;
      position: fixed;
-@@ -101,18 +232,18 @@
+@@ -101,18 +249,18 @@
  
    .modal__body {
      position: relative;
@@ -3425,7 +4107,7 @@ index 6036a5d..782ba94 100644
      position: relative;
      z-index: 21;
  
-@@ -123,13 +254,33 @@
+@@ -123,13 +271,33 @@
      }
    }
  
@@ -3463,7 +4145,7 @@ index 6036a5d..782ba94 100644
    }
  
    .modal-enter, .modal-leave-to {
-@@ -139,12 +290,14 @@
+@@ -139,12 +307,14 @@
  
      .modal__body {
        opacity: 0;
@@ -3480,7 +4162,7 @@ index 6036a5d..782ba94 100644
      cursor: pointer;
      font-size: 1.5em;
      position: absolute;
-@@ -158,4 +311,34 @@
+@@ -158,4 +328,34 @@
        right: -1em;
      }
    }
@@ -3946,6 +4628,111 @@ index 4304594..2ef8580 100644
 +    display: none;
    }
  </style>
+diff --git a/src/components/BGR/Input.vue b/src/components/BGR/Input.vue
+index 10371ba..1649773 100644
+--- a/src/components/BGR/Input.vue
++++ b/src/components/BGR/Input.vue
+@@ -15,8 +15,11 @@
+ </template>
+ 
+ <script>
+-  const keyRegex = /[0-9A-Z]{4,7}-[0-9A-Z]{4,7}-[0-9A-Z]{4,7}(?:(?:-[0-9A-Z]{4,7})?(?:-[0-9A-Z]{4,7}))?/;
+-  const commonDelimiters = [':', ';', '|', '-', ','];
++  // Steam keys: 3-5 groups of 4-7 alphanumerics. Case-insensitive
++  // (pasted lowercase keys used to be missed entirely) and not
++  // matched inside a longer alphanumeric word. Keys are stored
++  // uppercased, as Steam prints them.
++  const keyRegex = /(^|[^0-9A-Za-z])([0-9A-Za-z]{4,7}(?:-[0-9A-Za-z]{4,7}){2,4})(?![0-9A-Za-z])/;
+ 
+   export default {
+     name: 'BgrInput',
+@@ -42,47 +45,56 @@
+     },
+     methods: {
+       detectKeyNamePair(line) {
+-        if (!keyRegex.test(line)) return { key: null, name: line };
++        if (!line) return { key: null, name: '' };
++        const match = keyRegex.exec(line);
++        if (!match) return { key: null, name: line.trim() };
+ 
+-        const key = keyRegex.exec(line)[0];
+-        const keyIndex = line.indexOf(key);
+-        const name = line.replace(key, '').trim();
++        const key = match[2].toUpperCase();
++        const keyIndex = match.index + match[1].length;
++        const before = line.slice(0, keyIndex).trim();
++        const after = line.slice(keyIndex + match[2].length).trim();
++        let name = before || after;
+ 
+-        if (this.userDelimiter) {
+-          const delimiterIndex = (keyIndex === 0) ? name.indexOf(this.userDelimiter) : name.lastIndexOf(this.userDelimiter);
+-          return { key, name: name.slice(delimiterIndex, this.userDelimiter.length).trim() };
++        if (this.userDelimiter && name.includes(this.userDelimiter)) {
++          // "Name <delim> KEY" keeps the part before the
++          // delimiter, "KEY <delim> Name" the part after it. The
++          // old slice used the delimiter length as the end index
++          // and truncated every such name to a few characters.
++          name = before
++            ? before.slice(0, before.lastIndexOf(this.userDelimiter)).trim()
++            : after.slice(after.indexOf(this.userDelimiter) + this.userDelimiter.length).trim();
++          return { key, name };
+         }
+ 
+-        const possibleDelimiter = name.charAt((keyIndex === 0) ? 0 : name.length - 1);
+-        if (commonDelimiters.includes(possibleDelimiter)) return { key, name: name.slice((keyIndex === 0) ? 1 : 0, name.length - ((keyIndex === 0) ? 0 : 1)).trim() }; // Covers both ':<name>' and ': <name>' (':\t\t\s\s\t\t<name>' too)
+-
++        // Strip one separator left next to the key
++        // ("Game: KEY", "KEY - Game", "KEY\tGame").
++        name = name.replace(/^[\s:;|,\-\t]+/, '').replace(/[\s:;|,\-\t]+$/, '').trim();
+         return { key, name };
+       },
+       parseKeys(lines) {
+         const keys = {};
++        const pairs = lines.map(line => this.detectKeyNamePair(line));
+ 
+-        // Don't blame me for standard for just yet...
+-        for (let i = 0; i < lines.length; ++i) {
+-          const line = lines[i];
+-
+-          const keyNamePair = this.detectKeyNamePair(line);
+-
+-          if (keyNamePair.key && keyNamePair.name) {
+-            keys[keyNamePair.key] = keyNamePair.name;
+-            continue;
+-          }
+-
+-          // See?
+-          const nextLine = lines[i + 1];
+-          const nextKeyNamePair = this.detectKeyNamePair(nextLine);
++        for (let i = 0; i < pairs.length; i += 1) {
++          const pair = pairs[i];
++          const next = pairs[i + 1];
+ 
+-          if (nextKeyNamePair.name && !nextKeyNamePair.key && !keyNamePair.name) {
+-            keys[keyNamePair.key] = nextKeyNamePair.name;
+-          } else if (!nextKeyNamePair.name && nextKeyNamePair.key && !keyNamePair.key) {
+-            keys[nextKeyNamePair.key] = keyNamePair.name;
+-          } else if (keyNamePair.key) {
+-            keys[keyNamePair.key] = keyNamePair.key;
++          if (pair.key && pair.name) {
++            if (!(pair.key in keys)) keys[pair.key] = pair.name;
++          } else if (pair.key && next && !next.key && next.name) {
++            // Key on one line, its name on the next: consume
++            // both (the old loop re-read the name line and could
++            // pair it with the following key as well).
++            if (!(pair.key in keys)) keys[pair.key] = next.name;
++            i += 1;
++          } else if (!pair.key && pair.name && next && next.key && !next.name) {
++            // Name first, key on the next line.
++            if (!(next.key in keys)) keys[next.key] = pair.name;
++            i += 1;
++          } else if (pair.key) {
++            if (!(pair.key in keys)) keys[pair.key] = pair.key;
+           }
++          // A name with no key anywhere near it is not a key.
+         }
+ 
+         return keys;
 diff --git a/src/components/BGR/Keys.vue b/src/components/BGR/Keys.vue
 index d970b75..f30ef82 100644
 --- a/src/components/BGR/Keys.vue
@@ -4825,7 +5612,7 @@ index 7815e1a..b810390 100644
      computed: {
        isValid() {
 diff --git a/src/components/Config/Editor.vue b/src/components/Config/Editor.vue
-index f0fd337..70e829c 100644
+index f0fd337..6e14469 100644
 --- a/src/components/Config/Editor.vue
 +++ b/src/components/Config/Editor.vue
 @@ -1,24 +1,37 @@
@@ -4878,12 +5665,12 @@ index f0fd337..70e829c 100644
    import ConfigCategory from './Category.vue';
    import InputSelect from './Fields/InputSelect.vue';
    import InputGames from './Fields/InputGames.vue';
-+  import validator from '../../utils/validator';
++  import { validateFieldValue } from '../../utils/validator';
 +  import { categorySlug } from '../../utils/configCategories';
  
    export default {
      name: 'ConfigEditor',
-@@ -53,40 +68,91 @@
+@@ -53,40 +68,93 @@
          required: false,
          default: true,
        },
@@ -4951,14 +5738,16 @@ index f0fd337..70e829c 100644
 +      // instead of posting values the editor already flagged.
 +      invalidFields() {
 +        return this.fields.filter(field => {
-+          if (!Object.prototype.hasOwnProperty.call(validator, field.type)) return false;
 +          const value = (typeof this.model[field.paramName] !== 'undefined')
 +            ? this.model[field.paramName]
 +            : field.defaultValue;
 +          // Untouched field with no default (e.g. security-critical):
 +          // it stays out of the post, so it cannot block the save.
 +          if (typeof value === 'undefined') return false;
-+          return validator[field.type](value, field).length > 0;
++          // Every declared constraint, not just numeric ranges:
++          // schema minimum/maximum, x-valid-values, maxItems and
++          // collection element constraints all block the save.
++          return validateFieldValue(value, field).length > 0;
 +        });
        },
        isValid() {
@@ -4994,7 +5783,7 @@ index f0fd337..70e829c 100644
        componentFromField(field) {
          switch (field.type) {
            case 'string':
-@@ -117,22 +183,42 @@
+@@ -117,22 +185,42 @@
          }
        },
        updateModel(value, field) {
@@ -5048,7 +5837,7 @@ index f0fd337..70e829c 100644
        },
        isDefault(value, fieldSchema) {
          return this.isEqual(value, fieldSchema.defaultValue, fieldSchema.type);
-@@ -162,29 +248,17 @@
+@@ -162,29 +250,17 @@
        getFields(names) {
          return this.fields.filter(field => names.includes(field.param));
        },
@@ -5090,15 +5879,17 @@ index f0fd337..70e829c 100644
 -</style>
 diff --git a/src/components/Config/Fields/EnumDropdown.vue b/src/components/Config/Fields/EnumDropdown.vue
 new file mode 100644
-index 0000000..e5e5be2
+index 0000000..5bb4b27
 --- /dev/null
 +++ b/src/components/Config/Fields/EnumDropdown.vue
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,340 @@
 +<template>
 +  <div class="enum-dropdown" :class="{ 'enum-dropdown--open': open }">
 +    <button
++      :id="id"
 +      ref="button"
 +      type="button"
++      :aria-label="ariaLabel"
 +      class="form-item__input enum-dropdown__button"
 +      :disabled="disabled"
 +      aria-haspopup="listbox"
@@ -5142,6 +5933,8 @@ index 0000000..e5e5be2
 +  export default {
 +    name: 'EnumDropdown',
 +    props: {
++      id: { type: String, default: null },
++      ariaLabel: { type: String, default: null },
 +      value: { type: [String, Number], default: null },
 +      // [{ name, value, hidden }]
 +      options: { type: Array, required: true },
@@ -5171,9 +5964,11 @@ index 0000000..e5e5be2
 +    },
 +    mounted() {
 +      document.addEventListener('click', this.closeOnOutsideClick);
++      window.addEventListener('resize', this.onResize);
 +    },
 +    beforeDestroy() {
 +      document.removeEventListener('click', this.closeOnOutsideClick);
++      window.removeEventListener('resize', this.onResize);
 +    },
 +    methods: {
 +      toggle() {
@@ -5204,22 +5999,32 @@ index 0000000..e5e5be2
 +      closeOnOutsideClick(event) {
 +        if (this.open && !this.$el.contains(event.target)) this.close();
 +      },
++      onResize() {
++        if (this.open) this.adjustPosition();
++      },
 +      // Flip above the button when there is not enough room below,
-+      // and shift sideways so the menu stays inside the viewport.
++      // cap the menu height to the room that actually exists (a
++      // fixed 16rem menu was clipped by the modal/scrollport near
++      // the bottom when flipping did not help), and shift sideways
++      // so the menu stays inside the viewport.
 +      adjustPosition() {
 +        const { menu } = this.$refs;
 +        if (!menu) return;
 +
 +        const rect = menu.getBoundingClientRect();
 +        const buttonRect = this.$refs.button.getBoundingClientRect();
-+        const spaceBelow = window.innerHeight - buttonRect.bottom;
-+        const spaceAbove = buttonRect.top;
++        const spaceBelow = window.innerHeight - buttonRect.bottom - 16;
++        const spaceAbove = buttonRect.top - 16;
 +        this.menuUp = rect.height > spaceBelow && spaceAbove > spaceBelow;
++        const available = Math.max(96, this.menuUp ? spaceAbove : spaceBelow);
 +
 +        let shift = 0;
 +        if (rect.right > window.innerWidth - 8) shift = window.innerWidth - 8 - rect.right;
 +        if (rect.left + shift < 8) shift = 8 - rect.left;
-+        this.menuStyle = shift ? { transform: `translateX(${shift}px)` } : {};
++        this.menuStyle = {
++          maxHeight: `${Math.min(available, Math.max(rect.height, 96))}px`,
++          ...(shift ? { transform: `translateX(${shift}px)` } : {}),
++        };
 +      },
 +      focusOption(index) {
 +        const options = this.$refs.options || [];
@@ -5419,17 +6224,29 @@ index 0000000..e5e5be2
 +  }
 +</style>
 diff --git a/src/components/Config/Fields/Input.vue b/src/components/Config/Fields/Input.vue
-index 85d5c82..54f3bfa 100644
+index 85d5c82..8947c5f 100644
 --- a/src/components/Config/Fields/Input.vue
 +++ b/src/components/Config/Fields/Input.vue
-@@ -3,7 +3,24 @@
+@@ -1,9 +1,35 @@
+ <script>
+   import InputDescription from './InputDescription.vue';
    import InputLabel from './InputLabel.vue';
-   import validator from '../../../utils/validator';
- 
+-  import validator from '../../../utils/validator';
++  import { validateFieldValue } from '../../../utils/validator';
++
 +  function cloneValue(value) {
 +    return (value !== null && typeof value === 'object')
 +      ? JSON.parse(JSON.stringify(value))
 +      : value;
++  }
++
++  // A collection field whose stored value is null/missing (older
++  // config, partial payload) must still render and accept entries
++  // instead of throwing on value.length / value.includes.
++  function normalizeValue(value, schema) {
++    if (['hashSet', 'list'].includes(schema.type)) return Array.isArray(value) ? value : [];
++    if (schema.type === 'dictionary') return (value && typeof value === 'object' && !Array.isArray(value)) ? value : {};
++    return value;
 +  }
 +
 +  function valuesEqual(a, b) {
@@ -5441,22 +6258,50 @@ index 85d5c82..54f3bfa 100644
 +    if (aKeys.length !== bKeys.length) return false;
 +    return aKeys.every(key => Object.prototype.hasOwnProperty.call(b, key) && valuesEqual(a[key], b[key]));
 +  }
-+
+ 
    export default {
 +    name: 'InputField',
      components: { InputLabel, InputDescription },
      props: {
        schema: {
-@@ -18,7 +35,7 @@
+@@ -18,7 +44,7 @@
        const initialValue = (typeof this.currentValue !== 'undefined') ? this.currentValue : this.schema.defaultValue;
  
        return {
 -        value: (typeof initialValue === 'object') ? JSON.parse(JSON.stringify(initialValue)) : initialValue,
-+        value: cloneValue(initialValue),
++        value: cloneValue(normalizeValue(initialValue, this.schema)),
          showDescription: false,
        };
      },
-@@ -60,11 +77,49 @@
+@@ -33,7 +59,16 @@
+         return this.schema.paramName;
+       },
+       placeholder() {
+-        return this.schema.placeholder || this.schema.defaultValue;
++        // 0 / false / '' are real defaults, not "no placeholder".
++        return (typeof this.schema.placeholder !== 'undefined')
++          ? this.schema.placeholder
++          : this.schema.defaultValue;
++      },
++      // Unique per mounted field: the same paramName can appear in
++      // two editors on one page (merged Config, Mass Editor), and
++      // a label pointing at a duplicate id focuses the wrong field.
++      controlId() {
++        return `${this.field}-${this._uid}`;
+       },
+       description() {
+         return this.schema.description;
+@@ -48,8 +83,7 @@
+         return this.errors.length;
+       },
+       errors() {
+-        if (Object.prototype.hasOwnProperty.call(validator, this.schema.type)) return validator[this.schema.type](this.value, this.schema);
+-        return [];
++        return validateFieldValue(this.value, this.schema);
+       },
+       errorText() {
+         return this.errors.map(error => `Value is ${error}!`).join(' ');
+@@ -60,11 +94,55 @@
          handler: 'update',
          deep: true,
        },
@@ -5467,7 +6312,10 @@ index 85d5c82..54f3bfa 100644
 +      // posting - the previous bot's values. Our own edits echo
 +      // back through the model as an equal clone and are ignored.
 +      currentValue(newValue) {
-+        const effective = (typeof newValue !== 'undefined') ? newValue : this.schema.defaultValue;
++        const effective = normalizeValue(
++          (typeof newValue !== 'undefined') ? newValue : this.schema.defaultValue,
++          this.schema,
++        );
 +        if (valuesEqual(effective, this.value)) return;
 +        this._suppressUpdate = true;
 +        this.value = cloneValue(effective);
@@ -5493,8 +6341,11 @@ index 85d5c82..54f3bfa 100644
 +        return this.value;
 +      },
 +      hasPendingChange(modelValue) {
-+        const effective = (typeof modelValue !== 'undefined') ? modelValue : this.schema.defaultValue;
-+        return !valuesEqual(this.pendingValue(), effective);
++        const effective = normalizeValue(
++          (typeof modelValue !== 'undefined') ? modelValue : this.schema.defaultValue,
++          this.schema,
++        );
++        return !valuesEqual(normalizeValue(this.pendingValue(), this.schema), effective);
 +      },
 +      onResync() {},
        update() {
@@ -5509,14 +6360,14 @@ index 85d5c82..54f3bfa 100644
        toggleDescription() {
          this.showDescription = !this.showDescription;
 diff --git a/src/components/Config/Fields/InputBoolean.vue b/src/components/Config/Fields/InputBoolean.vue
-index 9b1311a..4043bd2 100644
+index 9b1311a..6492099 100644
 --- a/src/components/Config/Fields/InputBoolean.vue
 +++ b/src/components/Config/Fields/InputBoolean.vue
-@@ -1,16 +1,19 @@
+@@ -1,16 +1,20 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
 -      <div class="form-item__buttons">
@@ -5528,6 +6379,7 @@ index 9b1311a..4043bd2 100644
 -        </button>
 -      </div>
 +      <button
++        :id="controlId"
 +        type="button"
 +        class="toggle-slider"
 +        :class="{ 'toggle-slider--on': value }"
@@ -5541,7 +6393,7 @@ index 9b1311a..4043bd2 100644
      </div>
  
      <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
-@@ -25,3 +28,48 @@
+@@ -25,3 +29,48 @@
      mixins: [Input],
    };
  </script>
@@ -5591,25 +6443,26 @@ index 9b1311a..4043bd2 100644
 +  }
 +</style>
 diff --git a/src/components/Config/Fields/InputDictionary.vue b/src/components/Config/Fields/InputDictionary.vue
-index ed0e516..1ecbf55 100644
+index ed0e516..a0ff052 100644
 --- a/src/components/Config/Fields/InputDictionary.vue
 +++ b/src/components/Config/Fields/InputDictionary.vue
 @@ -1,24 +1,20 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
        <div class="input-option__field input-option__field--three">
-         <input v-if="keyIsString" :id="`${field}-key`" v-model="elementKey" class="form-item__input" type="text" @keydown.enter="addElement">
+-        <input v-if="keyIsString" :id="`${field}-key`" v-model="elementKey" class="form-item__input" type="text" @keydown.enter="addElement">
++        <input v-if="keyIsString" :id="controlId" v-model="elementKey" :aria-label="label" class="form-item__input" type="text" @keydown.enter="addElement">
  
 -        <select v-if="valueIsEnum" :id="`${field}-value`" v-model="elementValue" class="form-item__input">
 -          <option v-for="(enumValue, name) in schema.value.values" :key="name" :value="enumValue">
 -            {{ name }}
 -          </option>
 -        </select>
-+        <EnumDropdown v-if="valueIsEnum" v-model="elementValue" :options="valueOptions"></EnumDropdown>
++        <EnumDropdown v-if="valueIsEnum" v-model="elementValue" :options="valueOptions" :ariaLabel="`${label} value`"></EnumDropdown>
  
 -        <button class="button" @click.prevent="addElement">
 +        <button type="button" class="button" @click.prevent="addElement">
@@ -5671,14 +6524,14 @@ index ed0e516..1ecbf55 100644
          return null;
        },
 diff --git a/src/components/Config/Fields/InputEnum.vue b/src/components/Config/Fields/InputEnum.vue
-index 6a8139c..3ce6b23 100644
+index 6a8139c..dc2c04b 100644
 --- a/src/components/Config/Fields/InputEnum.vue
 +++ b/src/components/Config/Fields/InputEnum.vue
-@@ -1,13 +1,9 @@
+@@ -1,13 +1,10 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
 -      <select :id="field" v-model="value" class="form-item__input" :name="field">
@@ -5686,11 +6539,12 @@ index 6a8139c..3ce6b23 100644
 -          {{ name }}
 -        </option>
 -      </select>
-+      <EnumDropdown v-model="value" :options="options"></EnumDropdown>
++      <EnumDropdown :id="controlId" v-model="value" :options="options" :ariaLabel="label"></EnumDropdown>
++      <span v-if="hasErrors" class="form-item__error">{{ errorText }}</span>
      </div>
  
      <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
-@@ -15,15 +11,24 @@
+@@ -15,15 +12,24 @@
  </template>
  
  <script>
@@ -5716,14 +6570,14 @@ index 6a8139c..3ce6b23 100644
      methods: {
        isLastValue(value) {
 diff --git a/src/components/Config/Fields/InputFlag.vue b/src/components/Config/Fields/InputFlag.vue
-index f0d38dc..f73b451 100644
+index f0d38dc..9f212fd 100644
 --- a/src/components/Config/Fields/InputFlag.vue
 +++ b/src/components/Config/Fields/InputFlag.vue
-@@ -1,14 +1,9 @@
+@@ -1,20 +1,16 @@
  <template>
    <div class="form-item input-option">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
 -      <select :id="field" v-model="selectedElement" class="form-item__input" @change="addFlag($event.target.value)">
@@ -5732,16 +6586,26 @@ index f0d38dc..f73b451 100644
 -          {{ name }}
 -        </option>
 -      </select>
-+      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" @input="addFlag"></EnumDropdown>
++      <EnumDropdown :id="controlId" :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :ariaLabel="label" @input="addFlag"></EnumDropdown>
  
        <div class="input-option__items">
-         <button v-for="enumValue in getSelectedFlagValues()" :key="enumValue" class="button input-option__item" @click.prevent="removeFlag(enumValue)">
-@@ -22,10 +17,12 @@
+-        <button v-for="enumValue in getSelectedFlagValues()" :key="enumValue" class="button input-option__item" @click.prevent="removeFlag(enumValue)">
+-          {{ resolveFlagName(enumValue) }}
++        <button v-for="entry in selectedEntries" :key="entry.name" type="button" class="button input-option__item" :aria-label="`Remove ${entry.name}`" @click.prevent="removeFlag(entry.value)">
++          {{ entry.name }}
+         </button>
+       </div>
++      <span v-if="hasErrors" class="form-item__error">{{ errorText }}</span>
+     </div>
+ 
+     <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
+@@ -22,10 +18,13 @@
  </template>
  
  <script>
 +  import EnumDropdown from './EnumDropdown.vue';
    import Input from './Input.vue';
++  import { hasFlagValue, addFlagValue, removeFlagValue } from '../../../utils/flags';
  
    export default {
      name: 'InputFlag',
@@ -5749,7 +6613,7 @@ index f0d38dc..f73b451 100644
      mixins: [Input],
      data() {
        return {
-@@ -33,14 +30,27 @@
+@@ -33,14 +32,46 @@
        };
      },
      computed: {
@@ -5763,49 +6627,66 @@ index f0d38dc..f73b451 100644
        flags() {
          return this.schema.values;
        },
++      selectedEntries() {
++        // Chips stay per-bit when the schema names the bits, so
++        // one bit of an All selection can still be removed on its
++        // own; a composite with no named constituents is a chip
++        // of its own. (The Mass Editor summary lists All once.)
++        const named = new Set(Object.values(this.flags));
++        return Object.entries(this.flags)
++          .map(([name, value]) => ({ name, value }))
++          .filter(entry => entry.value > 0 && hasFlagValue(this.value, entry.value))
++          .filter(entry => {
++            let bit = 1;
++            let hasNamedConstituent = false;
++            while (bit < entry.value) {
++              if (Math.floor(entry.value / bit) % 2 === 1 && named.has(bit)) hasNamedConstituent = true;
++              bit *= 2;
++            }
++            return !hasNamedConstituent;
++          });
++      },
      },
      methods: {
-+      // Arithmetic, not bitwise: JS bitwise ops are signed
-+      // 32-bit, so a flag at 2^31 or above turned negative on
-+      // add (and was posted negative) and never matched on read.
++      // Composite-aware arithmetic (see utils/flags): All = 15
++      // is present only when all its bits are, adding it sets the
++      // missing bits instead of double-counting present ones, and
++      // flags >= 2^31 never go through signed bitwise ops.
 +      hasFlag(flag) {
-+        if (!flag) return false;
-+        return Math.floor((this.value || 0) / flag) % 2 === 1;
++        return hasFlagValue(this.value, flag);
 +      },
        getSelectedFlagValues() {
 -        // eslint-disable-next-line no-bitwise
 -        return [...Array(32).keys()].map(i => 1 << i).filter(val => this.value & val);
-+        return Object.values(this.flags).filter(flag => flag !== 0 && this.hasFlag(flag));
++        return this.selectedEntries.map(entry => entry.value);
        },
        addFlag(input) {
          const parsedInput = (typeof (input) !== (typeof (0))) ? parseInt(input, 10) : input;
-@@ -49,14 +59,14 @@
- 
+@@ -50,13 +81,13 @@
          if (parsedInput === 0) {
            this.value = 0;
--        } else {
+         } else {
 -          this.value |= parsedInput;
-+        } else if (!this.hasFlag(parsedInput)) {
-+          this.value = (this.value || 0) + parsedInput;
++          this.value = addFlagValue(this.value, parsedInput);
          }
  
          this.selectedElement = null;
        },
        removeFlag(value) {
 -        this.value &= ~value;
-+        if (this.hasFlag(value)) this.value -= value;
++        this.value = removeFlagValue(this.value, value);
        },
        resolveFlagName(value) {
          return Object.keys(this.flags).find(key => this.flags[key] === value);
 diff --git a/src/components/Config/Fields/InputGames.vue b/src/components/Config/Fields/InputGames.vue
-index 23e3071..304a555 100644
+index 23e3071..a2d1f7e 100644
 --- a/src/components/Config/Fields/InputGames.vue
 +++ b/src/components/Config/Fields/InputGames.vue
-@@ -1,8 +1,23 @@
+@@ -1,10 +1,26 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
 +      <div v-if="value.length" class="game-rows">
@@ -5825,8 +6706,11 @@ index 23e3071..304a555 100644
 +      </div>
        <Multiselect
          v-bind="{
++          id: controlId,
            value: null,
-@@ -18,21 +33,14 @@
+           trackBy: 'appid',
+           customLabel: resolveOption,
+@@ -18,21 +34,14 @@
            selectLabel: '',
            selectedLabel: ''
          }"
@@ -5849,7 +6733,7 @@ index 23e3071..304a555 100644
      </div>
  
      <input-description v-if="hasDescription" v-show="showDescription" :description="description"></input-description>
-@@ -42,8 +50,15 @@
+@@ -42,8 +51,15 @@
  <script>
    import Multiselect from 'vue-multiselect';
    import Input from './Input.vue';
@@ -5867,7 +6751,7 @@ index 23e3071..304a555 100644
  
    export default {
      name: 'InputGames',
-@@ -54,79 +69,171 @@
+@@ -54,79 +70,171 @@
      data() {
        return {
          games: [],
@@ -6076,23 +6960,34 @@ index 23e3071..304a555 100644
    };
  </script>
 diff --git a/src/components/Config/Fields/InputLabel.vue b/src/components/Config/Fields/InputLabel.vue
-index c18e604..1a148f5 100644
+index c18e604..4cbb1b6 100644
 --- a/src/components/Config/Fields/InputLabel.vue
 +++ b/src/components/Config/Fields/InputLabel.vue
-@@ -1,7 +1,9 @@
+@@ -1,8 +1,15 @@
  <template>
 -  <label class="form-item__label">{{ label }}
 -    <FontAwesomeIcon v-if="hasDescription" class="form-item__description-icon" icon="question" @click="$parent.toggleDescription"></FontAwesomeIcon>
 -    <FontAwesomeIcon v-if="showKey" class="form-item__description-icon pull-right" icon="key" @click="onRoute(label)"></FontAwesomeIcon>
-+  <label class="form-item__label" :for="field">{{ label }}
-+    <button v-if="hasDescription" type="button" class="form-item__description-icon" :aria-label="`${label} help`" @click.prevent="$parent.toggleDescription">?</button>
+-  </label>
++  <!-- Buttons are siblings of the <label>, not children: nested
++       interactive content inside a label also activates the
++       labelled control (clicking "?" toggled boolean fields). -->
++  <div class="form-item__label">
++    <label v-if="field" :for="field">{{ label }}</label>
++    <span v-else>{{ label }}</span>
++    <button v-if="hasDescription" type="button" class="form-item__description-icon" :aria-label="`${label} help`" :aria-expanded="expanded ? 'true' : 'false'" @click.prevent="$parent.toggleDescription">?</button>
 +    <button v-if="showKey" type="button" class="form-item__description-icon form-item__key-icon" :aria-label="`${label} helper`" @click.prevent="onRoute(label)">
 +      <FontAwesomeIcon icon="key"></FontAwesomeIcon>
 +    </button>
-   </label>
++  </div>
  </template>
  
-@@ -15,8 +17,8 @@
+ <script>
+@@ -12,11 +19,12 @@
+       label: String,
+       field: String,
+       hasDescription: Boolean,
++      expanded: Boolean,
      },
      computed: {
        showKey() {
@@ -6104,14 +6999,14 @@ index c18e604..1a148f5 100644
      },
      methods: {
 diff --git a/src/components/Config/Fields/InputList.vue b/src/components/Config/Fields/InputList.vue
-index fb6b92d..da9e9d3 100644
+index fb6b92d..ae4d51c 100644
 --- a/src/components/Config/Fields/InputList.vue
 +++ b/src/components/Config/Fields/InputList.vue
 @@ -1,17 +1,9 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
 -      <select :id="field" v-model="selectedElement" class="form-item__input" :disabled="!availableEnumValues.length" @change="addElement($event.target.value)">
@@ -6123,7 +7018,7 @@ index fb6b92d..da9e9d3 100644
 -          {{ $t('input-all-selected') }}
 -        </option>
 -      </select>
-+      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :emptyText="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
++      <EnumDropdown :id="controlId" :ariaLabel="label" :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :emptyText="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
  
        <div class="input-option__items">
          <button v-for="(item, index) in value" :key="index" class="button input-option__item" @click.prevent="removeElementAtIndex(index)">
@@ -6155,21 +7050,31 @@ index fb6b92d..da9e9d3 100644
          const availableEnumValues = [];
  
 diff --git a/src/components/Config/Fields/InputNumber.vue b/src/components/Config/Fields/InputNumber.vue
-index c7080a1..6746e30 100644
+index c7080a1..83dc5c5 100644
 --- a/src/components/Config/Fields/InputNumber.vue
 +++ b/src/components/Config/Fields/InputNumber.vue
-@@ -1,6 +1,6 @@
+@@ -1,9 +1,9 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
-       <input :id="field" v-model.number="value" class="form-item__input" type="number" :name="field" :placeholder="placeholder" @blur="onBlur">
-@@ -21,6 +21,15 @@
+-      <input :id="field" v-model.number="value" class="form-item__input" type="number" :name="field" :placeholder="placeholder" @blur="onBlur">
++      <input :id="controlId" v-model.number="value" class="form-item__input" type="number" :name="field" :placeholder="placeholder" :min="schema.minimum" :max="schema.maximum" @blur="onBlur">
+       <span v-if="hasErrors" class="form-item__error">{{ errorText }}</span>
+     </div>
+ 
+@@ -19,7 +19,19 @@
+     mixins: [Input],
+     methods: {
        onBlur() {
-         if (this.value === '') this.value = this.defaultValue;
-       },
+-        if (this.value === '') this.value = this.defaultValue;
++        // Empty stays empty (nullable -> null) instead of
++        // silently restoring the default; a non-nullable empty
++        // field is flagged invalid and blocks the save visibly.
++        if (this.value === '' && this.schema.nullable) this.value = null;
++      },
 +      commitPending() {
 +        this._suppressUpdate = false;
 +        this.onBlur();
@@ -6177,24 +7082,30 @@ index c7080a1..6746e30 100644
 +        return true;
 +      },
 +      pendingValue() {
-+        return (this.value === '') ? this.defaultValue : this.value;
-+      },
++        return (this.value === '' && this.schema.nullable) ? null : this.value;
+       },
      },
    };
- </script>
 diff --git a/src/components/Config/Fields/InputSelect.vue b/src/components/Config/Fields/InputSelect.vue
-index 4f81172..5aaab97 100644
+index 4f81172..16b997c 100644
 --- a/src/components/Config/Fields/InputSelect.vue
 +++ b/src/components/Config/Fields/InputSelect.vue
-@@ -1,6 +1,6 @@
+@@ -1,12 +1,13 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
        <div class="input-option__field input-option__field--three">
-@@ -23,19 +23,15 @@
+         <Multiselect
+           v-model="elementKey"
+           v-bind="{
++            id: controlId,
+             label: 'label',
+             trackBy: 'key',
+             multiple: false,
+@@ -23,19 +24,15 @@
          >
          </Multiselect>
  
@@ -6203,7 +7114,7 @@ index 4f81172..5aaab97 100644
 -            {{ name }}
 -          </option>
 -        </select>
-+        <EnumDropdown v-if="valueIsEnum" v-model="elementValue" :options="valueOptions"></EnumDropdown>
++        <EnumDropdown v-if="valueIsEnum" v-model="elementValue" :options="valueOptions" :ariaLabel="`${label} value`"></EnumDropdown>
  
 -        <button class="button" @click.prevent="addElement">
 +        <button type="button" class="button" @click.prevent="addElement">
@@ -6217,7 +7128,7 @@ index 4f81172..5aaab97 100644
            {{ resolveKey(key) }} => {{ resolveValue(keyValue) }}
          </button>
        </div>
-@@ -48,13 +44,12 @@
+@@ -48,13 +45,12 @@
  <script>
    import { mapGetters } from 'vuex';
    import Multiselect from 'vue-multiselect';
@@ -6233,7 +7144,7 @@ index 4f81172..5aaab97 100644
      mixins: [Input],
      data() {
        return {
-@@ -63,6 +58,9 @@
+@@ -63,6 +59,9 @@
        };
      },
      computed: {
@@ -6243,7 +7154,7 @@ index 4f81172..5aaab97 100644
        ...mapGetters({
          bots: 'bots/bots',
        }),
-@@ -90,6 +88,28 @@
+@@ -90,6 +89,28 @@
        this.elementValue = this.getDefaultValue();
      },
      methods: {
@@ -6273,14 +7184,14 @@ index 4f81172..5aaab97 100644
          return null;
        },
 diff --git a/src/components/Config/Fields/InputSet.vue b/src/components/Config/Fields/InputSet.vue
-index 0172bf2..e883c2e 100644
+index 0172bf2..26fe284 100644
 --- a/src/components/Config/Fields/InputSet.vue
 +++ b/src/components/Config/Fields/InputSet.vue
 @@ -1,17 +1,9 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
 -      <select :id="field" v-model="selectedElement" class="form-item__input" :disabled="!availableEnumValues.length" @change="addElement($event.target.value)">
@@ -6292,7 +7203,7 @@ index 0172bf2..e883c2e 100644
 -          {{ $t('input-all-selected') }}
 -        </option>
 -      </select>
-+      <EnumDropdown :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :emptyText="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
++      <EnumDropdown :id="controlId" :ariaLabel="label" :value="selectedElement" :options="options" :placeholder="$t('input-select-enum-value')" :emptyText="$t('input-all-selected')" :disabled="!availableEnumValues.length" @input="addElement"></EnumDropdown>
  
        <div class="input-option__items">
          <button v-for="(item, index) in value" :key="index" class="button input-option__item" @click.prevent="removeElement(item)">
@@ -6324,26 +7235,26 @@ index 0172bf2..e883c2e 100644
          const availableEnumValues = [];
  
 diff --git a/src/components/Config/Fields/InputString.vue b/src/components/Config/Fields/InputString.vue
-index 1c0965e..450235a 100644
+index 1c0965e..8c7e2af 100644
 --- a/src/components/Config/Fields/InputString.vue
 +++ b/src/components/Config/Fields/InputString.vue
 @@ -1,9 +1,12 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
 -    <div class="form-item__value">
 -      <input :id="field" v-model="value" class="form-item__input" type="text" :name="field" :placeholder="placeholder" @blur="onBlur" @keypress="onKeyPress">
 +    <div class="form-item__value" :class="{ 'form-item__value--secret': isSecret }">
-+      <input :id="field" v-model="value" class="form-item__input" :type="inputType" :name="field" :placeholder="placeholder" @blur="onBlur" @keypress="onKeyPress">
++      <input :id="controlId" v-model="value" class="form-item__input" :type="inputType" :name="field" :placeholder="placeholder" @blur="onBlur" @keypress="onKeyPress">
 +      <button v-if="isSecret" type="button" class="form-item__eye" :aria-label="passwordVisible ? 'Hide value' : 'Show value'" @click="passwordVisible = !passwordVisible">
 +        <FontAwesomeIcon :icon="passwordVisible ? 'eye-slash' : 'eye'"></FontAwesomeIcon>
 +      </button>
        <span v-if="hasErrors" class="form-item__error">{{ errorText }}</span>
      </div>
  
-@@ -17,15 +20,49 @@
+@@ -17,15 +20,52 @@
    export default {
      name: 'InputString',
      mixins: [Input],
@@ -6367,8 +7278,13 @@ index 1c0965e..450235a 100644
 +    },
      methods: {
        onBlur() {
-         if (this.value === '') this.value = this.defaultValue;
-       },
+-        if (this.value === '') this.value = this.defaultValue;
++        // Empty is a real value for a string field: clearing it
++        // must not silently restore the default (that made some
++        // fields impossible to clear). Only a nullable field
++        // maps empty back to null.
++        if (this.value === '' && this.schema.nullable) this.value = null;
++      },
 +      commitPending() {
 +        this._suppressUpdate = false;
 +        this.onBlur();
@@ -6376,13 +7292,12 @@ index 1c0965e..450235a 100644
 +        return true;
 +      },
 +      pendingValue() {
-+        // Blur semantics without mutating: an emptied field
-+        // would reset to the default on commit.
-+        return (this.value === '') ? this.defaultValue : this.value;
++        // Blur semantics without mutating.
++        return (this.value === '' && this.schema.nullable) ? null : this.value;
 +      },
 +      onResync() {
 +        this.passwordVisible = false;
-+      },
+       },
        onKeyPress($event) {
          if (this.schema.type !== 'uint64') return true;
  
@@ -6395,14 +7310,14 @@ index 1c0965e..450235a 100644
        },
      },
 diff --git a/src/components/Config/Fields/InputTag.vue b/src/components/Config/Fields/InputTag.vue
-index bee3263..4d60099 100644
+index bee3263..607499e 100644
 --- a/src/components/Config/Fields/InputTag.vue
 +++ b/src/components/Config/Fields/InputTag.vue
 @@ -1,19 +1,19 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="controlId" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
        <div class="input-option__field">
@@ -6414,7 +7329,7 @@ index bee3263..4d60099 100644
            </button>
  
 -          <input v-model="element" class="form-item__input form-item__input--tag" type="text" @keydown="onKeyDown" @focus="onFocus" @blur="onBlur">
-+          <input v-model="element" class="form-item__input form-item__input--tag" type="text" :aria-label="label" @keydown="onKeyDown" @focus="onFocus" @blur="onBlur">
++          <input :id="controlId" v-model="element" class="form-item__input form-item__input--tag" type="text" :aria-label="label" @keydown="onKeyDown" @paste="onPaste" @focus="onFocus" @blur="onBlur">
          </div>
  
 -        <button class="button" @click.prevent="addElement">
@@ -6422,7 +7337,52 @@ index bee3263..4d60099 100644
            {{ $t('add') }}
          </button>
        </div>
-@@ -59,13 +59,46 @@
+@@ -27,7 +27,7 @@
+ 
+ <script>
+   import Input from './Input.vue';
+-  import validator from '../../../utils/validator';
++  import { validateFieldValue } from '../../../utils/validator';
+ 
+   export default {
+     name: 'InputTag',
+@@ -43,14 +43,29 @@
+         return ['string', 'uint64'].includes(this.schema.values.type);
+       },
+       isNumber() {
+-        return ['uint32', 'uint16'].includes(this.schema.values.type);
++        // byte included: byte tags used to be stored as strings
++        // ("5"), which never matched numeric duplicates and were
++        // posted with the wrong JSON type.
++        return ['byte', 'uint32', 'uint16'].includes(this.schema.values.type);
+       },
+       errors() {
+-        if (Object.prototype.hasOwnProperty.call(validator, this.schema.values.type)) return validator[this.schema.values.type](this.element);
+-        return [];
+-      },
+-      isValid() {
+-        return true;
++        // Committed value (maxItems, element constraints) plus
++        // the pending element against its own schema. An empty
++        // pending element is not an error yet.
++        const errors = validateFieldValue(this.value, this.schema);
++        if (this.element !== '' && this.element !== null && typeof this.element !== 'undefined') {
++          validateFieldValue(`${this.element}`.trim(), this.schema.values).forEach(error => {
++            if (!errors.includes(error)) errors.push(error);
++          });
++          if (typeof this.schema.maxItems === 'number'
++            && this.pendingElement() !== null
++            && !this.value.includes(this.pendingElement())
++            && this.value.length >= this.schema.maxItems
++            && !errors.some(error => error.includes('items'))) {
++            errors.push(`more than ${this.schema.maxItems} items`);
++          }
++        }
++        return errors;
+       },
+     },
+     watch: {
+@@ -59,25 +74,90 @@
        },
      },
      methods: {
@@ -6437,7 +7397,7 @@ index bee3263..4d60099 100644
 +      },
 +      pendingElement() {
 +        if (this.element === '' || this.element === null || typeof this.element === 'undefined') return null;
-+        const element = (this.isNumber) ? parseInt(this.element, 10) : `${this.element}`.trim();
++        const element = (this.isNumber) ? parseInt(`${this.element}`.trim(), 10) : `${this.element}`.trim();
 +        if (!element && element !== 0) return null;
 +        return element;
 +      },
@@ -6451,7 +7411,7 @@ index bee3263..4d60099 100644
 +        // though it cannot be committed yet.
 +        if (this.pendingElement() !== null && this.hasErrors) return true;
 +        const effective = (typeof modelValue !== 'undefined') ? modelValue : this.schema.defaultValue;
-+        return JSON.stringify(this.pendingValue()) !== JSON.stringify(effective);
++        return JSON.stringify(this.pendingValue()) !== JSON.stringify(Array.isArray(effective) ? effective : []);
 +      },
 +      onResync() {
 +        this.element = '';
@@ -6472,7 +7432,27 @@ index bee3263..4d60099 100644
  
          this.value.push(element);
          this.element = '';
-@@ -77,7 +110,23 @@
+       },
+       removeElement(index) {
++        // Keep the half-typed element: removing a chip is not a
++        // request to discard what is being typed.
+         this.value.splice(index, 1);
++      },
++      onPaste(event) {
++        // Pasting a comma/newline separated list adds each entry
++        // instead of one tag containing the separators. A single
++        // value pastes normally.
++        const text = event.clipboardData && event.clipboardData.getData('text');
++        if (!text || !/[,\n]/.test(text)) return;
++        const parts = text.split(/[,\n]+/).map(part => part.trim()).filter(Boolean);
++        if (parts.length < 2) return;
++        event.preventDefault();
++        parts.forEach(part => {
++          this.element = part;
++          if (!this.hasErrors) this.addElement();
++        });
+         this.element = '';
+       },
        onKeyDown($event) {
          const charCode = ($event.which) ? $event.which : $event.keyCode;
  
@@ -6497,7 +7477,7 @@ index bee3263..4d60099 100644
            this.addElement();
            return $event.preventDefault();
          }
-@@ -86,6 +135,7 @@
+@@ -86,6 +166,7 @@
            this.value.splice(-1);
            return $event.preventDefault();
          }
@@ -6506,20 +7486,20 @@ index bee3263..4d60099 100644
        onFocus() {
          this.focus = true;
 diff --git a/src/components/Config/Fields/InputUnknown.vue b/src/components/Config/Fields/InputUnknown.vue
-index 69f463d..c40f400 100644
+index 69f463d..936a0e1 100644
 --- a/src/components/Config/Fields/InputUnknown.vue
 +++ b/src/components/Config/Fields/InputUnknown.vue
 @@ -1,6 +1,6 @@
  <template>
    <div class="form-item">
 -    <input-label :label="label" :hasDescription="hasDescription"></input-label>
-+    <input-label :label="label" :field="field" :hasDescription="hasDescription"></input-label>
++    <input-label :label="label" :field="null" :hasDescription="hasDescription" :expanded="showDescription"></input-label>
  
      <div class="form-item__value">
        <span class="input-unknown">{{ $t('input-unknown-type') }}</span>
 diff --git a/src/components/Config/Tabs.vue b/src/components/Config/Tabs.vue
 new file mode 100644
-index 0000000..ac9c311
+index 0000000..6ab9b0e
 --- /dev/null
 +++ b/src/components/Config/Tabs.vue
 @@ -0,0 +1,217 @@
@@ -6644,13 +7624,13 @@ index 0000000..ac9c311
 +        const scroller = this.scrollContainer();
 +        if (!scroller || scroller === document.scrollingElement) {
 +          const y = el.getBoundingClientRect().top + window.scrollY - margin;
-+          window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
++          window.scrollTo({ top: Math.max(0, y), behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
 +          return;
 +        }
 +        const top = scroller.scrollTop
 +          + (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top)
 +          - margin;
-+        scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
++        scroller.scrollTo({ top: Math.max(0, top), behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
 +      },
 +      unlockSpy() {
 +        this.spyLockedUntil = 0;
@@ -6728,7 +7708,7 @@ index 0000000..ac9c311
 +        } else if (buttonRect.right > barRect.right - pad) {
 +          delta = buttonRect.right - (barRect.right - pad);
 +        }
-+        if (delta) bar.scrollBy({ left: delta, behavior: 'smooth' });
++        if (delta) bar.scrollBy({ left: delta, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
 +
 +        // The fade must reflect the settled position, not the
 +        // pre-scroll one: @scroll/@scrollend cover most cases,
@@ -6882,7 +7862,7 @@ index 0000000..71a6e4d
 +  }
 +</style>
 diff --git a/src/components/MassEditor/Bots.vue b/src/components/MassEditor/Bots.vue
-index 431d125..360fcb4 100644
+index 431d125..040c522 100644
 --- a/src/components/MassEditor/Bots.vue
 +++ b/src/components/MassEditor/Bots.vue
 @@ -1,77 +1,144 @@
@@ -6911,8 +7891,8 @@ index 431d125..360fcb4 100644
 +        :placeholder="$t('mass-editor-search-bots', { n: bots.length })"
 +        :aria-label="$t('mass-editor-search-bots', { n: bots.length })"
 +      >
-+      <button type="button" class="mass-bots__ghost" @click="$emit('select-all')">{{ $t('mass-editor-bots-select-short') }}</button>
-+      <button type="button" class="mass-bots__ghost" @click="$emit('deselect-all')">{{ $t('mass-editor-bots-deselect-short') }}</button>
++      <button type="button" class="mass-bots__ghost" @click="$emit('select-all', filteredBots)">{{ $t('mass-editor-bots-select-short') }}</button>
++      <button type="button" class="mass-bots__ghost" @click="$emit('deselect-all', filteredBots)">{{ $t('mass-editor-bots-deselect-short') }}</button>
 +      <span class="mass-bots__count">{{ $t('mass-editor-selected-count', { n: selectedBots.length, m: bots.length }) }}</span>
 +    </div>
 +
@@ -7078,7 +8058,7 @@ index 431d125..360fcb4 100644
 -    }
 -</style>
 diff --git a/src/components/MassEditor/Check.vue b/src/components/MassEditor/Check.vue
-index 4b9d65d..0c66a41 100644
+index 4b9d65d..d518330 100644
 --- a/src/components/MassEditor/Check.vue
 +++ b/src/components/MassEditor/Check.vue
 @@ -1,119 +1,151 @@
@@ -7155,6 +8135,7 @@ index 4b9d65d..0c66a41 100644
    import { sortBy } from 'lodash-es';
 -  import BotsView from './partials/BotsView.vue';
 -  import isSameConfig from '../../utils/isSameConfig';
++  import { selectedFlagEntries } from '../../utils/flags';
 +
 +  // Check card: human-readable summary of what Save will write,
 +  // replacing the old raw-JSON dump. Values are formatted from the
@@ -7274,10 +8255,9 @@ index 4b9d65d..0c66a41 100644
 +            return { value: name || `${value}`, sub: null };
 +          }
 +          case 'flag': {
-+            const names = Object.keys(field.values || {})
-+              // Arithmetic check: bitwise ops break at flags >= 2^31.
-+              .filter(key => field.values[key] !== 0
-+                && Math.floor(value / field.values[key]) % 2 === 1);
++            // Composite-aware: All is listed once, not next to
++            // every constituent it already covers.
++            const names = selectedFlagEntries(field.values, value).map(entry => entry.name);
 +            if (!names.length) return { value: this.$t('none'), sub: null };
 +            return {
 +              value: names.slice(0, 2).join(', '),
@@ -9229,10 +10209,10 @@ index 0000000..4b60236
 +</style>
 diff --git a/src/components/XRF/Log.vue b/src/components/XRF/Log.vue
 new file mode 100644
-index 0000000..8913763
+index 0000000..393ff3f
 --- /dev/null
 +++ b/src/components/XRF/Log.vue
-@@ -0,0 +1,524 @@
+@@ -0,0 +1,569 @@
 +<template>
 +  <div class="terminal-container">
 +    <div class="form-item">
@@ -9240,6 +10220,10 @@ index 0000000..8913763
 +        <button class="button button--small" :disabled="fullLogLoaded" @click="onLoadPrevious">
 +          <FontAwesomeIcon v-if="loading" icon="spinner" spin></FontAwesomeIcon>
 +          <span v-else>{{ loadLogText }}</span>
++        </button>
++        <span class="log-status" :class="`log-status--${connectionState}`" role="status">{{ connectionText }}</span>
++        <button v-if="connectionState === 'disconnected'" class="button button--small" @click="retryNow">
++          {{ $t('log-retry') }}
 +        </button>
 +        <button class="button button--small pull-right" @click="onDownload">
 +          <FontAwesomeIcon v-if="downloading" icon="spinner" spin></FontAwesomeIcon>
@@ -9311,6 +10295,7 @@ index 0000000..8913763
 +        pingTimer: null,
 +        watchdogTimer: null,
 +        lastSeenAt: 0,
++        connectionState: 'connecting',
 +      };
 +    },
 +    computed: {
@@ -9325,6 +10310,9 @@ index 0000000..8913763
 +      },
 +      fullLogLoaded() {
 +        return this.initialized && this.lastAt <= 0;
++      },
++      connectionText() {
++        return this.$t(`log-${this.connectionState === 'auth-error' ? 'auth-error' : this.connectionState}`);
 +      },
 +      loadLogText() {
 +        if (this.fullLogLoaded) return this.$t('log-previous-done');
@@ -9378,6 +10366,7 @@ index 0000000..8913763
 +    methods: {
 +      connect() {
 +        if (this.destroyed) return;
++        this.connectionState = 'connecting';
 +        // No password in the URL: query strings land in proxy and
 +        // server logs and browser history. Browsers cannot set
 +        // headers on a WebSocket, so the password goes in the
@@ -9389,6 +10378,7 @@ index 0000000..8913763
 +        this.lastSeenAt = Date.now();
 +        ws.onopen = () => {
 +          if (this.ws !== ws) return;
++          this.connectionState = 'connected';
 +          this.reconnectDelay = 1000;
 +          this.lastSeenAt = Date.now();
 +          ws.send(JSON.stringify({ type: 'auth', password: this.password || null }));
@@ -9400,7 +10390,13 @@ index 0000000..8913763
 +        ws.onclose = event => {
 +          if (this.ws === ws) this.onClose(event);
 +        };
-+        ws.onerror = () => {};
++        ws.onerror = () => {
++          // The close event that follows owns reconnect/backoff;
++          // just stop claiming the log is live.
++          if (this.ws === ws && this.connectionState === 'connected') {
++            this.connectionState = 'disconnected';
++          }
++        };
 +      },
 +      closeSocket() {
 +        this.stopHeartbeat();
@@ -9594,10 +10590,19 @@ index 0000000..8913763
 +          text: text.join('|'),
 +        };
 +      },
++      retryNow() {
++        if (this.destroyed || this.connectionState === 'connected') return;
++        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
++        this.reconnectTimer = null;
++        this.reconnectDelay = 1000;
++        this.closeSocket();
++        this.connect();
++      },
 +      onClose(event) {
 +        this.stopHeartbeat();
 +        if (this.destroyed) return;
 +        if (event.code === 4401) {
++          this.connectionState = 'auth-error';
 +          // Auth rejected (wrong/changed password or banned):
 +          // reconnecting would just rack up failed-auth counts.
 +          // Re-check status so the router returns to Setup.
@@ -9605,7 +10610,9 @@ index 0000000..8913763
 +          return;
 +        }
 +        // Reconnect with backoff instead of leaving a dead log
-+        // page after a server restart or a dropped socket.
++        // page after a server restart or a dropped socket. The
++        // status line says so instead of silently freezing.
++        this.connectionState = 'disconnected';
 +        if (event.code !== 1000) console.error(`Websocket closed! Error code: ${event.code}`);
 +        this.reconnectTimer = setTimeout(() => {
 +          if (!this.destroyed) this.connect();
@@ -9755,6 +10762,24 @@ index 0000000..8913763
 +  .terminal-spacer {
 +    flex: none;
 +    width: 100%;
++  }
++
++  .log-status {
++    align-self: center;
++    color: var(--color-text-secondary);
++    font-size: 0.85em;
++    margin-left: 0.75em;
++    margin-right: auto;
++  }
++
++  .log-status--connected {
++    color: var(--color-text-dark);
++  }
++
++  .log-status--disconnected,
++  .log-status--auth-error {
++    color: var(--color-button-cancel);
++    font-weight: 600;
 +  }
 +</style>
 diff --git a/src/components/utils/FitText.vue b/src/components/utils/FitText.vue
@@ -11155,10 +12180,10 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..96c02ea 100644
+index d25fe57..2cdabe0 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
-@@ -1,33 +1,18 @@
+@@ -1,33 +1,19 @@
  {
 -  "2fa-accept": "Accept all confirmations",
 -  "2fa-accept-not-found": "There are no confirmations to accept!",
@@ -11199,12 +12224,22 @@ index d25fe57..96c02ea 100644
 +  "xrf-bans-copy": "Copy IP to clipboard",
 +  "xrf-bans-remove": "Remove ban",
 +  "xrf-bans-remove-all": "Remove all bans",
++  "xrf-bans-remove-all-confirm": "Remove all {n} banned IPs?",
    "back": "Back",
    "basic": "Basic",
    "bgr-background-queue": "There {PLURAL:n|is {n} game|are {n} games} remaining in the background queue.",
-@@ -43,15 +28,27 @@
+@@ -42,16 +28,36 @@
+   "bgr-used-keys": "Used keys",
    "bgr-used-keys-count": "{PLURAL:n|{n} used|{n} used}",
    "bot-copy": "Copy bot",
++  "modal-bot-create": "Create bot",
++  "modal-bot-delete": "Delete bot",
++  "modal-bot-config": "Bot config",
++  "modal-bot-bgr": "Background games redeemer",
++  "modal-bot-input": "Bot input",
++  "modal-password-hash": "Hash password",
++  "modal-password-encrypt": "Encrypt password",
++  "modal-bot": "Bot",
    "bot-create-name": "You have to enter a name",
 -  "bot-create-name-asf": "You can't name your bot ASF",
 +  "bot-create-name-asf": "You can't name your bot XRF",
@@ -11234,7 +12269,7 @@ index d25fe57..96c02ea 100644
    "bot-filter-info": "Showing {n}/{total} bots,",
    "bot-filter-reset": "reset filters",
    "bot-game-name": "Game names only",
-@@ -69,6 +66,10 @@
+@@ -69,6 +75,10 @@
    "bot-status-input": "Requires input",
    "bot-status-offline": "Offline",
    "bot-status-online": "Online",
@@ -11245,7 +12280,7 @@ index d25fe57..96c02ea 100644
    "bot-title-delete": "Delete {bot}",
    "bot-title-pause": "Pause {bot}",
    "bot-title-resume": "Resume {bot}",
-@@ -76,13 +77,19 @@
+@@ -76,34 +86,40 @@
    "bot-title-stop": "Stop {bot}",
    "bots": "Bots",
    "cancel": "Cancel",
@@ -11264,9 +12299,10 @@ index d25fe57..96c02ea 100644
 +  "bot-copy-same-account": "This copy uses the same Steam account as {name}. Two bots on one account will fight over the login - change SteamLogin before creating it.",
 +  "bot-copy-same-account-confirm": "This copy still uses the same Steam account as {name}. Create it anyway?",
    "config-no-changes": "You did not make any changes!",
++  "config-conflict": "This config was changed elsewhere since you opened it. Reload to see the current values; saving now would overwrite that change.",
    "config-not-saved": "Config was not saved.",
    "confirm": "Confirm",
-@@ -90,20 +97,19 @@
+   "confirmation": "Please type <strong>{name}</strong> to confirm.",
    "confirmation-title": "Are you absolutely sure?",
    "connection": "Connection",
    "continue": "Continue",
@@ -11289,7 +12325,7 @@ index d25fe57..96c02ea 100644
    "farming": "Farming",
    "farming-info-cards": "cards remaining",
    "farming-info-games": "games remaining",
-@@ -113,9 +119,10 @@
+@@ -113,9 +129,10 @@
    "hash-success": "Hash successfully generated, remember to save your config.",
    "info": "Info",
    "input-all-selected": "All values selected",
@@ -11303,7 +12339,14 @@ index d25fe57..96c02ea 100644
    "input-info-login": "You have not set a login name for this account.",
    "input-info-password": "You have not set a password for this account.",
    "input-info-steamguard": "This account is currently using Steam Guard.",
-@@ -139,13 +146,10 @@
+@@ -133,19 +150,22 @@
+   "input-no-code-twofactorauthentication": "You have to enter a 2FA code",
+   "input-select-enum-value": "Select option",
+   "input-submit": "Submit",
++  "input-type-mismatch": "This bot is no longer waiting for this input. Nothing was submitted and the bot was not started.",
+   "input-switch-show": "Show password",
+   "input-switch-hide": "Hide password",
+   "input-unknown-type": "Unknown field type",
    "keep-unchanged": "<keep unchanged>",
    "keys-copied": "Copied keys to clipboard!",
    "keys-copy": "Copy keys to clipboard",
@@ -11315,11 +12358,16 @@ index d25fe57..96c02ea 100644
    "log": "Log",
 -  "log-download": "Download full log",
 +  "log-download": "Download log",
++  "log-connected": "Live",
++  "log-connecting": "Connecting…",
++  "log-disconnected": "Disconnected — reconnecting…",
++  "log-auth-error": "Log connection rejected (authentication)",
++  "log-retry": "Reconnect now",
 +  "log-download-capped": "Downloaded the latest {n} of {total} log lines.",
    "log-information": "Log information",
    "log-information-description": "Select which logging information you want to be shown",
    "log-information-level": "Level",
-@@ -154,7 +158,7 @@
+@@ -154,7 +174,7 @@
    "log-information-time": "Time",
    "log-previous": "Load {amount} previous lines",
    "log-previous-amount": "Amount of previous lines",
@@ -11328,7 +12376,7 @@ index d25fe57..96c02ea 100644
    "log-previous-done": "Full log loaded",
    "log-timestamp": "Timestamp format",
    "log-timestamp-description": "Select how the timestamp should be formatted",
-@@ -164,27 +168,59 @@
+@@ -164,27 +184,59 @@
    "log-timestamp-time-only-eu": "HH:MM:SS",
    "log-timestamp-time-only-locale": "Display time in your locale format",
    "log-timestamp-time-only-us": "HH:MM:SS PM/AM",
@@ -11391,7 +12439,7 @@ index d25fe57..96c02ea 100644
    "next": "Next",
    "none": "None",
    "notification-position": "Notification position",
-@@ -195,31 +231,21 @@
+@@ -195,31 +247,21 @@
    "notification-position-left-top": "Left top",
    "notification-position-right-bottom": "Right bottom",
    "notification-position-right-top": "Right top",
@@ -11427,7 +12475,7 @@ index d25fe57..96c02ea 100644
    "restart-failure": "Restart not detected within timeout",
    "restart-initiated": "Restarting...",
    "save": "Save",
-@@ -229,34 +255,28 @@
+@@ -229,34 +271,28 @@
    "setup-authenticated": "Everything configured. Redirecting...",
    "setup-description": "Please enter your IPC password",
    "setup-gateway-timeout": "Gateway timeout. Trying to reconnect in {PLURAL:n|{n} second|{n} seconds}...",
@@ -11472,7 +12520,7 @@ index d25fe57..96c02ea 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -270,17 +290,26 @@
+@@ -270,17 +306,27 @@
    "tooltip-instant": "Instant",
    "trade": "Trade",
    "ui-config": "UI Config",
@@ -11505,6 +12553,7 @@ index d25fe57..96c02ea 100644
 +  "bot-create-name-reserved": "You can't name your bot {name} - that name is reserved",
 +  "bot-create-name-invalid": "That bot name is not allowed. Avoid slashes, commas and leading @ or !, and keep it under 64 characters.",
 +  "bot-create-rolled-back": "The bot could not connect (wrong password or Steam Guard failure), so it was not created. Check the login details and try again.",
++  "mass-editor-password-confirm": "Write the same SteamPassword to {n} bots? Each bot will get this password.",
 +  "mass-editor-check-partial": "Saving failed for {n} of {m} bots. The others were saved; check the errors above."
  }
 diff --git a/src/i18n/locale/el-GR.json b/src/i18n/locale/el-GR.json
@@ -20297,7 +21346,7 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..08b070c 100644
+index a23a71d..f51469f 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
 @@ -10,8 +10,55 @@ export const BotStatus = {
@@ -20356,7 +21405,7 @@ index a23a71d..08b070c 100644
      this.name = data.BotName;
      this.nickname = data.Nickname;
      this.steamid = data.s_SteamID;
-@@ -20,20 +67,52 @@ export class Bot {
+@@ -20,20 +67,61 @@ export class Bot {
      this.walletBalance = data.WalletBalance;
      this.walletBalanceDelayed = data.WalletBalanceDelayed;
      this.walletCurrency = data.WalletCurrency;
@@ -20366,7 +21415,8 @@ index a23a71d..08b070c 100644
 +    this.guardCodeRejected = data.GuardCodeRejected || 0;
  
      this.active = data.KeepRunning;
-     this.config = data.BotConfig;
+-    this.config = data.BotConfig;
++    this.config = (data.BotConfig && typeof data.BotConfig === 'object') ? data.BotConfig : {};
      this.isConnected = data.IsConnectedAndLoggedOn;
 +    // Server-driven lifecycle for the Start/Stop button. Older
 +    // servers without the field fall back to connected-or-not.
@@ -20384,14 +21434,27 @@ index a23a71d..08b070c 100644
 +    // due. Older servers without the fields read as not blocked.
 +    this.badgeRateLimited = data.BadgeRateLimited || false;
 +    this.badgeDiscoveryBlockedUntil = data.BadgeDiscoveryBlockedUntil || null;
- 
-     this.paused = data.CardsFarmer.Paused;
-     this.gamesToFarm = data.CardsFarmer.GamesToFarm;
-     this.timeRemaining = data.CardsFarmer.TimeRemaining;
-     this.currentGamesFarming = data.CardsFarmer.CurrentGamesFarming;
-+    this.currentGamesPlaying = data.CardsFarmer.CurrentGamesPlaying || [];
-+  }
 +
++    // Defensive: one malformed payload (missing CardsFarmer,
++    // non-array games) must not throw and take the whole poll
++    // down with it. Missing pieces read as idle/empty.
++    const cardsFarmer = (data.CardsFarmer && typeof data.CardsFarmer === 'object')
++      ? data.CardsFarmer : {};
++    this.paused = cardsFarmer.Paused || false;
++    this.gamesToFarm = Array.isArray(cardsFarmer.GamesToFarm)
++      ? cardsFarmer.GamesToFarm.filter(game => game && typeof game === 'object') : [];
++    this.timeRemaining = (typeof cardsFarmer.TimeRemaining === 'string')
++      ? cardsFarmer.TimeRemaining : '00:00:00';
++    this.currentGamesFarming = Array.isArray(cardsFarmer.CurrentGamesFarming)
++      ? cardsFarmer.CurrentGamesFarming.filter(game => game && typeof game === 'object') : [];
++    this.currentGamesPlaying = Array.isArray(cardsFarmer.CurrentGamesPlaying)
++      ? cardsFarmer.CurrentGamesPlaying.filter(game => game && typeof game === 'object') : [];
++  }
+ 
+-    this.paused = data.CardsFarmer.Paused;
+-    this.gamesToFarm = data.CardsFarmer.GamesToFarm;
+-    this.timeRemaining = data.CardsFarmer.TimeRemaining;
+-    this.currentGamesFarming = data.CardsFarmer.CurrentGamesFarming;
 +  get lifecycleTransitional() {
 +    return ['queued', 'starting', 'stopping'].includes(this.lifecycleState);
 +  }
@@ -20410,7 +21473,7 @@ index a23a71d..08b070c 100644
      if (!this.active) return BotStatus.DISABLED;
      if (!this.isConnected) return BotStatus.OFFLINE;
      if (this.paused || this.timeRemaining === '00:00:00') return BotStatus.ONLINE;
-@@ -42,15 +121,47 @@ export class Bot {
+@@ -42,15 +130,47 @@ export class Bot {
    }
  
    get statusText() {
@@ -20460,7 +21523,26 @@ index a23a71d..08b070c 100644
    get avatarURL() {
      if (!this.avatarHash) return (window.__BASE_PATH__) ? `${window.__BASE_PATH__}images/defaultAvatar.jpg` : '/images/defaultAvatar.jpg';
      return `https://avatars.akamai.steamstatic.com/${this.avatarHash}_full.jpg`;
-@@ -128,6 +239,6 @@ export class Bot {
+@@ -61,11 +181,16 @@ export class Bot {
+   }
+ 
+   get cardsRemaining() {
+-    return this.gamesToFarm.reduce((cardsRemaining, game) => cardsRemaining + game.CardsRemaining, 0);
++    return this.gamesToFarm.reduce(
++      (cardsRemaining, game) => cardsRemaining + (Number(game.CardsRemaining) || 0),
++      0,
++    );
+   }
+ 
+   get timeRemainingSeconds() {
+-    const [, days, hours, minutes, seconds] = timeSpanRegex.exec(this.timeRemaining);
++    const match = timeSpanRegex.exec(this.timeRemaining || '');
++    if (!match) return 0;
++    const [, days, hours, minutes, seconds] = match;
+ 
+     let time = 0;
+ 
+@@ -128,6 +253,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
@@ -21818,10 +22900,10 @@ index 2f6acc3..43c9417 100644
    },
  };
 diff --git a/src/store/modules/bots.js b/src/store/modules/bots.js
-index 8fcc50e..004f053 100644
+index 8fcc50e..38fbd78 100644
 --- a/src/store/modules/bots.js
 +++ b/src/store/modules/bots.js
-@@ -1,57 +1,200 @@
+@@ -1,62 +1,232 @@
 +import Vue from 'vue';
  import * as http from '../../plugins/http';
  import { Bot } from '../../models/Bot';
@@ -21944,8 +23026,21 @@ index 8fcc50e..004f053 100644
 +      try {
 +        const response = await http.get('bot/xrf');
 +        const fresh = {};
-+        Object.values(response).forEach(data => {
-+          const bot = new Bot(data);
++        // Isolate malformed entries: one bad bot payload used to
++        // throw inside forEach, fail the whole poll, and freeze
++        // every bot card. Keep the previous object for that bot
++        // when we have one; skip it otherwise.
++        Object.values(response || {}).forEach(data => {
++          let bot;
++          try {
++            if (!data || typeof data !== 'object' || !data.BotName) throw new Error('malformed bot payload');
++            bot = new Bot(data);
++          } catch (err) {
++            console.warn('Skipping malformed bot payload', err.message);
++            const previous = data && data.BotName && state.bots[data.BotName];
++            if (previous) fresh[data.BotName] = previous;
++            return;
++          }
 +          // Reuse the previous object when the payload is identical:
 +          // replacing every bot every 2.5s re-rendered every card
 +          // (and the Mass Editor selection) even when nothing had
@@ -22008,8 +23103,12 @@ index 8fcc50e..004f053 100644
 +      const response = await http.get(`bot/${encodeURIComponent(bot.name)}`);
 +      if (!claimBotCommit(bot.name, sequence)) return;
 +      const data = response && response[bot.name];
-+      if (data) {
++      if (data && data.BotName) {
 +        commit('setBot', new Bot(data));
++      } else if (data) {
++        // Malformed single-bot payload: keep the current bot
++        // instead of replacing it with a broken object.
++        console.warn('Ignoring malformed bot payload for', bot.name);
 +      } else {
 +        // The bot no longer exists server-side (deleted): drop it
 +        // locally instead of constructing a Bot from undefined.
@@ -22039,6 +23138,24 @@ index 8fcc50e..004f053 100644
    bot: state => name => state.bots[name],
    status: (state, getters) => status => getters.bots.filter(bot => bot.status === status),
    count: (state, getters) => status => getters.status(status).length,
+-  gamesRemaining: (state, getters) => getters.bots.reduce((gamesRemaining, bot) => gamesRemaining + bot.gamesToFarm.length, 0),
+-  timeRemaining: (state, getters) => Math.max(...getters.bots.map(bot => bot.timeRemainingSeconds)),
+-  cardsRemaining: (state, getters) => getters.bots.reduce((cardsRemaining, bot) => cardsRemaining + bot.cardsRemaining, 0),
++  // Farming totals count farming bots only: paused/offline/
++  // disabled bots' queues used to inflate the summary while
++  // another bot was farming.
++  gamesRemaining: (state, getters) => getters.bots
++    .filter(bot => bot.status === 'farming')
++    .reduce((gamesRemaining, bot) => gamesRemaining + bot.gamesToFarm.length, 0),
++  timeRemaining: (state, getters) => {
++    const farming = getters.bots.filter(bot => bot.status === 'farming');
++    return farming.length ? Math.max(...farming.map(bot => bot.timeRemainingSeconds)) : 0;
++  },
++  cardsRemaining: (state, getters) => getters.bots
++    .filter(bot => bot.status === 'farming')
++    .reduce((cardsRemaining, bot) => cardsRemaining + bot.cardsRemaining, 0),
+   botsFarmingCount: (state, getters) => getters.bots.filter(bot => bot.status === 'farming').length,
+ };
 diff --git a/src/store/modules/layout.js b/src/store/modules/layout.js
 deleted file mode 100644
 index ff6f1bc..0000000
@@ -24836,6 +25953,79 @@ index 119de36..899ffb9 100644
  $size-navigation-small: 3rem;
  
  $color-level-debug: $color-status-offline;
+diff --git a/src/utils/accentContrast.js b/src/utils/accentContrast.js
+new file mode 100644
+index 0000000..0d90425
+--- /dev/null
++++ b/src/utils/accentContrast.js
+@@ -0,0 +1,67 @@
++// Accent-as-text colors with guaranteed contrast. The old
++// color-mix percentages (68% toward black / 72% toward white)
++// only worked for mid-tone accents: a pale yellow/white custom
++// accent stayed unreadable on light surfaces and a near-black
++// one vanished on dark surfaces. These helpers walk the accent
++// toward black (for light surfaces) or white (for dark) until
++// it clears WCAG AA 4.5:1 against the panel surfaces, keeping
++// as much of the chosen hue as possible.
++
++export function parseHexColor(value) {
++  if (typeof value !== 'string') return null;
++  const match = /^#([0-9a-fA-F]{6})$/.exec(value.trim());
++  if (!match) return null;
++  return [0, 2, 4].map(offset => parseInt(match[1].slice(offset, offset + 2), 16));
++}
++
++function toHex(rgb) {
++  return `#${rgb.map(channel => Math.round(channel).toString(16).padStart(2, '0')).join('')}`;
++}
++
++function luminance(rgb) {
++  const linear = rgb.map(channel => {
++    const value = channel / 255;
++    return (value <= 0.03928) ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
++  });
++  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
++}
++
++export function contrastRatio(foreground, background) {
++  const first = luminance(foreground);
++  const second = luminance(background);
++  const lighter = Math.max(first, second);
++  const darker = Math.min(first, second);
++  return (lighter + 0.05) / (darker + 0.05);
++}
++
++function adjustForContrast(rgb, background, target) {
++  // 4.55, not 4.5: rounding the result to hex channels can
++  // shave the last hundredth off the ratio.
++  if (contrastRatio(rgb, background) >= 4.55) return rgb;
++  // Binary-search the smallest mix toward the target pole that
++  // clears AA; the pole itself (black on light, white on dark)
++  // always does.
++  let low = 0;
++  let high = 1;
++  for (let step = 0; step < 24; step += 1) {
++    const mid = (low + high) / 2;
++    const mixed = rgb.map((channel, index) => channel + (target[index] - channel) * mid);
++    if (contrastRatio(mixed, background) >= 4.55) high = mid;
++    else low = mid;
++  }
++  return rgb.map((channel, index) => channel + (target[index] - channel) * high);
++}
++
++// Panel surfaces accent text sits on: light card / dark card.
++const LIGHT_SURFACE = [0xff, 0xfd, 0xf8];
++const DARK_SURFACE = [0x2e, 0x2e, 0x2e];
++
++export function accentTextColors(value) {
++  const rgb = parseHexColor(value) || [0xe8, 0x6a, 0x2c];
++  return {
++    rgb: rgb.join(', '),
++    hex: toHex(rgb),
++    light: toHex(adjustForContrast(rgb, LIGHT_SURFACE, [0, 0, 0])),
++    dark: toHex(adjustForContrast(rgb, DARK_SURFACE, [255, 255, 255])),
++  };
++}
 diff --git a/src/utils/botCreation.js b/src/utils/botCreation.js
 new file mode 100644
 index 0000000..0133002
@@ -25520,7 +26710,7 @@ index 0000000..c3fd2a4
 +  }[char]));
 +}
 diff --git a/src/utils/fetchConfigSchema.js b/src/utils/fetchConfigSchema.js
-index 58a207a..cb1832c 100644
+index 58a207a..f642094 100644
 --- a/src/utils/fetchConfigSchema.js
 +++ b/src/utils/fetchConfigSchema.js
 @@ -4,8 +4,49 @@ import { getRequestBody } from './swagger/parse';
@@ -25575,7 +26765,41 @@ index 58a207a..cb1832c 100644
  };
  
  const numericFormats = {
-@@ -109,6 +150,8 @@ async function unwindType(type) {
+@@ -26,7 +67,8 @@ const keyTypes = {
+   'System.UInt64': 'uint64',
+ };
+ 
+-// Constraints carried over from the OpenAPI schema for future use (#1445, #1650), not consumed by the editor yet
++// Constraints carried over from the OpenAPI schema; the editor
++// enforces them via validateFieldValue (utils/validator).
+ const passthroughKeys = {
+   'minimum': 'minimum',
+   'maximum': 'maximum',
+@@ -58,10 +100,12 @@ function resolveType(schema) {
+   if (types.includes('string')) return { type: 'string', ...nullable };
+ 
+   if (types.includes('array')) {
+-    // ASF marks sets with uniqueItems, every other collection is an ordered list
++    // ASF marks sets with uniqueItems, every other collection is an ordered list.
++    // Element constraints (minimum/maximum/validValues on items)
++    // travel with the element type so they can be enforced too.
+     return {
+       type: (schema.uniqueItems) ? 'hashSet' : 'list',
+-      values: resolveType(schema.items || {}),
++      values: { ...resolveType(schema.items || {}), ...resolvePassthrough(schema.items || {}) },
+       ...nullable,
+     };
+   }
+@@ -70,7 +114,7 @@ function resolveType(schema) {
+     return {
+       type: 'dictionary',
+       key: { type: keyTypes[schema['x-key-type']] || 'unknown' },
+-      value: resolveType(schema.additionalProperties),
++      value: { ...resolveType(schema.additionalProperties), ...resolvePassthrough(schema.additionalProperties) },
+       ...nullable,
+     };
+   }
+@@ -109,6 +153,8 @@ async function unwindType(type) {
    };
  
    Object.keys(schema.properties).forEach(param => {
@@ -25621,6 +26845,71 @@ index 6c1aa02..0000000
 -  const endpoint = await getEndpoint(page, version, locale);
 -  return http.get(endpoint);
 -}
+diff --git a/src/utils/flags.js b/src/utils/flags.js
+new file mode 100644
+index 0000000..f7ee5b0
+--- /dev/null
++++ b/src/utils/flags.js
+@@ -0,0 +1,59 @@
++// Flag arithmetic that understands composite values (All = 15)
++// and flags at or above 2^31. JS bitwise ops are signed 32-bit,
++// so membership is tested bit by bit with division instead: a
++// composite is "present" only when every constituent bit is set,
++// adding it sets the missing bits (never value + composite,
++// which double-counted bits already present and corrupted the
++// total), and removing it clears exactly its bits. Bits outside
++// the schema are preserved untouched.
++
++function constituentBits(flag) {
++  const bits = [];
++  let bit = 1;
++  while (bit <= flag) {
++    if (Math.floor(flag / bit) % 2 === 1) bits.push(bit);
++    bit *= 2;
++  }
++  return bits;
++}
++
++export function hasFlagValue(value, flag) {
++  if (!flag || flag < 0) return false;
++  const current = value || 0;
++  return constituentBits(flag).every(bit => Math.floor(current / bit) % 2 === 1);
++}
++
++export function addFlagValue(value, flag) {
++  if (!flag || flag < 0) return value || 0;
++  const current = value || 0;
++  const missing = constituentBits(flag)
++    .filter(bit => Math.floor(current / bit) % 2 === 0)
++    .reduce((sum, bit) => sum + bit, 0);
++  return current + missing;
++}
++
++export function removeFlagValue(value, flag) {
++  if (!flag || flag < 0) return value || 0;
++  const current = value || 0;
++  const present = constituentBits(flag)
++    .filter(bit => Math.floor(current / bit) % 2 === 1)
++    .reduce((sum, bit) => sum + bit, 0);
++  return current - present;
++}
++
++// Selected entries for display: largest first, and a constituent
++// already covered by a selected composite (All) is not listed
++// again next to it.
++export function selectedFlagEntries(values, value) {
++  const covered = new Set();
++  return Object.entries(values || {})
++    .map(([name, flag]) => ({ name, value: flag }))
++    .filter(entry => entry.value > 0 && hasFlagValue(value, entry.value))
++    .sort((a, b) => b.value - a.value)
++    .filter(entry => {
++      const bits = constituentBits(entry.value);
++      if (bits.every(bit => covered.has(bit))) return false;
++      bits.forEach(bit => covered.add(bit));
++      return true;
++    });
++}
 diff --git a/src/utils/getLocaleForHD.js b/src/utils/getLocaleForHD.js
 deleted file mode 100644
 index 64f4d92..0000000
@@ -26445,10 +27734,10 @@ index 0000000..871921b
 +  return applyEdits(text, edits);
 +}
 diff --git a/src/utils/validator.js b/src/utils/validator.js
-index 0a8c3ea..120a2d6 100644
+index 0a8c3ea..cd0a3ea 100644
 --- a/src/utils/validator.js
 +++ b/src/utils/validator.js
-@@ -1,35 +1,82 @@
+@@ -1,35 +1,170 @@
 +/* global BigInt */
  const steamidRegex = /^[1-9][0-9]{16,17}$/;
  
@@ -26499,13 +27788,19 @@ index 0a8c3ea..120a2d6 100644
 +    }
 +
 +    const numeric = Number(value);
-+    if (numeric < min) errors.push(`lesser than allowed (${min})`);
-+    if (numeric > max) errors.push(`greater than allowed (${max})`);
++    // Schema minimum/maximum narrow the type range (they used to
++    // be carried through the schema and then ignored, so e.g. a
++    // 1..10 field happily saved 0 or 99).
++    const schemaMin = (schema && typeof schema.minimum === 'number') ? schema.minimum : min;
++    const schemaMax = (schema && typeof schema.maximum === 'number') ? schema.maximum : max;
++    if (numeric < Math.max(min, schemaMin)) errors.push(`lesser than allowed (${Math.max(min, schemaMin)})`);
++    if (numeric > Math.min(max, schemaMax)) errors.push(`greater than allowed (${Math.min(max, schemaMax)})`);
  
      return errors;
    };
  }
  
+-export default {
 +// A uint64 field is not necessarily a SteamID (SteamMasterClanID
 +// is a clan ID, 0 means unset): validate the actual 64-bit range
 +// exactly with BigInt instead of a SteamID shape. A JS number
@@ -26523,6 +27818,8 @@ index 0a8c3ea..120a2d6 100644
 +    }
 +    if (typeof value === 'number') {
 +      if (!Number.isSafeInteger(value) || value < 0) errors.push('not a valid uint64');
++      else if (schema && typeof schema.minimum === 'number' && value < schema.minimum) errors.push(`lesser than allowed (${schema.minimum})`);
++      else if (schema && typeof schema.maximum === 'number' && value > schema.maximum) errors.push(`greater than allowed (${schema.maximum})`);
 +      return errors;
 +    }
 +    const text = `${value}`.trim();
@@ -26531,17 +27828,98 @@ index 0a8c3ea..120a2d6 100644
 +      return errors;
 +    }
 +    if (UINT64_MAX !== null && BigInt(text) > UINT64_MAX) errors.push('greater than allowed (18446744073709551615)');
++    if (UINT64_MAX !== null && schema && typeof schema.minimum !== 'undefined'
++      && BigInt(text) < BigInt(`${schema.minimum}`)) errors.push(`lesser than allowed (${schema.minimum})`);
++    if (UINT64_MAX !== null && schema && typeof schema.maximum !== 'undefined'
++      && BigInt(text) > BigInt(`${schema.maximum}`)) errors.push(`greater than allowed (${schema.maximum})`);
 +    return errors;
 +  };
 +}
 +
- export default {
++const typeValidators = {
    byte: limitedNumber(0, 255),
    uint16: limitedNumber(0, 65535),
    uint32: limitedNumber(0, 4294967295),
 -  uint64: steamid(),
 +  uint64: uint64(),
  };
++
++function sameValidValue(value, allowed) {
++  if (value === allowed) return true;
++  // 64-bit values travel as strings while validValues may list
++  // numbers (and vice versa); compare those by exact text.
++  if ((typeof value === 'string' || typeof value === 'number')
++    && (typeof allowed === 'string' || typeof allowed === 'number')) {
++    return `${value}` === `${allowed}`;
++  }
++  return false;
++}
++
++// Full field validation: the type range plus every constraint
++// the schema actually declares - minimum/maximum (in the type
++// validators above), x-valid-values, maxItems, and the element
++// constraints of collections/dictionaries. Save handlers block
++// on this; previously validValues/maxItems were parsed from the
++// OpenAPI schema and then never enforced anywhere.
++export function validateFieldValue(value, field) {
++  if (!field) return [];
++  const errors = [];
++
++  if (value === '' || value === null || typeof value === 'undefined') {
++    if (Object.prototype.hasOwnProperty.call(typeValidators, field.type)) {
++      errors.push(...typeValidators[field.type](value, field));
++    }
++    return errors;
++  }
++
++  if (Object.prototype.hasOwnProperty.call(typeValidators, field.type)) {
++    errors.push(...typeValidators[field.type](value, field));
++  } else if ((field.type === 'string' || field.type === 'enum' || field.type === 'flag')
++    && typeof field.minimum === 'number' && typeof value === 'number' && value < field.minimum) {
++    errors.push(`lesser than allowed (${field.minimum})`);
++  } else if ((field.type === 'string' || field.type === 'enum' || field.type === 'flag')
++    && typeof field.maximum === 'number' && typeof value === 'number' && value > field.maximum) {
++    errors.push(`greater than allowed (${field.maximum})`);
++  }
++
++  if (Array.isArray(field.validValues) && field.validValues.length
++    && !Array.isArray(value)
++    && !field.validValues.some(allowed => sameValidValue(value, allowed))) {
++    errors.push(`not one of the allowed values (${field.validValues.join(', ')})`);
++  }
++
++  if (Array.isArray(value)) {
++    if (typeof field.maxItems === 'number' && value.length > field.maxItems) {
++      errors.push(`more than ${field.maxItems} items`);
++    }
++    if (field.values) {
++      value.forEach(item => {
++        validateFieldValue(item, field.values).forEach(error => {
++          if (!errors.includes(error)) errors.push(error);
++        });
++      });
++    }
++  }
++
++  if (field.type === 'dictionary' && value && typeof value === 'object') {
++    Object.entries(value).forEach(([key, entryValue]) => {
++      if (field.key) {
++        validateFieldValue(key, field.key).forEach(error => {
++          if (!errors.includes(error)) errors.push(error);
++        });
++      }
++      if (field.value) {
++        validateFieldValue(entryValue, field.value).forEach(error => {
++          if (!errors.includes(error)) errors.push(error);
++        });
++      }
++    });
++  }
++
++  return errors;
++}
++
++export default typeValidators;
 diff --git a/src/utils/waitForRestart.js b/src/utils/waitForRestart.js
 index 65bddb2..377bd28 100644
 --- a/src/utils/waitForRestart.js
@@ -27017,7 +28395,7 @@ index 48d515c..b5e7fd5 100644
    }
  </style>
 diff --git a/src/views/Commands.vue b/src/views/Commands.vue
-index 45901f5..0f59828 100644
+index 45901f5..2d10734 100644
 --- a/src/views/Commands.vue
 +++ b/src/views/Commands.vue
 @@ -10,7 +10,7 @@
@@ -27129,7 +28507,13 @@ index 45901f5..0f59828 100644
                return ['FD', 'FF', 'FKMD', 'SD', 'SF', 'SI', 'SKMG', 'V']
                  .find(name => name.toLowerCase().startsWith(this.currentParameterValue.toLowerCase()));
              }
-@@ -240,9 +245,8 @@
+@@ -236,13 +241,13 @@
+     watch: {
+       log() {
+         this.$nextTick(() => {
+-          this.$refs.terminal.scrollTop = Math.max(0, this.$refs.terminal.scrollHeight - this.$refs.terminal.clientHeight);
++          const { terminal } = this.$refs;
++          if (terminal) terminal.scrollTop = Math.max(0, terminal.scrollHeight - terminal.clientHeight);
          });
        },
      },
@@ -27140,7 +28524,7 @@ index 45901f5..0f59828 100644
      },
      mounted() {
        this.log.push({ type: 'in', time: this.getTimestamp(), message: this.$t('commands-default') });
-@@ -260,8 +264,9 @@
+@@ -260,12 +265,13 @@
  
          const response = { type: 'in', time: '...', message: '...' };
  
@@ -27151,7 +28535,25 @@ index 45901f5..0f59828 100644
  
          try {
            const result = await this.executeCommand(commandToExecute);
-@@ -311,9 +316,9 @@
+-          response.message = result.trim();
++          response.message = `${result || ''}`.trim();
+         } catch (err) {
+           response.message = `Error: ${err.message}`;
+         } finally {
+@@ -280,8 +286,10 @@
+             if (commandToExecute.split(' ')[1]) return this.commandHelp(commandToExecute.split(' ')[1]);
+             return this.$t('terminal-help-text');
+           case 'clear':
+-            // eslint-disable-next-line no-return-assign
+-            return this.log = [];
++            this.log = [];
++            // sendCommand trims the result: returning the array
++            // threw and left the pending "..." line behind.
++            return '';
+           case 'clearhistory':
+             this.commandHistory.clear();
+             return this.$t('terminal-command-cleared');
+@@ -311,9 +319,9 @@
  
            this.command = [...splitCommand.slice(0, -1), [...splitCurrentParameter.slice(0, -1), this.suggestedParameterValue].join(',')].join(' ');
          } else if (this.command === 'oa') {
@@ -27163,7 +28565,7 @@ index 45901f5..0f59828 100644
          } else if (this.command === 'r') {
            this.command = 'redeem';
          } else if (this.command === 'r^') {
-@@ -368,34 +373,6 @@
+@@ -368,34 +376,6 @@
          this.removeBeforeCursor();
          this.jumpToStart();
        },
@@ -27378,7 +28780,7 @@ index a6e3a40..67fbe8a 100644
    export default {
      name: 'Log',
 diff --git a/src/views/MassEditor.vue b/src/views/MassEditor.vue
-index d7afd61..d40174b 100644
+index d7afd61..cdbd4d4 100644
 --- a/src/views/MassEditor.vue
 +++ b/src/views/MassEditor.vue
 @@ -1,74 +1,109 @@
@@ -27650,18 +29052,18 @@ index d7afd61..d40174b 100644
 +            await this.loadBotConfig();
 +          }
 +        },
-       },
++      },
 +      selectedBots() {
 +        this.syncGamesPickerBot();
-+      },
-+    },
+       },
+     },
 +    created() {
 +      if (typeof window !== 'undefined') window.addEventListener('beforeunload', this.onBeforeUnload);
 +    },
 +    beforeDestroy() {
 +      if (typeof window !== 'undefined') window.removeEventListener('beforeunload', this.onBeforeUnload);
 +      if (this.loadRetryTimer) clearTimeout(this.loadRetryTimer);
-     },
++    },
      methods: {
        sortDefault() {
          if (!this.orderBotsNumeric) return undefined;
@@ -27784,15 +29186,29 @@ index d7afd61..d40174b 100644
        updateSelectedBots(bot) {
          const selectedBotNames = this.selectedBots.map(bot => bot.name);
          if (selectedBotNames.includes(bot.name)) {
-@@ -204,76 +373,167 @@
+@@ -204,76 +373,191 @@
            this.selectedBots.push(bot);
          }
        },
-+      selectAllBots() {
-+        this.selectedBots = [...this.bots];
++      // Scoped to the current search filter: "select all" while
++      // filtering used to select every bot in the farm, including
++      // the ones the search had hidden. Existing selections
++      // outside the filter are kept.
++      selectAllBots(filtered) {
++        const pool = Array.isArray(filtered) && filtered.length ? filtered : this.bots;
++        const names = new Set(this.selectedBots.map(bot => bot.name));
++        this.selectedBots = [
++          ...this.selectedBots,
++          ...pool.filter(bot => !names.has(bot.name)),
++        ];
 +      },
-+      deselectAllBots() {
-+        this.selectedBots = [];
++      deselectAllBots(filtered) {
++        if (!Array.isArray(filtered) || !filtered.length || filtered.length === this.bots.length) {
++          this.selectedBots = [];
++          return;
++        }
++        const names = new Set(filtered.map(bot => bot.name));
++        this.selectedBots = this.selectedBots.filter(bot => !names.has(bot.name));
 +      },
 +      hasUnsavedChanges() {
 +        return this.dirty && this.selectedProperties.length > 0;
@@ -27830,14 +29246,14 @@ index d7afd61..d40174b 100644
        },
        updateModel(model) {
 -        this.selectedProperties = model;
--      },
--      setStatus(status) {
--        this.status = status;
 +        // Refuse identity fields even if a stale selection or a
 +        // crafted emit carries them.
 +        this.selectedProperties = model.filter(property => !['Name', 'SteamLogin'].includes(property.param));
 +        if (this.selectedProperties.length) this.dirty = true;
        },
+-      setStatus(status) {
+-        this.status = status;
+-      },
 -      toggleSelectedBots() {
 -        if (this.selectedBots.length === this.bots.length) this.selectedBots = [];
 -        else this.selectedBots = this.bots;
@@ -27858,14 +29274,14 @@ index d7afd61..d40174b 100644
 +
 +        if (!scroller || scroller === document.body) {
 +          const y = el.getBoundingClientRect().top + window.scrollY - margin;
-+          window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
++          window.scrollTo({ top: Math.max(0, y), behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
 +          return;
 +        }
 +
 +        const top = scroller.scrollTop
 +          + (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top)
 +          - margin;
-+        scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
++        scroller.scrollTo({ top: Math.max(0, top), behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
        },
 -      isStepDisabled(step) {
 -        switch (step) {
@@ -27884,12 +29300,22 @@ index d7afd61..d40174b 100644
 +          this.$error(this.$t('config-invalid-values'));
 +          this.scrollToCard('mass-editor-values');
 +          return;
-+        }
+         }
 +
 +        if (this.$refs.values && !this.$refs.values.validate()) {
 +          this.$error(this.$t('config-invalid-values'));
 +          this.scrollToCard('mass-editor-values');
 +          return;
++        }
++
++        // One SteamPassword written to many bots is almost never
++        // intended (and breaks per-account passwords): confirm
++        // explicitly before mass-assigning a non-empty one.
++        const passwordField = this.selectedProperties.find(property => property.param === 'SteamPassword');
++        if (passwordField && this.selectedBots.length > 1
++          && this.config[passwordField.paramName]) {
++          // eslint-disable-next-line no-alert
++          if (!window.confirm(this.$t('mass-editor-password-confirm', { n: this.selectedBots.length }))) return;
 +        }
 +
 +        // Snapshot: toggling bots/properties mid-save must not
@@ -27926,7 +29352,7 @@ index d7afd61..d40174b 100644
 +        } finally {
 +          this.saving = false;
 +          this.savingCount = 0;
-         }
++        }
 +
 +        if (failures) this.$error(this.$t('mass-editor-check-partial', { n: failures, m: bots.length }));
 +        else if (this.savedConfig) this.$success(this.$t('mass-editor-check-saved', { n: bots.length }));
@@ -28650,10 +30076,10 @@ index 2d52b17..4977f2b 100644
      },
 diff --git a/src/views/XRFBans.vue b/src/views/XRFBans.vue
 new file mode 100644
-index 0000000..edf3591
+index 0000000..8b7ea53
 --- /dev/null
 +++ b/src/views/XRFBans.vue
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,258 @@
 +<template>
 +  <main class="main-container" :class="{ 'main-container--fullheight': !embedded, 'xrf-bans-embedded': embedded }">
 +    <div class="container xrf-bans-card">
@@ -28746,6 +30172,13 @@ index 0000000..edf3591
 +      async removeBan(bannedIp = null) {
 +        if (this.removing || this.removingAll) return;
 +
++        // Remove-all is one click next to Refresh and cannot be
++        // undone: confirm it (single-IP removal stays one click).
++        if (!bannedIp) {
++          // eslint-disable-next-line no-alert
++          if (!window.confirm(this.$t('xrf-bans-remove-all-confirm', { n: this.bannedIps.length }))) return;
++        }
++
 +        if (bannedIp) this.removing = bannedIp;
 +        else this.removingAll = true;
 +
@@ -28769,7 +30202,8 @@ index 0000000..edf3591
 +        this.loading = true;
 +
 +        try {
-+          this.bannedIps = await this.$http.get('ipc/bans');
++          const bans = await this.$http.get('ipc/bans');
++          this.bannedIps = Array.isArray(bans) ? bans : [];
 +        } catch (err) {
 +          this.$error(err.message);
 +        } finally {
@@ -28906,10 +30340,10 @@ index 0000000..edf3591
 +</style>
 diff --git a/src/views/XRFConfig.vue b/src/views/XRFConfig.vue
 new file mode 100644
-index 0000000..d0436e4
+index 0000000..fb32caf
 --- /dev/null
 +++ b/src/views/XRFConfig.vue
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,315 @@
 +<template>
 +  <main class="main-container main-container--fullheight">
 +    <div class="container">
@@ -29146,21 +30580,39 @@ index 0000000..d0436e4
 +        this.saving = true;
 +
 +        try {
-+          // fetch current ASF config
++          // Deep snapshot BEFORE any await: edits made while the
++          // save is in flight must not leak into this post, and
++          // its completion must not mark those later edits clean
++          // (the old code stringified the live model after the
++          // post and cleared dirty, silently losing them).
++          const snapshot = JSON.parse(JSON.stringify(this.model));
++          const model = stripNumericUint64Twins(snapshot);
++          const snapshotText = JSON.stringify(snapshot);
++
++          // fetch current XRF config
 +          const { GlobalConfig: oldConfig } = await this.$http.get('xrf');
 +
 +          // we do not want to save identical config (exact: a
 +          // removed key is a change that must be posted)
-+          if (isSameConfig(stripNumericUint64Twins(this.model), oldConfig, { exact: true })) {
++          if (isSameConfig(model, oldConfig, { exact: true })) {
 +            clearDraft('global');
-+            this.loadedSnapshot = JSON.stringify(this.model);
-+            this.dirty = false;
++            this.loadedSnapshot = snapshotText;
++            this.dirty = !isSameConfig(this.model, snapshot, { exact: true });
 +            this.$info(this.$t('config-no-changes'));
 +            this.$info(this.$t('config-not-saved'));
 +            return 'unchanged';
 +          }
 +
-+          const model = stripNumericUint64Twins(this.model);
++          // Whole-config conflict: the server copy moved since
++          // this page loaded it (another tab/session saved).
++          // Posting our whole model would silently revert that
++          // change, so refuse and keep the edits on screen.
++          if (this.loadedSnapshot
++            && !isSameConfig(JSON.parse(this.loadedSnapshot), oldConfig, { exact: true })) {
++            this.$error(this.$t('config-conflict'));
++            this.$info(this.$t('config-not-saved'));
++            return 'failed';
++          }
 +
 +          // LicenseID is a hidden field (never rendered), so an
 +          // invalid value already in the config file cannot be
@@ -29183,8 +30635,12 @@ index 0000000..d0436e4
 +
 +          await this.$http.post('xrf', { globalConfig: model });
 +          clearDraft('global');
-+          this.loadedSnapshot = JSON.stringify(this.model);
-+          this.dirty = false;
++          this.loadedSnapshot = snapshotText;
++          // Edited again while saving: still unsaved work. The
++          // restart below replaces the page, so stash those edits
++          // as a draft instead of dropping them with the reload.
++          this.dirty = !isSameConfig(this.model, snapshot, { exact: true });
++          if (this.dirty) stashDraft('global', this.model);
 +          this.$info(this.$t('restart-initiated'));
 +          this.$router.push({ name: 'setup', params: { restart: true } });
 +          return 'saved';
@@ -30034,7 +31490,7 @@ index 6f74261..00dbb04 100644
            this.resetting = false;
            this.state = 'input';
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..8c6e25f 100644
+index 35922a2..a40ce19 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
 @@ -1,30 +1,62 @@
@@ -30287,7 +31743,7 @@ index 35922a2..8c6e25f 100644
              SteamLogin: { placeholder: this.$t('keep-unchanged') },
              SteamPassword: { placeholder: this.$t('keep-unchanged') },
              SteamParentalCode: { placeholder: this.$t('keep-unchanged') },
-@@ -128,34 +249,103 @@
+@@ -128,34 +249,113 @@
  
            // Sort the config properties alphabetically to make them easier to find when not using config categories
            if (!this.displayCategories) this.fields = this.fields.sort((a, b) => a.paramName.localeCompare(b.paramName));
@@ -30382,26 +31838,36 @@ index 35922a2..8c6e25f 100644
 +            clearDraft(`bot:${botName}`);
 +            if (this.loadedBotName === botName) {
 +              this.loadedSnapshot = modelText;
-+              this.dirty = JSON.stringify(stripNumericUint64Twins(this.model)) !== modelText;
++              this.dirty = !isSameConfig(this.model, JSON.parse(modelText), { exact: true });
 +            }
              return;
            }
  
 -          await this.$http.post(`bot/${this.bot.name}`, { botConfig: this.model });
 -          this.$parent.back();
++          // Whole-config conflict: another tab/session saved this
++          // bot since we loaded it. Posting our whole model would
++          // silently revert that change; refuse instead. (An
++          // identical server copy was handled above.)
++          if (this.loadedBotName === botName && this.loadedSnapshot
++            && !isSameConfig(JSON.parse(this.loadedSnapshot), oldConfig, { exact: true })) {
++            this.$error(this.$t('config-conflict'));
++            return;
++          }
++
 +          await this.$http.post(`bot/${encodeURIComponent(botName)}`, { botConfig: model });
 +          clearDraft(`bot:${botName}`);
 +          if (this.loadedBotName === botName) {
 +            this.loadedSnapshot = modelText;
 +            // Edited again while saving: those edits are still
 +            // unsaved, so stay open and dirty.
-+            this.dirty = JSON.stringify(stripNumericUint64Twins(this.model)) !== modelText;
++            this.dirty = !isSameConfig(this.model, JSON.parse(modelText), { exact: true });
 +            if (!this.dirty && this.bot && this.bot.name === botName) this.$parent.back();
 +          }
          } catch (err) {
            this.$error(err.message);
          } finally {
-@@ -163,7 +353,8 @@
+@@ -163,7 +363,8 @@
          }
        },
        async onDownload() {
@@ -30411,7 +31877,7 @@ index 35922a2..8c6e25f 100644
        },
      },
    };
-@@ -173,4 +364,15 @@
+@@ -173,4 +374,15 @@
    .main-container--bot-config {
      max-width: 1000px;
    }
@@ -31134,10 +32600,14 @@ index 68356fb..9e08fa3 100644
            this.deleting = false;
          }
 diff --git a/src/views/modals/BotInput.vue b/src/views/modals/BotInput.vue
-index e9997da..067fdb6 100644
+index e9997da..fcd0cda 100644
 --- a/src/views/modals/BotInput.vue
 +++ b/src/views/modals/BotInput.vue
-@@ -7,10 +7,10 @@
+@@ -4,20 +4,21 @@
+ 
+     <div class="form-item">
+       <div class="form-item__info">{{ $t(`input-info-${inputType}`) }}</div>
++      <div v-if="!typeMatches" class="form-item__info">{{ $t('input-type-mismatch') }}</div>
        <div class="form-item__code">
          <div>
            <label for="input" class="form-item__label">{{ $t(`input-label-${inputType}`) }}</label>
@@ -31150,7 +32620,15 @@ index e9997da..067fdb6 100644
              <FontAwesomeIcon v-if="inputHidden" icon="eye" size="lg"></FontAwesomeIcon>
              <FontAwesomeIcon v-else icon="eye-slash" size="lg"></FontAwesomeIcon>
            </button>
-@@ -28,9 +28,11 @@
+         </div>
+       </div>
+       <div class="form-item__buttons form-item__buttons--center">
+-        <button class="button button--confirm" @click="submit">
++        <button class="button button--confirm" :disabled="submitting || !typeMatches" @click="submit">
+           <FontAwesomeIcon v-if="submitting" icon="spinner" spin></FontAwesomeIcon>
+           <span v-else>{{ $t('input-submit') }}</span>
+         </button>
+@@ -28,9 +29,11 @@
  
  <script>
    import getUserInputType from '../../utils/getUserInputType';
@@ -31162,12 +32640,20 @@ index e9997da..067fdb6 100644
      data() {
        return {
          submitting: false,
-@@ -43,21 +45,20 @@
+@@ -43,40 +46,49 @@
          return this.$store.getters['bots/bot'](this.$route.params.bot);
        },
        inputType() {
 -        return this.$route.params.type.toLowerCase();
 +        return (this.$route.params.type || '').toLowerCase();
++      },
++      // The route type must still be what the bot is waiting
++      // for. A stale link / changed requirement used to skip the
++      // input post and still start the bot, as if the code had
++      // been accepted.
++      typeMatches() {
++        return !!this.bot
++          && getUserInputType(this.bot.requiredInput) === this.$route.params.type;
        },
        tooltip() {
          return this.inputHidden ? this.$t('input-switch-show') : this.$t('input-switch-hide');
@@ -31179,7 +32665,8 @@ index e9997da..067fdb6 100644
 -    },
 -    beforeDestroy() {
 -      document.removeEventListener('keydown', this.onEnterClick);
-+      if (!this.$route.params.type) this.$router.replace({ name: 'bots' });
++      const known = ['Login', 'Password', 'SteamGuard', 'SteamParentalCode', 'TwoFactorAuthentication'];
++      if (!known.includes(this.$route.params.type)) this.$router.replace({ name: 'bots' });
      },
      mounted() {
 -      document.getElementById('input').focus();
@@ -31190,28 +32677,35 @@ index e9997da..067fdb6 100644
      },
      methods: {
        switchInputType() {
-@@ -67,16 +68,11 @@
+         this.inputHidden = !this.inputHidden;
+         const field = document.getElementById('input');
++        if (!field) return;
+ 
          if (field.getAttribute('type') === 'password') field.setAttribute('type', 'text');
          else field.setAttribute('type', 'password');
        },
 -      onEnterClick(e) {
 -        const charCode = (e.which) ? e.which : e.keyCode;
--
--        if (charCode === 13) {
--          this.submit();
--          return e.preventDefault();
--        }
--      },
-       async submit() {
--        if (this.submitting) return;
++      async submit() {
 +        // Enter is bound on the input itself: a document-level
 +        // listener also fired when Enter was pressed on the eye
 +        // toggle, the modal close button, or anywhere else.
 +        if (this.submitting || !this.bot) return;
  
+-        if (charCode === 13) {
+-          this.submit();
+-          return e.preventDefault();
++        if (!this.typeMatches) {
++          this.$error(this.$t('input-type-mismatch'));
++          return;
+         }
+-      },
+-      async submit() {
+-        if (this.submitting) return;
+ 
          if (this.code === '') {
            this.$error(this.$t(`input-no-code-${this.inputType}`));
-@@ -84,14 +80,18 @@
+@@ -84,14 +96,17 @@
          }
  
          this.submitting = true;
@@ -31223,8 +32717,7 @@ index e9997da..067fdb6 100644
 -          if (inputType === this.$route.params.type) await this.$http.post(`bot/${this.bot.name}/input`, { type: this.bot.requiredInput, value: this.code });
 -          await this.$http.botAction(this.bot.name, 'start');
 -          await this.$store.dispatch('bots/updateBot', { name: this.bot.name, active: true });
-+          const inputType = getUserInputType(requiredInput);
-+          if (inputType === this.$route.params.type) await this.$http.post(`bot/${encodeURIComponent(botName)}/input`, { type: requiredInput, value: this.code });
++          await this.$http.post(`bot/${encodeURIComponent(botName)}/input`, { type: requiredInput, value: this.code });
 +          await this.$http.botAction(botName, 'start');
 +          await this.$store.dispatch('bots/updateBot', { name: botName, active: true });
  
@@ -31570,7 +33063,7 @@ index 39fc55d..26ccd50 100644
            this.saving = false;
          }
 diff --git a/webpack/config.prod.js b/webpack/config.prod.js
-index 26e9c13..ed5a791 100644
+index 26e9c13..53bb61e 100644
 --- a/webpack/config.prod.js
 +++ b/webpack/config.prod.js
 @@ -5,7 +5,10 @@ const config = require('./config');
@@ -31585,3 +33078,21 @@ index 26e9c13..ed5a791 100644
  
  config.plugins.push(new CopyWebpackPlugin({
    patterns: [{
+@@ -18,9 +21,15 @@ config.plugins.push(new SubresourceIntegrityPlugin({
+   hashFuncNames: ['sha256', 'sha384'],
+ }));
+ 
++// Bundle budget, enforced: hints are errors so CI/build fails
++// instead of printing a warning nobody reads (the main bundle
++// had already drifted past the old 500k warning line). Budget is
++// the current main bundle (~501k) plus small headroom; raising
++// it should be a deliberate decision, not drift.
+ config.performance = {
+-  maxEntrypointSize: 500000,
+-  maxAssetSize: 500000,
++  hints: 'error',
++  maxEntrypointSize: 515000,
++  maxAssetSize: 515000,
+ };
+ 
+ module.exports = config;

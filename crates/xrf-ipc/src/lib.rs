@@ -310,11 +310,14 @@ pub trait BotApi: Send + Sync {
     fn log_entries(&self) -> Vec<(u64, u64, String)> {
         Vec::new()
     }
-    /// Entries with seq > `seq` (minor: slice, not whole ring).
-    fn log_entries_since(&self, seq: u64) -> Vec<(u64, u64, String)> {
+    /// At most `limit` entries with seq > `seq` (audit-6: the WS
+    /// loop clones only the batch it will send, not the whole
+    /// ring slice behind it).
+    fn log_entries_since(&self, seq: u64, limit: usize) -> Vec<(u64, u64, String)> {
         self.log_entries()
             .into_iter()
             .filter(|e| e.0 > seq)
+            .take(limit)
             .collect()
     }
     /// (total seq, page of at most `count` entries ending at
@@ -1068,7 +1071,9 @@ fn wiki_cache_insert(
     }
     cache.insert(page, (now, text));
     loop {
-        let bytes: usize = cache.values().fold(0usize, |acc, (_, t)| acc.saturating_add(t.len()));
+        let bytes: usize = cache
+            .values()
+            .fold(0usize, |acc, (_, t)| acc.saturating_add(t.len()));
         if cache.len() <= MAX_WIKI_CACHE_ENTRIES && bytes <= MAX_WIKI_CACHE_BYTES {
             break;
         }
@@ -1604,14 +1609,14 @@ async fn xrf_encrypt(Json(body): Json<serde_json::Value>) -> Envelope {
         .to_owned();
     match method {
         // Audit-5 async blocking: AES/KDF work off the workers.
-        Some(method) => tokio::task::spawn_blocking(move || {
-            match xrf_config::crypto::encrypt(method, &text) {
+        Some(method) => {
+            tokio::task::spawn_blocking(move || match xrf_config::crypto::encrypt(method, &text) {
                 Some(out) => ok(out),
                 None => fail("Encryption failed for the given method."),
-            }
-        })
-        .await
-        .unwrap_or_else(|_| fail("IPC encrypt task failed".to_owned())),
+            })
+            .await
+            .unwrap_or_else(|_| fail("IPC encrypt task failed".to_owned()))
+        }
         None => fail("\"CryptoMethod\" is invalid!"),
     }
 }
@@ -1630,11 +1635,11 @@ async fn xrf_hash(Json(body): Json<serde_json::Value>) -> Envelope {
     match method {
         // Audit-5 async blocking: SCrypt/PBKDF2 are deliberately
         // expensive; a few parallel Hash calls parked every worker.
-        Some(method) => tokio::task::spawn_blocking(move || {
-            ok(xrf_config::crypto::hash(method, &text))
-        })
-        .await
-        .unwrap_or_else(|_| fail("IPC hash task failed".to_owned())),
+        Some(method) => {
+            tokio::task::spawn_blocking(move || ok(xrf_config::crypto::hash(method, &text)))
+                .await
+                .unwrap_or_else(|_| fail("IPC hash task failed".to_owned()))
+        }
         None => fail("\"HashingMethod\" is invalid!"),
     }
 }
@@ -2158,10 +2163,32 @@ async fn bans_delete_one(State(state): State<AppState>, Path(ip): Path<String>) 
 
 /// GET /Api/WWW/GitHub/Release/{version} — ASF's release info for a
 /// specific version, fetched from the ASF GitHub repository.
+/// A release version path segment: ASF tags look like
+/// "7.0.0.11" / "v7.0.0.11" / prerelease suffixes. Anything else
+/// (audit-6: `..%2f..` walks into other api.github.com paths —
+/// an SSRF-shaped fetch with the server's network position) is
+/// refused before any URL is built, exactly like wiki pages.
+fn valid_release_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && !version.contains("..")
+        && version
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
 async fn github_release_version_get(
     State(state): State<AppState>,
     Path(version): Path<String>,
 ) -> Envelope {
+    if !valid_release_version(&version) {
+        return fail("Invalid version!");
+    }
     if version == state.version {
         return github_release_get(State(state)).await;
     }
@@ -2367,10 +2394,7 @@ async fn nlog_ws(
             // disconnected instead of buffered.
             let pending_entries: Vec<_> = state
                 .handler
-                .log_entries_since(last_seq)
-                .into_iter()
-                .take(MAX_WS_BATCH_ENTRIES)
-                .collect();
+                .log_entries_since(last_seq, MAX_WS_BATCH_ENTRIES);
             let batch_full = pending_entries.len() >= MAX_WS_BATCH_ENTRIES;
             for entry in &pending_entries {
                 let frame = serde_json::json!({
@@ -2463,7 +2487,7 @@ async fn swagger_get(
     // caller's forwarded proto/host verbatim into `servers`, so a
     // direct caller could mint a spec pointing the panel at an
     // arbitrary origin (or break out of the URL entirely).
-    let remote = connect_info.map(|c| c.0.0);
+    let remote = connect_info.map(|c| c.0 .0);
     let from_proxy = remote.map(|a| a.ip().is_loopback()).unwrap_or(false);
     let header = |name: &str| {
         headers
@@ -2474,7 +2498,10 @@ async fn swagger_get(
     let proto = if from_proxy {
         header("x-forwarded-proto")
             .and_then(|v| {
-                v.rsplit(',').next().map(str::trim).map(str::to_ascii_lowercase)
+                v.rsplit(',')
+                    .next()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
             })
             .filter(|v| v == "http" || v == "https")
             .unwrap_or_else(|| "http".into())
@@ -2482,9 +2509,8 @@ async fn swagger_get(
         "http".into()
     };
     let forwarded_host = if from_proxy {
-        header("x-forwarded-host").and_then(|v| {
-            v.rsplit(',').next().map(str::trim).map(str::to_owned)
-        })
+        header("x-forwarded-host")
+            .and_then(|v| v.rsplit(',').next().map(str::trim).map(str::to_owned))
     } else {
         None
     };
@@ -2829,8 +2855,7 @@ async fn verify_ipc_password(
         return AuthOutcome::Invalid;
     }
     if stored.format == 0 {
-        return if xrf_config::crypto::constant_time_eq(candidate.as_bytes(), password.as_bytes())
-        {
+        return if xrf_config::crypto::constant_time_eq(candidate.as_bytes(), password.as_bytes()) {
             AuthOutcome::Valid
         } else {
             AuthOutcome::Invalid
@@ -3266,7 +3291,67 @@ pub fn router(state: AppState) -> Router {
         .merge(api)
         .route("/swagger/XRF/swagger.json", get(swagger_get))
         .fallback(static_fallback)
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+/// Security headers on every response (audit-6): API, static panel,
+/// swagger and errors alike. No HSTS here — TLS terminates at the
+/// reverse proxy / Cloudflare tunnel, and app-set HSTS would poison
+/// plain `http://localhost:1242` tunnel use. The panel shell carries
+/// an inline `<script>` and inline styles, so script/style keep
+/// `'unsafe-inline'` (external loads, framing, plugins and base-uri
+/// hijack stay blocked); game header art and avatars come from the
+/// two Steam CDN hosts the panel hard-codes. `connect-src 'self'`
+/// covers the same-origin NLog websocket. API/swagger/health and
+/// the SPA shell are `no-store` so a proxy/browser never caches
+/// authenticated data or a stale shell; hashed static assets keep
+/// the cache policy `static_fallback` set.
+async fn security_headers(
+    request: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    let path = request.uri().path().to_ascii_lowercase();
+    let last_segment = path.rsplit('/').next().unwrap_or_default();
+    let no_store = path.starts_with("/api/")
+        || path.starts_with("/swagger/")
+        || path == "/healthcheck"
+        || path == "/"
+        || last_segment == "index.html"
+        || !last_segment.contains('.');
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        "nosniff".parse().unwrap(),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        "DENY".parse().unwrap(),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        "no-referrer".parse().unwrap(),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+         style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: https://steamcdn-a.akamaihd.net \
+         https://avatars.akamai.steamstatic.com; \
+         font-src 'self' data:; connect-src 'self'; \
+         frame-ancestors 'none'; base-uri 'none'; \
+         form-action 'self'; object-src 'none'"
+            .parse()
+            .unwrap(),
+    );
+    if no_store {
+        headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            "no-store".parse().unwrap(),
+        );
+    }
+    response
 }
 
 /// Directory holding the XRF-ui static files, mirroring ASF serving its
@@ -3445,9 +3530,7 @@ async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
     }
     // Belt and braces: a symlink inside www must not serve files
     // outside it either.
-    if let (Ok(canonical_dir), Ok(canonical_file)) =
-        (dir.canonicalize(), file.canonicalize())
-    {
+    if let (Ok(canonical_dir), Ok(canonical_file)) = (dir.canonicalize(), file.canonicalize()) {
         if !canonical_file.starts_with(&canonical_dir) {
             return fail("Bad path").into_response();
         }
@@ -3455,11 +3538,50 @@ async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
     // Audit-5 async blocking: panel assets are read from disk;
     // a slow filesystem must not park a runtime worker.
     let content_type = content_type_for(&file);
+    let cache_control = cache_control_for(&relative, content_type);
     match tokio::task::spawn_blocking(move || xrf_config::read_capped(&file, 32 * 1024 * 1024))
         .await
     {
-        Ok(Ok(bytes)) => ([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response(),
+        Ok(Ok(bytes)) => (
+            [
+                (axum::http::header::CONTENT_TYPE, content_type),
+                (axum::http::header::CACHE_CONTROL, cache_control),
+            ],
+            bytes,
+        )
+            .into_response(),
         _ => not_found().into_response(),
+    }
+}
+
+/// Cache policy for panel assets (audit-6): Vite-style hashed
+/// bundle files under assets/ are immutable for a year (their
+/// URL changes with content); index.html must always revalidate
+/// so a panel update is picked up on reload instead of serving
+/// a stale shell pointing at deleted bundles; everything else
+/// (icons, logos) caches briefly.
+fn cache_control_for(relative: &std::path::Path, content_type: &str) -> &'static str {
+    if content_type.starts_with("text/html") {
+        return "no-cache";
+    }
+    let in_assets = relative
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("assets"));
+    let hashed = relative
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit('-').next())
+        .map(|suffix| {
+            suffix.len() >= 8
+                && suffix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+        .unwrap_or(false);
+    if in_assets && hashed {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
     }
 }
 
@@ -3481,34 +3603,44 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
     }
 }
 
-/// Serve the IPC API on `addr` (e.g. `"127.0.0.1:1242"`, ASF's default
-/// IPC address) until the process is stopped.
-pub async fn serve(addr: &str, state: AppState) -> std::io::Result<()> {
-    // Retry the bind briefly: an ASF-Restart re-exec overlaps the old
-    // process for a moment, and the new one must not lose its IPC.
+/// Bind the IPC listener (audit-6): split from [`serve_listener`]
+/// so the app can bind BEFORE starting bots and exit nonzero on
+/// failure — the old shape spawned serve() into a task, logged
+/// the bind error, and ran panel-less forever (systemd saw a
+/// healthy process). Retries briefly: an ASF-Restart re-exec
+/// overlaps the old process for a moment, and the new one must
+/// not lose its IPC.
+pub async fn bind_ipc(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
     let mut last_error = None;
-    let mut listener = None;
     for _ in 0..30 {
         match tokio::net::TcpListener::bind(addr).await {
-            Ok(bound) => {
-                listener = Some(bound);
-                break;
-            }
+            Ok(bound) => return Ok(bound),
             Err(e) => {
                 last_error = Some(e);
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
     }
-    let listener = match listener {
-        Some(bound) => bound,
-        None => return Err(last_error.expect("bind error")),
-    };
+    Err(last_error.expect("bind error"))
+}
+
+/// Serve the IPC API on an already-bound listener until the
+/// process is stopped.
+pub async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+) -> std::io::Result<()> {
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+/// Serve the IPC API on `addr` (e.g. `"127.0.0.1:1242"`, ASF's default
+/// IPC address) until the process is stopped.
+pub async fn serve(addr: &str, state: AppState) -> std::io::Result<()> {
+    serve_listener(bind_ipc(addr).await?, state).await
 }
 
 #[cfg(test)]
@@ -3525,6 +3657,29 @@ mod tests {
         assert_eq!(json["Success"], true);
         assert_eq!(json["Message"], "OK");
         assert_eq!(json["Result"], 1);
+    }
+
+    #[tokio::test]
+    async fn security_headers_on_api_health_and_shell() {
+        let app = router(test_state());
+        for uri in ["/HealthCheck", "/Api/XRF", "/"] {
+            let request = Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("host", "localhost:1242")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let h = response.headers();
+            assert_eq!(h["x-content-type-options"], "nosniff", "{uri}");
+            assert_eq!(h["x-frame-options"], "DENY", "{uri}");
+            assert_eq!(h["referrer-policy"], "no-referrer", "{uri}");
+            let csp = h["content-security-policy"].to_str().unwrap();
+            assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
+            assert!(csp.contains("steamcdn-a.akamaihd.net"), "{uri}: {csp}");
+            assert_eq!(h["cache-control"], "no-store", "{uri}");
+            assert!(!h.contains_key("strict-transport-security"), "{uri}");
+        }
     }
 
     #[test]
@@ -3888,6 +4043,53 @@ mod tests {
     }
 
     #[test]
+    fn audit6_release_version_cannot_traverse_the_github_api() {
+        for good in ["7.0.0.11", "v7.0.0.11", "0.2.3", "1.0.0-beta.1", "latest"] {
+            assert!(valid_release_version(good), "{good}");
+        }
+        for bad in [
+            "",
+            "..",
+            "../..",
+            "..%2f..%2frepos",
+            "a/b",
+            "a?x=1",
+            "a#frag",
+            "-leading",
+            ".hidden",
+            "a b",
+        ] {
+            assert!(!valid_release_version(bad), "{bad}");
+        }
+        assert!(!valid_release_version(&"1".repeat(65)));
+    }
+
+    #[test]
+    fn audit6_static_cache_control_by_asset_kind() {
+        use std::path::Path;
+        assert_eq!(
+            cache_control_for(Path::new("index.html"), "text/html; charset=utf-8"),
+            "no-cache"
+        );
+        assert_eq!(
+            cache_control_for(
+                Path::new("assets/index-a1b2c3d4.js"),
+                "text/javascript; charset=utf-8"
+            ),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            cache_control_for(Path::new("favicon.ico"), "image/x-icon"),
+            "public, max-age=3600"
+        );
+        // Unhashed file under assets/ is not immutable.
+        assert_eq!(
+            cache_control_for(Path::new("assets/logo.png"), "image/png"),
+            "public, max-age=3600"
+        );
+    }
+
+    #[test]
     fn wiki_cache_is_capped_and_expires() {
         let mut cache = std::collections::HashMap::new();
         let now = std::time::Instant::now();
@@ -4223,7 +4425,13 @@ mod tests {
     async fn pause_malformed_body_is_an_error_not_a_plain_pause() {
         let api = Arc::new(FakeApi::with_bots(&["bot1"]));
         let app = router(AppState::new(api.clone()));
-        for body in ["{oops", "[]", "\"permanent\"", "{\"Permanent\":\"yes\"}", "{\"ResumeInSeconds\":-5}"] {
+        for body in [
+            "{oops",
+            "[]",
+            "\"permanent\"",
+            "{\"Permanent\":\"yes\"}",
+            "{\"ResumeInSeconds\":-5}",
+        ] {
             let request = Request::builder()
                 .method("POST")
                 .uri("/Api/Bot/bot1/Pause")
@@ -4252,10 +4460,7 @@ mod tests {
         assert_eq!(json["Success"], true);
         assert_eq!(
             *api.pauses.lock_recover(),
-            vec![
-                ("bot1".to_owned(), false, 0),
-                ("bot1".to_owned(), true, 60)
-            ]
+            vec![("bot1".to_owned(), false, 0), ("bot1".to_owned(), true, 60)]
         );
     }
 
@@ -4289,10 +4494,8 @@ mod tests {
 
     #[tokio::test]
     async fn hashed_verify_sheds_under_load_and_banned_ips_get_no_kdf() {
-        let hashed = xrf_config::crypto::hash(
-            xrf_config::e_hashing_method::PBKDF2,
-            "correct horse",
-        );
+        let hashed =
+            xrf_config::crypto::hash(xrf_config::e_hashing_method::PBKDF2, "correct horse");
         let state = test_state()
             .with_ipc_password(Some(hashed))
             .with_ipc_password_format(xrf_config::e_hashing_method::PBKDF2);
@@ -4307,11 +4510,7 @@ mod tests {
         );
         // Both KDF permits held: a further guess is shed (not
         // verified, not a ban-counting failure).
-        let _permits = state
-            .auth_verify_semaphore
-            .acquire_many(2)
-            .await
-            .unwrap();
+        let _permits = state.auth_verify_semaphore.acquire_many(2).await.unwrap();
         assert_eq!(
             verify_ipc_password(&state, &stored, "guess", "198.51.100.4").await,
             AuthOutcome::Shed
@@ -4804,7 +5003,7 @@ mod tests {
                 Err("boom".to_owned())
             }
         });
-        let json = envelope.1.0;
+        let json = envelope.1 .0;
         assert_eq!(json["Success"], false);
         assert_eq!(json["Result"]["bot1"], true);
         assert!(json["Message"].as_str().unwrap().contains("bot2: boom"));
@@ -4826,10 +5025,7 @@ mod tests {
             .unwrap();
         let (_, json) = call(app, request).await;
         assert_eq!(json["Success"], false);
-        assert!(json["Message"]
-            .as_str()
-            .unwrap()
-            .contains("multiple bots"));
+        assert!(json["Message"].as_str().unwrap().contains("multiple bots"));
     }
 
     #[tokio::test]
@@ -4859,7 +5055,6 @@ mod tests {
         let (_, json) = call(app, request).await;
         assert_eq!(json["servers"][0]["url"], "https://panel.example");
     }
-
 }
 
 #[cfg(test)]

@@ -1227,13 +1227,45 @@ fn pics_owned_inner(
                 before - named.len()
             );
             {
+                // Audit-6: a failed PICS expansion must not empty
+                // the named-games cache — the picker/details fell
+                // back to a blank library until the next success,
+                // even though the previous list was still the
+                // best knowledge available.
                 let mut cache = games_cache.lock_recover();
-                *cache = named;
+                *cache = merge_games_cache(std::mem::take(&mut *cache), named, package_info_ok);
             }
             (owned_ids, package_info_ok)
         })
     })
     .unwrap_or_default()
+}
+
+/// Fold a fresh PICS named-games list into the cache: on
+/// failure keep the previous list untouched; on success take the
+/// fresh list, but keep a previously known name where the fresh
+/// entry has none (the app-info fetch can fail while the
+/// package expansion succeeds).
+fn merge_games_cache(
+    old: Vec<(u32, String)>,
+    fresh: Vec<(u32, String)>,
+    success: bool,
+) -> Vec<(u32, String)> {
+    if !success {
+        return old;
+    }
+    let old_names: std::collections::HashMap<u32, String> = old.into_iter().collect();
+    fresh
+        .into_iter()
+        .map(|(id, name)| {
+            if name.is_empty() {
+                let kept = old_names.get(&id).cloned().unwrap_or_default();
+                (id, kept)
+            } else {
+                (id, name)
+            }
+        })
+        .collect()
 }
 
 /// The PICS body of `SteamKitClient::app_info` (the cache half
@@ -2828,6 +2860,30 @@ impl Drop for SteamKitClient {
 #[cfg(test)]
 mod guard_authenticator_tests {
     use super::*;
+
+    #[test]
+    fn audit6_pics_failure_preserves_games_cache() {
+        let old = vec![
+            (730, "Counter-Strike 2".to_owned()),
+            (440, "TF2".to_owned()),
+        ];
+        // Failed expansion (empty fresh list): cache untouched.
+        assert_eq!(merge_games_cache(old.clone(), Vec::new(), false), old);
+        // Successful expansion: fresh list wins, known names fill
+        // gaps, genuinely empty library clears.
+        assert_eq!(
+            merge_games_cache(
+                old.clone(),
+                vec![(730, String::new()), (570, "Dota 2".to_owned())],
+                true
+            ),
+            vec![
+                (730, "Counter-Strike 2".to_owned()),
+                (570, "Dota 2".to_owned())
+            ]
+        );
+        assert!(merge_games_cache(old, Vec::new(), true).is_empty());
+    }
 
     fn authenticator(device_code: Option<String>, manual: Option<String>) -> GuardAuthenticator {
         GuardAuthenticator {

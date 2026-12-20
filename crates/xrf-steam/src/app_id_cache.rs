@@ -35,6 +35,31 @@ pub struct AppIdEntry {
 
 pub const MAX_APP_ID_ENTRIES: usize = 20_000;
 
+/// Per-field string caps (audit-6): entry count was capped, but a
+/// single unbounded name (corrupt file, hostile store/PICS/badge
+/// payload) blew up the trigram index and every save. Real game
+/// names/types/artwork URLs are far below these.
+pub const MAX_APP_NAME_BYTES: usize = 512;
+pub const MAX_APP_TYPE_BYTES: usize = 64;
+pub const MAX_APP_IMAGE_BYTES: usize = 2048;
+
+fn cap_string(mut value: String, max_bytes: usize) -> String {
+    if value.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        value.truncate(end);
+    }
+    value
+}
+
+fn cap_entry(entry: &mut AppIdEntry) {
+    entry.name = cap_string(std::mem::take(&mut entry.name), MAX_APP_NAME_BYTES);
+    entry.app_type = cap_string(std::mem::take(&mut entry.app_type), MAX_APP_TYPE_BYTES);
+    entry.image = cap_string(std::mem::take(&mut entry.image), MAX_APP_IMAGE_BYTES);
+}
+
 #[derive(Default)]
 pub struct AppIdCache {
     path: Option<PathBuf>,
@@ -97,15 +122,14 @@ impl AppIdCache {
                 .unwrap_or_default()
                 .to_owned();
             let fetched = entry.get("fetched").and_then(|v| v.as_u64()).unwrap_or(0);
-            self.entries.insert(
-                id,
-                AppIdEntry {
-                    name,
-                    app_type,
-                    image,
-                    fetched,
-                },
-            );
+            let mut entry = AppIdEntry {
+                name,
+                app_type,
+                image,
+                fetched,
+            };
+            cap_entry(&mut entry);
+            self.entries.insert(id, entry);
         }
         self.rebuild_index();
         self.evict_if_needed();
@@ -266,12 +290,13 @@ impl AppIdCache {
             .get(&id)
             .map(|e| e.image.clone())
             .unwrap_or_default();
-        let entry = AppIdEntry {
+        let mut entry = AppIdEntry {
             name,
             app_type,
             image,
             fetched: now,
         };
+        cap_entry(&mut entry);
         // The stamp is part of the entry, so a refetch that
         // confirms an unchanged stale entry still stores (and
         // persists) the new stamp instead of leaving it stale.
@@ -292,6 +317,8 @@ impl AppIdCache {
         if name.is_empty() {
             return;
         }
+        let capped = cap_string(name.to_owned(), MAX_APP_NAME_BYTES);
+        let name = capped.as_str();
         let old_name = self
             .entries
             .get(&id)
@@ -338,6 +365,9 @@ impl AppIdCache {
         image: String,
         now: u64,
     ) {
+        let name = cap_string(name, MAX_APP_NAME_BYTES);
+        let app_type = cap_string(app_type, MAX_APP_TYPE_BYTES);
+        let image = cap_string(image, MAX_APP_IMAGE_BYTES);
         let old_name = self
             .entries
             .get(&id)
@@ -1102,5 +1132,27 @@ mod audit5_tests {
         // Small clock skew still counts as fresh.
         cache.put(570, "Dota".into(), "Game".into(), 2_000);
         assert!(cache.fresh(570, 1_000).is_some());
+    }
+
+    #[test]
+    fn audit6_entry_strings_are_capped_on_every_write_path() {
+        let mut cache = AppIdCache::default();
+        let huge_name = "é".repeat(10_000);
+        cache.put(1, huge_name.clone(), "T".repeat(10_000), 1_000);
+        let entry = cache.fresh(1, 1_000).unwrap();
+        assert!(entry.name.len() <= MAX_APP_NAME_BYTES);
+        assert!(entry.app_type.len() <= MAX_APP_TYPE_BYTES);
+        cache.note_name(2, &huge_name, 1_000);
+        assert!(cache.fresh(2, 1_000).unwrap().name.len() <= MAX_APP_NAME_BYTES);
+        cache.put_store_info(
+            3,
+            huge_name,
+            "Game".into(),
+            "https://x/".to_owned() + &"a".repeat(10_000),
+            1_000,
+        );
+        let entry = cache.fresh(3, 1_000).unwrap();
+        assert!(entry.name.len() <= MAX_APP_NAME_BYTES);
+        assert!(entry.image.len() <= MAX_APP_IMAGE_BYTES);
     }
 }
