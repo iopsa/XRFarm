@@ -50,12 +50,24 @@ fn last_element_text(html: &str, marker: &str) -> Option<String> {
 }
 
 fn decode_entities(text: &str) -> String {
-    text.replace("&amp;", "&")
+    // Badge titles render as "Name \t\t\t... &nbsp;<span ...>": the
+    // non-breaking space entity must decode too, or it leaks into
+    // the panel literally ("Banishers... &nbsp;").
+    text.replace("&nbsp;", " ")
+        .replace("&#160;", " ")
+        .replace("&#xA0;", " ")
+        .replace("&#xa0;", " ")
+        .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+}
+
+/// Collapse every whitespace run (tabs/newlines/nbsp) to one space.
+fn clean_name(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Percent-decode (`Uri.UnescapeDataString` in ASF: `%XX` only, `+` kept).
@@ -265,7 +277,10 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
         if name.is_empty() {
             continue;
         }
-        let name = percent_decode(&name);
+        let name = clean_name(&percent_decode(&name));
+        if name.is_empty() {
+            continue;
+        }
 
         // Badge level: "Level N," inside the row (absent = level 0).
         let badge_level = row
@@ -419,7 +434,7 @@ mod tests {
           <a class="badge_row_overlay" href="https://steamcommunity.com/profiles/76561198000000000/gamecards/1493640/"></a>
           <div class="badge_row_inner">
             <div class="badge_title_row">
-              <div class="badge_title">Banishers: Ghosts of New Eden <span class="badge_view_details">View details</span></div>
+              <div class="badge_title">Banishers: Ghosts of New Eden 				&nbsp;<span class="badge_view_details">View details</span></div>
             </div>
             <div class="badge_content">
               <div class="badge_current">

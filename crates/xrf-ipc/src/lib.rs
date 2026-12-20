@@ -3341,12 +3341,21 @@ async fn security_headers(
         axum::http::header::REFERRER_POLICY,
         "no-referrer".parse().unwrap(),
     );
+    // img-src must cover every host the panel renders artwork
+    // from: bot avatars (avatars.*), the templated header fallback
+    // (steamcdn-a.*), and the store header_image URLs the server
+    // resolves into HeaderImage (shared/cdn/fastly steamstatic).
+    // Missing shared.akamai.* blocked farming-game thumbnails
+    // while the fallback-shaped idle tiles still showed.
     headers.insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
         "default-src 'self'; script-src 'self' 'unsafe-inline'; \
          style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: https://steamcdn-a.akamaihd.net \
-         https://avatars.akamai.steamstatic.com; \
+         https://avatars.akamai.steamstatic.com \
+         https://shared.akamai.steamstatic.com \
+         https://cdn.akamai.steamstatic.com \
+         https://shared.fastly.steamstatic.com; \
          font-src 'self' data:; connect-src 'self'; \
          frame-ancestors 'none'; base-uri 'none'; \
          form-action 'self'; object-src 'none'"
@@ -3685,6 +3694,11 @@ mod tests {
             let csp = h["content-security-policy"].to_str().unwrap();
             assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
             assert!(csp.contains("steamcdn-a.akamaihd.net"), "{uri}: {csp}");
+            // Store header_image artwork host (farming thumbnails).
+            assert!(
+                csp.contains("shared.akamai.steamstatic.com"),
+                "{uri}: {csp}"
+            );
             assert_eq!(h["cache-control"], "no-store", "{uri}");
             assert!(!h.contains_key("strict-transport-security"), "{uri}");
         }

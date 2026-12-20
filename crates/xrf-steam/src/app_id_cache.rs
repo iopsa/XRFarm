@@ -54,8 +54,25 @@ fn cap_string(mut value: String, max_bytes: usize) -> String {
     value
 }
 
+/// Game names arrive from badge-page HTML ("Name \t\t... &nbsp;")
+/// as well as PICS/store JSON. Normalize at the cache boundary so
+/// a polluted badge name can never overwrite a clean store name or
+/// leak entities/tabs into the panel, picker search, or disk.
+pub fn clean_app_name(name: &str) -> String {
+    name.replace("&nbsp;", " ")
+        .replace("&#160;", " ")
+        .replace("&#xA0;", " ")
+        .replace("&#xa0;", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn cap_entry(entry: &mut AppIdEntry) {
-    entry.name = cap_string(std::mem::take(&mut entry.name), MAX_APP_NAME_BYTES);
+    entry.name = cap_string(
+        clean_app_name(&std::mem::take(&mut entry.name)),
+        MAX_APP_NAME_BYTES,
+    );
     entry.app_type = cap_string(std::mem::take(&mut entry.app_type), MAX_APP_TYPE_BYTES);
     entry.image = cap_string(std::mem::take(&mut entry.image), MAX_APP_IMAGE_BYTES);
 }
@@ -317,7 +334,10 @@ impl AppIdCache {
         if name.is_empty() {
             return;
         }
-        let capped = cap_string(name.to_owned(), MAX_APP_NAME_BYTES);
+        let capped = cap_string(clean_app_name(name), MAX_APP_NAME_BYTES);
+        if capped.is_empty() {
+            return;
+        }
         let name = capped.as_str();
         let old_name = self
             .entries
@@ -365,7 +385,7 @@ impl AppIdCache {
         image: String,
         now: u64,
     ) {
-        let name = cap_string(name, MAX_APP_NAME_BYTES);
+        let name = cap_string(clean_app_name(&name), MAX_APP_NAME_BYTES);
         let app_type = cap_string(app_type, MAX_APP_TYPE_BYTES);
         let image = cap_string(image, MAX_APP_IMAGE_BYTES);
         let old_name = self
@@ -861,6 +881,26 @@ mod tests {
         assert_eq!(entry.name, "Counter-Strike 2");
         assert_eq!(entry.app_type, "Game");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn badge_polluted_names_are_cleaned() {
+        let mut cache = AppIdCache::default();
+        cache.note_name(
+            1493640,
+            "Banishers: Ghosts of New Eden\t\t\t\t&nbsp;",
+            1_000,
+        );
+        assert_eq!(
+            cache.fresh(1493640, 1_000).map(|e| e.name.as_str()),
+            Some("Banishers: Ghosts of New Eden")
+        );
+        // An entity-only name never overwrites a real one.
+        cache.note_name(1493640, "&nbsp;", 1_001);
+        assert_eq!(
+            cache.fresh(1493640, 1_001).map(|e| e.name.as_str()),
+            Some("Banishers: Ghosts of New Eden")
+        );
     }
 
     #[test]
