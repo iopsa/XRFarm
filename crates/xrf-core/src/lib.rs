@@ -471,8 +471,10 @@ pub struct DiscoveryJob {
 /// (games with drops, hit the page cap, pages scanned, badge
 /// rows scanned) — the scan stats make a false-empty discovery
 /// diagnosable from the log alone (audit-6 Banishers).
-type BadgeScrapeResult =
-    Result<(Vec<crate::cards::FarmGame>, bool, u32, usize), (BadgeFailureKind, String)>;
+type BadgeScrapeResult = Result<
+    (Vec<crate::cards::FarmGame>, bool, u32, usize, String),
+    (BadgeFailureKind, String),
+>;
 
 /// Result of the lock-free scrape, applied under the bot mutex by
 /// `finish_discovery` (discarded when its generation is stale).
@@ -1071,6 +1073,9 @@ impl<C: SteamClient> Bot<C> {
         let mut ended_naturally = false;
         let mut pages_scanned = 0u32;
         let mut rows_scanned = 0usize;
+        let mut drops_phrase = 0usize;
+        let mut no_drops_phrase = 0usize;
+        let mut progress_bold = 0usize;
         // Total pages per Steam's own pagination links, learned
         // from page 1: the walk never stops short of it on a
         // heuristic (audit-6), and never walks past it either.
@@ -1132,6 +1137,9 @@ impl<C: SteamClient> Bot<C> {
             }
             let rows_on_page = body.matches("badge_row_inner").count();
             rows_scanned += rows_on_page;
+            drops_phrase += body.matches("card drops remaining").count();
+            no_drops_phrase += body.matches("No card drops remaining").count();
+            progress_bold += body.matches("progress_info_bold").count();
             for game in crate::cards::parse_badge_page(&body) {
                 if seen.insert(game.app_id) {
                     games.push(game);
@@ -1187,7 +1195,19 @@ impl<C: SteamClient> Bot<C> {
                 idless_pages = 0;
             }
         }
-        Ok((games, !ended_naturally, pages_scanned, rows_scanned))
+        Ok((
+            games,
+            !ended_naturally,
+            pages_scanned,
+            rows_scanned,
+            format!(
+                "badge_ids={}, drops_phrase={drops_phrase}, \
+                 no_drops_phrase={no_drops_phrase}, progress_bold={progress_bold}, \
+                 total_pages_stated={}",
+                seen_badges.len(),
+                total_pages.map_or("none".to_owned(), |t| t.to_string()),
+            ),
+        ))
     }
 
     /// Begin a discovery under the bot mutex (#2): snapshot only.
@@ -1325,7 +1345,7 @@ impl<C: SteamClient> Bot<C> {
             );
             return false;
         }
-        let (mut games, capped, pages_scanned, rows_scanned) = match outcome.result {
+        let (mut games, capped, pages_scanned, rows_scanned, scan_stats) = match outcome.result {
             Ok(result) => {
                 self.discovery_deferred_until = None;
                 result
@@ -1352,7 +1372,7 @@ impl<C: SteamClient> Bot<C> {
             }
         };
         eprintln!(
-            "badge discovery for {}: {} game(s) with card drops remaining ({pages_scanned} page(s), {rows_scanned} badge row(s) scanned)",
+            "badge discovery for {}: {} game(s) with card drops remaining ({pages_scanned} page(s), {rows_scanned} badge row(s) scanned, {scan_stats})",
             self.name,
             games.len()
         );
