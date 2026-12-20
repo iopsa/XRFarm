@@ -37,8 +37,15 @@ pub struct AppIdEntry {
     /// assets live under a hashed CDN path that cannot be derived from
     /// the AppID, so the URL itself has to be fetched and kept.
     pub image: String,
-    /// Epoch seconds when this entry was last fetched/confirmed.
+    /// Epoch seconds when name/image were last fetched/confirmed
+    /// (store or PICS).
     pub fetched: u64,
+    /// Epoch seconds when the PICS type was last confirmed
+    /// (audit-8): separate from `fetched`, because store artwork
+    /// polls refresh name/image without confirming the PICS type
+    /// — one shared stamp kept the type fresh forever and its
+    /// scheduled PICS refetch never ran. 0 = never / not PICS.
+    pub pics_fetched: u64,
 }
 
 pub const MAX_APP_ID_ENTRIES: usize = 20_000;
@@ -66,8 +73,30 @@ fn cap_string(mut value: String, max_bytes: usize) -> String {
 /// as well as PICS/store JSON. Normalize at the cache boundary so
 /// a polluted badge name can never overwrite a clean store name or
 /// leak entities/tabs into the panel, picker search, or disk.
+/// Characters that must never ride a game name into the panel,
+/// logs or disk (audit-8): C0/C1 controls (log/terminal escape
+/// injection), bidi overrides/isolates and directional marks
+/// (name spoofing — a title rendering as another game), zero-width
+/// and BOM/line-separator formatting. Ordinary letters, including
+/// RTL scripts themselves, are untouched.
+pub fn is_unsafe_name_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
 pub fn clean_app_name(name: &str) -> String {
     decode_html_entities(name)
+        .chars()
+        .filter(|c| !is_unsafe_name_char(*c))
+        .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -123,11 +152,19 @@ fn decode_entity_body(body: &str) -> Option<char> {
             numeric.parse::<u32>().ok()?
         };
         // NUL and lone surrogates are not characters a title can
-        // carry; leave those entities literal.
+        // carry; leave those entities literal. Audit-8: control
+        // and bidi-override entities (&#x202e; and friends) stay
+        // literal too — decoding them handed a hostile title a
+        // name-spoofing / log-escape primitive. Tab/newline are
+        // ordinary whitespace and still decode.
         if value == 0 {
             return None;
         }
-        return char::from_u32(value);
+        let c = char::from_u32(value)?;
+        if is_unsafe_name_char(c) && !matches!(c, '\t' | '\n' | '\r') {
+            return None;
+        }
+        return Some(c);
     }
     // Named entities: the XML five, whitespace, punctuation/
     // symbols and the Latin-1 letters that show up in titles.
@@ -254,6 +291,18 @@ fn decode_entity_body(body: &str) -> Option<char> {
     })
 }
 
+/// Whether a freshness stamp is inside the stale window.
+/// Audit-5: a stamp far in the future (corrupt file, clock set
+/// wrong at write time) counted as fresh forever, so the entry
+/// was never refetched. Small skew is tolerated; beyond a day
+/// it is stale like any old entry.
+fn stamp_is_fresh(stamp: u64, now: u64) -> bool {
+    if stamp <= now && now - stamp > STALE_AFTER_SECS {
+        return false;
+    }
+    stamp <= now.saturating_add(24 * 60 * 60)
+}
+
 fn cap_entry(entry: &mut AppIdEntry) {
     entry.name = cap_string(
         clean_app_name(&std::mem::take(&mut entry.name)),
@@ -332,12 +381,19 @@ impl AppIdCache {
                 .get("type_from_pics")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(!app_type.is_empty());
+            // Legacy files have one stamp: it was the PICS stamp
+            // for PICS-typed entries.
+            let pics_fetched = entry
+                .get("pics_fetched")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(if type_from_pics { fetched } else { 0 });
             let mut entry = AppIdEntry {
                 name,
                 app_type,
                 type_from_pics,
                 image,
                 fetched,
+                pics_fetched,
             };
             cap_entry(&mut entry);
             self.entries.insert(id, entry);
@@ -401,17 +457,21 @@ impl AppIdCache {
     /// in the future (clock skew) counts as fresh.
     pub fn fresh(&self, id: u32, now: u64) -> Option<&AppIdEntry> {
         let entry = self.entries.get(&id)?;
-        if entry.fetched <= now && now - entry.fetched > STALE_AFTER_SECS {
-            return None;
-        }
-        // Audit-5: a stamp far in the future (corrupt file, clock
-        // set wrong at write time) counted as fresh forever, so
-        // the entry was never refetched. Small skew is tolerated;
-        // beyond a day it is stale like any old entry.
-        if entry.fetched > now.saturating_add(24 * 60 * 60) {
-            return None;
-        }
-        Some(entry)
+        stamp_is_fresh(entry.fetched, now).then_some(entry)
+    }
+
+    /// The entry when its TYPE is fresh (audit-8): a PICS type
+    /// ages by `pics_fetched`, a store type by `fetched`. Type
+    /// consumers (games filter, playability, PICS refetch
+    /// scheduling) must use this, not name/image freshness.
+    pub fn fresh_typed(&self, id: u32, now: u64) -> Option<&AppIdEntry> {
+        let entry = self.entries.get(&id)?;
+        let stamp = if entry.type_from_pics {
+            entry.pics_fetched
+        } else {
+            entry.fetched
+        };
+        stamp_is_fresh(stamp, now).then_some(entry)
     }
 
     /// Which of `ids` have no fresh entry and must be fetched from
@@ -422,7 +482,7 @@ impl AppIdCache {
     pub fn missing_or_stale(&self, ids: &[u32], now: u64) -> Vec<u32> {
         ids.iter()
             .copied()
-            .filter(|id| match self.fresh(*id, now) {
+            .filter(|id| match self.fresh_typed(*id, now) {
                 Some(entry) => entry.app_type.is_empty(),
                 None => true,
             })
@@ -440,7 +500,7 @@ impl AppIdCache {
         ids.iter()
             .copied()
             .filter(|id| {
-                self.fresh(*id, now)
+                self.fresh_typed(*id, now)
                     .is_some_and(|entry| entry.app_type.eq_ignore_ascii_case("game"))
             })
             .collect()
@@ -499,6 +559,7 @@ impl AppIdCache {
         // PICS data carries no artwork: keep any resolved image.
         // An empty PICS name/type (partial product info) likewise
         // keeps the recorded value instead of erasing it.
+        let complete = !name.is_empty() && !app_type.is_empty();
         let old_entry = self.entries.get(&id);
         let image = old_entry.map(|e| e.image.clone()).unwrap_or_default();
         let (app_type, type_from_pics) = if app_type.is_empty() {
@@ -514,12 +575,29 @@ impl AppIdCache {
         } else {
             name
         };
+        // Audit-8 freshness: a partial PICS answer (empty name
+        // and/or empty type kept the recorded values above) did
+        // not confirm those values, so it must not move the
+        // freshness stamp — otherwise a perpetually partial
+        // answer kept a stale type "fresh" forever and the real
+        // refetch never happened. Only a complete answer stamps.
+        let fetched = if complete {
+            now
+        } else {
+            old_entry.map(|e| e.fetched).unwrap_or(0)
+        };
+        let pics_fetched = if complete {
+            now
+        } else {
+            old_entry.map(|e| e.pics_fetched).unwrap_or(0)
+        };
         let mut entry = AppIdEntry {
             name,
             app_type,
             type_from_pics,
             image,
-            fetched: now,
+            fetched,
+            pics_fetched,
         };
         cap_entry(&mut entry);
         // The stamp is part of the entry, so a refetch that
@@ -559,6 +637,7 @@ impl AppIdCache {
             type_from_pics: false,
             image: String::new(),
             fetched: 0,
+            pics_fetched: 0,
         });
         if entry.name != name {
             entry.name = name.to_owned();
@@ -613,6 +692,7 @@ impl AppIdCache {
             type_from_pics: false,
             image: String::new(),
             fetched: 0,
+            pics_fetched: 0,
         });
         let mut changed = false;
         if !name.is_empty() && entry.name != name {
@@ -696,6 +776,9 @@ fn write_cache_file(path: &std::path::Path, entries: &HashMap<u32, AppIdEntry>) 
         }
         if !entry.app_type.is_empty() {
             item["type_from_pics"] = serde_json::Value::Bool(entry.type_from_pics);
+        }
+        if entry.pics_fetched != 0 {
+            item["pics_fetched"] = serde_json::Value::from(entry.pics_fetched);
         }
         object.insert(id.to_string(), item);
     }
@@ -993,7 +1076,7 @@ pub fn type_is_conclusive(app_type: &str) -> bool {
 /// its type is conclusive (see [`type_is_conclusive`]).
 pub fn cached_info(id: u32) -> Option<(String, String)> {
     let cache = shared().lock_recover();
-    let entry = cache.fresh(id, now_secs())?;
+    let entry = cache.fresh_typed(id, now_secs())?;
     if entry.app_type.is_empty() || !type_is_conclusive(&entry.app_type) {
         return None;
     }
@@ -1482,6 +1565,33 @@ mod audit5_tests {
     }
 
     #[test]
+    fn audit8_partial_pics_and_store_polls_do_not_refresh_pics_type() {
+        let mut cache = AppIdCache::default();
+        cache.put(730, "CS2".into(), "Game".into(), 1_000);
+        let later = 1_000 + STALE_AFTER_SECS + 1;
+        // Partial PICS answer (empty type) confirms nothing.
+        cache.put(730, "CS2".into(), String::new(), later);
+        assert_eq!(cache.missing_or_stale(&[730], later), vec![730]);
+        // Store artwork poll refreshes name/image freshness but
+        // not the PICS type: the type still goes stale on its
+        // own schedule and a PICS refetch is scheduled.
+        cache.put_store_info(
+            730,
+            "CS2".into(),
+            "game".into(),
+            "https://example.invalid/x.jpg".into(),
+            later,
+        );
+        assert!(cache.fresh(730, later).is_some(), "image stays fresh");
+        assert_eq!(cache.missing_or_stale(&[730], later), vec![730]);
+        assert!(cache.game_ids(&[730], later).is_empty());
+        // A complete PICS answer re-stamps both.
+        cache.put(730, "CS2".into(), "Game".into(), later);
+        assert!(cache.missing_or_stale(&[730], later).is_empty());
+        assert_eq!(cache.game_ids(&[730], later), vec![730]);
+    }
+
+    #[test]
     fn audit7_entity_decode_is_single_pass_numeric_and_named() {
         // Double-decode regression: a literal `&quot;` in the
         // title arrives as `&amp;quot;` and must stay `&quot;`.
@@ -1500,6 +1610,16 @@ mod audit5_tests {
         assert_eq!(decode_html_entities("&nosuchentity;"), "&nosuchentity;");
         assert_eq!(decode_html_entities("fish & chips"), "fish & chips");
         assert_eq!(decode_html_entities("&#0; &#xD800;"), "&#0; &#xD800;");
+        // Audit-8: control / bidi-override entities stay literal,
+        // and raw controls/bidi in a name are stripped by cleaning.
+        assert_eq!(
+            decode_html_entities("Evil&#x202e;Game&#1;"),
+            "Evil&#x202e;Game&#1;"
+        );
+        assert_eq!(
+            clean_app_name("Evil\u{202e}Game\u{1} Name"),
+            "EvilGame Name"
+        );
         assert_eq!(
             clean_app_name("Pok&eacute;mon&nbsp;&amp;&nbsp;Co"),
             "Pokémon & Co"

@@ -169,7 +169,7 @@ struct WebSessionInner {
     steam_id: u64,
     access_token: String,
     session_id: String,
-    cookies: Mutex<BTreeMap<String, String>>,
+    cookies: Mutex<CookieJar>,
     agent: ureq::Agent,
     proxy: Option<ProxyConfig>,
     /// Parental unlock latched once per pooled session (#8).
@@ -368,10 +368,57 @@ const MAX_COOKIES: usize = 64;
 const MAX_COOKIE_NAME_BYTES: usize = 128;
 const MAX_COOKIE_VALUE_BYTES: usize = 4096;
 
-fn absorb_cookie(cookies: &mut BTreeMap<String, String>, set_cookie: &str) {
-    // `name=value; Path=/; ...` — attributes after the first ';'
-    // are not part of the pair (and a bare pair is legal too).
-    let pair = set_cookie.split(';').next().unwrap_or_default();
+/// One stored cookie with its RFC 6265 scope (audit-8): the jar
+/// used to keep bare name=value pairs and replay every cookie to
+/// every Steam host and path, ignoring Domain/Path/Secure — a
+/// cookie Steam scoped to the store (or one path) rode along to
+/// community/API requests it was never meant for, and a response
+/// could plant a cookie for a domain it does not own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredCookie {
+    value: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+}
+
+/// Jar keyed by (name, domain, path) like a browser's.
+type CookieJar = BTreeMap<(String, String, String), StoredCookie>;
+
+fn domain_matches(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
+    if request_path == cookie_path {
+        return true;
+    }
+    if let Some(rest) = request_path.strip_prefix(cookie_path) {
+        return cookie_path.ends_with('/') || rest.starts_with('/');
+    }
+    false
+}
+
+/// RFC 6265 default-path: the request path's directory.
+fn default_cookie_path(request_path: &str) -> String {
+    let path = request_path.split(['?', '#']).next().unwrap_or("/");
+    match path.rfind('/') {
+        Some(0) | None => "/".to_owned(),
+        Some(at) => path[..at].to_owned(),
+    }
+}
+
+fn absorb_cookie(cookies: &mut CookieJar, set_cookie: &str, origin_url: &str) {
+    let Some((scheme, authority, origin_path)) = split_url(origin_url) else {
+        return;
+    };
+    let origin_host = authority_host(authority).to_ascii_lowercase();
+    if origin_host.is_empty() || authority.contains('@') {
+        return;
+    }
+    let mut parts = set_cookie.split(';');
+    let pair = parts.next().unwrap_or_default();
     let Some((name, value)) = pair.split_once('=') else {
         return;
     };
@@ -390,10 +437,107 @@ fn absorb_cookie(cookies: &mut BTreeMap<String, String>, set_cookie: &str) {
     {
         return;
     }
-    if !cookies.contains_key(name) && cookies.len() >= MAX_COOKIES {
+    let mut domain: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut secure = false;
+    let mut delete = false;
+    for attr in parts {
+        let attr = attr.trim();
+        let (key, val) = match attr.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (attr, None),
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "domain" => domain = val.map(|v| v.trim_start_matches('.').to_ascii_lowercase()),
+            "path" => path = val.map(str::to_owned),
+            "secure" => secure = true,
+            "max-age" => {
+                if val
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .is_some_and(|n| n <= 0)
+                {
+                    delete = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (domain, host_only) = match domain {
+        Some(domain) => {
+            // A response may only plant cookies for its own
+            // domain or a parent of it, never a sibling/foreign
+            // domain or a bare public suffix.
+            if !domain.contains('.')
+                || domain.len() > 253
+                || !domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+                || !domain_matches(&origin_host, &domain)
+            {
+                return;
+            }
+            (domain, false)
+        }
+        None => (origin_host, true),
+    };
+    let path = match path {
+        Some(path)
+            if path.starts_with('/')
+                && path.len() <= 512
+                && !path.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';') =>
+        {
+            path
+        }
+        _ => default_cookie_path(origin_path),
+    };
+    let key = (name.to_owned(), domain.clone(), path.clone());
+    if delete {
+        cookies.remove(&key);
         return;
     }
-    cookies.insert(name.to_owned(), value.to_owned());
+    if !cookies.contains_key(&key) && cookies.len() >= MAX_COOKIES {
+        return;
+    }
+    let _ = scheme;
+    cookies.insert(
+        key,
+        StoredCookie {
+            value: value.to_owned(),
+            domain,
+            host_only,
+            path,
+            secure,
+        },
+    );
+}
+
+/// Stored cookies that may ride a request to `url`, longest path
+/// first (RFC 6265 ordering), as `name=value` pairs.
+fn cookie_pairs_for(cookies: &CookieJar, url: &str) -> Vec<String> {
+    let Some((scheme, authority, path)) = split_url(url) else {
+        return Vec::new();
+    };
+    let host = authority_host(authority).to_ascii_lowercase();
+    let request_path = path.split(['?', '#']).next().unwrap_or("/");
+    let mut matched: Vec<(&(String, String, String), &StoredCookie)> = cookies
+        .iter()
+        .filter(|((name, _, _), cookie)| {
+            name != "sessionid"
+                && name != "steamLoginSecure"
+                && (!cookie.secure || scheme.eq_ignore_ascii_case("https"))
+                && if cookie.host_only {
+                    host == cookie.domain
+                } else {
+                    domain_matches(&host, &cookie.domain)
+                }
+                && cookie_path_matches(request_path, &cookie.path)
+        })
+        .collect();
+    matched.sort_by(|a, b| b.1.path.len().cmp(&a.1.path.len()));
+    matched
+        .into_iter()
+        .map(|((name, _, _), cookie)| format!("{name}={}", cookie.value))
+        .collect()
 }
 
 /// One completed web GET: status, body, the Retry-After delay when
@@ -715,7 +859,12 @@ impl WebSession {
         &self.inner.access_token
     }
 
+    #[cfg(test)]
     fn cookie_header(&self) -> String {
+        self.cookie_header_for("https://steamcommunity.com/")
+    }
+
+    fn cookie_header_for(&self, url: &str) -> String {
         let mut parts = vec![
             format!(
                 "steamLoginSecure={}%7C%7C{}",
@@ -727,20 +876,16 @@ impl WebSession {
         ];
         {
             let cookies = self.inner.cookies.lock_recover();
-            for (name, value) in cookies.iter() {
-                if name != "sessionid" && name != "steamLoginSecure" {
-                    parts.push(format!("{name}={value}"));
-                }
-            }
+            parts.extend(cookie_pairs_for(&cookies, url));
         }
         parts.join("; ")
     }
 
-    fn absorb_cookies(&self, response: &ureq::http::Response<impl Sized>) {
+    fn absorb_cookies(&self, response: &ureq::http::Response<impl Sized>, origin_url: &str) {
         let mut cookies = self.inner.cookies.lock_recover();
         for value in response.headers().get_all("set-cookie") {
             if let Ok(text) = value.to_str() {
-                absorb_cookie(&mut cookies, text);
+                absorb_cookie(&mut cookies, text, origin_url);
             }
         }
     }
@@ -777,6 +922,7 @@ impl WebSession {
             return None;
         }
         let mut result = std::collections::BTreeSet::new();
+        let mut seen_row_ids = std::collections::BTreeSet::new();
         let mut page = 1u32;
         loop {
             if page > 1 {
@@ -807,8 +953,23 @@ impl WebSession {
                 return None;
             }
             extract_craftable_app_ids(&body, &mut result);
-            let max_page = badge_page_count(&body);
-            if page >= max_page || page >= 40 {
+            let rows = badge_row_segments(&body);
+            let row_ids: Vec<u32> = rows
+                .iter()
+                .filter_map(|row| badge_row_app_id(row))
+                .collect();
+            let all_seen =
+                !row_ids.is_empty() && row_ids.iter().all(|id| seen_row_ids.contains(id));
+            seen_row_ids.extend(row_ids);
+            let stated_pages = badge_page_count(&body);
+            let (continue_walk, truncated) =
+                craftable_next_page(page, stated_pages, rows.len(), all_seen);
+            if truncated {
+                crate::log_line!(
+                    "Completed-sets badge scrape truncated at 40 pages (Steam states {stated_pages} pages): some craftable badges may be missed this round."
+                );
+            }
+            if !continue_walk {
                 break;
             }
             page += 1;
@@ -1065,11 +1226,11 @@ impl WebSession {
             let descriptions = collect_descriptions_owned(&mut page);
             if let Some(assets) = take_array(&mut page, "assets") {
                 for asset in &assets {
-                    let key = (
-                        json_u64(asset.get("classid")),
-                        json_u64(asset.get("instanceid")),
-                    );
-                    items.push(trade_item_from_json(asset, descriptions.get(&key)));
+                    if let Some(item) =
+                        trade_item_from_json(asset, owned_description_for(&descriptions, asset))
+                    {
+                        items.push(item);
+                    }
                 }
             }
         })?;
@@ -1082,12 +1243,15 @@ impl WebSession {
             let descriptions = collect_descriptions_owned(&mut page);
             if let Some(assets) = take_array(&mut page, "assets") {
                 for asset in &assets {
-                    let class_id = json_u64(asset.get("classid"));
-                    let instance_id = json_u64(asset.get("instanceid"));
-                    let description = descriptions.get(&(class_id, instance_id));
+                    let description = owned_description_for(&descriptions, asset);
+                    // Audit-8: an overflowing amount is invalid
+                    // data, not u32::MAX items.
+                    let Ok(amount) = u32::try_from(json_u64(asset.get("amount"))) else {
+                        continue;
+                    };
                     items.push(DetailedItem {
                         asset_id: json_u64(asset.get("assetid")).to_string(),
-                        amount: u32::try_from(json_u64(asset.get("amount"))).unwrap_or(u32::MAX),
+                        amount,
                         market_fee_app: description.and_then(|d| {
                             let raw = json_u64(d.get("market_fee_app"));
                             u32::try_from(raw).ok().filter(|v| *v != 0)
@@ -1196,7 +1360,7 @@ impl WebSession {
                 .inner
                 .agent
                 .get(&current)
-                .header("Cookie", self.cookie_header())
+                .header("Cookie", self.cookie_header_for(&current))
                 .header(
                     "User-Agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
@@ -1214,7 +1378,7 @@ impl WebSession {
                 .get("location")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            self.absorb_cookies(&response);
+            self.absorb_cookies(&response, &current);
             if is_redirect_status(status) && hop < MAX_REDIRECT_HOPS {
                 if let Some(next) = location
                     .as_deref()
@@ -1309,7 +1473,7 @@ impl WebSession {
                     .inner
                     .agent
                     .post(&current)
-                    .header("Cookie", self.cookie_header())
+                    .header("Cookie", self.cookie_header_for(&current))
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .header(
                         "User-Agent",
@@ -1331,7 +1495,7 @@ impl WebSession {
                 self.inner
                     .agent
                     .get(&current)
-                    .header("Cookie", self.cookie_header())
+                    .header("Cookie", self.cookie_header_for(&current))
                     .header(
                         "User-Agent",
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
@@ -1345,7 +1509,7 @@ impl WebSession {
                 .get("location")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            self.absorb_cookies(&response);
+            self.absorb_cookies(&response, &current);
             if is_redirect_status(status) && hop < MAX_REDIRECT_HOPS {
                 if let Some(next) = location
                     .as_deref()
@@ -1471,18 +1635,66 @@ fn badge_row_app_id(row: &str) -> Option<u32> {
     app_id.filter(|id| *id > 0)
 }
 
-/// Whether a row is already at badge level 5 ("Level 5," in the
-/// description; "Level 50" is a different badge, not this one).
+/// Whether a row is already at badge level 5. Audit-8: only the
+/// badge description's own phrasing counts — "Level 5, <n> XP"
+/// inside `badge_info_description`. The old any-"Level 5"-in-row
+/// scan credited game titles, task text and dialog copy that
+/// merely mention level 5, sending the completed-sets round to
+/// craft for games that are not maxed (and "Level 50" must stay
+/// a different badge).
 fn row_is_level_five(row: &str) -> bool {
-    let mut rest = row;
-    while let Some(at) = rest.find("Level 5") {
-        let after = &rest[at + "Level 5".len()..];
-        if !after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    let Some(desc) = row.find("badge_info_description") else {
+        return false;
+    };
+    let desc = &row[desc..];
+    // Bound the search to the description element: it ends where
+    // the next badge_* block begins (tasks/progress follow it).
+    let end = [
+        "badge_progress_info",
+        "badge_title_stats",
+        "badge_craft_button",
+    ]
+    .iter()
+    .filter_map(|marker| desc.find(marker))
+    .min()
+    .unwrap_or(desc.len());
+    let desc = &desc[..end];
+    let mut rest = desc;
+    while let Some(at) = rest.find("Level 5,") {
+        let after = rest[at + "Level 5,".len()..].trim_start();
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && after[digits.len()..].trim_start().starts_with("XP") {
             return true;
         }
-        rest = after;
+        rest = &rest[at + "Level 5,".len()..];
     }
     false
+}
+
+/// Audit-8 pagination decision for the craftable walk, pure for
+/// tests: given the page just read, Steam's stated page count
+/// (1 = unstated), whether the page carried badge rows, and
+/// whether all its row appids were already seen, decide whether
+/// to continue and whether the 40-page cap truncated the list
+/// (the caller logs that loudly instead of silently returning a
+/// partial set). Unstated pagination no longer stops at page 1:
+/// the walk continues until an empty/repeated page.
+fn craftable_next_page(
+    page: u32,
+    stated_pages: u32,
+    rows_on_page: usize,
+    all_rows_seen: bool,
+) -> (bool, bool) {
+    const CAP: u32 = 40;
+    if page >= CAP {
+        let truncated =
+            stated_pages > CAP || (stated_pages <= 1 && rows_on_page > 0 && !all_rows_seen);
+        return (false, truncated);
+    }
+    if stated_pages > 1 {
+        return (page < stated_pages.min(CAP), false);
+    }
+    (rows_on_page > 0 && !all_rows_seen, false)
 }
 
 /// The badges-page markers ASF's DOM queries select: craft buttons,
@@ -1584,18 +1796,58 @@ fn json_u64(value: Option<&serde_json::Value>) -> u64 {
     }
 }
 
-type DescriptionMap<'a> = std::collections::HashMap<(u64, u64), &'a serde_json::Value>;
-type OwnedDescriptionMap = std::collections::HashMap<(u64, u64), serde_json::Value>;
+/// Audit-8: descriptions are keyed by (appid, contextid, classid,
+/// instanceid). Class/instance alone collide across apps/contexts
+/// (the same classid exists in many games), which resolved the
+/// wrong real app/type/rarity/tradable for an asset — a trading
+/// decision input. Descriptions that omit app/context are stored
+/// under 0 and reached through the lookup fallback chain.
+type DescriptionKey = (u64, u64, u64, u64);
+type DescriptionMap<'a> = std::collections::HashMap<DescriptionKey, &'a serde_json::Value>;
+type OwnedDescriptionMap = std::collections::HashMap<DescriptionKey, serde_json::Value>;
+
+fn description_key(value: &serde_json::Value) -> DescriptionKey {
+    (
+        json_u64(value.get("appid")),
+        json_u64(value.get("contextid")),
+        json_u64(value.get("classid")),
+        json_u64(value.get("instanceid")),
+    )
+}
+
+fn description_fallback_keys(asset: &serde_json::Value) -> [DescriptionKey; 4] {
+    let (app, ctx, class, inst) = description_key(asset);
+    [
+        (app, ctx, class, inst),
+        (app, 0, class, inst),
+        (0, ctx, class, inst),
+        (0, 0, class, inst),
+    ]
+}
+
+fn description_for<'a>(
+    map: &DescriptionMap<'a>,
+    asset: &serde_json::Value,
+) -> Option<&'a serde_json::Value> {
+    description_fallback_keys(asset)
+        .iter()
+        .find_map(|key| map.get(key).copied())
+}
+
+fn owned_description_for<'a>(
+    map: &'a OwnedDescriptionMap,
+    asset: &serde_json::Value,
+) -> Option<&'a serde_json::Value> {
+    description_fallback_keys(asset)
+        .iter()
+        .find_map(|key| map.get(key))
+}
 
 fn collect_descriptions(root: &serde_json::Value) -> DescriptionMap<'_> {
     let mut map = DescriptionMap::new();
     if let Some(list) = root.get("descriptions").and_then(|v| v.as_array()) {
         for description in list {
-            let key = (
-                json_u64(description.get("classid")),
-                json_u64(description.get("instanceid")),
-            );
-            map.insert(key, description);
+            map.insert(description_key(description), description);
         }
     }
     map
@@ -1606,11 +1858,7 @@ fn collect_descriptions_owned(root: &mut serde_json::Value) -> OwnedDescriptionM
     let mut map = OwnedDescriptionMap::new();
     if let Some(list) = take_array(root, "descriptions") {
         for description in list {
-            let key = (
-                json_u64(description.get("classid")),
-                json_u64(description.get("instanceid")),
-            );
-            map.insert(key, description);
+            map.insert(description_key(&description), description);
         }
     }
     map
@@ -1728,16 +1976,24 @@ fn derive_rarity(description: &serde_json::Value) -> u8 {
 fn trade_item_from_json(
     asset: &serde_json::Value,
     description: Option<&serde_json::Value>,
-) -> TradeItem {
+) -> Option<TradeItem> {
     let class_id = json_u64(asset.get("classid"));
     let instance_id = json_u64(asset.get("instanceid"));
-    TradeItem {
-        app_id: u32::try_from(json_u64(asset.get("appid"))).unwrap_or(0),
+    // Audit-8 overflow: a saturating amount made a malformed
+    // received item look like u32::MAX copies (a "fair" trade),
+    // and an overflowing appid collapsed to app 0. Invalid items
+    // are dropped, never approximated.
+    let app_id = u32::try_from(json_u64(asset.get("appid")))
+        .ok()
+        .filter(|id| *id != 0)?;
+    let amount = u32::try_from(json_u64(asset.get("amount"))).ok()?;
+    Some(TradeItem {
+        app_id,
         context_id: json_u64(asset.get("contextid")),
         asset_id: json_u64(asset.get("assetid")),
         class_id,
         instance_id,
-        amount: u32::try_from(json_u64(asset.get("amount"))).unwrap_or(u32::MAX),
+        amount,
         real_app_id: description.map(|d| derive_real_app_id(d)).unwrap_or(0),
         asset_type: description.map(|d| derive_asset_type(d)).unwrap_or(0),
         rarity: description.map(|d| derive_rarity(d)).unwrap_or(0),
@@ -1747,7 +2003,7 @@ fn trade_item_from_json(
         tradable: description
             .map(|d| json_u64(d.get("tradable")) == 1)
             .unwrap_or(false),
-    }
+    })
 }
 
 fn trade_offer_from_json(
@@ -1760,21 +2016,19 @@ fn trade_offer_from_json(
             .and_then(|v| v.as_array())
             .map(|list| {
                 list.iter()
-                    .map(|a| {
-                        trade_item_from_json(
-                            a,
-                            descriptions
-                                .get(&(json_u64(a.get("classid")), json_u64(a.get("instanceid"))))
-                                .copied(),
-                        )
-                    })
+                    .filter_map(|a| trade_item_from_json(a, description_for(descriptions, a)))
                     .collect()
             })
             .unwrap_or_default()
     };
     TradeOfferData {
         id: json_u64(offer.get("tradeofferid")),
-        other_id: json_u64(offer.get("accountid_other")) + 76_561_197_960_265_728,
+        // Checked: a wrapping accountid could alias a trusted
+        // SteamID; overflow/zero resolves to 0 (nobody trusted).
+        other_id: json_u64(offer.get("accountid_other"))
+            .checked_add(76_561_197_960_265_728)
+            .filter(|id| *id != 76_561_197_960_265_728)
+            .unwrap_or(0),
         state: u32::try_from(json_u64(offer.get("trade_offer_state"))).unwrap_or(0),
         is_our_offer: offer
             .get("is_our_offer")
@@ -1890,10 +2144,10 @@ mod tests {
         </div>
         <div class="badge_row is_link">
           <a class="badge_row_overlay" href="https://steamcommunity.com/id/x/gamecards/570/"></a>
-          <div class="badge_row_inner"><div>Level 5, 1000 XP</div></div>
+          <div class="badge_row_inner"><div class="badge_info_description"><div>Dota 2</div><div>Level 5, 1000 XP</div></div></div>
         </div>
         <div class="badge_row">
-          <div class="badge_row_inner"><div>Event badge</div><div>Level 5, 100 XP</div></div>
+          <div class="badge_row_inner"><div class="badge_info_description"><div>Event badge</div><div>Level 5, 100 XP</div></div></div>
         </div>
         <div class="badge_row">
           <div class="badge_row_inner"><span class="badge_craft_button">Craft</span></div>
@@ -1905,7 +2159,7 @@ mod tests {
         </div>
         <div class="badge_row is_link">
           <a class="badge_row_overlay" href="https://steamcommunity.com/id/x/gamecards/20/"></a>
-          <div class="badge_row_inner"><div>Level 50, 5000 XP</div></div>
+          <div class="badge_row_inner"><div class="badge_info_description"><div>Game</div><div>Level 50, 5000 XP</div></div></div>
         </div>"#;
         let mut out = std::collections::BTreeSet::new();
         extract_craftable_app_ids(page, &mut out);
@@ -2048,6 +2302,40 @@ mod tests {
         assert_eq!(receive.rarity, 0);
         // Empty/absent lists parse to no offers, not an error.
         assert!(parse_trade_offers(r#"{"response":{}}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn audit8_trade_descriptions_keyed_by_app_context_and_overflow_safe() {
+        // Same class/instance in two app/context pairs must resolve
+        // to their own descriptions; overflowing amount/appid items
+        // are dropped; a wrapping accountid resolves to 0.
+        let body = r#"{"response":{"trade_offers_received":[{
+            "tradeofferid":"9","accountid_other":18446744073709551615,"trade_offer_state":2,
+            "items_to_give":[
+              {"appid":753,"contextid":"6","assetid":"1","classid":"100","instanceid":"0","amount":1},
+              {"appid":440,"contextid":"2","assetid":"2","classid":"100","instanceid":"0","amount":1},
+              {"appid":753,"contextid":"6","assetid":"3","classid":"100","instanceid":"0","amount":4294967296},
+              {"appid":4294967296,"contextid":"6","assetid":"4","classid":"100","instanceid":"0","amount":1}
+            ],
+            "items_to_receive":[]
+        }],"descriptions":[
+            {"appid":753,"contextid":"6","classid":"100","instanceid":"0","marketable":1,"tradable":1,
+             "tags":[{"category":"cardborder","internal_name":"cardborder_0"},
+                     {"category":"Game","internal_name":"app_730"}]},
+            {"appid":440,"contextid":"2","classid":"100","instanceid":"0","marketable":0,"tradable":0,
+             "tags":[{"category":"item_class","internal_name":"item_class_3"},
+                     {"category":"Game","internal_name":"app_440"}]}
+        ]}}"#;
+        let offers = parse_trade_offers(body).unwrap();
+        let offer = &offers[0];
+        assert_eq!(offer.other_id, 0);
+        assert_eq!(offer.items_to_give.len(), 2, "overflow items dropped");
+        assert_eq!(offer.items_to_give[0].real_app_id, 730);
+        assert_eq!(offer.items_to_give[0].asset_type, 5);
+        assert!(offer.items_to_give[0].tradable);
+        assert_eq!(offer.items_to_give[1].real_app_id, 440);
+        assert_eq!(offer.items_to_give[1].asset_type, 4);
+        assert!(!offer.items_to_give[1].tradable);
     }
 
     #[test]
@@ -2324,27 +2612,130 @@ mod badge_page_count_tests {
 
     #[test]
     fn audit6_cookie_jar_is_capped_and_sanitized() {
-        let mut jar = std::collections::BTreeMap::new();
-        super::absorb_cookie(&mut jar, "steamCountry=ID; Path=/; Secure");
-        super::absorb_cookie(&mut jar, "bare=value");
-        assert_eq!(jar.get("steamCountry").map(String::as_str), Some("ID"));
-        assert_eq!(jar.get("bare").map(String::as_str), Some("value"));
+        let origin = "https://steamcommunity.com/my/badges/";
+        let mut jar = super::CookieJar::new();
+        super::absorb_cookie(&mut jar, "steamCountry=ID; Path=/; Secure", origin);
+        super::absorb_cookie(&mut jar, "bare=value", origin);
+        assert_eq!(
+            super::cookie_pairs_for(&jar, "https://steamcommunity.com/"),
+            vec!["steamCountry=ID".to_owned()]
+        );
         // Session cookies are built by the header, never absorbed.
-        super::absorb_cookie(&mut jar, "sessionid=forged; Path=/");
-        super::absorb_cookie(&mut jar, "steamLoginSecure=forged; Path=/");
-        assert!(!jar.contains_key("sessionid"));
-        assert!(!jar.contains_key("steamLoginSecure"));
+        super::absorb_cookie(&mut jar, "sessionid=forged; Path=/", origin);
+        super::absorb_cookie(&mut jar, "steamLoginSecure=forged; Path=/", origin);
+        assert_eq!(jar.len(), 2);
         // Oversized / header-breaking pairs are refused.
-        super::absorb_cookie(&mut jar, &format!("big={}", "x".repeat(5000)));
-        super::absorb_cookie(&mut jar, "bad name=v; Path=/");
-        assert!(!jar.contains_key("big"));
+        super::absorb_cookie(&mut jar, &format!("big={}", "x".repeat(5000)), origin);
+        super::absorb_cookie(&mut jar, "bad name=v; Path=/", origin);
         assert_eq!(jar.len(), 2);
         // Count cap: new names refused, refresh still works.
         for i in 0..200 {
-            super::absorb_cookie(&mut jar, &format!("c{i}=v; Path=/"));
+            super::absorb_cookie(&mut jar, &format!("c{i}=v; Path=/"), origin);
         }
         assert_eq!(jar.len(), super::MAX_COOKIES);
-        super::absorb_cookie(&mut jar, "steamCountry=US; Path=/");
-        assert_eq!(jar.get("steamCountry").map(String::as_str), Some("US"));
+        super::absorb_cookie(&mut jar, "steamCountry=US; Path=/", origin);
+        assert!(super::cookie_pairs_for(&jar, "https://steamcommunity.com/")
+            .contains(&"steamCountry=US".to_owned()));
+    }
+
+    #[test]
+    fn audit8_cookie_domain_path_secure_scope() {
+        let mut jar = super::CookieJar::new();
+        // Host-only + default path (/my) from the badges page.
+        super::absorb_cookie(
+            &mut jar,
+            "hostonly=1",
+            "https://steamcommunity.com/my/badges",
+        );
+        // Domain cookie for the parent, Path-scoped, Secure.
+        super::absorb_cookie(
+            &mut jar,
+            "shared=2; Domain=.steampowered.com; Path=/store; Secure",
+            "https://store.steampowered.com/store/",
+        );
+        // Foreign/sibling domain planting is refused.
+        super::absorb_cookie(
+            &mut jar,
+            "evil=3; Domain=.steamcommunity.com; Path=/",
+            "https://store.steampowered.com/",
+        );
+        super::absorb_cookie(
+            &mut jar,
+            "evil2=3; Domain=.example.com; Path=/",
+            "https://steamcommunity.com/",
+        );
+        macro_rules! pairs {
+            ($url:expr) => {
+                super::cookie_pairs_for(&jar, $url)
+            };
+        }
+        assert_eq!(
+            pairs!("https://steamcommunity.com/my/inventory"),
+            vec!["hostonly=1".to_owned()]
+        );
+        assert!(pairs!("https://steamcommunity.com/other").is_empty());
+        assert!(pairs!("https://store.steampowered.com/my/badges/").is_empty());
+        assert_eq!(
+            pairs!("https://store.steampowered.com/store/item"),
+            vec!["shared=2".to_owned()]
+        );
+        assert_eq!(
+            pairs!("https://api.steampowered.com/store/item"),
+            vec!["shared=2".to_owned()]
+        );
+        // Secure cookies never ride http; path boundary respected.
+        assert!(pairs!("http://store.steampowered.com/store/item").is_empty());
+        assert!(pairs!("https://store.steampowered.com/storefront").is_empty());
+        // Max-Age=0 deletes.
+        super::absorb_cookie(
+            &mut jar,
+            "shared=; Domain=.steampowered.com; Path=/store; Max-Age=0",
+            "https://store.steampowered.com/store/",
+        );
+        assert!(pairs!("https://store.steampowered.com/store/item").is_empty());
+    }
+
+    #[test]
+    fn audit8_level_five_requires_description_xp_phrasing() {
+        let row = |inner: &str| {
+            format!(
+                r#"<div class="badge_row"><a class="badge_row_overlay" href="https://steamcommunity.com/profiles/1/gamecards/730/"></a>{inner}</div>"#
+            )
+        };
+        let mut out = std::collections::BTreeSet::new();
+        // True maxed badge.
+        super::extract_craftable_app_ids(
+            &row(
+                r#"<div class="badge_info_description"><div>Game</div><div>Level 5, 1000 XP</div></div>"#,
+            ),
+            &mut out,
+        );
+        assert!(out.contains(&730));
+        // Title/task/dialog mentions do not count.
+        for inner in [
+            r#"<div class="badge_info_description"><div>Level 5 Quest</div><div>Level 2, 100 XP</div></div>"#,
+            r#"<div class="badge_info_description"><div>Game</div><div>Level 2, 100 XP</div></div><div class="badge_title_stats">Reach Level 5, 1000 XP</div>"#,
+            r#"<div>Level 5, 1000 XP</div>"#,
+            r#"<div class="badge_info_description"><div>Level 50, 5000 XP</div></div>"#,
+        ] {
+            let mut out = std::collections::BTreeSet::new();
+            super::extract_craftable_app_ids(&row(inner), &mut out);
+            assert!(out.is_empty(), "false positive for {inner}");
+        }
+    }
+
+    #[test]
+    fn audit8_craftable_pagination_cap_and_unknown() {
+        use super::craftable_next_page;
+        // Stated 55 pages: walk to cap, then truncation flagged.
+        assert_eq!(craftable_next_page(39, 55, 10, false), (true, false));
+        assert_eq!(craftable_next_page(40, 55, 10, false), (false, true));
+        // Stated within cap.
+        assert_eq!(craftable_next_page(3, 3, 10, false), (false, false));
+        // Unstated: continue past page 1 until empty/repeated.
+        assert_eq!(craftable_next_page(1, 1, 10, false), (true, false));
+        assert_eq!(craftable_next_page(2, 1, 0, false), (false, false));
+        assert_eq!(craftable_next_page(2, 1, 10, true), (false, false));
+        assert_eq!(craftable_next_page(40, 1, 10, false), (false, true));
     }
 }

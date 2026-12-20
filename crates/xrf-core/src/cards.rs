@@ -84,6 +84,44 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Badge level from the description phrasing only: "Level N,
+/// <xp> XP" inside `badge_info_description` (audit-8). A game
+/// title, task or dialog mentioning a level is not the badge
+/// level; absent phrasing is level 0.
+fn badge_level_from_row(row: &str) -> u8 {
+    let Some(desc) = row.find("badge_info_description") else {
+        return 0;
+    };
+    let desc = &row[desc..];
+    let end = [
+        "badge_progress_info",
+        "badge_title_stats",
+        "badge_craft_button",
+    ]
+    .iter()
+    .filter_map(|marker| desc.find(marker))
+    .min()
+    .unwrap_or(desc.len());
+    let desc = &desc[..end];
+    let mut rest = desc;
+    while let Some(at) = rest.find("Level ") {
+        let after = &rest[at + "Level ".len()..];
+        let digits: String = after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let tail = after[digits.len()..].trim_start();
+            if let Some(xp) = tail.strip_prefix(',') {
+                let xp = xp.trim_start();
+                let xp_digits: String = xp.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                if !xp_digits.is_empty() && xp[xp_digits.len()..].trim_start().starts_with("XP") {
+                    return digits.parse::<u32>().unwrap_or(0).min(255) as u8;
+                }
+            }
+        }
+        rest = after;
+    }
+    0
+}
+
 fn first_number(text: &str) -> Option<f32> {
     let mut num = String::new();
     let mut seen_digit = false;
@@ -230,7 +268,10 @@ fn cards_remaining(row: &str) -> u16 {
 /// earlier page again past the end" (stop). Non-game badges have
 /// no card dialog and contribute no AppID.
 pub fn badge_page_app_ids(html: &str) -> Vec<u32> {
-    badge_rows(html).into_iter().filter_map(badge_row_app_id).collect()
+    badge_rows(html)
+        .into_iter()
+        .filter_map(badge_row_app_id)
+        .collect()
 }
 
 /// Parse one badges page (`/my/badges/?l=english&p=N`) into the games
@@ -276,12 +317,10 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
             continue;
         }
 
-        // Badge level: "Level N," inside the row (absent = level 0).
-        let badge_level = row
-            .find("Level ")
-            .and_then(|i| first_number(&row[i + 6..]))
-            .map(|n| n.min(f32::from(u8::MAX)) as u8)
-            .unwrap_or(0);
+        // Badge level: only the description phrasing "Level N,
+        // <xp> XP" counts (audit-8) — a title/task/dialog mention
+        // of "Level 5" is not the badge level. Absent = level 0.
+        let badge_level = badge_level_from_row(row);
 
         games.push(FarmGame {
             app_id,
@@ -621,5 +660,16 @@ mod tests {
             ordered.iter().map(|g| g.app_id).collect::<Vec<_>>(),
             vec![30, 20, 10]
         );
+    }
+
+    #[test]
+    fn audit8_badge_level_ignores_title_and_task_mentions() {
+        // Title/task mention Level 5; description says Level 2.
+        let row = r#"<div class="badge_info_description"><div>Level 5 Quest</div><div>Level 2, 100 XP</div></div><div class="badge_title_stats">Reach Level 5, 999 XP</div>"#;
+        assert_eq!(badge_level_from_row(row), 2);
+        let no_desc = r#"<div>Level 5, 1000 XP</div>"#;
+        assert_eq!(badge_level_from_row(no_desc), 0);
+        let level50 = r#"<div class="badge_info_description"><div>Level 50, 5000 XP</div></div>"#;
+        assert_eq!(badge_level_from_row(level50), 50);
     }
 }

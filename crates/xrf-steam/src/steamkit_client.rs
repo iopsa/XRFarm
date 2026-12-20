@@ -44,26 +44,161 @@ use steamkit::steam::steam_client::steam_client::SteamClient as SkClient;
 
 use crate::{LogOnError, LoggedOn, SessionTokens, SteamClient};
 
-/// Records a CM disconnect for the reconnect loop. Only an unexpected
-/// disconnect (network failure, server close) marks the connection
-/// lost. A user-initiated disconnect is our own Stop/logoff: its
-/// callback is queued while the callback pump is already aborted, so
-/// it is delivered by the NEXT logon pump, after the flag was cleared
-/// for the new session. Counting it marked every manually restarted
-/// bot as connection-lost on a healthy session, and the 60-second
-/// farming loop then stop/started it forever (the ~62 s reconnect
-/// cycle: 60 s tick plus ~2 s of stop/start work).
-fn note_disconnect(flag: &AtomicBool, connected_flag: &AtomicBool, user_initiated: bool) {
-    // Generation gate without a generation in the callback: a
-    // genuine disconnect only counts while a connection is up. A
-    // stale disconnect queued by a previous session is delivered by
-    // the next logon pump BEFORE that session ConnectedCallback
-    // (callback queue order), when connected_flag is still false —
-    // counting it marked the fresh session lost. A disconnect of
-    // the live session always finds connected_flag true.
-    if !user_initiated && connected_flag.load(Ordering::SeqCst) {
+/// Audit-8 session generation gate. Callbacks carry no session
+/// identity, and the old boolean connected flag could not tell a
+/// stale callback (queued by a previous session, delivered late
+/// by a superseded pump stuck inside a handler) from a live one
+/// once the new session connected: it polluted the new session's
+/// licenses/invites/playing verdict, and a stale Connected could
+/// fake a connection. Now every logon attempt mints a generation;
+/// the callback pump runs on a dedicated thread that stamps its
+/// generation in thread-local storage around each dispatch, and
+/// handlers only write state while holding the gate's read guard
+/// for the CURRENT, connected generation. Session boundaries take
+/// the write guard, bump the generation and clear the connected
+/// mark, so a handler already inside either finishes before the
+/// boundary or is gated out after it — never half-applied across.
+struct SessionGate {
+    inner: std::sync::RwLock<SessionGateState>,
+}
+
+#[derive(Default)]
+struct SessionGateState {
+    generation: u64,
+    connected_generation: Option<u64>,
+}
+
+thread_local! {
+    /// (gate identity, generation) of the pump dispatching on
+    /// this thread, if any.
+    static CALLBACK_ATTRIBUTION: std::cell::Cell<Option<(usize, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl SessionGate {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::RwLock::new(SessionGateState::default()),
+        }
+    }
+
+    fn id(self: &Arc<Self>) -> usize {
+        Arc::as_ptr(self) as usize
+    }
+
+    /// Start a new session generation (logon attempt): everything
+    /// attributed to earlier generations is stale from here.
+    fn begin_session(&self) -> u64 {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1).max(1);
+        state.connected_generation = None;
+        state.generation
+    }
+
+    /// End the current session (logoff / failed logon / disconnect
+    /// handling): in-flight handlers finish first (write guard),
+    /// later callbacks of the dead session are gated out.
+    fn invalidate(&self) {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1).max(1);
+        state.connected_generation = None;
+    }
+
+    /// Clear the connected mark without ending the generation
+    /// (CM connect retry within one logon attempt).
+    fn clear_connected(&self, generation: u64) {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if state.generation == generation {
+            state.connected_generation = None;
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    fn is_connected(&self) -> bool {
+        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        state.connected_generation == Some(state.generation)
+    }
+
+    fn is_connected_generation(&self, generation: u64) -> bool {
+        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        state.generation == generation && state.connected_generation == Some(generation)
+    }
+
+    /// ConnectedCallback: only the pump of the current generation
+    /// may mark it connected.
+    fn mark_connected(self: &Arc<Self>) -> bool {
+        let Some((id, generation)) = CALLBACK_ATTRIBUTION.with(|c| c.get()) else {
+            return false;
+        };
+        if id != self.id() {
+            return false;
+        }
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if state.generation != generation {
+            return false;
+        }
+        state.connected_generation = Some(generation);
+        true
+    }
+
+    /// DisconnectedCallback: only a disconnect attributed to the
+    /// connected generation counts as connection loss.
+    fn mark_disconnected(self: &Arc<Self>) -> bool {
+        let Some((id, generation)) = CALLBACK_ATTRIBUTION.with(|c| c.get()) else {
+            return false;
+        };
+        if id != self.id() {
+            return false;
+        }
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if state.generation != generation || state.connected_generation != Some(generation) {
+            return false;
+        }
+        state.connected_generation = None;
+        true
+    }
+
+    /// Enter a state handler: succeeds only for a callback
+    /// attributed to the current, connected generation. The read
+    /// guard is held for the handler's state write, serializing
+    /// it against session boundaries.
+    fn enter(self: &Arc<Self>) -> Option<std::sync::RwLockReadGuard<'_, SessionGateState>> {
+        let (id, generation) = CALLBACK_ATTRIBUTION.with(|c| c.get())?;
+        if id != self.id() {
+            return None;
+        }
+        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if state.generation != generation || state.connected_generation != Some(generation) {
+            return None;
+        }
+        Some(state)
+    }
+
+    /// Stamp this thread's dispatch attribution (pump thread).
+    fn stamp_attribution(self: &Arc<Self>, generation: u64) {
+        CALLBACK_ATTRIBUTION.with(|c| c.set(Some((self.id(), generation))));
+    }
+
+    fn clear_attribution() {
+        CALLBACK_ATTRIBUTION.with(|c| c.set(None));
+    }
+}
+
+/// Records a CM disconnect for the reconnect loop. Only an
+/// unexpected disconnect of the CURRENT connected generation
+/// marks the connection lost: a user-initiated disconnect is our
+/// own Stop/logoff, and a stale disconnect from a previous
+/// session is gated out by generation (audit-8) instead of
+/// poisoning the fresh session.
+fn note_disconnect(flag: &AtomicBool, gate: &Arc<SessionGate>, user_initiated: bool) {
+    if !user_initiated && gate.mark_disconnected() {
         flag.store(true, Ordering::SeqCst);
-        connected_flag.store(false, Ordering::SeqCst);
     }
 }
 
@@ -98,28 +233,24 @@ fn guard_code_file(env_value: Option<std::ffi::OsString>, login: &str) -> Option
     }
 }
 
-/// Whether a callback pump of `generation` is still the current
-/// pump: a superseded pump stops draining the shared callback queue
-/// at its next loop turn instead of competing with its successor.
-fn pump_is_current(generation: u64, current: &AtomicU64) -> bool {
-    current.load(Ordering::SeqCst) == generation
-}
-
-/// Whether a state callback belongs to the CURRENT session.
-/// Callbacks carry no generation, but the queue is FIFO: anything
-/// a previous session queued is delivered by the next logon pump
-/// BEFORE that session ConnectedCallback, while connected_flag is
-/// still false (the same ordering note_disconnect relies on).
-/// Gating every state write on the flag therefore drops stale
-/// callbacks — a leftover PlayingSessionState, LicenseList,
-/// LoggedOn or invite list can no longer pollute the new session
-/// (the auto-pause race: a stale "blocked" verdict gated the fresh
-/// session, a stale LoggedOn could complete a logon that never
-/// happened). log_on additionally drains the queue and resets the
-/// flag before connecting, and log_off clears it before
-/// disconnecting, so late callbacks of a dying session drop too.
-fn callback_is_current(connected_flag: &AtomicBool) -> bool {
-    connected_flag.load(Ordering::SeqCst)
+/// Spawn the callback pump for one session generation on a
+/// dedicated thread (audit-8): thread-local attribution only
+/// works when dispatch stays on one thread, which a tokio task
+/// does not guarantee. The thread stamps its generation around
+/// every dispatch and exits once the gate moves past it.
+fn spawn_callback_pump(
+    client: Arc<SkClient>,
+    gate: Arc<SessionGate>,
+    generation: u64,
+    handle: tokio::runtime::Handle,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while gate.generation() == generation {
+            gate.stamp_attribution(generation);
+            handle.block_on(client.run_wait_all_callbacks(Duration::from_millis(500)));
+            SessionGate::clear_attribution();
+        }
+    })
 }
 
 /// Bound for one CM job request (PICS, free licenses, token mint):
@@ -310,6 +441,9 @@ struct GuardAuthenticator {
     /// this moment belongs to the session; anything older is a
     /// leftover from a previous one.
     session_start: std::time::SystemTime,
+    /// Stop cancellation (audit-8): an explicit Stop must not
+    /// hang behind a Guard wait.
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl GuardAuthenticator {
@@ -352,7 +486,12 @@ impl GuardAuthenticator {
     }
 
     async fn wait_for_submitted_code(&self, banned: Option<&str>) -> Option<String> {
-        for _ in 0..200 {
+        // ~10 minutes at 250 ms slices so Stop cancellation is
+        // observed promptly (audit-8).
+        for _ in 0..2400 {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                return None;
+            }
             {
                 let slot = self.manual_code.lock_recover();
                 if let Some(code) = &*slot {
@@ -380,7 +519,7 @@ impl GuardAuthenticator {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         None
     }
@@ -424,7 +563,12 @@ impl IAuthenticator for GuardAuthenticator {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let wait = 30 - (now % 30) + 1;
-                tokio::time::sleep(Duration::from_secs(wait)).await;
+                for _ in 0..wait * 4 {
+                    if self.cancel_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
                 if let Some(code) = source() {
                     if Some(code.as_str()) != banned.as_deref() {
                         self.remember_code(&code);
@@ -484,27 +628,33 @@ impl IAuthenticator for GuardAuthenticator {
     }
 
     async fn accept_device_confirmation(&self) -> Result<bool, SteamError> {
-        // With a code source (a maFile-generated device code) the code path
-        // is unattended and faster. A code the user typed into the panel
-        // while this session was being set up takes precedence the same
-        // way: declining here makes the session fall back to the code
-        // path, whose getter polls exactly that submitted-code slot.
+        // With a usable code (preset, waiting panel code, or a
+        // maFile source that actually mints) the code path is
+        // unattended and faster: declining makes the session fall
+        // back to it. Audit-8: a maFile source that returns None
+        // (invalid secret, zero clock) must NOT close the
+        // app-approval path — probe it; only a minted code
+        // declines confirmation.
         let code_waiting = self
             .manual_code
             .lock_some()
             .map(|slot| slot.as_ref().is_some_and(|c| !c.trim().is_empty()))
             .unwrap_or(false);
-        if self.device_code.is_some() || self.device_code_source.is_some() || code_waiting {
+        let preset = self
+            .device_code
+            .as_ref()
+            .is_some_and(|c| !c.trim().is_empty());
+        let source_mints = self
+            .device_code_source
+            .as_ref()
+            .is_some_and(|source| source().is_some_and(|c| !c.trim().is_empty()));
+        if preset || source_mints || code_waiting {
             return Ok(false);
         }
-        // Accept the device confirmation so the user can approve the
-        // logon in the Steam app; declining without any code would force
-        // a device code we cannot provide, and the logon would fail with
-        // SteamGuardRequired. The wait is advertised with the internal
-        // value 6 (reported to the panel as a separate
-        // AwaitingDeviceConfirmation flag — ASF's EUserInputType has no
-        // value for it) so the UI can say what the logon is waiting for
-        // instead of showing a bare spinner.
+        // Accept the device confirmation so the user can approve
+        // the logon in the Steam app; declining without any code
+        // would force a device code we cannot provide. Advertised
+        // as internal awaiting value 6 for the panel.
         self.awaiting.store(6, Ordering::SeqCst);
         Ok(true)
     }
@@ -582,8 +732,10 @@ pub struct SteamKitClient {
     user: Arc<SteamUser>,
     friends: Arc<SteamFriends>,
     state: Arc<Mutex<LogOnState>>,
-    connected_flag: Arc<AtomicBool>,
+    session_gate: Arc<SessionGate>,
     disconnected_flag: Arc<AtomicBool>,
+    /// Stop cancellation for an in-flight logon (audit-8).
+    cancel_flag: Arc<AtomicBool>,
     connected: bool,
     auth_code: Option<String>,
     two_factor_code: Option<String>,
@@ -655,10 +807,7 @@ pub struct SteamKitClient {
 
     owned_expansion: OwnedExpansion,
     remint_gate: RemintGate,
-    pump: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// Generation of the current callback pump; bumped whenever a
-    /// pump is superseded or stopped (see pump_is_current).
-    pump_generation: Arc<AtomicU64>,
+    pump: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl SteamKitClient {
@@ -677,7 +826,8 @@ impl SteamKitClient {
             user,
             friends,
             state: Arc::new(Mutex::new(LogOnState::default())),
-            connected_flag: Arc::new(AtomicBool::new(false)),
+            session_gate: Arc::new(SessionGate::new()),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
             disconnected_flag: Arc::new(AtomicBool::new(false)),
             connected: false,
             auth_code: None,
@@ -718,7 +868,6 @@ impl SteamKitClient {
                 std::sync::Condvar::new(),
             )),
             pump: Arc::new(Mutex::new(None)),
-            pump_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -743,6 +892,8 @@ impl SteamKitClient {
             remint_gate: Arc::clone(&self.remint_gate),
             web_access: Arc::clone(&self.web_access),
             client: Arc::clone(&self.client),
+            session_gate: Arc::clone(&self.session_gate),
+            session_generation: self.session_gate.generation(),
         }
     }
 
@@ -960,6 +1111,38 @@ fn block_on_fresh_thread<T: Send>(
     out
 }
 
+/// Audit-8 PICS chunking: package/app lists used to go out in
+/// one giant access-token + product-info request. Large libraries
+/// (thousands of packages) risk Steam-side truncation/timeouts,
+/// and a partial answer was then recorded as success. Requests
+/// now go in bounded chunks and every chunk must answer
+/// completely (see `pics_answer_complete`).
+const PICS_CHUNK: usize = 100;
+
+fn pics_chunks(ids: &[u32]) -> Vec<&[u32]> {
+    ids.chunks(PICS_CHUNK).collect()
+}
+
+/// Whether a PICS product-info answer covers everything asked:
+/// the call succeeded, no further response is pending, nothing
+/// requested is unknown or missing its access token, and every
+/// requested id is present in the answer. Anything less is a
+/// partial answer and must not replace the last known library.
+fn pics_answer_complete(
+    requested: &[u32],
+    returned: &std::collections::BTreeSet<u32>,
+    unknown: &[u32],
+    missing_token: &std::collections::BTreeSet<u32>,
+    response_pending: bool,
+    call_ok: bool,
+) -> bool {
+    call_ok
+        && !response_pending
+        && unknown.iter().all(|id| !requested.contains(id))
+        && missing_token.iter().all(|id| !requested.contains(id))
+        && requested.iter().all(|id| returned.contains(id))
+}
+
 /// The network body of `SteamKitClient::owned_app_ids`, factored
 /// over the client shared (Arc) state so the games picker can run
 /// the same expansion through `PickerNet` without holding the
@@ -1027,8 +1210,14 @@ fn pics_owned_app_ids(
                 Some(std::time::Instant::now() + escalating_backoff(state.failures));
         }
         condvar.notify_all();
+        if success {
+            owned
+        } else {
+            // Audit-8: a partial/failed expansion never surfaces
+            // as the library; the last complete list stands.
+            state.last_owned.clone()
+        }
     }
-    owned
 }
 
 fn pics_owned_inner(
@@ -1062,47 +1251,84 @@ fn pics_owned_inner(
             if packages.is_empty() {
                 return (Vec::new(), licenses_received.load(Ordering::SeqCst));
             }
-            let apps = match SteamApps::new(&client) {
-                a => a,
-            };
-            let tokens = tokio::time::timeout(
-                CM_JOB_TIMEOUT,
-                apps.pics_get_access_tokens_for_ids(&[], &packages),
-            )
-            .await
-            .ok()
-            .and_then(|result| result.ok())
-            .map(|cb| cb.package_tokens().clone())
-            .unwrap_or_default();
-            let requests: Vec<PICSRequest> = packages
-                .iter()
-                .map(|id| PICSRequest::new(*id, tokens.get(id).copied().unwrap_or(0)))
-                .collect();
+            let apps = SteamApps::new(&client);
+            // Audit-8: chunked package expansion; every chunk
+            // must answer completely or the whole expansion is a
+            // failure (last known library stands, no empty-library
+            // negative cache from partial data).
+            packages.sort_unstable();
+            packages.dedup();
             let mut owned = std::collections::BTreeSet::new();
-            let mut package_info_ok = false;
-            if let Ok(Ok(set)) = tokio::time::timeout(
-                CM_JOB_TIMEOUT,
-                apps.pics_get_product_info_for_ids(&[], &requests, false),
-            )
-            .await
-            {
-                package_info_ok = true;
-                for cb in set.results.unwrap_or_default() {
-                    for info in cb.packages().values() {
-                        for child in info.key_values().children() {
-                            if child.name().map(|n| n.eq_ignore_ascii_case("appids")) == Some(true)
-                            {
-                                for entry in child.children() {
-                                    if let Some(v) =
-                                        entry.value().and_then(|s| s.parse::<u32>().ok())
-                                    {
-                                        owned.insert(v);
+            let mut package_info_ok = true;
+            for chunk in pics_chunks(&packages) {
+                let tokens = tokio::time::timeout(
+                    CM_JOB_TIMEOUT,
+                    apps.pics_get_access_tokens_for_ids(&[], chunk),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .map(|cb| cb.package_tokens().clone())
+                .unwrap_or_default();
+                let requests: Vec<PICSRequest> = chunk
+                    .iter()
+                    .map(|id| PICSRequest::new(*id, tokens.get(id).copied().unwrap_or(0)))
+                    .collect();
+                let mut returned = std::collections::BTreeSet::new();
+                let mut unknown: Vec<u32> = Vec::new();
+                let mut missing_token = std::collections::BTreeSet::new();
+                let mut pending = false;
+                let mut call_ok = false;
+                if let Ok(Ok(set)) = tokio::time::timeout(
+                    CM_JOB_TIMEOUT,
+                    apps.pics_get_product_info_for_ids(&[], &requests, false),
+                )
+                .await
+                {
+                    call_ok = true;
+                    for cb in set.results.unwrap_or_default() {
+                        pending |= cb.response_pending();
+                        unknown.extend(cb.unknown_packages().iter().copied());
+                        for (package_id, info) in cb.packages() {
+                            returned.insert(*package_id);
+                            if info.missing_token() {
+                                missing_token.insert(*package_id);
+                            }
+                            for child in info.key_values().children() {
+                                if child.name().map(|n| n.eq_ignore_ascii_case("appids"))
+                                    == Some(true)
+                                {
+                                    for entry in child.children() {
+                                        if let Some(v) =
+                                            entry.value().and_then(|s| s.parse::<u32>().ok())
+                                        {
+                                            owned.insert(v);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                if !pics_answer_complete(
+                    chunk,
+                    &returned,
+                    &unknown,
+                    &missing_token,
+                    pending,
+                    call_ok,
+                ) {
+                    crate::log_line!(
+                        "PICS package expansion incomplete ({} of {} packages answered); keeping the last known library",
+                        returned.len(),
+                        chunk.len()
+                    );
+                    package_info_ok = false;
+                    break;
+                }
+            }
+            if !package_info_ok {
+                return (Vec::new(), false);
             }
             let owned_ids: Vec<u32> = owned.into_iter().collect();
             // Names/types (ASF's `owns` lists them) come from the
@@ -1117,48 +1343,65 @@ fn pics_owned_inner(
                 None => owned_ids.clone(),
             };
             if !to_fetch.is_empty() {
-                let app_tokens = tokio::time::timeout(
-                    CM_JOB_TIMEOUT,
-                    apps.pics_get_access_tokens_for_ids(&to_fetch, &[]),
-                )
-                .await
-                .ok()
-                .and_then(|result| result.ok())
-                .map(|cb| cb.app_tokens().clone())
-                .unwrap_or_default();
-                let app_requests: Vec<PICSRequest> = to_fetch
-                    .iter()
-                    .map(|id| PICSRequest::new(*id, app_tokens.get(id).copied().unwrap_or(0)))
-                    .collect();
-                if let Ok(Ok(set)) = tokio::time::timeout(
-                    CM_JOB_TIMEOUT,
-                    apps.pics_get_product_info_for_ids(&app_requests, &[], false),
-                )
-                .await
-                {
-                    let mut names: std::collections::HashMap<u32, String> =
-                        std::collections::HashMap::new();
-                    let mut types: std::collections::HashMap<u32, String> =
-                        std::collections::HashMap::new();
-                    for cb in set.results.unwrap_or_default() {
-                        for (app_id, info) in cb.apps() {
-                            for section in info.key_values().children() {
-                                if section.name().map(|n| n.eq_ignore_ascii_case("common"))
-                                    == Some(true)
-                                {
-                                    for field in section.children() {
-                                        if field.name().map(|n| n.eq_ignore_ascii_case("name"))
-                                            == Some(true)
-                                        {
-                                            if let Some(value) = field.value() {
-                                                names.insert(*app_id, value.to_owned());
+                // Chunked like the package expansion; only apps
+                // Steam actually answered are recorded (a partial
+                // chunk never marks the rest fresh — the cache
+                // put() stamp rules handle name/type partials).
+                let mut names: std::collections::HashMap<u32, String> =
+                    std::collections::HashMap::new();
+                let mut types: std::collections::HashMap<u32, String> =
+                    std::collections::HashMap::new();
+                for chunk in pics_chunks(&to_fetch) {
+                    let app_tokens = tokio::time::timeout(
+                        CM_JOB_TIMEOUT,
+                        apps.pics_get_access_tokens_for_ids(chunk, &[]),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .map(|cb| cb.app_tokens().clone())
+                    .unwrap_or_default();
+                    let app_requests: Vec<PICSRequest> = chunk
+                        .iter()
+                        .map(|id| {
+                            PICSRequest::new(*id, app_tokens.get(id).copied().unwrap_or(0))
+                        })
+                        .collect();
+                    if let Ok(Ok(set)) = tokio::time::timeout(
+                        CM_JOB_TIMEOUT,
+                        apps.pics_get_product_info_for_ids(&app_requests, &[], false),
+                    )
+                    .await
+                    {
+                        for cb in set.results.unwrap_or_default() {
+                            for (app_id, info) in cb.apps() {
+                                if info.missing_token() {
+                                    continue;
+                                }
+                                for section in info.key_values().children() {
+                                    if section
+                                        .name()
+                                        .map(|n| n.eq_ignore_ascii_case("common"))
+                                        == Some(true)
+                                    {
+                                        for field in section.children() {
+                                            if field
+                                                .name()
+                                                .map(|n| n.eq_ignore_ascii_case("name"))
+                                                == Some(true)
+                                            {
+                                                if let Some(value) = field.value() {
+                                                    names.insert(*app_id, value.to_owned());
+                                                }
                                             }
-                                        }
-                                        if field.name().map(|n| n.eq_ignore_ascii_case("type"))
-                                            == Some(true)
-                                        {
-                                            if let Some(value) = field.value() {
-                                                types.insert(*app_id, value.to_owned());
+                                            if field
+                                                .name()
+                                                .map(|n| n.eq_ignore_ascii_case("type"))
+                                                == Some(true)
+                                            {
+                                                if let Some(value) = field.value() {
+                                                    types.insert(*app_id, value.to_owned());
+                                                }
                                             }
                                         }
                                     }
@@ -1166,19 +1409,21 @@ fn pics_owned_inner(
                             }
                         }
                     }
-                    {
-                        let mut cache = crate::app_id_cache::shared().lock_recover();
-                        for (id, name) in &names {
-                            cache.put(
-                                *id,
-                                name.clone(),
-                                types.get(id).cloned().unwrap_or_default(),
-                                now,
-                            );
-                        }
-                        drop(cache);
-                        crate::app_id_cache::schedule_shared_save();
+                }
+                {
+                    let mut cache = crate::app_id_cache::shared().lock_recover();
+                    let answered: std::collections::BTreeSet<u32> =
+                        names.keys().chain(types.keys()).copied().collect();
+                    for id in answered {
+                        cache.put(
+                            id,
+                            names.get(&id).cloned().unwrap_or_default(),
+                            types.get(&id).cloned().unwrap_or_default(),
+                            now,
+                        );
                     }
+                    drop(cache);
+                    crate::app_id_cache::schedule_shared_save();
                 }
             }
             // Assemble the named list from fresh cache entries; an ID
@@ -1427,6 +1672,8 @@ struct RemintContext {
     remint_gate: RemintGate,
     web_access: Arc<Mutex<Option<String>>>,
     client: Arc<SkClient>,
+    session_gate: Arc<SessionGate>,
+    session_generation: u64,
 }
 
 fn mint_access_token(ctx: &RemintContext) -> Option<String> {
@@ -1530,6 +1777,12 @@ fn mint_access_token(ctx: &RemintContext) -> Option<String> {
             .unwrap_or(0);
         !crate::web::access_token_expired(access, now)
     });
+    // Audit-8: a remint that raced a relogon must not write its
+    // tokens into the new session.
+    let minted = minted.filter(|_| {
+        ctx.session_gate
+            .is_connected_generation(ctx.session_generation)
+    });
     let result = match minted {
         Some((access, new_refresh)) => {
             {
@@ -1574,6 +1827,14 @@ fn mint_access_token(ctx: &RemintContext) -> Option<String> {
 }
 
 impl SteamClient for SteamKitClient {
+    fn cancel_logon(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+    }
+
+    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.cancel_flag))
+    }
+
     fn set_auth_code(&mut self, code: Option<String>) {
         // Also feed the in-flight slot: an Input submission during a
         // waiting logon must reach the authenticator of THIS attempt.
@@ -1647,13 +1908,13 @@ impl SteamClient for SteamKitClient {
         // after N reconnects, every callback fired N times).
         if !self.callbacks_registered {
             self.callbacks_registered = true;
-            let flag = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client
                 .subscribe::<ConnectedCallback>(Box::new(move |_cb| {
-                    flag.store(true, Ordering::SeqCst);
+                    gate.mark_connected();
                 }));
             let dflag = Arc::clone(&self.disconnected_flag);
-            let cflag = Arc::clone(&self.connected_flag);
+            let cflag = Arc::clone(&self.session_gate);
             self.client
                 .subscribe::<steamkit::steam::steam_client::callbacks::DisconnectedCallback>(
                     Box::new(move |cb| {
@@ -1662,13 +1923,13 @@ impl SteamClient for SteamKitClient {
                 );
             let licenses = Arc::clone(&self.licenses);
             let licenses_received = Arc::clone(&self.licenses_received);
-            let gate = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client
                 .subscribe::<steamkit::steam::handlers::steam_apps::callbacks::LicenseListCallback>(
                     Box::new(move |cb| {
-                        if !callback_is_current(&gate) {
+                        let Some(_gate_guard) = gate.enter() else {
                             return;
-                        }
+                        };
                         {
                             let mut l = licenses.lock_recover();
                             *l = cb
@@ -1681,13 +1942,13 @@ impl SteamClient for SteamKitClient {
                     }),
                 );
             let wallet = Arc::clone(&self.wallet);
-            let gate = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client
                 .subscribe::<steamkit::steam::handlers::steam_user::callbacks::WalletInfoCallback>(
                     Box::new(move |cb| {
-                        if !callback_is_current(&gate) {
+                        let Some(_gate_guard) = gate.enter() else {
                             return;
-                        }
+                        };
                         if cb.has_wallet() {
                             {
                                 let mut w = wallet.lock_recover();
@@ -1703,25 +1964,25 @@ impl SteamClient for SteamKitClient {
             // logs the bot off with LoggedInElsewhere, so the core
             // gates every games-played send on this state.
             let playing_session = Arc::clone(&self.playing_session);
-            let gate = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client.subscribe::<
             steamkit::steam::handlers::steam_user::callbacks::PlayingSessionStateCallback,
         >(Box::new(move |cb| {
-            if !callback_is_current(&gate) {
-                return;
-            }
+            let Some(_gate_guard) = gate.enter() else {
+                            return;
+                        };
             { let mut p = playing_session.lock_recover();
                 *p = Some((cb.playing_blocked(), cb.playing_app_id()));
             }
         }));
             let personas = Arc::clone(&self.personas);
             let personas_order = Arc::clone(&self.personas_order);
-            let gate = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client.subscribe::<steamkit::steam::handlers::steam_friends::callbacks::PersonaStateCallback>(
             Box::new(move |cb| {
-                if !callback_is_current(&gate) {
-                    return;
-                }
+                let Some(_gate_guard) = gate.enter() else {
+                            return;
+                        };
                 if let Some(hash) = cb.avatar_hash() {
                     if !hash.is_empty() && hash.iter().any(|b| *b != 0) {
                         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
@@ -1741,12 +2002,12 @@ impl SteamClient for SteamKitClient {
         );
             let state = Arc::clone(&self.state);
             let parental = Arc::clone(&self.parental);
-            let gate = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client
                 .subscribe::<LoggedOnCallback>(Box::new(move |cb| {
-                    if !callback_is_current(&gate) {
+                    let Some(_gate_guard) = gate.enter() else {
                         return;
-                    }
+                    };
                     {
                         let mut s = state.lock_recover();
                         s.result = Some(cb.result());
@@ -1769,13 +2030,13 @@ impl SteamClient for SteamKitClient {
             // instead of lingering in the set forever.
             let guest_passes = Arc::clone(&self.guest_passes);
             let guest_pass_list_received = Arc::clone(&self.guest_pass_list_received);
-            let gate = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client.subscribe::<
             steamkit::steam::handlers::steam_apps::callbacks::GuestPassListCallback,
         >(Box::new(move |cb| {
-            if !callback_is_current(&gate) {
-                return;
-            }
+            let Some(_gate_guard) = gate.enter() else {
+                            return;
+                        };
             let mut listed = std::collections::BTreeSet::new();
             if cb.count_guest_passes_to_redeem() > 0 {
                 for pass in cb.guest_passes() {
@@ -1795,13 +2056,13 @@ impl SteamClient for SteamKitClient {
             // vendored callback drops the job id, so the SteamID is the
             // honest correlation key).
             let pending_friend_results = Arc::clone(&self.pending_friend_results);
-            let gate = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client.subscribe::<
             steamkit::steam::handlers::steam_friends::callbacks::FriendAddedCallback,
         >(Box::new(move |cb| {
-            if !callback_is_current(&gate) {
-                return;
-            }
+            let Some(_gate_guard) = gate.enter() else {
+                            return;
+                        };
             use steamkit::base::generated::steam_language::EResult;
             pending_complete(
                 &pending_friend_results,
@@ -1814,13 +2075,13 @@ impl SteamClient for SteamKitClient {
             // the redeem message carries our source job id and the
             // response callback reports it back.
             let pending_guest_results = Arc::clone(&self.pending_guest_results);
-            let gate = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client.subscribe::<
             steamkit::steam::handlers::steam_apps::callbacks::RedeemGuestPassResponseCallback,
         >(Box::new(move |cb| {
-            if !callback_is_current(&gate) {
-                return;
-            }
+            let Some(_gate_guard) = gate.enter() else {
+                            return;
+                        };
             use steamkit::base::generated::steam_language::EResult;
             use steamkit::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
             pending_complete(
@@ -1834,13 +2095,13 @@ impl SteamClient for SteamKitClient {
             // whose relationship moved on are dropped again.
             let friend_invites = Arc::clone(&self.friend_invites);
             let group_invites = Arc::clone(&self.group_invites);
-            let gate = Arc::clone(&self.connected_flag);
+            let gate = Arc::clone(&self.session_gate);
             self.client.subscribe::<
             steamkit::steam::handlers::steam_friends::callbacks::FriendsListCallback,
         >(Box::new(move |cb| {
-            if !callback_is_current(&gate) {
-                return;
-            }
+            let Some(_gate_guard) = gate.enter() else {
+                            return;
+                        };
             use steamkit::base::generated::steam_language::{EAccountType, EFriendRelationship};
             for friend in cb.friend_list() {
                 let id = friend.steam_id().convert_to_u64();
@@ -1865,6 +2126,7 @@ impl SteamClient for SteamKitClient {
         // A fresh attempt must not inherit a stale wait state or a code
         // submitted for a previous session.
         self.awaiting.store(0, Ordering::SeqCst);
+        self.cancel_flag.store(false, Ordering::SeqCst);
         // A code submitted while the previous attempt was parked at a
         // step that could not consume it (an app-approval wait) is not
         // stale: it becomes this attempt's preset below, so the retry
@@ -1890,6 +2152,7 @@ impl SteamClient for SteamKitClient {
             awaiting: Arc::clone(&self.awaiting),
             guard_rejections: Arc::clone(&self.guard_rejections),
             session_start: std::time::SystemTime::now(),
+            cancel_flag: Arc::clone(&self.cancel_flag),
             code_file: guard_code_file(std::env::var_os("XRF_GUARD_CODE_FILE"), login),
         });
         let refresh_token = self.refresh_token.clone();
@@ -1897,9 +2160,9 @@ impl SteamClient for SteamKitClient {
         let machine_name = self.machine_name.clone();
         let web_access = Arc::clone(&self.web_access);
         let state = Arc::clone(&self.state);
-        let connected_flag = Arc::clone(&self.connected_flag);
+        let session_gate = Arc::clone(&self.session_gate);
+        let cancel_flag = Arc::clone(&self.cancel_flag);
         let pump_slot = Arc::clone(&self.pump);
-        let pump_generation = Arc::clone(&self.pump_generation);
 
         self.disconnected_flag.store(false, Ordering::SeqCst);
         if self.refresh_token.is_some() {
@@ -1914,49 +2177,44 @@ impl SteamClient for SteamKitClient {
         let out_ref = &mut out;
         self.block_on_fresh_thread(move |runtime| {
             *out_ref = Some(runtime.block_on(async move {
-                // Supersede any previous session's callback pump
-                // BEFORE this attempt's pump starts: abort it and
-                // await its end, and bump the generation so even a
-                // pump that outlives the abort (stuck inside a
-                // callback) stops draining the shared queue at its
-                // next turn. Two pumps must never consume the same
-                // queue during a reconnect.
-                let generation = pump_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                // Audit-8 generation flow: mint a drain
+                // generation, let its pump drop whatever a
+                // previous session left queued (attributed to the
+                // drain generation, then discarded), then mint
+                // the real session generation and spawn its pump.
+                // A stale Connected/state callback can therefore
+                // never mark or pollute this session, and a
+                // superseded pump stuck in a handler is gated out
+                // by generation when it resumes.
                 let old_pump = pump_slot.lock_some().and_then(|mut slot| slot.take());
-                if let Some(old) = old_pump {
-                    old.abort();
-                    let _ = tokio::time::timeout(Duration::from_secs(5), old).await;
-                }
-                // Pump callbacks for the whole attempt.
-                let pump_client = Arc::clone(&client);
-                let pump_gen = Arc::clone(&pump_generation);
-                let pump = tokio::spawn(async move {
-                    while pump_is_current(generation, &pump_gen) {
-                        // Event-driven wait: run_wait_all_callbacks
-                        // returns as soon as a callback arrives, so
-                        // the timeout only bounds how often an idle
-                        // pump re-checks its generation (abort
-                        // interrupts the wait immediately). 500 ms
-                        // cuts idle wakeups fivefold per bot with
-                        // no callback latency change.
-                        pump_client
-                            .run_wait_all_callbacks(Duration::from_millis(500))
-                            .await;
-                    }
-                });
-                let pump_slot = Arc::clone(&pump_slot);
-
-                // Drain whatever a previous session left queued
-                // BEFORE this attempt connects: with the flag down,
-                // the gated state callbacks drop stale verdicts
-                // (playing-session, licenses, invites, a leftover
-                // LoggedOn) instead of polluting this session, and
-                // a stale ConnectedCallback cannot fake this
-                // attempt connection. The reset after the drain
-                // clears anything the drain itself set.
-                connected_flag.store(false, Ordering::SeqCst);
+                drop(old_pump);
+                let handle = tokio::runtime::Handle::current();
+                let drain_generation = session_gate.begin_session();
+                let drain_pump = spawn_callback_pump(
+                    Arc::clone(&client),
+                    Arc::clone(&session_gate),
+                    drain_generation,
+                    handle.clone(),
+                );
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                connected_flag.store(false, Ordering::SeqCst);
+                let generation = session_gate.begin_session();
+                // Wait briefly for the drain pump to notice the
+                // generation move and exit, so two pumps do not
+                // compete for the queue.
+                for _ in 0..40 {
+                    if drain_pump.is_finished() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                drop(drain_pump);
+                let pump = spawn_callback_pump(
+                    Arc::clone(&client),
+                    Arc::clone(&session_gate),
+                    generation,
+                    handle,
+                );
+                let pump_slot = Arc::clone(&pump_slot);
                 { let mut s = state.lock_recover();
                     s.result = None;
                     s.steam_id = None;
@@ -1985,28 +2243,33 @@ impl SteamClient for SteamKitClient {
                 let mut connected = false;
                 let mut last_error = String::from("no CM server available");
                 for record in servers.into_iter().take(4) {
-                    connected_flag.store(false, Ordering::SeqCst);
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        session_gate.invalidate();
+                        return Err(LogOnError::Other("logon cancelled by user".into()));
+                    }
+                    session_gate.clear_connected(generation);
                     if let Err(e) = client.connect(Some(record.clone())) {
                         last_error = e.to_string();
                         continue;
                     }
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-                    while !connected_flag.load(Ordering::SeqCst)
+                    while !session_gate.is_connected_generation(generation)
+                        && !cancel_flag.load(Ordering::SeqCst)
                         && tokio::time::Instant::now() < deadline
                     {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    if connected_flag.load(Ordering::SeqCst) {
+                    if session_gate.is_connected_generation(generation) {
                         connected = true;
                         break;
                     }
                     last_error = format!("connect to {} timed out", record.get_host());
                     let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect())
                         .await;
-                    connected_flag.store(false, Ordering::SeqCst);
+                    session_gate.clear_connected(generation);
                 }
                 if !connected {
-                    pump.abort();
+                    session_gate.invalidate();
                     return Err(LogOnError::Network(last_error));
                 }
 
@@ -2058,7 +2321,7 @@ impl SteamClient for SteamKitClient {
                                     client.disconnect(),
                                 )
                                 .await;
-                                pump.abort();
+                                session_gate.invalidate();
                                 return Err(Self::map_auth_error(e));
                             }
                             Err(_) => {
@@ -2068,7 +2331,7 @@ impl SteamClient for SteamKitClient {
                                     client.disconnect(),
                                 )
                                 .await;
-                                pump.abort();
+                                session_gate.invalidate();
                                 return Err(LogOnError::Network(
                                     "auth session start timed out".into(),
                                 ));
@@ -2082,11 +2345,18 @@ impl SteamClient for SteamKitClient {
                         let watcher = {
                             let awaiting = Arc::clone(&awaiting_flag);
                             let slot = Arc::clone(&manual_slot);
+                            let stop = Arc::clone(&cancel_flag);
                             let token = cancel.clone();
                             tokio::spawn(async move {
                                 loop {
-                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
                                     if token.is_cancelled() {
+                                        return;
+                                    }
+                                    // Audit-8 Stop: cancel the auth
+                                    // session whatever it waits on.
+                                    if stop.load(Ordering::SeqCst) {
+                                        token.cancel();
                                         return;
                                     }
                                     if awaiting.load(Ordering::SeqCst) != 6 {
@@ -2128,7 +2398,7 @@ impl SteamClient for SteamKitClient {
                                     client.disconnect(),
                                 )
                                 .await;
-                                pump.abort();
+                                session_gate.invalidate();
                                 return Err(LogOnError::Other(
                                     "Steam Guard wait timed out".into(),
                                 ));
@@ -2173,6 +2443,14 @@ impl SteamClient for SteamKitClient {
                                 // fresh session finds no code after
                                 // all, it simply proceeds as a normal
                                 // session.
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    awaiting_flag.store(0, Ordering::SeqCst);
+                                    let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
+                                    session_gate.invalidate();
+                                    return Err(LogOnError::Other(
+                                        "logon cancelled by user".into(),
+                                    ));
+                                }
                                 if cancel.is_cancelled() && session_restarts < 3 {
                                     session_restarts += 1;
                                     crate::log_line!(
@@ -2183,7 +2461,7 @@ impl SteamClient for SteamKitClient {
                                 }
                                 awaiting_flag.store(0, Ordering::SeqCst);
                                 let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
-                                pump.abort();
+                                session_gate.invalidate();
                                 return Err(Self::map_auth_error(e));
                             }
                         }
@@ -2210,7 +2488,7 @@ impl SteamClient for SteamKitClient {
                 }
                 if let Err(e) = user.log_on(&logon) {
                     let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
-                    pump.abort();
+                    session_gate.invalidate();
                     return Err(LogOnError::Other(e.to_string()));
                 }
 
@@ -2263,13 +2541,11 @@ impl SteamClient for SteamKitClient {
                                 // The session pump outlives the logon
                                 // attempt; the next logon supersedes
                                 // it before spawning its own (above).
-                                if let Some(old) = slot.replace(pump) {
-                                    old.abort();
-                                }
+                                drop(slot.replace(pump));
                             }
                         } else {
                             let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
-                            pump.abort();
+                            session_gate.invalidate();
                         }
                         return match result {
                             EResult::OK => Ok(LoggedOn {
@@ -2301,9 +2577,14 @@ impl SteamClient for SteamKitClient {
                             ))),
                         };
                     }
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
+                        session_gate.invalidate();
+                        return Err(LogOnError::Other("logon cancelled by user".into()));
+                    }
                     if tokio::time::Instant::now() >= deadline {
                         let _ = tokio::time::timeout(Duration::from_secs(10), client.disconnect()).await;
-                        pump.abort();
+                        session_gate.invalidate();
                         return Err(LogOnError::Network("logon timed out".into()));
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2349,7 +2630,7 @@ impl SteamClient for SteamKitClient {
                 // is_connected/connection_lost must agree with the
                 // bot state the caller settles into.
                 self.connected = false;
-                self.connected_flag.store(false, Ordering::SeqCst);
+                self.session_gate.invalidate();
                 self.disconnected_flag.store(false, Ordering::SeqCst);
                 // Whatever this attempt's callbacks populated
                 // (invites, wallet, parental, ...) belongs to a
@@ -2378,22 +2659,17 @@ impl SteamClient for SteamKitClient {
     }
 
     fn log_off(&mut self) {
-        // Supersede the pump by generation as well as aborting it:
-        // abort is asynchronous, and a pump inside a callback must
-        // not drain the queue into the next session.
-        self.pump_generation.fetch_add(1, Ordering::SeqCst);
+        // Invalidate the generation BEFORE disconnecting: the
+        // pump thread exits at its next turn, and a pump stuck
+        // inside a callback is gated out by generation when it
+        // resumes instead of repopulating cleared state.
+        self.session_gate.invalidate();
         {
             let mut slot = self.pump.lock_recover();
-            if let Some(pump) = slot.take() {
-                pump.abort();
-            }
+            drop(slot.take());
         }
         self.clear_session_state();
-        // Flags down BEFORE disconnecting: callbacks the dying
-        // session still queues are gated out as stale instead of
-        // repopulating the state just cleared.
         self.connected = false;
-        self.connected_flag.store(false, Ordering::SeqCst);
         self.disconnected_flag.store(false, Ordering::SeqCst);
         let _ = self.user.log_off();
         let client = Arc::clone(&self.client);
@@ -2405,7 +2681,9 @@ impl SteamClient for SteamKitClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected && !self.disconnected_flag.load(Ordering::SeqCst)
+        self.connected
+            && self.session_gate.is_connected()
+            && !self.disconnected_flag.load(Ordering::SeqCst)
     }
 
     fn connection_lost(&self) -> bool {
@@ -2849,6 +3127,7 @@ fn client_os_type() -> u32 {
 
 impl Drop for SteamKitClient {
     fn drop(&mut self) {
+        self.session_gate.invalidate();
         // A tokio runtime cannot be dropped inside another runtime's context
         // (the app itself runs under tokio); drop it on a plain thread.
         if let Some(runtime) = self.runtime.take() {
@@ -2896,6 +3175,7 @@ mod guard_authenticator_tests {
             awaiting: Arc::new(AtomicU8::new(0)),
             guard_rejections: Arc::new(AtomicU64::new(0)),
             session_start: std::time::SystemTime::now(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2930,9 +3210,10 @@ mod guard_authenticator_tests {
     #[test]
     fn device_code_source_generates_at_use_and_declines_confirmation() {
         // Audit-4: the maFile code must be minted when Steam asks,
-        // not armed before logon to expire in the slot. The source
-        // counts its calls: nothing is generated at setup or at
-        // the confirmation decision, exactly one fresh code at use.
+        // not armed before logon to expire in the slot. Audit-8
+        // probes the source at the confirmation decision (TOTP
+        // minting is idempotent within its window); the code
+        // actually submitted is still minted fresh at use.
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
         let mut auth = authenticator(None, None);
@@ -2942,20 +3223,25 @@ mod guard_authenticator_tests {
         }));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(!run(auth.accept_device_confirmation()).unwrap());
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "probe only");
         assert_eq!(run(auth.get_device_code(false)).unwrap(), "FRESH");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
     fn user_initiated_disconnect_does_not_mark_connection_lost() {
         let flag = AtomicBool::new(false);
-        let connected = AtomicBool::new(true);
-        note_disconnect(&flag, &connected, true);
+        let gate = Arc::new(SessionGate::new());
+        let generation = gate.begin_session();
+        gate.stamp_attribution(generation);
+        assert!(gate.mark_connected());
+        note_disconnect(&flag, &gate, true);
         assert!(!flag.load(Ordering::SeqCst));
-        note_disconnect(&flag, &connected, false);
+        assert!(gate.is_connected());
+        note_disconnect(&flag, &gate, false);
         assert!(flag.load(Ordering::SeqCst));
-        assert!(!connected.load(Ordering::SeqCst));
+        assert!(!gate.is_connected());
+        SessionGate::clear_attribution();
     }
 
     #[test]
@@ -2982,12 +3268,32 @@ mod guard_authenticator_tests {
     }
 
     #[test]
-    fn superseded_pump_stops_being_current() {
-        let current = AtomicU64::new(1);
-        assert!(pump_is_current(1, &current));
-        current.fetch_add(1, Ordering::SeqCst);
-        assert!(!pump_is_current(1, &current));
-        assert!(pump_is_current(2, &current));
+    fn audit8_stale_generation_callbacks_are_gated_out() {
+        let gate = Arc::new(SessionGate::new());
+        let old = gate.begin_session();
+        gate.stamp_attribution(old);
+        assert!(gate.mark_connected());
+        assert!(gate.enter().is_some());
+        // New session connects; the old pump then delivers its
+        // queued callbacks late.
+        let new = gate.begin_session();
+        gate.stamp_attribution(new);
+        assert!(gate.mark_connected());
+        gate.stamp_attribution(old);
+        assert!(gate.enter().is_none(), "stale state callback gated");
+        assert!(!gate.mark_connected(), "stale Connected gated");
+        assert!(!gate.mark_disconnected(), "stale disconnect gated");
+        assert!(gate.is_connected_generation(new));
+        // Unattributed callbacks never enter.
+        SessionGate::clear_attribution();
+        assert!(gate.enter().is_none());
+        assert!(!gate.mark_connected());
+        // Invalidation ends the live generation too.
+        gate.stamp_attribution(new);
+        gate.invalidate();
+        assert!(gate.enter().is_none());
+        assert!(!gate.is_connected());
+        SessionGate::clear_attribution();
     }
 
     #[test]
@@ -3032,12 +3338,15 @@ mod guard_authenticator_tests {
 
     #[test]
     fn stale_state_callbacks_are_gated_until_connected() {
-        // Previous session callbacks delivered before this session
-        // ConnectedCallback find the flag down and are dropped.
-        let connected = AtomicBool::new(false);
-        assert!(!callback_is_current(&connected));
-        connected.store(true, Ordering::SeqCst);
-        assert!(callback_is_current(&connected));
+        // Callbacks of the current generation delivered before its
+        // ConnectedCallback are dropped.
+        let gate = Arc::new(SessionGate::new());
+        let generation = gate.begin_session();
+        gate.stamp_attribution(generation);
+        assert!(gate.enter().is_none());
+        assert!(gate.mark_connected());
+        assert!(gate.enter().is_some());
+        SessionGate::clear_attribution();
     }
 
     #[test]
@@ -3058,12 +3367,105 @@ mod guard_authenticator_tests {
 
     #[test]
     fn stale_disconnect_before_connect_does_not_mark_connection_lost() {
-        // A previous session disconnect delivered by the next
-        // logon pump before its ConnectedCallback: connected_flag
-        // is still false, so it must not poison the fresh session.
+        // A previous session disconnect delivered before the new
+        // session ConnectedCallback must not poison it.
         let flag = AtomicBool::new(false);
-        let connected = AtomicBool::new(false);
-        note_disconnect(&flag, &connected, false);
+        let gate = Arc::new(SessionGate::new());
+        let old = gate.begin_session();
+        gate.stamp_attribution(old);
+        assert!(gate.mark_connected());
+        let _new = gate.begin_session();
+        gate.stamp_attribution(old);
+        note_disconnect(&flag, &gate, false);
         assert!(!flag.load(Ordering::SeqCst));
+        SessionGate::clear_attribution();
+    }
+
+    #[test]
+    fn audit8_mafile_source_none_keeps_app_approval_open() {
+        let mut auth = authenticator(None, None);
+        auth.device_code_source = Some(Arc::new(|| None));
+        assert!(
+            run(auth.accept_device_confirmation()).unwrap(),
+            "a source that cannot mint must not close app approval"
+        );
+        assert_eq!(auth.awaiting.load(Ordering::SeqCst), 6);
+        // Empty preset likewise.
+        let auth = authenticator(Some("  ".into()), None);
+        assert!(run(auth.accept_device_confirmation()).unwrap());
+    }
+
+    #[test]
+    fn audit8_guard_wait_observes_stop_cancellation() {
+        let auth = authenticator(None, None);
+        auth.cancel_flag.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        assert!(run(auth.wait_for_submitted_code(None)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn audit8_pics_chunks_and_partial_answers() {
+        let ids: Vec<u32> = (0..250).collect();
+        let chunks = pics_chunks(&ids);
+        assert_eq!(
+            chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![100, 100, 50]
+        );
+        assert!(pics_chunks(&[]).is_empty());
+        let requested = vec![1, 2, 3];
+        let returned: std::collections::BTreeSet<u32> = [1, 2, 3].into_iter().collect();
+        let none = std::collections::BTreeSet::new();
+        assert!(pics_answer_complete(
+            &requested,
+            &returned,
+            &[],
+            &none,
+            false,
+            true
+        ));
+        // Missing one, unknown, missing token, pending, call fail.
+        let partial: std::collections::BTreeSet<u32> = [1, 2].into_iter().collect();
+        assert!(!pics_answer_complete(
+            &requested,
+            &partial,
+            &[],
+            &none,
+            false,
+            true
+        ));
+        assert!(!pics_answer_complete(
+            &requested,
+            &returned,
+            &[3],
+            &none,
+            false,
+            true
+        ));
+        let missing: std::collections::BTreeSet<u32> = [2].into_iter().collect();
+        assert!(!pics_answer_complete(
+            &requested,
+            &returned,
+            &[],
+            &missing,
+            false,
+            true
+        ));
+        assert!(!pics_answer_complete(
+            &requested,
+            &returned,
+            &[],
+            &none,
+            true,
+            true
+        ));
+        assert!(!pics_answer_complete(
+            &requested,
+            &returned,
+            &[],
+            &none,
+            false,
+            false
+        ));
     }
 }

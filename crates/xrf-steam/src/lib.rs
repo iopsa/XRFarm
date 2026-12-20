@@ -133,23 +133,31 @@ impl PickerNet {
 /// expired code by the time the auth session actually asked for
 /// it (CM connect + session setup in between). The authenticator
 /// calls this at the moment of use instead.
-pub type TwoFactorCodeSource =
-    std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type TwoFactorCodeSource = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Lock-free access-token source (audit-5): snapshot under the
 /// bot mutex, call outside it. The live client's `access_token`
 /// can remint over the network (30 s timeout); calling it under
 /// the bot mutex stalled every panel operation for that bot.
-pub type AccessTokenSource =
-    std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type AccessTokenSource = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Lock-free owned-games fallback source (audit-5): resolves the
 /// games-only owned AppIDs without the bot mutex (PICS network).
-pub type OwnedFallbackSource =
-    std::sync::Arc<dyn Fn() -> Vec<u32> + Send + Sync>;
+pub type OwnedFallbackSource = std::sync::Arc<dyn Fn() -> Vec<u32> + Send + Sync>;
 
 pub trait SteamClient {
     fn log_on(&mut self, login: &str, password: &str) -> Result<LoggedOn, LogOnError>;
+
+    /// Cancel an in-flight logon (audit-8 Stop): Guard waits and
+    /// the auth-session poll observe this promptly instead of
+    /// parking Stop behind them. Default: unsupported (fake).
+    fn cancel_logon(&self) {}
+
+    /// Lock-free handle to the cancellation flag, for callers
+    /// that cannot take the bot mutex while a logon holds it.
+    fn cancel_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
 
     /// Steam Guard code (e-mail auth code or 2FA) for the next logon attempt.
     /// Default: unsupported and ignored (fake client).

@@ -2418,15 +2418,16 @@ async fn nlog_ws(
             let stored = state.ipc_password_snapshot();
             let outcome = match candidate {
                 Some(candidate)
-                    if stored
-                        .password
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .is_some() =>
+                    if !candidate.is_empty()
+                        && stored
+                            .password
+                            .as_deref()
+                            .filter(|p| !p.is_empty())
+                            .is_some() =>
                 {
                     verify_ipc_password(&state, &stored, &candidate, &pending.ip).await
                 }
-                _ => AuthOutcome::Invalid,
+                _ => AuthOutcome::Missing,
             };
             if outcome != AuthOutcome::Valid {
                 // A shed attempt was never checked: close without
@@ -2960,6 +2961,11 @@ enum AuthOutcome {
     Valid,
     Invalid,
     Shed,
+    /// No password was presented at all (missing/empty header or
+    /// WS frame). Audit-8: this is not a guess and must not count
+    /// toward the ban — five bare probes used to ban the owner,
+    /// who then stayed banned even with the correct password.
+    Missing,
 }
 
 /// Verify a presented IPC password (#9): plain format constant-time;
@@ -3187,10 +3193,13 @@ async fn require_authentication(
             )
                 .into_response();
         }
-        let provided = headers.get("Authentication").and_then(|v| v.to_str().ok());
+        let provided = headers
+            .get("Authentication")
+            .and_then(|v| v.to_str().ok())
+            .filter(|candidate| !candidate.is_empty());
         let outcome = match provided {
             Some(candidate) => verify_ipc_password(&state, &stored, candidate, &ip).await,
-            None => AuthOutcome::Invalid,
+            None => AuthOutcome::Missing,
         };
         if outcome != AuthOutcome::Valid {
             // Log WS: defer unauthenticated upgrades to first-message
@@ -3237,7 +3246,11 @@ async fn require_authentication(
                 )
                     .into_response();
             }
-            state.note_failed_auth(&ip);
+            // Only a presented-and-wrong password counts toward
+            // the ban (audit-8); Missing/Shed never do.
+            if outcome == AuthOutcome::Invalid {
+                state.note_failed_auth(&ip);
+            }
             let body = ApiResponse::<serde_json::Value>::fail("Unauthorized");
             return (
                 StatusCode::UNAUTHORIZED,
@@ -3507,10 +3520,7 @@ pub fn router(state: AppState) -> Router {
 /// the SPA shell are `no-store` so a proxy/browser never caches
 /// authenticated data or a stale shell; hashed static assets keep
 /// the cache policy `static_fallback` set.
-async fn security_headers(
-    request: axum::extract::Request,
-    next: Next,
-) -> axum::response::Response {
+async fn security_headers(request: axum::extract::Request, next: Next) -> axum::response::Response {
     let path = request.uri().path().to_ascii_lowercase();
     let last_segment = path.rsplit('/').next().unwrap_or_default();
     let no_store = path.starts_with("/api/")
@@ -3551,10 +3561,7 @@ async fn security_headers(
         axum::http::header::X_CONTENT_TYPE_OPTIONS,
         "nosniff".parse().unwrap(),
     );
-    headers.insert(
-        axum::http::header::X_FRAME_OPTIONS,
-        "DENY".parse().unwrap(),
-    );
+    headers.insert(axum::http::header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
     headers.insert(
         axum::http::header::REFERRER_POLICY,
         "no-referrer".parse().unwrap(),
@@ -4255,6 +4262,56 @@ mod tests {
         assert_eq!(state.banned_ips(), vec!["192.0.2.2".to_string()]);
     }
 
+    #[tokio::test]
+    async fn audit8_no_password_requests_do_not_count_toward_ban() {
+        let state = test_state().with_ipc_password(Some("s3cret".into()));
+        let app = router(state.clone());
+        // Bare and empty-header probes: 401, never a ban.
+        for _ in 0..6 {
+            let request = Request::builder()
+                .method("GET")
+                .uri("/Api/XRF")
+                .header("host", "panel.example")
+                .body(Body::empty())
+                .unwrap();
+            let (status, _) = call(app.clone(), request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let request = Request::builder()
+                .method("GET")
+                .uri("/Api/XRF")
+                .header("host", "panel.example")
+                .header("Authentication", "")
+                .body(Body::empty())
+                .unwrap();
+            let (status, _) = call(app.clone(), request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        assert!(!state.is_banned("127.0.0.1"));
+        // The owner with the correct password still gets in.
+        let request = Request::builder()
+            .method("GET")
+            .uri("/Api/XRF")
+            .header("host", "panel.example")
+            .header("Authentication", "s3cret")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::OK);
+        // Presented-and-wrong passwords still ban at five.
+        for _ in 0..5 {
+            let request = Request::builder()
+                .method("GET")
+                .uri("/Api/XRF")
+                .header("host", "panel.example")
+                .header("Authentication", "wrong")
+                .body(Body::empty())
+                .unwrap();
+            let (status, _) = call(app.clone(), request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        assert!(state.is_banned("127.0.0.1"));
+    }
+
     #[test]
     fn enum_value_rejects_out_of_range_numbers() {
         let names = ["PlainText", "AES", "ProtectedDataForCurrentUser"];
@@ -4769,10 +4826,11 @@ mod tests {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
-                .await
-                .expect("handshake timed out")
-                .unwrap();
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("handshake timed out")
+                    .unwrap();
             assert!(n > 0, "socket closed during handshake: {buf:?}");
             buf.extend_from_slice(&chunk[..n]);
         }
@@ -4788,12 +4846,7 @@ mod tests {
             let mask = [1u8, 2, 3, 4];
             let mut frame = vec![0x81, 0x80 | payload.len() as u8];
             frame.extend_from_slice(&mask);
-            frame.extend(
-                payload
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| b ^ mask[i % 4]),
-            );
+            frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
             stream.write_all(&frame).await.unwrap();
         }
         let mut received = Vec::new();
@@ -4803,13 +4856,11 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "no pong within 5s; received: {received:?}"
             );
-            let n = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                stream.read(&mut chunk),
-            )
-            .await
-            .expect("pong read timed out")
-            .unwrap();
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("pong read timed out")
+                    .unwrap();
             assert!(n > 0, "socket closed before pong; received: {received:?}");
             received.extend_from_slice(&chunk[..n]);
         }
@@ -5598,10 +5649,11 @@ mod tests {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
-                .await
-                .expect("handshake timed out")
-                .unwrap();
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("handshake timed out")
+                    .unwrap();
             assert!(n > 0, "socket closed during handshake: {buf:?}");
             buf.extend_from_slice(&chunk[..n]);
         }
@@ -5616,12 +5668,7 @@ mod tests {
             let mask = [1u8, 2, 3, 4];
             let mut frame = vec![0x81, 0x80 | payload.len() as u8];
             frame.extend_from_slice(&mask);
-            frame.extend(
-                payload
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| b ^ mask[i % 4]),
-            );
+            frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
             stream.write_all(&frame).await.unwrap();
         }
         let mut received = Vec::new();
@@ -5631,13 +5678,11 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "no pong within 5s; received: {received:?}"
             );
-            let n = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                stream.read(&mut chunk),
-            )
-            .await
-            .expect("pong read timed out")
-            .unwrap();
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("pong read timed out")
+                    .unwrap();
             assert!(n > 0, "socket closed before pong; received: {received:?}");
             received.extend_from_slice(&chunk[..n]);
         }
@@ -5655,11 +5700,8 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "log stream still open 5s after eviction trigger"
             );
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                stream.read(&mut chunk),
-            )
-            .await
+            match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                .await
             {
                 Ok(Ok(0)) => return, // EOF
                 Ok(Ok(n)) => {

@@ -181,6 +181,89 @@ enum CreationClaim {
     RollbackClaimed,
 }
 
+/// See BotHandle::trade_security_snapshot (audit-8).
+#[derive(PartialEq)]
+struct TradeSecuritySnapshot {
+    bot_behaviour: u8,
+    trading_preferences: u8,
+    matchable_types: std::collections::BTreeSet<u8>,
+    owner: u64,
+    all_bots: std::collections::BTreeSet<u64>,
+    trading_blacklist: std::collections::BTreeSet<u64>,
+    max_trade_hold_duration: u8,
+    partner_access: u8,
+}
+
+/// Audit-8 op lock with a bounded wait: start/stop serialization
+/// used a plain Mutex, so an explicit Stop queued behind a
+/// Guard-parked logon (up to 30 minutes) or a long discovery and
+/// the IPC call hung with it. This condvar lock keeps the same
+/// blocking semantics for internal paths and adds a timeout for
+/// the user Stop path.
+struct OpLock {
+    held: Mutex<bool>,
+    released: std::sync::Condvar,
+}
+
+struct OpGuard<'a> {
+    lock: &'a OpLock,
+}
+
+impl Drop for OpGuard<'_> {
+    fn drop(&mut self) {
+        *self.lock.held.lock_recover() = false;
+        self.lock.released.notify_all();
+    }
+}
+
+impl OpLock {
+    fn new() -> Self {
+        Self {
+            held: Mutex::new(false),
+            released: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> OpGuard<'_> {
+        let mut held = self.held.lock_recover();
+        while *held {
+            held = self.released.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held = true;
+        OpGuard { lock: self }
+    }
+
+    fn lock_timeout(&self, timeout: std::time::Duration) -> Option<OpGuard<'_>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut held = self.held.lock_recover();
+        while *held {
+            let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+            let (guard, timed_out) = self
+                .released
+                .wait_timeout(held, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            held = guard;
+            if timed_out.timed_out() && *held {
+                return None;
+            }
+        }
+        *held = true;
+        Some(OpGuard { lock: self })
+    }
+}
+
+/// Whether a maFile shared secret can mint a code right now
+/// (audit-8 arm-time validation; never logs the secret).
+fn mafile_secret_valid(secret: &str) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    !secret.trim().is_empty()
+        && now != 0
+        && xrf_core::ma::generate_token_for_time(secret, now).is_some()
+}
+
 struct BotHandle {
     name: String,
     inner: Inner,
@@ -209,7 +292,12 @@ struct BotHandle {
     /// racing it on the bot mutex alone, and quiescing a handle
     /// before rename/replacement is acquiring this lock after
     /// retiring it.
-    op_lock: Mutex<()>,
+    op_lock: OpLock,
+    /// Lock-free cancellation for an in-flight start (audit-8):
+    /// the core bot flag (discovery) and the live client flag
+    /// (Guard/auth waits), settable without the bot mutex.
+    core_cancel: Arc<std::sync::atomic::AtomicBool>,
+    client_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Bumped by every explicit user Stop (and by retire): a
     /// background start spawned before the bump must not override
     /// the stop when its thread finally runs.
@@ -421,13 +509,13 @@ impl BotHandle {
         ma: Option<MaData>,
         config_dir: PathBuf,
     ) -> Arc<Self> {
+        let bot = Bot::new(name.clone(), config, FakeSteamClient::default());
+        let core_cancel = bot.cancel_flag();
         Arc::new_cyclic(|weak| Self {
             name: name.clone(),
-            inner: Inner::Fake(Mutex::new(Bot::new(
-                name,
-                config,
-                FakeSteamClient::default(),
-            ))),
+            inner: Inner::Fake(Mutex::new(bot)),
+            core_cancel,
+            client_cancel: None,
             creation_claim: Mutex::new(CreationClaim::Open),
             paused: Mutex::new(false),
             retired: std::sync::atomic::AtomicBool::new(false),
@@ -451,7 +539,7 @@ impl BotHandle {
             bgr_processing: std::sync::atomic::AtomicBool::new(false),
             loop_alive: std::sync::atomic::AtomicBool::new(true),
             weak_self: weak.clone(),
-            op_lock: Mutex::new(()),
+            op_lock: OpLock::new(),
             start_epoch: std::sync::atomic::AtomicU64::new(0),
             op_stopped: std::sync::atomic::AtomicBool::new(true),
             discovery_schedule: Mutex::new(None),
@@ -473,9 +561,17 @@ impl BotHandle {
         let awaiting_probe = client.awaiting_probe();
         let manual_code = client.manual_code_slot();
         let guard_rejections_probe = client.guard_rejections_probe();
+        let client_cancel = {
+            use xrf_steam::SteamClient as _;
+            client.cancel_flag()
+        };
+        let bot = Bot::new(name.clone(), config, client);
+        let core_cancel = bot.cancel_flag();
         Arc::new_cyclic(|weak| Self {
             name: name.clone(),
-            inner: Inner::Live(Mutex::new(Bot::new(name, config, client))),
+            inner: Inner::Live(Mutex::new(bot)),
+            core_cancel,
+            client_cancel,
             creation_claim: Mutex::new(CreationClaim::Open),
             paused: Mutex::new(false),
             retired: std::sync::atomic::AtomicBool::new(false),
@@ -499,7 +595,7 @@ impl BotHandle {
             bgr_processing: std::sync::atomic::AtomicBool::new(false),
             loop_alive: std::sync::atomic::AtomicBool::new(true),
             weak_self: weak.clone(),
-            op_lock: Mutex::new(()),
+            op_lock: OpLock::new(),
             start_epoch: std::sync::atomic::AtomicU64::new(0),
             op_stopped: std::sync::atomic::AtomicBool::new(true),
             discovery_schedule: Mutex::new(None),
@@ -519,6 +615,43 @@ impl BotHandle {
         farming_delay_minutes: u8,
         min_farming_delay_after_block_minutes: u8,
     ) {
+        let _ = self.configure_farming_inner(
+            global_blacklist,
+            max_farming_time_hours,
+            farming_delay_minutes,
+            min_farming_delay_after_block_minutes,
+            false,
+        );
+    }
+
+    /// Non-blocking configure_farming for live global-config
+    /// apply (audit-8): false when the bot mutex is busy (a logon
+    /// in flight) so the caller can retry in the background
+    /// instead of stalling the save behind it.
+    fn configure_farming_try(
+        &self,
+        global_blacklist: &std::collections::BTreeSet<u32>,
+        max_farming_time_hours: u8,
+        farming_delay_minutes: u8,
+        min_farming_delay_after_block_minutes: u8,
+    ) -> bool {
+        self.configure_farming_inner(
+            global_blacklist,
+            max_farming_time_hours,
+            farming_delay_minutes,
+            min_farming_delay_after_block_minutes,
+            true,
+        )
+    }
+
+    fn configure_farming_inner(
+        &self,
+        global_blacklist: &std::collections::BTreeSet<u32>,
+        max_farming_time_hours: u8,
+        farming_delay_minutes: u8,
+        min_farming_delay_after_block_minutes: u8,
+        try_only: bool,
+    ) -> bool {
         *self.global_blacklist.lock_recover() = global_blacklist.clone();
         let db = xrf_config::database::BotDatabase::load(
             &self.config_dir.join(format!("{}.db", self.name)),
@@ -526,28 +659,39 @@ impl BotHandle {
         .unwrap_or_default();
         let mut blacklist = global_blacklist.clone();
         blacklist.extend(db.farming_blacklist_app_ids.iter().copied());
+        macro_rules! apply {
+            ($bot:expr) => {{
+                if try_only {
+                    match $bot.try_lock() {
+                        Ok(mut b) => {
+                            b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
+                            b.set_idling_blacklist(blacklist);
+                            b.set_farming_limits(
+                                max_farming_time_hours,
+                                farming_delay_minutes,
+                                min_farming_delay_after_block_minutes,
+                            );
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    let mut b = $bot.lock_recover();
+                    b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
+                    b.set_idling_blacklist(blacklist);
+                    b.set_farming_limits(
+                        max_farming_time_hours,
+                        farming_delay_minutes,
+                        min_farming_delay_after_block_minutes,
+                    );
+                    true
+                }
+            }};
+        }
         match &self.inner {
-            Inner::Fake(bot) => {
-                let mut b = bot.lock_recover();
-                b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
-                b.set_idling_blacklist(blacklist);
-                b.set_farming_limits(
-                    max_farming_time_hours,
-                    farming_delay_minutes,
-                    min_farming_delay_after_block_minutes,
-                );
-            }
+            Inner::Fake(bot) => apply!(bot),
             #[cfg(feature = "steamkit")]
-            Inner::Live(bot) => {
-                let mut b = bot.lock_recover();
-                b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
-                b.set_idling_blacklist(blacklist);
-                b.set_farming_limits(
-                    max_farming_time_hours,
-                    farming_delay_minutes,
-                    min_farming_delay_after_block_minutes,
-                );
-            }
+            Inner::Live(bot) => apply!(bot),
         }
     }
 
@@ -1130,6 +1274,43 @@ impl BotHandle {
         }
     }
 
+    /// Audit-8 trade security snapshot: every input a trade
+    /// decision depends on, rebuilt per offer and rechecked
+    /// before acting. A round can take minutes (inventory, hold
+    /// lookup, accept, confirmation); the old round-start
+    /// snapshot let later offers accept under Master access /
+    /// blacklist / preferences the user had already revoked.
+    fn trade_security_snapshot(
+        &self,
+        other_id: u64,
+    ) -> (TradeSecuritySnapshot, xrf_core::trading::TradeContext) {
+        let cfg = self.config_snapshot();
+        let owner = *STEAM_OWNER_ID.lock_recover();
+        let snapshot = TradeSecuritySnapshot {
+            bot_behaviour: cfg.bot_behaviour,
+            trading_preferences: cfg.trading_preferences,
+            matchable_types: cfg.matchable_types.clone(),
+            owner,
+            all_bots: live_bot_ids(),
+            trading_blacklist: self.load_db().trading_blacklist_steam_ids,
+            max_trade_hold_duration: *MAX_TRADE_HOLD_DURATION.lock_recover(),
+            partner_access: self.get_access(other_id, owner),
+        };
+        let context = xrf_core::trading::TradeContext {
+            partner_access: snapshot.partner_access,
+            partner_blacklisted: snapshot.trading_blacklist.contains(&other_id),
+            partner_is_bot: snapshot.all_bots.contains(&other_id),
+            trading_preferences: snapshot.trading_preferences,
+            matchable_types: snapshot
+                .matchable_types
+                .iter()
+                .map(|t| xrf_core::trading::AssetType::from_u8(*t))
+                .collect(),
+            max_trade_hold_duration: snapshot.max_trade_hold_duration,
+        };
+        (snapshot, context)
+    }
+
     /// ASF's `Trading.ParseTrades` round: fetch the active received
     /// offers over the web API, decide each with the ported
     /// `ShouldAcceptTrade`, and act (accept + mobile-confirm, or
@@ -1139,8 +1320,7 @@ impl BotHandle {
     /// notification) has no steamkit-rs equivalent.
     fn process_trades(&self) {
         use xrf_core::trading::{
-            should_accept_trade, trade_needs_hold_duration, Asset, TradeContext, TradeOfferView,
-            TradeResult,
+            should_accept_trade, trade_needs_hold_duration, Asset, TradeOfferView, TradeResult,
         };
         let cfg = self.config_snapshot();
         if cfg.bot_behaviour & xrf_config::e_bot_behaviour::DISABLE_INCOMING_TRADES_PARSING != 0 {
@@ -1182,9 +1362,6 @@ impl BotHandle {
         if active.is_empty() {
             return;
         }
-        let owner = *STEAM_OWNER_ID.lock_recover();
-        let all_bots = live_bot_ids();
-        let db = self.load_db();
         let mut handled_sets: std::collections::BTreeSet<xrf_core::trading::SetKey> =
             std::collections::BTreeSet::new();
         let mut inventory: Option<Vec<Asset>> = None;
@@ -1210,18 +1387,16 @@ impl BotHandle {
                     .map(Asset::from_trade_item)
                     .collect(),
             };
-            let context = TradeContext {
-                partner_access: self.get_access(view.other_id, owner),
-                partner_blacklisted: db.trading_blacklist_steam_ids.contains(&view.other_id),
-                partner_is_bot: all_bots.contains(&view.other_id),
-                trading_preferences: cfg.trading_preferences,
-                matchable_types: cfg
-                    .matchable_types
-                    .iter()
-                    .map(|t| xrf_core::trading::AssetType::from_u8(*t))
-                    .collect(),
-                max_trade_hold_duration: *MAX_TRADE_HOLD_DURATION.lock_recover(),
-            };
+            // Fresh security snapshot for THIS offer (audit-8).
+            let (snapshot, context) = self.trade_security_snapshot(view.other_id);
+            if snapshot.bot_behaviour & xrf_config::e_bot_behaviour::DISABLE_INCOMING_TRADES_PARSING
+                != 0
+            {
+                self.handled_trades.lock_recover().remove(&view.id);
+                return;
+            }
+            let cfg_trading_preferences = snapshot.trading_preferences;
+            let cfg_bot_behaviour = snapshot.bot_behaviour;
             let hold_duration = if trade_needs_hold_duration(&view, &context) {
                 session
                     .get_trade_offer(view.id)
@@ -1235,9 +1410,9 @@ impl BotHandle {
             // mirror that: fetch once per round, only when an offer
             // can actually reach the check, filtered to its sets.
             let needs_inventory = !view.items_to_give.is_empty()
-                && cfg.trading_preferences & xrf_config::e_trading_preferences::STEAM_TRADE_MATCHER
+                && cfg_trading_preferences & xrf_config::e_trading_preferences::STEAM_TRADE_MATCHER
                     != 0
-                && cfg.trading_preferences & xrf_config::e_trading_preferences::MATCH_EVERYTHING
+                && cfg_trading_preferences & xrf_config::e_trading_preferences::MATCH_EVERYTHING
                     == 0;
             let offer_inventory: Vec<Asset> = if needs_inventory {
                 if inventory.is_none() {
@@ -1272,6 +1447,26 @@ impl BotHandle {
                 "Bot {}: trade offer {} from {}: {result:?}.",
                 self.name, view.id, view.other_id
             ));
+            // Audit-8: recheck the security snapshot immediately
+            // before acting on a consequential decision. If
+            // access/blacklist/preferences changed while this
+            // offer was being evaluated, defer it to the next
+            // round under the new rules instead of acting on the
+            // stale decision.
+            if matches!(
+                result,
+                TradeResult::Accepted | TradeResult::Blacklisted | TradeResult::Rejected
+            ) {
+                let (now_snapshot, _) = self.trade_security_snapshot(view.other_id);
+                if now_snapshot != snapshot {
+                    elog(&format!(
+                        "Bot {}: trade offer {} deferred: trading security settings changed mid-round; it will be re-decided next round.",
+                        self.name, view.id
+                    ));
+                    self.handled_trades.lock_recover().remove(&view.id);
+                    continue;
+                }
+            }
             match result {
                 TradeResult::Accepted => match session.accept_trade_offer(view.id) {
                     Ok(needs_confirmation) => {
@@ -1293,7 +1488,7 @@ impl BotHandle {
                                 )),
                             }
                         }
-                        if cfg.bot_behaviour
+                        if cfg_bot_behaviour
                             & xrf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
                             != 0
                         {
@@ -1322,7 +1517,7 @@ impl BotHandle {
                     self.handled_trades.lock_recover().remove(&view.id);
                 }
                 TradeResult::Rejected
-                    if cfg.bot_behaviour & xrf_config::e_bot_behaviour::REJECT_INVALID_TRADES
+                    if cfg_bot_behaviour & xrf_config::e_bot_behaviour::REJECT_INVALID_TRADES
                         != 0 =>
                 {
                     // Same TryAgain conversion as the Blacklisted arm.
@@ -2111,6 +2306,21 @@ impl BotHandle {
         // authenticator now generates at the moment Steam asks
         // (and regenerates after a rejection). No maFile clears
         // any previously armed source.
+        // Audit-8: validate the secret at arm time. An invalid
+        // maFile used to install a source that returns None at
+        // logon, which declined Steam app approval and then could
+        // not produce a code either. Now it is not installed (and
+        // logged, without the secret), so app approval stays open.
+        let secret = secret.filter(|secret| {
+            let valid = mafile_secret_valid(secret);
+            if !valid {
+                elog(&format!(
+                    "Bot {}: stored maFile secret cannot generate a code; ignoring it for logon (Steam app approval remains available).",
+                    self.name
+                ));
+            }
+            valid
+        });
         let source: Option<xrf_steam::TwoFactorCodeSource> = secret.map(|secret| {
             let source: xrf_steam::TwoFactorCodeSource = Arc::new(move || {
                 let now = std::time::SystemTime::now()
@@ -2504,6 +2714,19 @@ impl BotHandle {
         handle.resolution().code
     }
 
+    /// Audit-8 token persist decision, pure for tests: write only
+    /// when the snapshot is still the bot's current pair and not
+    /// already persisted. The old re-check compared only against
+    /// `persisted`, so a stale snapshot that lost the race wrote
+    /// over the newer pair and reset `persisted` backwards.
+    fn token_persist_decision(
+        snapshot: &(String, String),
+        persisted: Option<&(String, String)>,
+        current: Option<&(String, String)>,
+    ) -> bool {
+        current == Some(snapshot) && persisted != Some(snapshot)
+    }
+
     /// Persist session tokens when they changed since the last
     /// persist (audit-5 remint persist): a mid-session remint
     /// rotates the refresh token, and the copy on disk — written
@@ -2512,6 +2735,7 @@ impl BotHandle {
     /// logon. Cheap when unchanged (one try-lock + compare);
     /// skipped while the bot mutex is busy.
     fn persist_session_tokens_if_changed(&self) {
+        // (decision helper below: token_persist_decision)
         #[cfg(feature = "steamkit")]
         {
             if self.is_retired() {
@@ -2539,12 +2763,20 @@ impl BotHandle {
             if self.is_retired() {
                 return;
             }
-            // Re-check under the db lock: a concurrent persist of
-            // the same pair must not rewrite, and a newer pair
-            // must not be overwritten by this older snapshot.
+            // Re-check under the db lock against the bot's
+            // CURRENT pair (audit-8): if a remint rotated the
+            // tokens after our snapshot, abort — the newer pair's
+            // own persist (or the next tick) writes it. A busy bot
+            // mutex also aborts rather than risk a stale write.
+            let current_pair = match bot.try_lock() {
+                Ok(bot) => bot
+                    .session_tokens()
+                    .map(|t| (t.refresh_token, t.access_token)),
+                Err(_) => return,
+            };
             {
                 let persisted = self.persisted_tokens.lock_recover();
-                if persisted.as_ref() == Some(&pair) {
+                if !Self::token_persist_decision(&pair, persisted.as_ref(), current_pair.as_ref()) {
                     return;
                 }
             }
@@ -2675,6 +2907,7 @@ impl BotHandle {
         if let Some(path) = &self.tokens_path {
             let _ = std::fs::remove_file(path);
         }
+        *self.persisted_tokens.lock_recover() = None;
     }
 
     /// Wait for a retired predecessor under the same name (deleted
@@ -2760,7 +2993,7 @@ impl BotHandle {
         // Serialize against stops and other starts on this handle.
         // A pending start that loses the race rechecks every
         // validity condition below once it holds the lock.
-        let _op_guard = self.op_lock.lock_recover();
+        let _op_guard = self.op_lock.lock();
         let abort = |handle: &Self, reason: String| -> Result<String, String> {
             handle.set_lifecycle(LifecycleState::Stopped);
             handle.op_stopped.store(true, Ordering::SeqCst);
@@ -2802,6 +3035,7 @@ impl BotHandle {
                 ),
             );
         }
+        let epoch_at_start = self.start_epoch.load(Ordering::SeqCst);
         let was_running = self.is_running();
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Starting);
         self.op_stopped.store(false, Ordering::SeqCst);
@@ -2864,10 +3098,28 @@ impl BotHandle {
         // leave the panel showing Starting forever.
         let start_outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.start_core()));
-        let result: Result<(), String> = match start_outcome {
+        let mut result: Result<(), String> = match start_outcome {
             Ok(result) => result,
             Err(_) => Err("the start attempt panicked".to_owned()),
         };
+        // Audit-8: a user Stop that landed during this start
+        // (epoch bumped + marker set) wins over the start's
+        // success: settle stopped instead of leaving the bot
+        // running/farming behind the stop's back.
+        if result.is_ok()
+            && self.start_epoch.load(Ordering::SeqCst) != epoch_at_start
+            && self.is_stopped_by_user()
+        {
+            match &self.inner {
+                Inner::Fake(bot) => bot.lock_recover().stop(),
+                #[cfg(feature = "steamkit")]
+                Inner::Live(bot) => bot.lock_recover().stop(),
+            }
+            result = Err(format!(
+                "Bot {} start was cancelled by an explicit Stop.",
+                self.name
+            ));
+        }
         match &result {
             Ok(()) => self.clear_auth_terminal(),
             Err(e) if e.contains("InvalidPassword") => {
@@ -2900,16 +3152,19 @@ impl BotHandle {
         if result.is_ok() && !self.is_retired() {
             #[cfg(feature = "steamkit")]
             if let Inner::Live(bot) = &self.inner {
-                let (tokens, account) = {
-                    let bot = bot.lock_recover();
-                    (bot.session_tokens(), bot.account_name())
-                };
                 // Hold the db lock across both session writes and
                 // re-check retirement inside it: rollback and
                 // deletion take the same lock while removing the
                 // files, so a start that finishes after its bot
-                // was rolled back persists nothing.
+                // was rolled back persists nothing. Audit-8: the
+                // token snapshot is taken INSIDE the db lock, so a
+                // remint racing the start cannot be overwritten by
+                // the start's older snapshot.
                 let _db_guard = self.db_guard();
+                let (tokens, account) = {
+                    let bot = bot.lock_recover();
+                    (bot.session_tokens(), bot.account_name())
+                };
                 if !self.is_retired() {
                     let mut db = self.load_db();
                     if let Some(tokens) = &tokens {
@@ -2979,9 +3234,35 @@ impl BotHandle {
         result.map(|()| format!("Bot {} started, state: {}", self.name, self.state_text()))
     }
 
+    /// Signal an in-flight start to abort (audit-8): discovery
+    /// and Guard/auth waits observe these flags without needing
+    /// the bot mutex the start holds.
+    fn request_cancel(&self) {
+        self.core_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(flag) = &self.client_cancel {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn stop_inner(&self) -> Result<String, String> {
+        self.request_cancel();
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
-        let _op_guard = self.op_lock.lock_recover();
+        let _op_guard = self.op_lock.lock();
+        self.stop_locked(lifecycle_generation)
+    }
+
+    /// Stop with a bounded op-lock wait; `None` when an in-flight
+    /// start did not conclude within `timeout` (the caller then
+    /// completes the stop in the background).
+    fn stop_inner_timeout(&self, timeout: std::time::Duration) -> Option<Result<String, String>> {
+        self.request_cancel();
+        let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
+        let _op_guard = self.op_lock.lock_timeout(timeout)?;
+        Some(self.stop_locked(lifecycle_generation))
+    }
+
+    fn stop_locked(&self, lifecycle_generation: u64) -> Result<String, String> {
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.inner {
                 Inner::Fake(bot) => bot.lock_recover().stop(),
@@ -3004,7 +3285,8 @@ impl BotHandle {
     /// identity can begin once this returns.
     fn retire_and_quiesce(&self) {
         self.retire();
-        let _op_guard = self.op_lock.lock_recover();
+        self.request_cancel();
+        let _op_guard = self.op_lock.lock();
     }
 
     /// The persistent "stopped by user" marker (user decision,
@@ -3172,12 +3454,40 @@ impl BotHandle {
         // both inside the start and must not override it, and the
         // farming loop must not reconnect while the stop waits for
         // an in-flight Guard-parked logon to conclude.
-        self.start_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let stop_epoch = self
+            .start_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         if taken_over {
             self.set_stopped_by_user(true);
         }
-        self.stop_inner()
+        // Audit-8: cancellation is signalled first (Guard and
+        // discovery waits observe it), then the op lock is awaited
+        // only for a bounded grace period. A start that still has
+        // not concluded completes its stop in the background; the
+        // IPC caller returns promptly instead of hanging behind
+        // a 30-minute Guard wait. The background completion
+        // rechecks the epoch/marker, so a later explicit Start
+        // always wins over it.
+        match self.stop_inner_timeout(std::time::Duration::from_secs(20)) {
+            Some(result) => result,
+            None => {
+                if let Some(handle) = self.weak_self.upgrade() {
+                    std::thread::spawn(move || {
+                        if handle.start_epoch.load(std::sync::atomic::Ordering::SeqCst)
+                            == stop_epoch
+                            && handle.is_stopped_by_user()
+                        {
+                            let _ = handle.stop_inner();
+                        }
+                    });
+                }
+                Ok(format!(
+                    "Bot {} is stopping; the in-flight start was cancelled and the stop will complete in the background.",
+                    self.name
+                ))
+            }
+        }
     }
 
     /// Automatic/background start (process startup, the post-upsert
@@ -5514,6 +5824,14 @@ struct IpcBots {
     /// could each end up from a different save.
     global_config_lock: Mutex<()>,
     process_start_time: String,
+    /// Global farming settings, live-updated on global config
+    /// save (audit-8) for future handles; existing handles are
+    /// reconfigured in the same save.
+    farming_settings: Mutex<GlobalFarmingSettings>,
+}
+
+#[derive(Clone)]
+struct GlobalFarmingSettings {
     global_blacklist: std::collections::BTreeSet<u32>,
     max_farming_time: u8,
     farming_delay: u8,
@@ -5565,12 +5883,15 @@ impl IpcBots {
             BotHandle::fake_in(name.to_owned(), cfg, ma, self.config_dir.clone())
         };
         register_peer(&handle);
-        handle.configure_farming(
-            &self.global_blacklist,
-            self.max_farming_time,
-            self.farming_delay,
-            self.min_farming_delay_after_block,
-        );
+        {
+            let settings = self.farming_settings.lock_recover().clone();
+            handle.configure_farming(
+                &settings.global_blacklist,
+                settings.max_farming_time,
+                settings.farming_delay,
+                settings.min_farming_delay_after_block,
+            );
+        }
         handle.set_guard_code(self.guard_code.clone());
         handle.arm_mafile_code();
         handle
@@ -5622,6 +5943,37 @@ enum RollbackOutcome {
     /// Already retired by delete/replace/rename: that operation
     /// owns the files; rollback touched nothing.
     Superseded,
+}
+
+/// Whether any bot file already exists for `name` (audit-8):
+/// a corrupt/unloaded config has no registered handle, so
+/// handle-absence alone used to classify the save as a brand-new
+/// creation — and the creation gate's rollback then deleted the
+/// pre-existing tokens/db/maFile. Truly new means no handle AND
+/// no files.
+fn bot_files_preexist(config_dir: &std::path::Path, name: &str) -> bool {
+    let suffixes = ["json", "tokens.json", "db", "maFile"];
+    if suffixes
+        .iter()
+        .any(|suffix| config_dir.join(format!("{name}.{suffix}")).exists())
+    {
+        return true;
+    }
+    // Case-variant file names (a config created as `bot.json`
+    // saved again as `Bot`) count too.
+    if let Ok(entries) = std::fs::read_dir(config_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if suffixes
+                .iter()
+                .any(|suffix| file_name.eq_ignore_ascii_case(&format!("{name}.{suffix}")))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Undo a gated bot creation that never connected: stop the bot,
@@ -5996,6 +6348,13 @@ impl IpcBotApi for IpcBots {
         let outcome = {
             let name_lock = bot_name_lock(name);
             let _name_guard = name_lock.lock_recover();
+            // Audit-8: decide newness BEFORE writing, from handle
+            // AND files. Pre-existing files with no handle (a
+            // corrupt config that never loaded) take the
+            // existing-bot background path, never the creation
+            // gate whose rollback deletes files.
+            let existing = self.find(name);
+            let is_new = existing.is_none() && !bot_files_preexist(&self.config_dir, name);
             // Duplicate SteamLogin guard (audit-4), checked under
             // the claim lock together with the write that claims
             // the login, so concurrent saves cannot both pass.
@@ -6013,11 +6372,10 @@ impl IpcBotApi for IpcBots {
                 xrf_config::atomic_write(&self.config_dir.join(format!("{name}.json")), &save_text)
                     .map_err(|e| format!("Couldn't save the config for {name}: {e}"))?;
             }
-            // A brand-new bot (no handle registered under this name) is
-            // gated on its first logon, per the user's request: the create
-            // call must not report success for a bot that never connects.
-            let existing = self.find(name);
-            let is_new = existing.is_none();
+            // A brand-new bot (no handle, no pre-existing files)
+            // is gated on its first logon, per the user's
+            // request: the create call must not report success
+            // for a bot that never connects.
             let mut in_place_outcome: Option<UpsertOutcome> = None;
             if let Some(existing) = &existing {
                 // XinuRustyFarm deviation from ASF (user request, 2026-12-08):
@@ -6623,6 +6981,48 @@ impl IpcBotApi for IpcBots {
             .save(&self.config_dir.join("XRF.json"))
             .map_err(|e| format!("Couldn't save XRF.json: {e}"))?;
         *STEAM_OWNER_ID.lock_recover() = parsed.steam_owner_id;
+        // Audit-8 live-apply: MaxTradeHoldDuration, the global
+        // blacklist and the farming limits used to apply only at
+        // restart / handle creation. They now update the statics,
+        // the stored settings for future handles, and every
+        // existing handle (background retry while a bot mutex is
+        // busy with a logon).
+        *MAX_TRADE_HOLD_DURATION.lock_recover() = parsed.max_trade_hold_duration;
+        let settings = GlobalFarmingSettings {
+            global_blacklist: parsed.blacklist.clone(),
+            max_farming_time: parsed.max_farming_time,
+            farming_delay: parsed.farming_delay,
+            min_farming_delay_after_block: parsed.min_farming_delay_after_block,
+        };
+        *self.farming_settings.lock_recover() = settings.clone();
+        for handle in self.snapshot() {
+            if handle.is_retired() {
+                continue;
+            }
+            if !handle.configure_farming_try(
+                &settings.global_blacklist,
+                settings.max_farming_time,
+                settings.farming_delay,
+                settings.min_farming_delay_after_block,
+            ) {
+                let settings = settings.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..600 {
+                        if handle.is_retired()
+                            || handle.configure_farming_try(
+                                &settings.global_blacklist,
+                                settings.max_farming_time,
+                                settings.farming_delay,
+                                settings.min_farming_delay_after_block,
+                            )
+                        {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                });
+            }
+        }
         let password_changed = {
             let cache = self.global_config.lock_recover();
             cache.is_object()
@@ -6641,7 +7041,7 @@ impl IpcBotApi for IpcBots {
             // stored_ipc_password() right after this save returns.
             elog("IPC password updated via config save, effective immediately.");
         }
-        elog("Global config updated via IPC (some settings apply after restart).");
+        elog("Global config updated via IPC (owner, trade hold limit, blacklist and farming limits applied live; some settings apply after restart).");
         Ok(true)
     }
     fn stored_ipc_password(&self) -> Option<(Option<String>, u8)> {
@@ -7332,10 +7732,12 @@ async fn main() {
             ),
             global_config_lock: Mutex::new(()),
             process_start_time: rfc3339_utc(start_secs),
-            global_blacklist: global.blacklist.clone(),
-            max_farming_time: global.max_farming_time,
-            farming_delay: global.farming_delay,
-            min_farming_delay_after_block: global.min_farming_delay_after_block,
+            farming_settings: Mutex::new(GlobalFarmingSettings {
+                global_blacklist: global.blacklist.clone(),
+                max_farming_time: global.max_farming_time,
+                farming_delay: global.farming_delay,
+                min_farming_delay_after_block: global.min_farming_delay_after_block,
+            }),
         };
         let mut state = AppState::new(Arc::new(ipc)).with_version(VERSION);
         // No IPC password = loopback only (audit 2026-12-19, severe):
@@ -8163,11 +8565,89 @@ mod tests {
     }
 
     #[test]
+    fn audit8_mafile_secret_validated_at_arm_time() {
+        assert!(!crate::mafile_secret_valid("!!!not-base64!!!"));
+        assert!(!crate::mafile_secret_valid(""));
+        // "secret" base64, as in the maFile fixtures.
+        assert!(crate::mafile_secret_valid("c2VjcmV0"));
+    }
+
+    #[test]
+    fn audit8_trade_security_snapshot_detects_mid_round_changes() {
+        let (handle, dir) = temp_handle("TradeSnap");
+        let partner = 76_561_198_000_000_001u64;
+        let (before, context) = handle.trade_security_snapshot(partner);
+        assert!(!context.partner_blacklisted);
+        let (again, _) = handle.trade_security_snapshot(partner);
+        assert!(before == again, "unchanged inputs snapshot equal");
+        // Blacklist the partner mid-round: the recheck differs.
+        let mut db = handle.load_db();
+        db.trading_blacklist_steam_ids.insert(partner);
+        handle.save_db(&db).unwrap();
+        let (after, context) = handle.trade_security_snapshot(partner);
+        assert!(before != after);
+        assert!(context.partner_blacklisted);
+        // Preference change also differs.
+        let mut cfg = handle.config_snapshot();
+        cfg.trading_preferences ^= xrf_config::e_trading_preferences::ACCEPT_DONATIONS;
+        handle.apply_config(cfg);
+        let (after2, _) = handle.trade_security_snapshot(partner);
+        assert!(after != after2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit8_token_persist_never_overwrites_newer_pair() {
+        let old = ("r1".to_owned(), "a1".to_owned());
+        let new = ("r2".to_owned(), "a2".to_owned());
+        // Stale snapshot, newer pair already persisted/current.
+        assert!(!BotHandle::token_persist_decision(
+            &old,
+            Some(&new),
+            Some(&new)
+        ));
+        // Snapshot still current and not persisted: write.
+        assert!(BotHandle::token_persist_decision(
+            &new,
+            Some(&old),
+            Some(&new)
+        ));
+        assert!(BotHandle::token_persist_decision(&new, None, Some(&new)));
+        // Already persisted / no current pair: skip.
+        assert!(!BotHandle::token_persist_decision(
+            &new,
+            Some(&new),
+            Some(&new)
+        ));
+        assert!(!BotHandle::token_persist_decision(&new, None, None));
+    }
+
+    #[test]
+    fn audit8_stop_timeout_signals_cancel_and_returns_promptly() {
+        let (handle, dir) = temp_handle("StopTimeout");
+        // Simulate an in-flight start holding the op lock.
+        let op_guard = handle.op_lock.lock();
+        let started = std::time::Instant::now();
+        let outcome = handle.stop_inner_timeout(std::time::Duration::from_millis(100));
+        assert!(outcome.is_none(), "stop must not hang behind the start");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            handle.core_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "cancellation must be signalled to the in-flight start"
+        );
+        drop(op_guard);
+        // Once the start concludes, the stop completes normally.
+        handle.stop_inner().unwrap();
+        assert_eq!(handle.lifecycle_state(), LifecycleState::Stopped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn background_start_does_not_override_immediate_user_stop() {
         let (handle, dir) = temp_handle("BgStopRace");
         // Hold the op lock so the spawned background start is still
         // pending when the user Stop lands.
-        let op_guard = handle.op_lock.lock_recover();
+        let op_guard = handle.op_lock.lock();
         handle.spawn_background_start();
         let stopper = handle.clone();
         let stop_thread = std::thread::spawn(move || stopper.stop_by_user());
@@ -8287,11 +8767,83 @@ mod tests {
             global_config: std::sync::Mutex::new(serde_json::json!({})),
             global_config_lock: std::sync::Mutex::new(()),
             process_start_time: String::new(),
-            global_blacklist: std::collections::BTreeSet::new(),
-            max_farming_time: 10,
-            farming_delay: 15,
-            min_farming_delay_after_block: 60,
+            farming_settings: std::sync::Mutex::new(crate::GlobalFarmingSettings {
+                global_blacklist: std::collections::BTreeSet::new(),
+                max_farming_time: 10,
+                farming_delay: 15,
+                min_farming_delay_after_block: 60,
+            }),
         }
+    }
+
+    #[test]
+    fn audit8_global_config_live_applies_farming_and_trade_hold() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("GlobalLive");
+        let ipc = ipc_bots(dir.clone(), vec![handle.clone()]);
+        let before_hold = *crate::MAX_TRADE_HOLD_DURATION.lock_recover();
+        let result = ipc.update_global_config(serde_json::json!({
+            "Blacklist": [730, 570],
+            "MaxFarmingTime": 3,
+            "FarmingDelay": 42,
+            "MinFarmingDelayAfterBlock": 77,
+            "MaxTradeHoldDuration": 2,
+            "SteamOwnerID": 76561198000000001u64
+        }));
+        assert!(result.is_ok(), "{result:?}");
+        // Existing handle reconfigured live.
+        assert_eq!(handle.farming_delay_minutes(), 42);
+        assert_eq!(handle.min_farming_delay_after_block_minutes(), 77);
+        assert_eq!(
+            *handle.global_blacklist.lock_recover(),
+            std::collections::BTreeSet::from([570, 730])
+        );
+        assert_eq!(*crate::MAX_TRADE_HOLD_DURATION.lock_recover(), 2);
+        assert_eq!(*crate::STEAM_OWNER_ID.lock_recover(), 76561198000000001u64);
+        // Future handles inherit the new settings.
+        let future = ipc.make_handle("FutureBot", xrf_config::BotConfig::default());
+        assert_eq!(future.farming_delay_minutes(), 42);
+        *crate::MAX_TRADE_HOLD_DURATION.lock_recover() = before_hold;
+        *crate::STEAM_OWNER_ID.lock_recover() = 0;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit8_corrupt_config_files_survive_failed_upsert() {
+        use xrf_ipc::BotApi as _;
+        // A corrupt config never loaded (no handle), with
+        // pre-existing tokens/db/maFile beside it. Saving the bot
+        // again must not classify it as brand-new: the creation
+        // gate rollback would delete those files on logon failure.
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-audit8-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("CorruptBot.json"), "{not json").unwrap();
+        std::fs::write(dir.join("CorruptBot.tokens.json"), "{}").unwrap();
+        std::fs::write(dir.join("CorruptBot.db"), "{}").unwrap();
+        std::fs::write(dir.join("CorruptBot.maFile"), "{}").unwrap();
+        assert!(crate::bot_files_preexist(&dir, "CorruptBot"));
+        assert!(crate::bot_files_preexist(&dir, "corruptbot"));
+        assert!(!crate::bot_files_preexist(&dir, "FreshBot"));
+        let ipc = ipc_bots(dir.clone(), Vec::new());
+        // Enabled with no login: the (fake) logon fails. A gated
+        // creation would roll back and delete every file; the
+        // existing-bot background path keeps them.
+        let result = ipc.upsert_bot(
+            "CorruptBot",
+            serde_json::json!({ "Enabled": true, "SteamLogin": null }),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for suffix in ["json", "tokens.json", "db", "maFile"] {
+            assert!(
+                dir.join(format!("CorruptBot.{suffix}")).exists(),
+                "CorruptBot.{suffix} was deleted by rollback"
+            );
+        }
+        assert!(ipc.find("CorruptBot").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8398,7 +8950,7 @@ mod tests {
         let ipc = std::sync::Arc::new(ipc_bots(dir.clone(), vec![handle.clone()]));
         // Simulate an in-flight start holding the op lock: the
         // rename must wait for it instead of moving files under it.
-        let op_guard = handle.op_lock.lock_recover();
+        let op_guard = handle.op_lock.lock();
         let (tx, rx) = std::sync::mpsc::channel();
         let rename_ipc = ipc.clone();
         std::thread::spawn(move || {

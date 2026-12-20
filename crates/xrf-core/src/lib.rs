@@ -271,6 +271,11 @@ pub struct Bot<C: SteamClient> {
     /// after the deferred attempt. Cleared by any real scrape
     /// outcome.
     discovery_deferred_until: Option<std::time::Instant>,
+    /// Stop cancellation (audit-8): set lock-free by the app layer
+    /// while a start holds the op lock (Guard wait / badge walk),
+    /// so Stop does not hang behind it. The discovery scrape and
+    /// the Guard wait poll it; a fresh start clears it.
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Outcome of ASF's `Bot.ValidateSteamParental` for the current logon:
@@ -466,6 +471,7 @@ pub struct DiscoveryJob {
     owned_fallback_source: Option<xrf_steam::OwnedFallbackSource>,
     fallback_snapshot: Option<Vec<u32>>,
     min_delay_after_block_minutes: u8,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// (games with drops, hit the page cap, pages scanned, badge
@@ -522,6 +528,7 @@ impl<C: SteamClient> Bot<C> {
             proxy_error_logged: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             discovery_generation: 0,
             discovery_deferred_until: None,
+            cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -556,6 +563,18 @@ impl<C: SteamClient> Bot<C> {
     /// Tokens from the last successful auth session, for persistence.
     pub fn session_tokens(&self) -> Option<SessionTokens> {
         self.client.session_tokens()
+    }
+
+    /// Lock-free stop-cancellation flag shared with the app layer
+    /// (audit-8): setting it ends a Guard wait / badge walk that
+    /// holds the start path, without needing the bot mutex.
+    pub fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.cancel_flag)
+    }
+
+    /// Whether a stop cancellation is in flight for this bot.
+    pub fn cancel_requested(&self) -> bool {
+        self.cancel_flag.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Web-capable access token of the current session, if any.
@@ -967,6 +986,7 @@ impl<C: SteamClient> Bot<C> {
         url: &str,
         page: u32,
         wait_budget_secs: &mut u64,
+        cancel_flag: &std::sync::atomic::AtomicBool,
     ) -> Result<(u16, String, String), (BadgeFailureKind, String)> {
         let mut retries = 0u32;
         loop {
@@ -993,7 +1013,20 @@ impl<C: SteamClient> Bot<C> {
                     xrf_steam::log_line!(
                         "badge discovery for {name}: page {page} rate-limited (HTTP 429), retry {retries}/{BADGE_429_MAX_RETRIES} in {wait}s"
                     );
-                    std::thread::sleep(std::time::Duration::from_secs(wait));
+                    // Sliced so a Stop during the 429 wait ends
+                    // the walk promptly (audit-8).
+                    let mut waited = 0u64;
+                    while waited < wait {
+                        if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err((
+                                BadgeFailureKind::Other,
+                                "badge discovery cancelled by Stop".to_owned(),
+                            ));
+                        }
+                        let slice = (wait - waited).min(1);
+                        std::thread::sleep(std::time::Duration::from_secs(slice));
+                        waited += slice;
+                    }
                 }
                 Ok(got) => return Ok((got.status, got.body, got.final_url)),
                 Err(e) => {
@@ -1052,7 +1085,11 @@ impl<C: SteamClient> Bot<C> {
     /// turnstile (see scrape_discovery); everything else discovery does —
     /// session creation, failure handling, cache save, play
     /// selection — runs outside that lock.
-    fn scrape_badge_pages(name: &str, session: &xrf_steam::web::WebSession) -> BadgeScrapeResult {
+    fn scrape_badge_pages(
+        name: &str,
+        session: &xrf_steam::web::WebSession,
+        cancel_flag: &std::sync::atomic::AtomicBool,
+    ) -> BadgeScrapeResult {
         let mut games = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         // Every badge AppID seen on any page, drops or not: this is
@@ -1082,6 +1119,12 @@ impl<C: SteamClient> Bot<C> {
         // profile page here is the false-empty signature.
         let mut last_final_url = String::new();
         for page in 1..=BADGE_PAGE_CAP {
+            if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err((
+                    BadgeFailureKind::Other,
+                    "badge discovery cancelled by Stop".to_owned(),
+                ));
+            }
             if page > 1 {
                 // Pacing between consecutive page fetches (see
                 // BADGE_PAGE_PACING): an unspaced burst is what gets
@@ -1104,8 +1147,14 @@ impl<C: SteamClient> Bot<C> {
             // follows redirects manually; that strip was the
             // actual 2026-12-20 root cause, token aud was fine.)
             let url = format!("https://steamcommunity.com/my/badges/?l=english&p={page}");
-            let (status, body, final_url) =
-                Self::fetch_badge_page(name, session, &url, page, &mut wait_budget_secs)?;
+            let (status, body, final_url) = Self::fetch_badge_page(
+                name,
+                session,
+                &url,
+                page,
+                &mut wait_budget_secs,
+                cancel_flag,
+            )?;
             last_final_url = final_url;
             if status != 200 {
                 return Err((
@@ -1247,6 +1296,7 @@ impl<C: SteamClient> Bot<C> {
             owned_fallback_source,
             fallback_snapshot,
             min_delay_after_block_minutes: self.min_farming_delay_after_block_minutes,
+            cancel_flag: std::sync::Arc::clone(&self.cancel_flag),
         }
     }
 
@@ -1302,7 +1352,7 @@ impl<C: SteamClient> Bot<C> {
                 deferred_until = Some(until);
                 return Err((BadgeFailureKind::RateLimited, deferred_reason(until)));
             }
-            Self::scrape_badge_pages(&job.name, &session)
+            Self::scrape_badge_pages(&job.name, &session, &job.cancel_flag)
         })();
         // Audit-5: latch/clear the shared account backoff from
         // this outcome, and resolve the owned fallback lock-free
@@ -1349,10 +1399,18 @@ impl<C: SteamClient> Bot<C> {
     /// Finish under the bot mutex; stale generations (a newer
     /// discovery, config save or stop intervened) are discarded.
     pub fn finish_discovery(&mut self, outcome: DiscoveryOutcome) -> bool {
+        if self.cancel_requested() {
+            // Stop cancelled this walk (audit-8): its outcome —
+            // success, failure or 429 — must not arm a posture or
+            // a play selection for a bot being stopped.
+            return false;
+        }
         if outcome.generation != self.discovery_generation {
             xrf_steam::log_line!(
                 "badge discovery for {} discarded: stale generation {} (current {})",
-                self.name, outcome.generation, self.discovery_generation
+                self.name,
+                outcome.generation,
+                self.discovery_generation
             );
             return false;
         }
@@ -1523,6 +1581,11 @@ impl<C: SteamClient> Bot<C> {
         self.playing_blocked = false;
         self.playing_blocked_app_id = 0;
         self.playing_resume_at = None;
+        // A fresh logon attempt is not cancelled by an earlier
+        // Stop (audit-8); the app layer re-sets the flag if this
+        // attempt itself is stopped.
+        self.cancel_flag
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.state = BotState::Connecting;
         // Persona + logon presentation come from the config (ASF applies
         // them on every logon): OnlineStatus/OnlineFlags (A1),
@@ -1576,7 +1639,15 @@ impl<C: SteamClient> Bot<C> {
         self.state = BotState::Online;
         self.farming.farmed_total = std::time::Duration::ZERO;
         self.max_farming_exhausted = false;
-        self.farming.reset_fallback();
+        // Audit-8: the previous session's badge queue is stale the
+        // moment a new logon lands. It used to survive a relogon
+        // whose discovery then failed (ordinary or 429): badge_data
+        // stayed true, so the bot farmed the old queue instead of
+        // taking the fallback / rate-limit idle posture this
+        // session's discovery outcome dictates. Clear queue +
+        // badge_data + failure posture; the 429 streak survives
+        // (a relogon must not reset the backoff).
+        self.farming.reset_for_relogon();
         // Parental resolution is NOT run here (audit-5): the PIN
         // brute-force is KDF work and this runs under the bot
         // mutex. The discovery scrape resolves it lock-free via
@@ -1599,6 +1670,7 @@ impl<C: SteamClient> Bot<C> {
         let stale = outcome.generation != self.discovery_generation;
         let done = self.finish_discovery(outcome);
         if !stale
+            && !self.cancel_requested()
             && (!done || self.paused)
             && matches!(self.state, BotState::Online | BotState::Farming)
         {
@@ -1965,6 +2037,7 @@ impl<C: SteamClient> Bot<C> {
         let done = self.finish_discovery(outcome);
         if !stale
             && !done
+            && !self.cancel_requested()
             && matches!(self.state, BotState::Online | BotState::Farming)
             && !self.paused
         {
@@ -1974,6 +2047,8 @@ impl<C: SteamClient> Bot<C> {
     }
 
     pub fn stop(&mut self) {
+        self.cancel_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.discovery_generation = self.discovery_generation.wrapping_add(1);
         self.reset_parental_cache();
         self.playing_blocked = false;
@@ -2158,6 +2233,17 @@ impl CardsFarmer {
         self.fallback_elapsed = std::time::Duration::ZERO;
         self.last_failure = None;
         self.rate_limit_idle = false;
+    }
+
+    /// New logon session (audit-8): drop the previous session's
+    /// badge queue and badge_data flag as well as the fallback, so
+    /// a failed first discovery of THIS session takes the
+    /// fallback / rate-limit posture instead of farming a stale
+    /// queue. The rate-limit streak deliberately survives.
+    fn reset_for_relogon(&mut self) {
+        self.games.clear();
+        self.badge_data = false;
+        self.reset_fallback();
     }
 
     fn current_apps(&self) -> Vec<u32> {
@@ -2578,6 +2664,71 @@ mod tests {
         assert_eq!(bot.state, BotState::Online);
         assert_eq!(bot.played_games(), &vec![440]);
         assert!(bot.farming_queue().is_empty());
+    }
+
+    #[test]
+    fn audit8_relogon_drops_stale_badge_queue_before_failed_discovery() {
+        // Previous session farmed 570 from badge data. A relogon
+        // whose first discovery fails ordinarily must take the
+        // fallback posture (730), never the stale badge queue;
+        // a 429 first discovery must idle, also never 570.
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("pw".into());
+        cfg.games_played_while_idle = vec![440];
+        let client = MixedLibraryClient {
+            inner: FakeSteamClient::default(),
+        };
+        let mut bot = Bot::new("b", cfg, client);
+        bot.farming.set_badge_games(vec![FarmGame {
+            app_id: 570,
+            name: "Dota 2".into(),
+            hours_played: 0.0,
+            cards_remaining: 3,
+            badge_level: 1,
+        }]);
+        bot.start().unwrap();
+        assert_eq!(bot.farming_queue(), vec![730]);
+        assert_eq!(bot.played_games(), &vec![730]);
+        bot.stop();
+        // 429 arm: reset as a relogon does, then the rate-limited
+        // posture idles instead of farming the old queue.
+        bot.farming.set_badge_games(vec![FarmGame {
+            app_id: 570,
+            name: "Dota 2".into(),
+            hours_played: 0.0,
+            cards_remaining: 3,
+            badge_level: 1,
+        }]);
+        bot.farming.reset_for_relogon();
+        bot.state = BotState::Online;
+        bot.farming
+            .note_discovery_failure(BadgeFailureKind::RateLimited);
+        bot.apply_play_selection();
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+    }
+
+    #[test]
+    fn audit8_cancelled_discovery_outcome_is_discarded() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.games_played_while_idle = vec![440];
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.state = BotState::Online;
+        let job = bot.begin_discovery();
+        bot.cancel_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let outcome = DiscoveryOutcome {
+            generation: job.generation,
+            result: Err((BadgeFailureKind::Other, "cancelled".into())),
+            fallback_ids: Some(vec![730]),
+            deferred_until: None,
+        };
+        assert!(!bot.finish_start_discovery(outcome));
+        assert!(bot.farming_queue().is_empty());
+        assert!(!bot.farming.discovery_failed());
     }
 
     #[test]
