@@ -1267,10 +1267,10 @@ index 0000000..84aa59b
 +});
 diff --git a/scripts/checkPanelAudit6.js b/scripts/checkPanelAudit6.js
 new file mode 100644
-index 0000000..58f4e0d
+index 0000000..7becdbc
 --- /dev/null
 +++ b/scripts/checkPanelAudit6.js
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,639 @@
 +// Regression checks for the audit-6 panel batch:
 +// - global save in-flight snapshot/dirty, whole-config conflict
 +//   detection (another tab must not be silently overwritten);
@@ -1610,7 +1610,7 @@ index 0000000..58f4e0d
 +}
 +
 +// --- Log disconnect / retry -------------------------------------------
-+function testLog() {
++async function testLog() {
 +  const stubs = `
 +    const mapGetters = () => ({});
 +    const downloadLog = () => ({ downloaded: 0 });
@@ -1649,6 +1649,38 @@ index 0000000..58f4e0d
 +    'log status + retry rendered',
 +    source.includes('log-status') && source.includes("$t('log-retry')"),
 +  );
++  // Auto-load: the live stream sends only new lines and events
++  // are sparse, so a fresh pane must load the latest history
++  // page on creation instead of sitting empty under "Live".
++  global.window = { __BASE_URL__: 'http://localhost/' };
++  global.WebSocket = class { close() { this.closed = true; } };
++  const AutoLog = loadComponent('src/components/XRF/Log.vue', `
++    const mapGetters = () => ({
++      password: () => 'x', count: () => 50,
++      logInformation: () => 0, logTimestamp: () => 'timeOnlyLocale',
++    });
++    const downloadLog = () => ({ downloaded: 0 });
++  `);
++  Vue.prototype.$http = {
++    get: async () => ({
++      TotalLines: 2,
++      Content: [
++        '2026-12-20 14:53:29|XRFarm|Info|XRFarm|Bot Main started',
++        '2026-12-20 14:53:41|XRFarm|Info|XRFarm|Bot Tuesday started',
++      ],
++    }),
++  };
++  const autoLog = new (Vue.extend(AutoLog))().$mount();
++  await new Promise(resolve => { setTimeout(resolve, 20); });
++  check(
++    'log auto-loads latest history on open',
++    autoLog.log.length === 2 && autoLog.initialized && autoLog.followTail
++      && autoLog.renderEnd === 2,
++  );
++  autoLog.$destroy();
++  delete Vue.prototype.$http;
++  delete global.window;
++  delete global.WebSocket;
 +}
 +
 +// --- Minors -------------------------------------------------------------
@@ -1865,7 +1897,7 @@ index 0000000..58f4e0d
 +  await testGlobalSave();
 +  await testBotInput();
 +  testBotModel();
-+  testLog();
++  await testLog();
 +  await testMinors();
 +  if (failures) {
 +    console.error(`${failures} check(s) failed`);
@@ -10209,10 +10241,10 @@ index 0000000..4b60236
 +</style>
 diff --git a/src/components/XRF/Log.vue b/src/components/XRF/Log.vue
 new file mode 100644
-index 0000000..393ff3f
+index 0000000..9b53c13
 --- /dev/null
 +++ b/src/components/XRF/Log.vue
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,586 @@
 +<template>
 +  <div class="terminal-container">
 +    <div class="form-item">
@@ -10351,6 +10383,12 @@ index 0000000..393ff3f
 +    created() {
 +      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibilityChange);
 +      this.connect();
++      // The live stream only sends lines logged after connect,
++      // and log events are sparse (discovery every ~15 min), so
++      // a fresh pane used to sit empty under a "Live" status
++      // until the user clicked Load previous. Load the latest
++      // history page up front; live lines dedupe against it.
++      this.onLoadPrevious(true);
 +    },
 +    updated() {
 +      this.measureRowHeight();
@@ -10636,10 +10674,12 @@ index 0000000..393ff3f
 +          this.downloading = false;
 +        }
 +      },
-+      async onLoadPrevious() {
++      async onLoadPrevious(auto = false) {
 +        if (this.loading || this.fullLogLoaded) return;
 +        this.loading = true;
-+        this.followTail = false;
++        // A manual click reads history (stop following the
++        // tail); the automatic first load lands on the tail.
++        if (!auto) this.followTail = false;
 +
 +        try {
 +          if (!this.initialized) {
@@ -10653,6 +10693,12 @@ index 0000000..393ff3f
 +            this.lastAt = this.totalLines - content.length;
 +            this.initialized = true;
 +            this.prependHistory(content, true);
++            if (auto) {
++              this.followTail = true;
++              this.renderEnd = this.log.length;
++              this.renderStart = Math.max(0, this.renderEnd - WINDOW_STEP);
++              this.scrollToBottom();
++            }
 +            return;
 +          }
 +
@@ -10662,7 +10708,10 @@ index 0000000..393ff3f
 +          if (content.length < this.effectiveCount) this.lastAt = Math.min(this.lastAt, 0);
 +          this.prependHistory(content, false);
 +        } catch (err) {
-+          this.$error(err.message);
++          // The automatic first load failing (e.g. a network
++          // blip) must not toast over a working live stream;
++          // the Load previous button remains the manual retry.
++          if (!auto) this.$error(err.message);
 +        } finally {
 +          this.loading = false;
 +        }
