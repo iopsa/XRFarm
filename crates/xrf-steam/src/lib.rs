@@ -42,6 +42,38 @@ pub struct SessionTokens {
 pub mod app_id_cache;
 pub mod web;
 
+/// Panel log sink (audit-7): core/steam diagnostics used to go to
+/// stderr only, bypassing the panel log ring the app serves over
+/// NLog — badge-discovery and occupied/resume lines were invisible
+/// in the panel exactly when the owner needed them. The embedding
+/// app registers its ring logger once at startup; without a sink
+/// (tests, library use) lines fall back to stderr as before.
+static LOG_SINK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Register the process log sink. Returns false when one was
+/// already registered (the first registration wins for the whole
+/// process, so a later caller cannot silently reroute logs).
+pub fn set_log_sink(sink: fn(&str)) -> bool {
+    LOG_SINK.set(sink).is_ok()
+}
+
+/// Emit one diagnostic line to the registered sink, or stderr.
+pub fn emit_log_line(message: String) {
+    match LOG_SINK.get() {
+        Some(sink) => sink(&message),
+        None => eprintln!("{message}"),
+    }
+}
+
+/// `eprintln!`-shaped diagnostic that reaches the panel log ring
+/// when the app registered a sink (see [`set_log_sink`]).
+#[macro_export]
+macro_rules! log_line {
+    ($($arg:tt)*) => {
+        $crate::emit_log_line(format!($($arg)*))
+    };
+}
+
 /// The parental-control facts Steam reports in the logon response
 /// (SteamKit2's `ParentalSettings` proto): whether family view is
 /// enabled, and the PIN hash + salt used to validate a candidate code
@@ -622,6 +654,30 @@ mod tests {
     fn play_entries_plain_games() {
         let entries = build_play_entries(&[730, 570, 730, 0]);
         assert_eq!(entries, vec![(730, None), (570, None)]);
+    }
+
+    #[test]
+    fn audit7_log_line_reaches_registered_sink() {
+        // The sink is process-global and first-registration-wins;
+        // this is the only test that registers one, and lines from
+        // other tests landing in the capture are harmless.
+        static CAPTURED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn capture(message: &str) {
+            CAPTURED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(message.to_owned());
+        }
+        assert!(set_log_sink(capture));
+        assert!(!set_log_sink(capture), "second registration must lose");
+        crate::log_line!("badge discovery for {} failed: {}", "bot1", "HTTP 429");
+        let captured = CAPTURED.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            captured
+                .iter()
+                .any(|line| line == "badge discovery for bot1 failed: HTTP 429"),
+            "{captured:?}"
+        );
     }
 
     #[test]

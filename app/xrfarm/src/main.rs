@@ -2342,10 +2342,7 @@ impl BotHandle {
     fn confirmations(&self) -> Result<Vec<xrf_core::mobileconf::Confirmation>, String> {
         let (ma, session, identity) = self.confirmations_session()?;
         let steam_id = session.steam_id();
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let time = epoch_secs_now()?;
         let hash = xrf_core::ma::generate_confirmation_hash(&identity, time, Some("conf"))
             .ok_or_else(|| "Could not generate a confirmation hash.".to_string())?;
         let device = self.device_id(&ma, steam_id);
@@ -2408,10 +2405,7 @@ impl BotHandle {
             return Ok(selected);
         }
         let steam_id = session.steam_id();
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let time = epoch_secs_now()?;
         let hash = xrf_core::ma::generate_confirmation_hash(&identity, time, Some("conf"))
             .ok_or_else(|| "Could not generate a confirmation hash.".to_string())?;
         let device = self.device_id(&ma, steam_id);
@@ -4278,10 +4272,7 @@ impl CmdBotApi for BotHandle {
             .map(|ma| ma.shared_secret.clone());
         let secret =
             secret.ok_or_else(|| "Mobile authenticator is not enabled on this bot.".to_string())?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = epoch_secs_now()?;
         xrf_core::ma::generate_token_for_time(&secret, now)
             .ok_or_else(|| "Could not generate a token (invalid shared secret).".to_string())
     }
@@ -5130,6 +5121,19 @@ fn run_command_with_access(
 static LOG_BUFFER: Mutex<std::collections::VecDeque<(u64, u64, String)>> =
     Mutex::new(std::collections::VecDeque::new());
 static LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current epoch seconds for Steam Guard/confirmation signing.
+/// A clock before the epoch is an honest error (audit-7): the
+/// old `unwrap_or(0)` fed time=0 into the maFile crypto, which
+/// panicked mirroring ASF's throw.
+fn epoch_secs_now() -> Result<u64, String> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .ok()
+        .filter(|secs| *secs > 0)
+        .ok_or_else(|| "System clock is set before the Unix epoch.".to_string())
+}
 
 fn elog(message: &str) {
     println!("{message}");
@@ -7161,6 +7165,11 @@ fn early_exit_text(args: &[String]) -> Option<String> {
 
 #[tokio::main]
 async fn main() {
+    // Route core/steam diagnostics (badge discovery, occupied/
+    // resume, inventory truncation) into the panel log ring
+    // instead of stderr only (audit-7). elog also prints to
+    // stdout, so journal visibility is unchanged.
+    xrf_steam::set_log_sink(elog);
     let args: Vec<String> = std::env::args().collect();
     if let Some(text) = early_exit_text(&args) {
         println!("{text}");
@@ -7348,9 +7357,22 @@ async fn main() {
                 .with_ipc_password_format(global.ipc_password_format);
             println!("IPC password protection: on");
         }
-        let bind_addr = xrf_ipc::ipc_bind_addr(has_password);
+        // XRF_IPC_BIND_ADDR pins the bind (audit-7): a proxy-only
+        // deployment can stay on loopback even with a password
+        // instead of relying on the host firewall to shield
+        // 0.0.0.0:1242. A bad/refused override is fatal and loud,
+        // never a silent fallback to a wider bind.
+        let bind_override = std::env::var("XRF_IPC_BIND_ADDR").ok();
+        let bind_addr = match xrf_ipc::resolve_ipc_bind_addr(has_password, bind_override.as_deref())
+        {
+            Ok(addr) => addr,
+            Err(e) => {
+                eprintln!("FATAL: {e}");
+                std::process::exit(1);
+            }
+        };
         if has_password {
-            println!("IPC listening on {bind_addr} (all interfaces, XRF's default port)");
+            println!("IPC listening on {bind_addr}");
         } else {
             println!(
                 "IPC listening on {bind_addr} (loopback only: no IPC password set). Set an IPC password in the panel and restart XRFarm to allow remote access."
@@ -7365,12 +7387,12 @@ async fn main() {
         // real instance already holds the port.
         if once {
             Some(tokio::spawn(async move {
-                if let Err(e) = xrf_ipc::serve(bind_addr, state).await {
+                if let Err(e) = xrf_ipc::serve(&bind_addr, state).await {
                     eprintln!("IPC server error: {e}");
                 }
             }))
         } else {
-            let listener = match xrf_ipc::bind_ipc(bind_addr).await {
+            let listener = match xrf_ipc::bind_ipc(&bind_addr).await {
                 Ok(listener) => listener,
                 Err(e) => {
                     eprintln!(

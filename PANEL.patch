@@ -112,10 +112,10 @@ index 9bd88fb..98695f9 100644
        "version": "1.2.0",
        "resolved": "https://registry.npmjs.org/hyperdyperid/-/hyperdyperid-1.2.0.tgz",
 diff --git a/package.json b/package.json
-index 4c4e826..ab5dac7 100644
+index 4c4e826..402505a 100644
 --- a/package.json
 +++ b/package.json
-@@ -1,15 +1,20 @@
+@@ -1,15 +1,21 @@
  {
 -  "name": "asf-ui",
 +  "name": "xrf-ui",
@@ -133,13 +133,14 @@ index 4c4e826..ab5dac7 100644
 -    "deploy": "webpack --config webpack/config.deploy.js"
 +    "deploy": "webpack --config webpack/config.deploy.js",
 +    "test:panel-audit4": "node scripts/checkPanelAudit4.js",
-+    "test": "npm run test:mass-editor && npm run test:panel-audit4 && npm run test:panel-audit5 && npm run test:panel-audit6",
++    "test": "npm run test:mass-editor && npm run test:panel-audit4 && npm run test:panel-audit5 && npm run test:panel-audit6 && npm run test:panel-audit7",
 +    "test:panel-audit5": "node scripts/checkPanelAudit5.js",
-+    "test:panel-audit6": "node scripts/checkPanelAudit6.js"
++    "test:panel-audit6": "node scripts/checkPanelAudit6.js",
++    "test:panel-audit7": "node scripts/checkPanelAudit7.js"
    },
    "private": true,
    "devDependencies": {
-@@ -41,14 +46,12 @@
+@@ -41,14 +47,12 @@
    },
    "dependencies": {
      "@fortawesome/fontawesome-svg-core": "6.7.2",
@@ -1927,8 +1928,730 @@ index 0000000..b3b8729
 +  console.error(err);
 +  process.exit(1);
 +});
+diff --git a/scripts/checkPanelAudit7.js b/scripts/checkPanelAudit7.js
+new file mode 100644
+index 0000000..b3241de
+--- /dev/null
++++ b/scripts/checkPanelAudit7.js
+@@ -0,0 +1,716 @@
++// Regression checks for the audit-7 panel batch:
++// - MassEditor empty-filter select/deselect, edit-during-save
++//   dirty, load recovery when the first bot is deleted;
++// - config draft conflict base across the hash/encrypt/auth
++//   detour (bot + global) - server changes are not overwritten;
++// - log Live only after WS auth is proven, reconnect backoff not
++//   reset by a short-lived socket, history dedupe against pending
++//   lines and identical texts at different times;
++// - lows: dark/accent POST sequencing, entity cleaning, focus
++//   indicator contrast, bot card link semantics, reactive compact
++//   time on resize, detail games key/limit/queue, cancel-create
++//   failure handling, polling auth generation, skeleton timer,
++//   mobile safe-area/dvh, spotlight/magnetic remount, strict
++//   TimeSpan parsing.
++const fs = require('fs');
++const path = require('path');
++const Vue = require('vue');
++
++Vue.config.productionTip = false;
++Vue.config.devtools = false;
++
++let failures = 0;
++function check(label, condition) {
++  if (condition) console.log(`PASS ${label}`);
++  else {
++    failures += 1;
++    console.error(`FAIL ${label}`);
++  }
++}
++
++function readSource(relativePath) {
++  return fs.readFileSync(path.join(__dirname, '..', relativePath), 'utf8');
++}
++
++function loadComponent(relativePath, stubs) {
++  const source = readSource(relativePath);
++  const script = source.match(/<script>([\s\S]*?)<\/script>/)[1]
++    .replace(/^.*import .*$/gm, '')
++    .replace('export default', 'module.exports =');
++  const moduleShim = { exports: {} };
++  // eslint-disable-next-line no-new-func
++  new Function('module', 'Vue', `${stubs || ''}\n${script}`)(moduleShim, Vue);
++  const component = moduleShim.exports;
++  component.render = h => h('div');
++  return component;
++}
++
++function loadModule(relativePath, stubs, exportNames) {
++  const source = readSource(relativePath)
++    .replace(/^.*import .*$/gm, '')
++    .replace(/export const /g, 'const ')
++    .replace(/export function /g, 'function ')
++    .replace(/export class /g, 'class ')
++    .replace(/export default /g, 'const __default = ');
++  const moduleShim = { exports: {} };
++  const names = exportNames.map(name => (name === 'default' ? 'default: __default' : name)).join(', ');
++  // eslint-disable-next-line no-new-func
++  new Function('module', 'Vue', `${stubs || ''}\n${source}\nmodule.exports = { ${names} };`)(moduleShim, Vue);
++  return moduleShim.exports;
++}
++
++Vue.prototype.$t = (key, params) => (params ? `${key}:${JSON.stringify(params)}` : key);
++Vue.prototype.$error = () => {};
++Vue.prototype.$info = () => {};
++Vue.prototype.$success = () => {};
++Vue.prototype.$route = { name: 'bots', params: {} };
++Vue.prototype.$router = { push: () => {}, replace: () => {} };
++Vue.prototype.$i18n = { locale: 'en' };
++
++const deepEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
++global.__deepEqual = deepEqual;
++const tick = () => new Promise(resolve => { setTimeout(resolve, 0); });
++
++// --- MassEditor -----------------------------------------------------
++async function testMassEditor() {
++  const mass = loadComponent('src/views/MassEditor.vue', `
++    const mapGetters = () => ({});
++    const MassEditorSteps = {}; const MassEditorBots = {}; const MassEditorValue = {};
++    const MassEditorCheck = {}; const MassEditorSelect = {};
++    const fetchConfigSchema = async () => ({ body: {} });
++    const loadParameterDescriptions = async () => ({});
++    const isSameConfig = () => true;
++    const botCategories = [];
++    const BotStatus = { DISABLED: 'disabled', FARMING: 'farming', ONLINE: 'online' };
++    const stripNumericUint64Twins = config => config;
++  `);
++  const bots = [{ name: 'A' }, { name: 'B' }];
++  const ctx = { bots, selectedBots: [bots[0]] };
++  mass.methods.selectAllBots.call(ctx, []);
++  check('mass select empty filter selects none', ctx.selectedBots.length === 1);
++  mass.methods.deselectAllBots.call(ctx, []);
++  check('mass deselect empty filter removes none', ctx.selectedBots.length === 1);
++  mass.methods.selectAllBots.call(ctx, undefined);
++  check('mass select without filter selects all', ctx.selectedBots.length === 2);
++  mass.methods.deselectAllBots.call(ctx, []);
++  check('mass deselect empty filter keeps full selection', ctx.selectedBots.length === 2);
++
++  // Edit during save remains dirty; untouched save goes clean.
++  function saveCtx(editDuringSave) {
++    const save = {
++      ...mass.methods,
++      isSaveDisabled: false,
++      saving: false,
++      savingCount: 0,
++      savedConfig: false,
++      dirty: true,
++      config: { X: 1 },
++      selectedBots: [{ name: 'A' }],
++      selectedProperties: [{ param: 'X', paramName: 'X' }],
++      $refs: { values: { flushPending: () => true, validate: () => true } },
++      $t: Vue.prototype.$t,
++      $error: () => {},
++      $info: () => {},
++      $success: () => {},
++      scrollToCard: () => {},
++      saveConfigForBot: async () => {
++        if (editDuringSave) save.config = { X: 2 };
++        save.savedConfig = true;
++        return true;
++      },
++    };
++    return save;
++  }
++  const edited = saveCtx(true);
++  await mass.methods.onSave.call(edited);
++  check('mass edit during save remains dirty', edited.dirty === true);
++  const untouched = saveCtx(false);
++  await mass.methods.onSave.call(untouched);
++  check('mass untouched save goes clean', untouched.dirty === false);
++
++  // First bot deleted mid-load: reload from the next bot.
++  function loadCtx(onGet) {
++    const load = {
++      ...mass.methods,
++      bots: [{ name: 'A' }],
++      selectedBots: [],
++      fields: [],
++      model: {},
++      loading: true,
++      loadStarted: false,
++      loadError: '',
++      loadAttempts: 0,
++      loadRetryTimer: null,
++      deletedLoadRetries: 0,
++      noBotsFound: false,
++      version: '1',
++      $i18n: { locale: 'en' },
++      $t: Vue.prototype.$t,
++      $http: { get: url => onGet(load, url) },
++    };
++    return load;
++  }
++  const deletedFirst = loadCtx(async (load, url) => {
++    if (url === 'bot/A') {
++      load.bots = [{ name: 'B' }];
++      throw new Error('gone');
++    }
++    return { B: { BotConfig: { X: 1 } } };
++  });
++  await mass.methods.loadBotConfig.call(deletedFirst);
++  check(
++    'mass load recovers when first bot deleted',
++    deletedFirst.model.X === 1 && deletedFirst.loading === false
++    && deletedFirst.loadError === '' && deletedFirst.noBotsFound === false,
++  );
++  const deletedAll = loadCtx(async load => {
++    load.bots = [];
++    throw new Error('gone');
++  });
++  await mass.methods.loadBotConfig.call(deletedAll);
++  check(
++    'mass load shows empty state when all bots deleted',
++    deletedAll.noBotsFound === true && deletedAll.loading === false
++    && deletedAll.loadError === '' && deletedAll.loadStarted === false,
++  );
++}
++
++// --- Config draft conflict -------------------------------------------
++async function testDraftConflict() {
++  const draft = loadModule('src/utils/configDraft.js', '', [
++    'stashDraft', 'takeDraft', 'clearDraft', 'clearAllDrafts',
++  ]);
++  draft.stashDraft('k', { A: 9 }, JSON.stringify({ A: 1 }));
++  const taken = draft.takeDraft('k');
++  check(
++    'draft carries its base snapshot',
++    taken.model.A === 9 && taken.base.A === 1,
++  );
++
++  const isSame = loadModule(
++    'src/utils/isSameConfig.js',
++    'const isEqual = global.__deepEqual;',
++    ['default'],
++  ).default;
++  global.__isSameConfig = isSame;
++  global.__takeDraft = () => ({ model: { A: 9 }, base: { A: 1 } });
++
++  // Bot config: server moved 1 -> 2 during the detour, draft edits
++  // it to 9. Save must refuse, not post 9 over 2.
++  const botConfig = loadComponent('src/views/modals/BotConfig.vue', `
++    const mapGetters = () => ({});
++    const ConfigEditor = {}; const ConfigTabs = {};
++    const fetchConfigSchema = async () => ({ body: {} });
++    const loadParameterDescriptions = async () => ({});
++    const downloadConfig = () => {};
++    const botCategories = []; const categorySlug = name => name;
++    const isSameConfig = global.__isSameConfig;
++    const botNameError = () => null;
++    const stashDraft = () => {}; const takeDraft = global.__takeDraft;
++    const clearDraft = () => {};
++    const stripNumericUint64Twins = config => ({ ...config });
++    const botModal = {};
++  `);
++  const botCtx = {
++    ...botConfig.methods,
++    bot: { name: 'A' },
++    bots: [{ name: 'A' }],
++    loading: false,
++    saving: false,
++    loadError: '',
++    loadedSnapshot: null,
++    dirty: false,
++    loadSequence: 0,
++    loadedBotName: null,
++    fields: [],
++    model: {},
++    categories: [],
++    version: '1',
++    displayCategories: false,
++    $route: { params: {} },
++    $i18n: { locale: 'en' },
++    $t: Vue.prototype.$t,
++    $refs: { editor: { flushPending: () => true, isValid: true } },
++    $parent: { back: () => {} },
++    errors: [],
++    posts: [],
++  };
++  botCtx.$error = message => botCtx.errors.push(message);
++  botCtx.$info = () => {};
++  botCtx.$http = {
++    get: async () => ({ A: { BotConfig: { A: 2 } } }),
++    post: async (url, body) => { botCtx.posts.push(body); },
++  };
++  await botConfig.methods.loadConfig.call(botCtx);
++  check(
++    'bot draft restores against its base, not fresh server',
++    botCtx.model.A === 9 && JSON.parse(botCtx.loadedSnapshot).A === 1,
++  );
++  await botConfig.methods.onSave.call(botCtx);
++  check(
++    'bot draft save refuses to overwrite server change',
++    botCtx.posts.length === 0 && botCtx.errors.includes('config-conflict'),
++  );
++
++  // Global config, same shape.
++  const xrfConfig = loadComponent('src/views/XRFConfig.vue', `
++    const mapGetters = () => ({});
++    const ConfigEditor = {};
++    const loadParameterDescriptions = async () => ({});
++    const fetchConfigSchema = async () => ({ body: {} });
++    const downloadConfig = () => {};
++    const asfCategories = [];
++    const isSameConfig = global.__isSameConfig;
++    const stashDraft = () => {}; const takeDraft = global.__takeDraft;
++    const clearDraft = () => {};
++    const stripNumericUint64Twins = config => ({ ...config });
++  `);
++  const xrfCtx = {
++    ...xrfConfig.methods,
++    loading: false,
++    saving: false,
++    loadError: '',
++    isLoaded: false,
++    loadedSnapshot: null,
++    dirty: false,
++    loadSequence: 0,
++    fields: [],
++    model: {},
++    descriptions: {},
++    categories: [],
++    version: '1',
++    displayCategories: false,
++    embedded: false,
++    $route: { name: 'xrf-config', params: {} },
++    $i18n: { locale: 'en' },
++    $t: Vue.prototype.$t,
++    $refs: { editor: { flushPending: () => true, isValid: true } },
++    $router: { push: () => {} },
++    errors: [],
++    posts: [],
++  };
++  xrfCtx.$error = message => xrfCtx.errors.push(message);
++  xrfCtx.$info = () => {};
++  xrfCtx.$http = {
++    get: async () => ({ GlobalConfig: { A: 2 } }),
++    post: async (url, body) => { xrfCtx.posts.push(body); },
++  };
++  await xrfConfig.methods.loadConfig.call(xrfCtx);
++  const result = await xrfConfig.methods.onSave.call(xrfCtx);
++  check(
++    'global draft save refuses to overwrite server change',
++    result === 'failed' && xrfCtx.posts.length === 0
++    && xrfCtx.errors.includes('config-conflict'),
++  );
++}
++
++// --- Log --------------------------------------------------------------
++async function testLog() {
++  const log = loadComponent('src/components/XRF/Log.vue', `
++    const mapGetters = () => ({});
++    const downloadLog = () => ({ downloaded: 0 });
++  `);
++  global.document = { hidden: false, addEventListener: () => {}, removeEventListener: () => {} };
++  global.window = { __BASE_URL__: 'http://localhost/' };
++  const sockets = [];
++  global.WebSocket = class {
++    constructor(url) {
++      this.url = url;
++      this.sent = [];
++      this.readyState = 1;
++      sockets.push(this);
++    }
++
++    send(data) { this.sent.push(JSON.parse(data)); }
++
++    close() { this.readyState = 3; }
++  };
++  global.WebSocket.OPEN = 1;
++
++  function logCtx() {
++    return {
++      ...log.data(),
++      ...log.methods,
++      password: 'secret',
++      count: 50,
++      logInformation: 13,
++      logTimestamp: 'timeOnlyEu',
++      $t: Vue.prototype.$t,
++      $refs: {},
++      $nextTick: fn => fn(),
++      $store: { dispatch: () => {} },
++    };
++  }
++
++  const ctx = logCtx();
++  ctx.reconnectDelay = 8000;
++  log.methods.connect.call(ctx);
++  const ws = sockets[sockets.length - 1];
++  ws.onopen();
++  check(
++    'log not Live before auth proven',
++    ctx.connectionState === 'connecting' && ctx.authProven === false,
++  );
++  check(
++    'log sends auth then ping probe',
++    ws.sent.length === 2 && ws.sent[0].type === 'auth' && ws.sent[1].type === 'ping',
++  );
++  check('log backoff not reset on open', ctx.reconnectDelay === 8000);
++  log.methods.onMessage.call(ctx, { data: 'pong' });
++  check(
++    'log Live after pong proves auth',
++    ctx.connectionState === 'connected' && ctx.authProven === true,
++  );
++  check('log backoff not reset ~1s after auth', ctx.reconnectDelay === 8000);
++  if (ctx.stableTimer) clearTimeout(ctx.stableTimer);
++  log.methods.onClose.call(ctx, { code: 1006 });
++  check(
++    'log short-lived socket keeps growing backoff',
++    ctx.connectionState === 'disconnected' && ctx.reconnectDelay === 16000,
++  );
++  if (ctx.reconnectTimer) clearTimeout(ctx.reconnectTimer);
++  log.methods.stopHeartbeat.call(ctx);
++
++  const lineCtx = logCtx();
++  log.methods.connect.call(lineCtx);
++  const ws2 = sockets[sockets.length - 1];
++  ws2.onopen();
++  log.methods.onMessage.call(lineCtx, {
++    data: JSON.stringify({ Result: '2026-01-01 10:00:00|p|Info|L|hello' }),
++  });
++  check('log line also proves auth', lineCtx.connectionState === 'connected');
++  if (lineCtx.stableTimer) clearTimeout(lineCtx.stableTimer);
++  if (lineCtx.flushTimer) clearTimeout(lineCtx.flushTimer);
++  log.methods.stopHeartbeat.call(lineCtx);
++
++  // History dedupe: pending live line + identical text, other time.
++  const hist = logCtx();
++  const liveRaw = '2026-01-01 10:00:00|p|Info|L|Same text';
++  hist.pendingLines = [liveRaw];
++  log.methods.prependHistory.call(hist, [
++    '2026-01-01 09:00:00|p|Info|L|older',
++    liveRaw,
++  ], true);
++  check(
++    'log history dedupes pending live line',
++    hist.log.length === 2 && hist.log[1].raw === liveRaw,
++  );
++  const identical = logCtx();
++  identical.log = [log.methods.makeEntry.call(identical, liveRaw)];
++  identical.renderEnd = 1;
++  log.methods.prependHistory.call(identical, [
++    '2026-01-01 09:00:00|p|Info|L|Same text',
++  ], true);
++  check(
++    'log identical text at another time is kept',
++    identical.log.length === 2,
++  );
++}
++
++// --- Lows -------------------------------------------------------------
++async function testLows() {
++  // Dark/accent POST sequencing.
++  let releaseFirst;
++  const postStarts = [];
++  global.__storagePost = (url, body) => {
++    postStarts.push(body);
++    if (postStarts.length === 1) {
++      return new Promise(resolve => { releaseFirst = resolve; });
++    }
++    return Promise.resolve();
++  };
++  const storageModule = loadModule('src/store/modules/storage.js', `
++    const http = { get: async () => ({}), post: (...args) => global.__storagePost(...args) };
++    const storage = { get: () => undefined, set: () => true };
++  `, ['state', 'mutations', 'actions', 'getters']);
++  const prefState = {
++    darkMode: false, darkModeAt: 0, accent: '#e86a2c', accentAt: 0,
++  };
++  const prefCommit = (name, value) => storageModule.mutations[name](prefState, value);
++  storageModule.actions.toggleDarkMode({ commit: prefCommit, state: prefState });
++  storageModule.actions.toggleDarkMode({ commit: prefCommit, state: prefState });
++  await tick();
++  check('preference posts are serialized', postStarts.length === 1);
++  releaseFirst();
++  await tick();
++  await tick();
++  check(
++    'second preference post carries newest snapshot',
++    postStarts.length === 2 && postStarts[1].darkMode === false,
++  );
++
++  // Entity cleaning + strict TimeSpan.
++  const botModel = loadModule('src/models/Bot.js', `
++    const store = { getters: { 'settings/nicknames': false, 'xrf/currencyCodes': {} } };
++  `, ['Bot', 'BotStatus', 'cleanGameName']);
++  const { cleanGameName } = botModel;
++  check('entity amp decoded', cleanGameName('Tom &amp; Jerry') === 'Tom & Jerry');
++  check('entity quot/apos decoded', cleanGameName('&quot;Hi&#39;s&quot;') === '"Hi\'s"');
++  check('entity hex decoded', cleanGameName('It&#x27;s') === "It's");
++  check('entity lt/gt decoded', cleanGameName('&lt;tag&gt;') === '<tag>');
++  check('double-encoded entity stays literal', cleanGameName('&amp;lt;') === '&lt;');
++  check('unknown entity left alone', cleanGameName('A &foo; B') === 'A &foo; B');
++  check('surrogate entity left alone', cleanGameName('A &#xD800; B') === 'A &#xD800; B');
++  check('entity nbsp still cleaned', cleanGameName('Game&nbsp;&nbsp;Name') === 'Game Name');
++
++  function timeRemaining(value) {
++    const bot = new botModel.Bot({
++      BotName: 'A',
++      CardsFarmer: { TimeRemaining: value },
++    });
++    return bot.timeRemainingSeconds;
++  }
++  check('timespan days parsed', timeRemaining('1.02:03:04') === 93784);
++  check('timespan fraction parsed', timeRemaining('02:03:04.5') === 7384);
++  check('timespan plain parsed', timeRemaining('00:00:00') === 0);
++  check('timespan substring rejected', timeRemaining('x02:03:04') === 0);
++  check('timespan bad separator rejected', timeRemaining('1x02:03:04') === 0);
++  check('timespan minute range enforced', timeRemaining('02:99:00') === 0);
++  check('timespan second range enforced', timeRemaining('02:03:60') === 0);
++  check('timespan hour range enforced', timeRemaining('24:00:00') === 0);
++
++  // Focus indicator + card semantics + mobile CSS (source checks,
++  // as in earlier audits).
++  const massScss = readSource('src/style/_mass-editor.scss');
++  const cfgScss = readSource('src/style/_config-cards.scss');
++  const app = readSource('src/App.vue');
++  check(
++    'focus outlines use contrast-adjusted accent',
++    !massScss.includes('outline: 2px solid var(--cfg-accent)')
++    && !cfgScss.includes('outline: 2px solid var(--cfg-accent)')
++    && app.includes('0 0 0 2px var(--accent-text)'),
++  );
++  const card = readSource('src/components/Bot/Card.vue');
++  check(
++    'bot card is a real link, clean avatar+status card',
++    card.includes('<router-link class="bot"') && !card.includes('role="button"')
++    && card.includes('bot__avatar') && !card.includes('bot__game'),
++  );
++  check(
++    'mobile dvh + safe-area present',
++    readSource('src/index.html').includes('viewport-fit=cover')
++    && app.includes('100dvh') && app.includes('env(safe-area-inset-bottom')
++    && readSource('src/components/App/Header.vue').includes('env(safe-area-inset-top')
++    && readSource('src/components/App/Footer.vue').includes('env(safe-area-inset-bottom'),
++  );
++  check(
++    'spotlight watches media queries for remount',
++    app.includes('setupDotGlow') && app.includes('teardownDotGlow')
++    && app.includes("addEventListener('change', this._dotGlowQueryChange)"),
++  );
++
++  // Detail games: queue only while this bot farms, limit reset.
++  const games = loadComponent('src/components/Bot/Games.vue', `
++    const mapGetters = () => ({});
++  `);
++  const queue = [{ AppID: 1, GameName: 'Queue' }];
++  const playing = [{ AppID: 2, GameName: 'Playing' }];
++  const onlineCtx = {
++    bot: {
++      status: 'online', games: queue, currentGamesPlaying: playing,
++    },
++  };
++  check(
++    'detail games show playing, not queue, when not farming',
++    games.computed.displayGames.call(onlineCtx)[0].AppID === 2,
++  );
++  const farmingCtx = {
++    bot: {
++      status: 'farming', games: queue, currentGamesPlaying: playing,
++    },
++  };
++  check(
++    'detail games show queue while farming',
++    games.computed.displayGames.call(farmingCtx)[0].AppID === 1,
++  );
++  const limitCtx = { visibleLimit: 200 };
++  games.watch['bot.name'].call(limitCtx);
++  check('detail games limit resets across bots', limitCtx.visibleLimit === 48);
++  check(
++    'detail games keyed by AppID',
++    readSource('src/components/Bot/Games.vue').includes(':key="game.AppID"'),
++  );
++
++  // Reactive compact time.
++  const humanize = loadModule('src/utils/humanizeDuration.js', '', [
++    'default', 'formatCompactDuration', 'humanizeUptime',
++  ]);
++  global.__formatCompactDuration = humanize.formatCompactDuration;
++  check(
++    'compact duration desktop form, no seconds',
++    humanize.formatCompactDuration(90060, true) === '1Day 1Hour 1Min',
++  );
++  check(
++    'compact duration mobile form, no seconds',
++    humanize.formatCompactDuration(90060, false) === '1D 1H 1M',
++  );
++  let mediaChange = null;
++  global.window = {
++    matchMedia: () => ({
++      matches: true,
++      addEventListener: (event, fn) => { mediaChange = fn; },
++      removeEventListener: () => {},
++    }),
++  };
++  const viewport = loadModule('src/utils/mobileViewport.js', `
++    const formatCompactDuration = global.__formatCompactDuration;
++  `, ['default']).default;
++  const viewCtx = { ...viewport.data(), ...viewport.methods };
++  viewport.created.call(viewCtx);
++  check(
++    'compact time mobile at narrow width',
++    viewCtx.formatCompactDurationReactive(90060) === '1D 1H 1M',
++  );
++  mediaChange({ matches: false });
++  check(
++    'compact time reacts to resize across breakpoint',
++    viewCtx.formatCompactDurationReactive(90060) === '1Day 1Hour 1Min',
++  );
++  viewport.beforeDestroy.call(viewCtx);
++
++  // Skeleton: known-empty farm does not replay it; timer cleared.
++  const botsList = loadComponent('src/components/XRF/Bots.vue', `
++    const mapGetters = () => ({});
++    const BotCard = {};
++    const BotStatus = { DISABLED: 'disabled', FARMING: 'farming', ONLINE: 'online' };
++  `);
++  check(
++    'skeleton hidden once bot list loaded',
++    botsList.computed.loading.call({ botsLoaded: true, waited: false, bots: [] }) === false
++    && botsList.computed.loading.call({ botsLoaded: false, waited: false, bots: [] }) === true,
++  );
++  check(
++    'skeleton timer cleared on destroy',
++    readSource('src/components/XRF/Bots.vue').includes('clearTimeout(this.skeletonTimer)'),
++  );
++
++  // Magnetic remount on media change.
++  let magneticChange = null;
++  const query = {
++    matches: false,
++    addEventListener: (event, fn) => { magneticChange = fn; },
++    removeEventListener: () => { magneticChange = null; },
++  };
++  global.window = { matchMedia: () => query };
++  const magnetic = loadModule('src/directives/magnetic.js', '', ['default']).default;
++  const listeners = {};
++  const el = {
++    style: {},
++    addEventListener: (event, fn) => { listeners[event] = fn; },
++    removeEventListener: event => { delete listeners[event]; },
++    getBoundingClientRect: () => ({
++      left: 0, top: 0, width: 100, height: 40,
++    }),
++  };
++  magnetic.bind(el, { value: '' });
++  check('magnetic off on narrow/touch layout', !listeners.pointermove);
++  query.matches = true;
++  magneticChange({ matches: true });
++  check('magnetic installs after resize to desktop', !!listeners.pointermove);
++  magneticChange({ matches: false });
++  check('magnetic tears down after shrink', !listeners.pointermove);
++  magnetic.unbind(el);
++  check('magnetic unbind drops query listener', magneticChange === null);
++}
++
++// --- Cancel create + polling generation -------------------------------
++async function testCancelAndPolling() {
++  const creation = loadModule('src/utils/botCreation.js', '', ['default']).default;
++  function creationCtx(del) {
++    return {
++      ...creation.data(),
++      ...creation.methods,
++      creating: true,
++      pendingName: 'A',
++      pendingBot: null,
++      $t: Vue.prototype.$t,
++      $error: () => {},
++      $http: { del },
++      $store: { dispatch: async () => {} },
++      closed: false,
++      $parent: { close: () => {} },
++    };
++  }
++  const failing = creationCtx(async () => { throw new Error('nope'); });
++  failing.$parent.close = () => { failing.closed = true; };
++  await creation.methods.cancelCreate.call(failing);
++  check(
++    'cancel failure stays open with error, polling resumed',
++    failing.closed === false && failing.cancelError.includes('bot-create-cancel-failed')
++    && failing.cancelled === false && !!failing.pollTimer,
++  );
++  if (failing.pollTimer) clearInterval(failing.pollTimer);
++
++  const succeeding = creationCtx(async () => ({}));
++  succeeding.$parent.close = () => { succeeding.closed = true; };
++  await creation.methods.cancelCreate.call(succeeding);
++  check('cancel success closes after delete', succeeding.closed === true);
++
++  let toast = '';
++  const abandoned = creationCtx(async () => { throw new Error('gone wrong'); });
++  abandoned.$error = message => { toast = message; };
++  creation.methods.abandonCreate.call(abandoned);
++  await tick();
++  check(
++    'abandon delete failure is surfaced, not swallowed',
++    toast.includes('bot-create-cancel-failed'),
++  );
++
++  // Auth generation bumps.
++  const auth = loadModule('src/store/modules/auth.js', `
++    const authenticate = () => {};
++    const storage = { remove: () => {} };
++    const STATUS = { AUTHENTICATED: 'authenticated', UNAUTHORIZED: 'unauthorized', NOT_CONNECTED: 'not-connected' };
++    const getStatus = async () => STATUS.AUTHENTICATED;
++  `, ['state', 'mutations', 'actions', 'getters']);
++  const authState = { password: null, status: 'unauthorized', generation: 0 };
++  auth.mutations.setPassword(authState, 'x');
++  const afterPassword = authState.generation;
++  auth.mutations.setStatus(authState, 'authenticated');
++  check(
++    'auth generation bumps on password and session change',
++    afterPassword === 1 && authState.generation === 2,
++  );
++
++  // Bots poll from a previous session neither commits nor blocks
++  // the fresh fetch.
++  const resolvers = [];
++  global.__botsGet = () => new Promise(resolve => { resolvers.push(resolve); });
++  const botsModule = loadModule('src/store/modules/bots.js', `
++    const http = { get: (...args) => global.__botsGet(...args) };
++    class Bot { constructor(data) { this.name = data.BotName; this._fingerprint = data.BotName; } }
++  `, ['state', 'mutations', 'actions', 'getters']);
++  const state = { bots: {}, loaded: false };
++  const rootGetters = { 'auth/authenticated': true, 'auth/generation': 1 };
++  const context = {
++    commit: (name, value) => botsModule.mutations[name](state, value),
++    state,
++    getters: { get bots() { return Object.values(state.bots); } },
++    rootGetters,
++    dispatch: () => Promise.resolve(),
++  };
++  const stale = botsModule.actions.updateBots(context);
++  rootGetters['auth/generation'] = 2;
++  const fresh = botsModule.actions.updateBots(context);
++  check('polling refetches after auth generation change', resolvers.length === 2);
++  resolvers[0]({ A: { BotName: 'A' } });
++  check('stale-session poll does not commit', (await stale) === false && !state.bots.A);
++  resolvers[1]({ B: { BotName: 'B' } });
++  check('fresh-session poll commits', (await fresh) === true && !!state.bots.B);
++}
++
++(async () => {
++  await testMassEditor();
++  await testDraftConflict();
++  await testLog();
++  await testLows();
++  await testCancelAndPolling();
++  if (failures) {
++    console.error(`${failures} panel audit-7 check(s) failed`);
++    process.exit(1);
++  }
++  console.log('All panel audit-7 checks passed');
++})().catch(err => {
++  console.error(err);
++  process.exit(1);
++});
 diff --git a/src/App.vue b/src/App.vue
-index 0fd55f4..bc08fa7 100644
+index 0fd55f4..23fdb8f 100644
 --- a/src/App.vue
 +++ b/src/App.vue
 @@ -1,12 +1,16 @@
@@ -2013,7 +2736,7 @@ index 0fd55f4..bc08fa7 100644
          },
        },
        $route: {
-@@ -61,36 +64,143 @@
+@@ -61,36 +64,179 @@
            document.body.style.overflowY = (value.meta.modal) ? 'hidden' : 'auto';
          },
        },
@@ -2069,67 +2792,41 @@ index 0fd55f4..bc08fa7 100644
 +      // Spotlight dot grid (user-approved preview 2026-12-12): dots near
 +      // the cursor glow orange. Large layouts with a fine pointer only;
 +      // radius 140px (20% of the preview slider), strength 0.30 (lowest).
-+      if (!window.matchMedia('(hover: hover) and (pointer: fine) and (min-width: 701px)').matches) return;
-+      // Reduced motion: no cursor-following glow loop. (The
-+      // locked radius/strength are unchanged for everyone else.)
-+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-+      const root = this.$el;
-+      let tx = window.innerWidth / 2;
-+      let ty = window.innerHeight * 0.4;
-+      let x = tx;
-+      let y = ty;
-+      let running = false;
-+      // Always on (user decision 2026-12-13): the glow never fades out,
-+      // it just follows the cursor with a slight lag. The rAF loop
-+      // itself pauses once the glow has settled on a still cursor
-+      // (and while the tab is hidden) and resumes on the next move:
-+      // identical visuals while moving, no 60fps wakeups at idle.
-+      root.style.setProperty('--dot-alpha', '1');
-+      root.style.setProperty('--dot-scale', '1');
-+      const loop = () => {
-+        x += (tx - x) * 0.16;
-+        y += (ty - y) * 0.16;
-+        root.style.setProperty('--dot-x', `${x}px`);
-+        root.style.setProperty('--dot-y', `${y}px`);
-+        if (Math.abs(tx - x) < 0.1 && Math.abs(ty - y) < 0.1) {
-+          x = tx;
-+          y = ty;
-+          root.style.setProperty('--dot-x', `${x}px`);
-+          root.style.setProperty('--dot-y', `${y}px`);
-+          running = false;
-+          this._dotGlowRaf = null;
-+          return;
-+        }
-+        this._dotGlowRaf = requestAnimationFrame(loop);
-+      };
-+      const start = () => {
-+        if (running || document.hidden) return;
-+        running = true;
-+        this._dotGlowRaf = requestAnimationFrame(loop);
-+      };
-+      this._dotGlowMove = e => {
-+        tx = e.clientX;
-+        ty = e.clientY;
-+        start();
-+      };
-+      this._dotGlowVisibility = () => {
-+        if (document.hidden) {
-+          if (this._dotGlowRaf) cancelAnimationFrame(this._dotGlowRaf);
-+          this._dotGlowRaf = null;
-+          running = false;
++      // The queries are watched, not sampled once: starting narrow
++      // and resizing/rotating into a large layout used to leave the
++      // spotlight permanently off until a reload (and shrinking
++      // left its listeners running on a layout it hides on).
++      if (!window.matchMedia) return;
++      this._dotGlowQueries = [
++        window.matchMedia('(hover: hover) and (pointer: fine) and (min-width: 701px)'),
++        // Reduced motion: no cursor-following glow loop. (The
++        // locked radius/strength are unchanged for everyone else.)
++        window.matchMedia('(prefers-reduced-motion: reduce)'),
++      ];
++      this._dotGlowQueryChange = () => {
++        if (this._dotGlowQueries[0].matches && !this._dotGlowQueries[1].matches) {
++          this.setupDotGlow();
 +        } else {
-+          start();
++          this.teardownDotGlow();
 +        }
 +      };
-+      window.addEventListener('pointermove', this._dotGlowMove, { passive: true });
-+      document.addEventListener('visibilitychange', this._dotGlowVisibility);
-+      start();
++      this._dotGlowQueries.forEach(query => {
++        if (query.addEventListener) query.addEventListener('change', this._dotGlowQueryChange);
++        else if (query.addListener) query.addListener(this._dotGlowQueryChange);
++      });
++      this._dotGlowQueryChange();
      },
      beforeDestroy() {
 -      window.removeEventListener('resize', this.handleResize);
-+      if (this._dotGlowMove) window.removeEventListener('pointermove', this._dotGlowMove);
-+      if (this._dotGlowVisibility) document.removeEventListener('visibilitychange', this._dotGlowVisibility);
-+      if (this._dotGlowRaf) cancelAnimationFrame(this._dotGlowRaf);
++      this.teardownDotGlow();
++      if (this._dotGlowQueries && this._dotGlowQueryChange) {
++        this._dotGlowQueries.forEach(query => {
++          if (query.removeEventListener) query.removeEventListener('change', this._dotGlowQueryChange);
++          else if (query.removeListener) query.removeListener(this._dotGlowQueryChange);
++        });
++      }
++      this._dotGlowQueries = null;
++      this._dotGlowQueryChange = null;
      },
      methods: {
 -      ...mapActions({
@@ -2140,6 +2837,68 @@ index 0fd55f4..bc08fa7 100644
 -
 -        if ((width <= 700 && !this.smallNavigation) || (width > 700 && this.smallNavigation)) {
 -          this.toggleNavigation();
++      setupDotGlow() {
++        if (this._dotGlowMove) return;
++        const root = this.$el;
++        let tx = window.innerWidth / 2;
++        let ty = window.innerHeight * 0.4;
++        let x = tx;
++        let y = ty;
++        let running = false;
++        // Always on (user decision 2026-12-13): the glow never fades out,
++        // it just follows the cursor with a slight lag. The rAF loop
++        // itself pauses once the glow has settled on a still cursor
++        // (and while the tab is hidden) and resumes on the next move:
++        // identical visuals while moving, no 60fps wakeups at idle.
++        root.style.setProperty('--dot-alpha', '1');
++        root.style.setProperty('--dot-scale', '1');
++        const loop = () => {
++          x += (tx - x) * 0.16;
++          y += (ty - y) * 0.16;
++          root.style.setProperty('--dot-x', `${x}px`);
++          root.style.setProperty('--dot-y', `${y}px`);
++          if (Math.abs(tx - x) < 0.1 && Math.abs(ty - y) < 0.1) {
++            x = tx;
++            y = ty;
++            root.style.setProperty('--dot-x', `${x}px`);
++            root.style.setProperty('--dot-y', `${y}px`);
++            running = false;
++            this._dotGlowRaf = null;
++            return;
++          }
++          this._dotGlowRaf = requestAnimationFrame(loop);
++        };
++        const start = () => {
++          if (running || document.hidden) return;
++          running = true;
++          this._dotGlowRaf = requestAnimationFrame(loop);
++        };
++        this._dotGlowMove = e => {
++          tx = e.clientX;
++          ty = e.clientY;
++          start();
++        };
++        this._dotGlowVisibility = () => {
++          if (document.hidden) {
++            if (this._dotGlowRaf) cancelAnimationFrame(this._dotGlowRaf);
++            this._dotGlowRaf = null;
++            running = false;
++          } else {
++            start();
++          }
++        };
++        window.addEventListener('pointermove', this._dotGlowMove, { passive: true });
++        document.addEventListener('visibilitychange', this._dotGlowVisibility);
++        start();
++      },
++      teardownDotGlow() {
++        if (this._dotGlowMove) window.removeEventListener('pointermove', this._dotGlowMove);
++        if (this._dotGlowVisibility) document.removeEventListener('visibilitychange', this._dotGlowVisibility);
++        if (this._dotGlowRaf) cancelAnimationFrame(this._dotGlowRaf);
++        this._dotGlowMove = null;
++        this._dotGlowVisibility = null;
++        this._dotGlowRaf = null;
++      },
 +      // Live favicon (user-approved polish preview 2026-12-13): green
 +      // dot on the tab icon while any bot is connected.
 +      updateFavicon(online) {
@@ -2171,7 +2930,7 @@ index 0fd55f4..bc08fa7 100644
        },
      },
    };
-@@ -101,36 +211,44 @@
+@@ -101,36 +247,44 @@
    @import './style/components';
  
    :root {
@@ -2235,7 +2994,7 @@ index 0fd55f4..bc08fa7 100644
      height: 100%;
    }
  
-@@ -142,103 +260,83 @@
+@@ -142,103 +296,86 @@
  
    @media screen and (max-height: 835px), screen and (max-width: 1366px) {
      html {
@@ -2264,23 +3023,26 @@ index 0fd55f4..bc08fa7 100644
 -
 -  a {
 -    text-decoration: none;
--  }
--
--  .app {
--    background: var(--color-background);
--    color: var(--color-text-dark);
--    width: 100%;
--    -webkit-overflow-scrolling: touch;
 +  /* Polish pack (user-approved preview 2026-12-13): brand selection,
 +     focus glow, slim rounded scrollbar. */
 +  ::selection {
 +    background: rgba(var(--accent-rgb), 0.28);
    }
  
+-  .app {
+-    background: var(--color-background);
+-    color: var(--color-text-dark);
+-    width: 100%;
+-    -webkit-overflow-scrolling: touch;
+-  }
+-
 -  .app--small-navigation {
 -    --navigation-width: #{$size-navigation-small};
 +  input:focus:not(.terminal__input), textarea:focus, select:focus {
-+    box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.45);
++    /* The ring uses the contrast-adjusted accent: a pale custom
++       accent's raw glow was nearly invisible on light surfaces
++       (and a near-black one on dark). Glow stays pure accent. */
++    box-shadow: 0 0 0 2px var(--accent-text), 0 0 0 5px rgba(var(--accent-rgb), 0.35);
 +    outline: none;
 +    transition: box-shadow 0.25s;
    }
@@ -2390,22 +3152,27 @@ index 0fd55f4..bc08fa7 100644
    }
  
    .content {
-@@ -247,8 +345,7 @@
+@@ -246,9 +383,11 @@
+     display: grid;
      grid-template-rows: 1fr auto;
      grid-template-areas: 'main' 'footer';
++    /* dvh tracks the mobile browser chrome collapsing/expanding;
++       plain vh sized the page under the URL bar. */
      min-height: 100vh;
 -    padding-left: var(--navigation-width);
 -    padding-top: var(--navigation-height);
++    min-height: 100dvh;
 +    padding-top: 4.5rem;
      position: relative;
      transition: ease-in-out padding .3s;
  
-@@ -258,12 +355,152 @@
+@@ -258,12 +397,153 @@
        min-width: 0;
  
        &.main-container--fullheight {
 -        height: calc(100vh - 2 * var(--navigation-height));
 +        height: calc(100vh - 4.5rem - var(--navigation-height));
++        height: calc(100dvh - 4.5rem - var(--navigation-height));
        }
      }
  
@@ -2417,8 +3184,8 @@ index 0fd55f4..bc08fa7 100644
 +       for the brand/actions row; extra bottom room for the nav pill. */
      @media screen and (max-width: 700px) {
 -      padding-left: $size-navigation-small;
-+      padding-bottom: 9rem;
-+      padding-top: 4.8rem;
++      padding-bottom: calc(9rem + env(safe-area-inset-bottom, 0px));
++      padding-top: calc(4.8rem + env(safe-area-inset-top, 0px));
 +    }
 +  }
 +
@@ -3389,7 +4156,7 @@ index f9a2f92..0000000
 -  }
 -</style>
 diff --git a/src/components/App/Footer.vue b/src/components/App/Footer.vue
-index 67648d2..c0c610d 100644
+index 67648d2..d009f94 100644
 --- a/src/components/App/Footer.vue
 +++ b/src/components/App/Footer.vue
 @@ -1,109 +1,113 @@
@@ -3494,7 +4261,7 @@ index 67648d2..c0c610d 100644
      background: var(--color-background-light);
 -    border-top: 1px solid var(--color-border);
 +    border-radius: 999px;
-+    bottom: 1.2rem;
++    bottom: calc(1.2rem + env(safe-area-inset-bottom, 0px));
 +    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
      box-sizing: border-box;
 -    display: flex;
@@ -3512,11 +4279,11 @@ index 67648d2..c0c610d 100644
 +  }
 +
 +  .footer--version {
-+    right: 1.2rem;
++    right: calc(1.2rem + env(safe-area-inset-right, 0px));
 +  }
 +
 +  .footer--stats {
-+    left: 1.2rem;
++    left: calc(1.2rem + env(safe-area-inset-left, 0px));
 +    white-space: nowrap;
    }
  
@@ -3538,13 +4305,13 @@ index 67648d2..c0c610d 100644
 -    font-weight: 700;
 +  @media screen and (max-width: 700px) {
 +    .footer {
-+      bottom: 0.7rem;
++      bottom: calc(0.7rem + env(safe-area-inset-bottom, 0px));
 +      font-size: 0.72em;
 +      padding: 0.5rem 0.8rem;
 +    }
 +
-+    .footer--version { right: 0.7rem; }
-+    .footer--stats { left: 0.7rem; }
++    .footer--version { right: calc(0.7rem + env(safe-area-inset-right, 0px)); }
++    .footer--stats { left: calc(0.7rem + env(safe-area-inset-left, 0px)); }
    }
  
 -  .footer__statistic-notify {
@@ -3576,7 +4343,7 @@ index 67648d2..c0c610d 100644
    }
  </style>
 diff --git a/src/components/App/Header.vue b/src/components/App/Header.vue
-index 4f27b44..1dff3c3 100644
+index 4f27b44..1e4695e 100644
 --- a/src/components/App/Header.vue
 +++ b/src/components/App/Header.vue
 @@ -2,20 +2,27 @@
@@ -3620,7 +4387,7 @@ index 4f27b44..1dff3c3 100644
      </div>
    </header>
  </template>
-@@ -23,79 +30,225 @@
+@@ -23,79 +30,227 @@
  <script>
    import { mapActions, mapGetters } from 'vuex';
    import NavigationBrand from '../Navigation/Brand.vue';
@@ -3685,7 +4452,9 @@ index 4f27b44..1dff3c3 100644
 +    gap: 1rem;
 +    grid-template-columns: 1fr auto 1fr;
 +    left: 0;
-+    padding: 0.85rem 1.5rem;
++    padding: calc(0.85rem + env(safe-area-inset-top, 0px))
++      calc(1.5rem + env(safe-area-inset-right, 0px)) 0.85rem
++      calc(1.5rem + env(safe-area-inset-left, 0px));
      position: fixed;
      top: 0;
      width: 100%;
@@ -3847,7 +4616,7 @@ index 4f27b44..1dff3c3 100644
 +    }
 +
 +    .header-nav {
-+      bottom: 3.6rem;
++      bottom: calc(3.6rem + env(safe-area-inset-bottom, 0px));
 +      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.18);
 +      left: 50%;
 +      margin: 0;
@@ -3890,7 +4659,7 @@ index 4f27b44..1dff3c3 100644
    }
  </style>
 diff --git a/src/components/App/Modal.vue b/src/components/App/Modal.vue
-index 6036a5d..13e2739 100644
+index 6036a5d..da4fc91 100644
 --- a/src/components/App/Modal.vue
 +++ b/src/components/App/Modal.vue
 @@ -1,11 +1,11 @@
@@ -4124,7 +4893,17 @@ index 6036a5d..13e2739 100644
          let targetIndex = currentIndex + ((direction === 'left') ? -1 : 1);
  
          if (targetIndex > this.bots.length - 1) targetIndex = 0;
-@@ -90,7 +238,7 @@
+@@ -80,6 +228,9 @@
+   .modal {
+     align-items: center;
+     bottom: 0;
++    box-sizing: border-box;
++    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
++      env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+     display: flex;
+     justify-content: center;
+     left: 0;
+@@ -90,7 +241,7 @@
    }
  
    .modal__background {
@@ -4133,7 +4912,7 @@ index 6036a5d..13e2739 100644
      bottom: 0;
      left: 0;
      position: fixed;
-@@ -101,18 +249,18 @@
+@@ -101,18 +252,19 @@
  
    .modal__body {
      position: relative;
@@ -4151,12 +4930,13 @@ index 6036a5d..13e2739 100644
      flex-direction: column;
      max-height: 80vh;
 -    max-width: 80vw;
++    max-height: 80dvh;
 +    max-width: min(92vw, 720px);
 +    width: min(92vw, 720px);
      position: relative;
      z-index: 21;
  
-@@ -123,13 +271,33 @@
+@@ -123,13 +275,33 @@
      }
    }
  
@@ -4194,7 +4974,7 @@ index 6036a5d..13e2739 100644
    }
  
    .modal-enter, .modal-leave-to {
-@@ -139,12 +307,14 @@
+@@ -139,12 +311,14 @@
  
      .modal__body {
        opacity: 0;
@@ -4211,7 +4991,7 @@ index 6036a5d..13e2739 100644
      cursor: pointer;
      font-size: 1.5em;
      position: absolute;
-@@ -158,4 +328,34 @@
+@@ -158,4 +332,34 @@
        right: -1em;
      }
    }
@@ -4931,10 +5711,10 @@ index 873a459..b42d35e 100644
    }
  </style>
 diff --git a/src/components/Bot/Card.vue b/src/components/Bot/Card.vue
-index a5425fc..e99fd4f 100644
+index a5425fc..0316667 100644
 --- a/src/components/Bot/Card.vue
 +++ b/src/components/Bot/Card.vue
-@@ -1,105 +1,29 @@
+@@ -1,105 +1,30 @@
  <template>
 -  <div class="bot" :class="[`status--${bot.status}`]">
 -    <a v-if="bot.steamid !== '0'" target="_blank" rel="noreferrer noopener" :href="bot.profileURL">
@@ -4947,29 +5727,33 @@ index a5425fc..e99fd4f 100644
 -    <router-link v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
 -      <div class="bot__status" @click="navigate">
 -        <span v-tooltip.bottom-start="bot.name" class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
-+  <router-link v-slot="{ navigate }" custom :to="{ name: 'bot', params: { bot: bot.name } }">
-+    <div class="bot" :class="[`status--${bot.status}`]" role="button" tabindex="0" :aria-label="bot.viewableName" @click="navigate" @keydown.enter="navigate" @keydown.space.prevent="navigate">
-+      <img class="bot__avatar" loading="lazy" decoding="async" :src="bot.avatarURL" :alt="bot.name">
-+
-+      <div class="bot__status">
-+        <span class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
-         <span class="bot__status-property bot__status-property--text">{{ bot.statusText }}</span>
-       </div>
+-        <span class="bot__status-property bot__status-property--text">{{ bot.statusText }}</span>
+-      </div>
 -    </router-link>
 -
 -    <div class="bot__actions">
 -      <router-link v-for="button in selectedButtons" v-if="button.name !== 'pause'" :key="button.name" v-tooltip="$t(`bot-fav-buttons-${button.name}`)" :to="{ name: `bot-${button.name}`, params: { bot: bot.name } }">
 -        <span class="bot__action"><FontAwesomeIcon :icon="button.icon"></FontAwesomeIcon></span>
 -      </router-link>
- 
+-
 -      <span v-if="bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-resume', { bot: bot.name })" class="bot__action" @click="resume"><FontAwesomeIcon icon="play"></FontAwesomeIcon></span>
 -      <span v-if="!bot.paused && bot.active && isPauseButtonSelected" v-tooltip="$t('bot-title-pause', { bot: bot.name })" class="bot__action" @click="pause"><FontAwesomeIcon icon="pause"></FontAwesomeIcon></span>
 -
 -      <span v-if="!bot.active" v-tooltip="$t('bot-title-start', { bot: bot.name })" class="bot__action" @click="start"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
 -      <span v-if="bot.active" v-tooltip="$t('bot-title-stop', { bot: bot.name })" class="bot__action" @click="stop"><FontAwesomeIcon icon="power-off"></FontAwesomeIcon></span>
-+      <span class="bot__chip"><span class="bot__chip-dot"></span>{{ chipText }}</span>
++  <!-- A real link, not a div with role=button: middle-click /
++       open-in-new-tab, link semantics for assistive tech, and
++       the name+status text inside names the link. -->
++  <router-link class="bot" :class="[`status--${bot.status}`]" :to="{ name: 'bot', params: { bot: bot.name } }">
++    <img class="bot__avatar" loading="lazy" decoding="async" :src="bot.avatarURL" :alt="bot.name">
++
++    <div class="bot__status">
++      <span class="bot__status-property bot__status-property--name">{{ bot.viewableName }}</span>
++      <span class="bot__status-property bot__status-property--text">{{ bot.statusText }}</span>
      </div>
 -  </div>
++
++    <span class="bot__chip"><span class="bot__chip-dot"></span>{{ chipText }}</span>
 +  </router-link>
  </template>
  
@@ -5052,11 +5836,12 @@ index a5425fc..e99fd4f 100644
        },
      },
    };
-@@ -107,28 +31,103 @@
+@@ -107,28 +32,104 @@
  
  <style lang="scss" scoped>
    .bot {
 +    align-items: center;
++    color: inherit;
      background: var(--color-background-light);
 -    border-radius: 0 0 4px 4px;
 -    border-top: 3px solid var(--color-status);
@@ -5166,7 +5951,7 @@ index a5425fc..e99fd4f 100644
      overflow: hidden;
    }
  
-@@ -140,34 +139,69 @@
+@@ -140,34 +141,69 @@
    }
  
    .bot__status-property--name {
@@ -5296,7 +6081,7 @@ index 1f5316c..7b1cb16 100644
    }
  </style>
 diff --git a/src/components/Bot/Games.vue b/src/components/Bot/Games.vue
-index 59fd051..b2756af 100644
+index 59fd051..f72c807 100644
 --- a/src/components/Bot/Games.vue
 +++ b/src/components/Bot/Games.vue
 @@ -1,21 +1,28 @@
@@ -5314,7 +6099,7 @@ index 59fd051..b2756af 100644
  
      <template v-else>
 -      <div v-for="(game, i) in bot.games" :key="i" v-tooltip="game.GameName" class="bot-game" :class="[game.farming ? 'status--farming' : 'status--disabled']">
-+      <div v-for="(game, i) in visibleGames" :key="i" v-tooltip="game.GameName || game.AppID" class="bot-game" :class="[game.farming ? 'status--farming' : (game.idle ? 'status--online' : 'status--disabled')]">
++      <div v-for="game in visibleGames" :key="game.AppID" v-tooltip="game.GameName || game.AppID" class="bot-game" :class="[game.farming ? 'status--farming' : (game.idle ? 'status--online' : 'status--disabled')]">
          <a target="_blank" rel="noreferrer noopener" :href="`https://store.steampowered.com/app/${game.AppID}/`">
            <div class="bot-game__info">
 -            <span class="bot-game__name">{{ game.GameName }}</span>
@@ -5333,7 +6118,7 @@ index 59fd051..b2756af 100644
    </div>
  </template>
  
-@@ -27,20 +34,47 @@
+@@ -27,20 +34,57 @@
      props: {
        bot: Object,
      },
@@ -5347,7 +6132,7 @@ index 59fd051..b2756af 100644
 +    },
      computed: {
        ...mapGetters({
-         botsFarmingCount: 'bots/botsFarmingCount',
+-        botsFarmingCount: 'bots/botsFarmingCount',
          gameName: 'settings/gameName',
        }),
 -      games() {
@@ -5356,7 +6141,11 @@ index 59fd051..b2756af 100644
 +        return this.displayGames.slice(0, this.visibleLimit);
 +      },
 +      displayGames() {
-+        if (this.bot.games.length && this.botsFarmingCount !== 0) return this.bot.games;
++        // The queue is this bot's farming queue only while THIS
++        // bot is farming. Keying it on any bot farming showed a
++        // paused/online bot's queue (instead of what it is
++        // playing) whenever another bot was farming.
++        if (this.bot.status === 'farming' && this.bot.games.length) return this.bot.games;
  
 -        this.bot.games.forEach(game => {
 -          const aTag = `<a class="text-dark" target="_blank" rel="noreferrer noopener" href="https://store.steampowered.com/app/${game.AppID}/">${game.GameName}</a>`;
@@ -5370,6 +6159,13 @@ index 59fd051..b2756af 100644
  
 -        return html.slice(0, -2);
 +        return [];
++      },
++    },
++    watch: {
++      // The modal is reused across bots (arrow-key switch): an
++      // expanded list on one bot must not carry its limit over.
++      'bot.name': function resetLimit() {
++        this.visibleLimit = 48;
 +      },
 +    },
 +    methods: {
@@ -5388,7 +6184,7 @@ index 59fd051..b2756af 100644
        },
      },
    };
-@@ -49,38 +83,33 @@
+@@ -49,38 +93,33 @@
  <style lang="scss">
    .bot-games {
      display: grid;
@@ -5435,7 +6231,7 @@ index 59fd051..b2756af 100644
      position: absolute;
      top: 0;
      width: 100%;
-@@ -88,29 +117,41 @@
+@@ -88,29 +127,41 @@
    }
  
    .bot-game__name {
@@ -8952,7 +9748,7 @@ index d8d3ad4..0000000
 -  }
 -</style>
 diff --git a/src/components/Navigation/Brand.vue b/src/components/Navigation/Brand.vue
-index 3525596..ff54194 100644
+index 3525596..af68635 100644
 --- a/src/components/Navigation/Brand.vue
 +++ b/src/components/Navigation/Brand.vue
 @@ -1,27 +1,44 @@
@@ -9431,7 +10227,7 @@ index 3525596..ff54194 100644
 +    }
 +
 +    &:focus-visible {
-+      outline: 2px solid var(--accent);
++      outline: 2px solid var(--accent-text);
 +      outline-offset: 2px;
 +    }
 +
@@ -9918,10 +10714,10 @@ index c5babf6..0000000
 -</style>
 diff --git a/src/components/XRF/Bots.vue b/src/components/XRF/Bots.vue
 new file mode 100644
-index 0000000..4d94a88
+index 0000000..fc9f8a5
 --- /dev/null
 +++ b/src/components/XRF/Bots.vue
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,168 @@
 +<template>
 +  <div class="bots">
 +    <template v-if="loading">
@@ -9944,17 +10740,22 @@ index 0000000..4d94a88
 +    name: 'AsfBots',
 +    components: { BotCard },
 +    data() {
-+      return { waited: false };
++      return { waited: false, skeletonTimer: null };
 +    },
 +    computed: {
 +      ...mapGetters({
 +        bots: 'bots/bots',
++        botsLoaded: 'bots/loaded',
 +        selectedBots: 'settings/selectedBots',
 +        orderDisabledBotsLast: 'settings/orderDisabledBotsLast',
 +        orderBotsNumeric: 'settings/orderBotsNumeric',
 +      }),
 +      loading() {
-+        return !this.waited && this.bots.length === 0;
++        // Only before the first list has ever arrived: remounting
++        // with a known-empty farm used to replay the skeleton for
++        // 2.5s every time. The timer remains the fallback for a
++        // first fetch that fails (loaded never flips).
++        return !this.botsLoaded && !this.waited && this.bots.length === 0;
 +      },
 +      visibleBots() {
 +        const visibleBots = this.bots.filter(bot => bot.isVisible(this.selectedBots)).sort(this.sortDefault());
@@ -9965,7 +10766,14 @@ index 0000000..4d94a88
 +    mounted() {
 +      // Skeleton shimmer only while the first bot fetch is in flight;
 +      // after 2.5s an empty list is a real empty list, not loading.
-+      setTimeout(() => { this.waited = true; }, 2500);
++      this.skeletonTimer = setTimeout(() => {
++        this.skeletonTimer = null;
++        this.waited = true;
++      }, 2500);
++    },
++    beforeDestroy() {
++      if (this.skeletonTimer) clearTimeout(this.skeletonTimer);
++      this.skeletonTimer = null;
 +    },
 +    methods: {
 +      sortDefault() {
@@ -10083,13 +10891,13 @@ similarity index 100%
 rename from src/components/ASF/BotsFilter.vue
 rename to src/components/XRF/BotsFilter.vue
 diff --git a/src/components/ASF/FarmingInfo.vue b/src/components/XRF/FarmingInfo.vue
-similarity index 54%
+similarity index 53%
 rename from src/components/ASF/FarmingInfo.vue
 rename to src/components/XRF/FarmingInfo.vue
-index 9a2996f..8dc0ab6 100644
+index 9a2996f..6894cd8 100644
 --- a/src/components/ASF/FarmingInfo.vue
 +++ b/src/components/XRF/FarmingInfo.vue
-@@ -1,15 +1,14 @@
+@@ -1,47 +1,61 @@
  <template>
    <div class="info-cards">
      <AsfFarmingInfoCard :title="$t('farming-info-games')" :value="gamesRemaining" icon="gamepad"></AsfFarmingInfoCard>
@@ -10103,12 +10911,13 @@ index 9a2996f..8dc0ab6 100644
    import { mapGetters } from 'vuex';
 -  import humanizeDuration from 'humanize-duration';
 -  import getLocaleForHD from '../../utils/getLocaleForHD';
-+  import { formatCompactDuration } from '../../utils/humanizeDuration';
++  import mobileViewport from '../../utils/mobileViewport';
    import AsfFarmingInfoCard from './FarmingInfoCard.vue';
  
    export default {
-@@ -17,31 +16,45 @@
+     name: 'AsfFarmingInfo',
      components: { AsfFarmingInfoCard },
++    mixins: [mobileViewport],
      computed: {
        ...mapGetters({ botsFarmingCount: 'bots/botsFarmingCount' }),
 -      timeRemaining() {
@@ -10132,7 +10941,7 @@ index 9a2996f..8dc0ab6 100644
      },
 +    methods: {
 +      formatDuration(seconds) {
-+        return formatCompactDuration(seconds);
++        return this.formatCompactDurationReactive(seconds);
 +      },
 +    },
    };
@@ -10267,10 +11076,10 @@ index 0000000..4b60236
 +</style>
 diff --git a/src/components/XRF/Log.vue b/src/components/XRF/Log.vue
 new file mode 100644
-index 0000000..9b53c13
+index 0000000..d4826de
 --- /dev/null
 +++ b/src/components/XRF/Log.vue
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,643 @@
 +<template>
 +  <div class="terminal-container">
 +    <div class="form-item">
@@ -10343,6 +11152,8 @@ index 0000000..9b53c13
 +        nextId: 1,
 +        reconnectTimer: null,
 +        reconnectDelay: 1000,
++        stableTimer: null,
++        authProven: false,
 +        destroyed: false,
 +        renderStart: 0,
 +        renderEnd: 0,
@@ -10423,6 +11234,7 @@ index 0000000..9b53c13
 +      this.destroyed = true;
 +      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisibilityChange);
 +      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
++      if (this.stableTimer) clearTimeout(this.stableTimer);
 +      if (this.flushTimer) clearTimeout(this.flushTimer);
 +      this.stopHeartbeat();
 +      this.closeSocket();
@@ -10431,6 +11243,9 @@ index 0000000..9b53c13
 +      connect() {
 +        if (this.destroyed) return;
 +        this.connectionState = 'connecting';
++        this.authProven = false;
++        if (this.stableTimer) clearTimeout(this.stableTimer);
++        this.stableTimer = null;
 +        // No password in the URL: query strings land in proxy and
 +        // server logs and browser history. Browsers cannot set
 +        // headers on a WebSocket, so the password goes in the
@@ -10442,10 +11257,20 @@ index 0000000..9b53c13
 +        this.lastSeenAt = Date.now();
 +        ws.onopen = () => {
 +          if (this.ws !== ws) return;
-+          this.connectionState = 'connected';
-+          this.reconnectDelay = 1000;
++          // Not "Live" yet: the upgrade succeeding says nothing
++          // about the password, and a rejected auth closes with
++          // 4401 a moment later. The status only claims connected
++          // once the server proves auth (see onMessage), and the
++          // reconnect backoff is not reset here either - a server
++          // that accepts the upgrade then drops the socket ~1s
++          // later used to be retried every second forever.
 +          this.lastSeenAt = Date.now();
 +          ws.send(JSON.stringify({ type: 'auth', password: this.password || null }));
++          // The server sends no auth-ok frame; it answers a ping
++          // with "pong" only inside the authenticated loop (a
++          // failed auth closes instead), so an immediate ping is
++          // the auth proof. It queues behind the auth message.
++          ws.send(JSON.stringify({ type: 'ping' }));
 +          this.startHeartbeat(ws);
 +        };
 +        ws.onmessage = event => {
@@ -10464,6 +11289,9 @@ index 0000000..9b53c13
 +      },
 +      closeSocket() {
 +        this.stopHeartbeat();
++        this.authProven = false;
++        if (this.stableTimer) clearTimeout(this.stableTimer);
++        this.stableTimer = null;
 +        if (this.ws) {
 +          this.ws.onopen = null;
 +          this.ws.onmessage = null;
@@ -10514,21 +11342,47 @@ index 0000000..9b53c13
 +        // (formatTime caches on the entry, so freeze only the
 +        // parsed message, not the entry shell.)
 +        const entry = {
-+          id: this.nextId, type: 'in', message: Object.freeze(this.parseMessage(message)),
++          id: this.nextId, type: 'in', raw: message, message: Object.freeze(this.parseMessage(message)),
 +        };
 +        this.nextId += 1;
 +        return entry;
 +      },
++      proveAuth() {
++        if (this.authProven) return;
++        this.authProven = true;
++        this.connectionState = 'connected';
++        // Backoff resets only after the authenticated socket has
++        // stayed up a while: resetting on open/auth let a socket
++        // that dies ~1s in reconnect at the minimum delay
++        // forever. A long-lived connection that later drops
++        // still gets the fast first retry.
++        if (this.stableTimer) clearTimeout(this.stableTimer);
++        this.stableTimer = setTimeout(() => {
++          this.stableTimer = null;
++          if (this.authProven && this.connectionState === 'connected') {
++            this.reconnectDelay = 1000;
++          }
++        }, 10000);
++      },
 +      onMessage(event) {
 +        this.lastSeenAt = Date.now();
++        // "pong" is the server's plain-text ping answer, sent
++        // only from inside the authenticated loop.
++        if (event.data === 'pong') {
++          this.proveAuth();
++          return;
++        }
 +        let frame;
 +        try {
 +          frame = JSON.parse(event.data);
 +        } catch (err) {
 +          return;
 +        }
-+        // Control frames (auth-ok / pong) are not log lines.
++        // Control frames are not log lines.
 +        if (!frame || typeof frame.Result !== 'string') return;
++        // A log line only streams after auth, so it proves it too
++        // (covers a pong that raced a log burst).
++        this.proveAuth();
 +        // Coalesce bursts into one render instead of one per line.
 +        this.pendingLines.push(frame.Result);
 +        if (this.pendingLines.length > MAX_PENDING_LINES) {
@@ -10664,6 +11518,9 @@ index 0000000..9b53c13
 +      },
 +      onClose(event) {
 +        this.stopHeartbeat();
++        this.authProven = false;
++        if (this.stableTimer) clearTimeout(this.stableTimer);
++        this.stableTimer = null;
 +        if (this.destroyed) return;
 +        if (event.code === 4401) {
 +          this.connectionState = 'auth-error';
@@ -10744,13 +11601,22 @@ index 0000000..9b53c13
 +      },
 +      prependHistory(content, dedupeTail) {
 +        let lines = content;
++        if (dedupeTail) {
++          // Live lines that arrived during the history fetch may
++          // still sit in the pending queue (50ms coalescing, or a
++          // hidden tab): dedupe against them too, or the flush
++          // right after the prepend duplicates the overlap.
++          if (this.pendingLines.length) this.flushPending();
++        }
 +        if (dedupeTail && this.log.length) {
 +          // Find the longest overlap between the end of the
-+          // fetched page and the start of the live lines. Texts
-+          // are parsed once up front; re-parsing inside the size
-+          // loop made this quadratic in the page size.
-+          const liveTexts = this.log.map(entry => entry.message.text);
-+          const fetchedTexts = lines.map(line => this.parseMessage(line).text);
++          // fetched page and the start of the live lines.
++          // Compare whole raw lines, not just the message text:
++          // identical texts logged at different times (same
++          // "Discovery finished" an hour apart) are different
++          // lines and must not dedupe each other away.
++          const liveTexts = this.log.map(entry => entry.raw);
++          const fetchedTexts = lines;
 +          let overlap = 0;
 +          const maxOverlap = Math.min(lines.length, liveTexts.length);
 +          for (let size = maxOverlap; size > 0; size -= 1) {
@@ -10975,34 +11841,88 @@ index fe1efb0..0000000
 -</style>
 diff --git a/src/directives/magnetic.js b/src/directives/magnetic.js
 new file mode 100644
-index 0000000..e9a6306
+index 0000000..46c1d78
 --- /dev/null
 +++ b/src/directives/magnetic.js
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,80 @@
 +// Magnetic hover (user-approved preview 2026-12-13): primary buttons
 +// shift a few px toward the cursor and spring back on leave.
 +// Fine-pointer large layouts only.
++//
++// The media query is watched, not just sampled at bind time:
++// starting narrow/touch and resizing (or rotating) into a large
++// fine-pointer layout used to leave the effect permanently off,
++// and shrinking a desktop window left it transforming buttons on
++// a layout it was never meant for.
++const QUERY = '(hover: hover) and (pointer: fine) and (min-width: 701px)';
++
++function teardown(el) {
++  if (el._magneticMove) el.removeEventListener('pointermove', el._magneticMove);
++  if (el._magneticLeave) el.removeEventListener('pointerleave', el._magneticLeave);
++  if (el._magneticTimer) clearTimeout(el._magneticTimer);
++  el._magneticMove = null;
++  el._magneticLeave = null;
++  el._magneticTimer = null;
++  el.style.transform = el._magneticBase || '';
++  el.style.transition = '';
++}
++
++function setup(el) {
++  if (el._magneticMove) return;
++  el._magneticMove = e => {
++    if (el._magneticTimer) {
++      clearTimeout(el._magneticTimer);
++      el._magneticTimer = null;
++    }
++    el.style.transition = '';
++    const r = el.getBoundingClientRect();
++    const dx = (e.clientX - r.left - r.width / 2) / r.width;
++    const dy = (e.clientY - r.top - r.height / 2) / r.height;
++    el.style.transform = `${el._magneticBase || ''} translate(${dx * 7}px, ${dy * 5}px)`;
++  };
++  el._magneticLeave = () => {
++    el.style.transition = 'transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1)';
++    el.style.transform = el._magneticBase || '';
++    if (el._magneticTimer) clearTimeout(el._magneticTimer);
++    el._magneticTimer = setTimeout(() => {
++      el._magneticTimer = null;
++      el.style.transition = '';
++    }, 460);
++  };
++  el.addEventListener('pointermove', el._magneticMove);
++  el.addEventListener('pointerleave', el._magneticLeave);
++}
++
 +export default {
 +  bind(el, binding) {
-+    const base = binding.value || '';
-+    if (!window.matchMedia('(hover: hover) and (pointer: fine) and (min-width: 701px)').matches) return;
-+    el._magneticMove = e => {
-+      const r = el.getBoundingClientRect();
-+      const dx = (e.clientX - r.left - r.width / 2) / r.width;
-+      const dy = (e.clientY - r.top - r.height / 2) / r.height;
-+      el.style.transform = `${base} translate(${dx * 7}px, ${dy * 5}px)`;
++    el._magneticBase = binding.value || '';
++    if (!window.matchMedia) return;
++    el._magneticQuery = window.matchMedia(QUERY);
++    el._magneticQueryChange = event => {
++      if (event.matches) setup(el);
++      else teardown(el);
 +    };
-+    el._magneticLeave = () => {
-+      el.style.transition = 'transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1)';
-+      el.style.transform = base;
-+      setTimeout(() => { el.style.transition = ''; }, 460);
-+    };
-+    el.addEventListener('pointermove', el._magneticMove);
-+    el.addEventListener('pointerleave', el._magneticLeave);
++    if (el._magneticQuery.addEventListener) {
++      el._magneticQuery.addEventListener('change', el._magneticQueryChange);
++    } else if (el._magneticQuery.addListener) {
++      el._magneticQuery.addListener(el._magneticQueryChange);
++    }
++    if (el._magneticQuery.matches) setup(el);
++  },
++  update(el, binding) {
++    el._magneticBase = binding.value || '';
 +  },
 +  unbind(el) {
-+    if (el._magneticMove) el.removeEventListener('pointermove', el._magneticMove);
-+    if (el._magneticLeave) el.removeEventListener('pointerleave', el._magneticLeave);
++    teardown(el);
++    if (el._magneticQuery && el._magneticQueryChange) {
++      if (el._magneticQuery.removeEventListener) {
++        el._magneticQuery.removeEventListener('change', el._magneticQueryChange);
++      } else if (el._magneticQuery.removeListener) {
++        el._magneticQuery.removeListener(el._magneticQueryChange);
++      }
++    }
++    el._magneticQuery = null;
++    el._magneticQueryChange = null;
 +  },
 +};
 diff --git a/src/i18n/locale/README.md b/src/i18n/locale/README.md
@@ -12255,7 +13175,7 @@ index 7e57a46..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/i18n/locale/default.json b/src/i18n/locale/default.json
-index d25fe57..2cdabe0 100644
+index d25fe57..e5f7b5e 100644
 --- a/src/i18n/locale/default.json
 +++ b/src/i18n/locale/default.json
 @@ -1,33 +1,19 @@
@@ -12595,7 +13515,7 @@ index d25fe57..2cdabe0 100644
    "terminal-commands": "Prints available commands.",
    "terminal-help": "Prints help.",
    "terminal-help-text": "Usage: help <Command>, for a list of available commands type: commands",
-@@ -270,17 +306,27 @@
+@@ -270,17 +306,28 @@
    "tooltip-instant": "Instant",
    "trade": "Trade",
    "ui-config": "UI Config",
@@ -12628,6 +13548,7 @@ index d25fe57..2cdabe0 100644
 +  "bot-create-name-reserved": "You can't name your bot {name} - that name is reserved",
 +  "bot-create-name-invalid": "That bot name is not allowed. Avoid slashes, commas and leading @ or !, and keep it under 64 characters.",
 +  "bot-create-rolled-back": "The bot could not connect (wrong password or Steam Guard failure), so it was not created. Check the login details and try again.",
++  "bot-create-cancel-failed": "Cancelling {name} failed, so it may still be connecting. Try Cancel again.",
 +  "mass-editor-password-confirm": "Write the same SteamPassword to {n} bots? Each bot will get this password.",
 +  "mass-editor-check-partial": "Saving failed for {n} of {m} bots. The others were saved; check the errors above."
  }
@@ -21357,7 +22278,7 @@ index 88cd9de..0000000
 -  "wiki": "Wiki"
 -}
 diff --git a/src/index.html b/src/index.html
-index af85175..c9205e7 100644
+index af85175..c84db05 100644
 --- a/src/index.html
 +++ b/src/index.html
 @@ -1,17 +1,23 @@
@@ -21371,7 +22292,7 @@ index af85175..c9205e7 100644
      <meta content="IE=edge,chrome=1" http-equiv="X-UA-Compatible">
 -    <meta content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" name="viewport">
 -    <link href="https://fonts.googleapis.com/css?family=Source+Sans+Pro:300,400,600" rel="stylesheet">
-+    <meta content="width=device-width, initial-scale=1" name="viewport">
++    <meta content="width=device-width, initial-scale=1, viewport-fit=cover" name="viewport">
      <link href="/manifest.json" rel="manifest" crossorigin="use-credentials">
      <link href="/images/logo.png" rel="shortcut icon">
    </head>
@@ -21421,10 +22342,22 @@ index 4b8cd2a..24592b5 100644
 +// The __XRF_UI_LOADED__ property is used to determine whether the script loaded properly
 +window.__XRF_UI_LOADED__ = true;
 diff --git a/src/models/Bot.js b/src/models/Bot.js
-index a23a71d..3d7e087 100644
+index a23a71d..95536e5 100644
 --- a/src/models/Bot.js
 +++ b/src/models/Bot.js
-@@ -10,8 +10,74 @@ export const BotStatus = {
+@@ -1,7 +1,10 @@
+ import Vue from 'vue';
+ import store from '../store';
+ 
+-const timeSpanRegex = /(?:(\d+).)?(\d{2}):(\d{2}):(\d{2})(?:.?(\d{7}))?/;
++// Anchored .NET TimeSpan ("[d.]hh:mm:ss[.fffffff]"): the old
++// unanchored pattern with unescaped dots matched a substring of
++// almost anything ("x1x02:03:04y") and accepted 99-minute fields.
++const timeSpanRegex = /^(?:(\d+)\.)?(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?$/;
+ 
+ export const BotStatus = {
+   DISABLED: 'disabled',
+@@ -10,8 +13,97 @@ export const BotStatus = {
    FARMING: 'farming',
  };
  
@@ -21468,10 +22401,33 @@ index a23a71d..3d7e087 100644
 +// ("Banishers...\t\t\t&nbsp;") from older servers/caches. Clean at
 +// the model boundary so cards, tiles, and status text never show
 +// entities or tab runs, whatever the server sent.
++const NAMED_ENTITIES = {
++  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
++};
++
 +export function cleanGameName(name) {
 +  if (typeof name !== 'string') return '';
 +  return name
-+    .replace(/&nbsp;|&#160;|&#xA0;/gi, ' ')
++    // Decode HTML entities left in badge-page names ("Tom &amp;
++    // Jerry", "&#39;...") in a single pass, so a double-encoded
++    // "&amp;lt;" stays the literal "&lt;" it encodes. Unknown or
++    // out-of-range entities are left as-is.
++    .replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (match, entity) => {
++      if (entity[0] === '#') {
++        const code = (entity[1] === 'x' || entity[1] === 'X')
++          ? parseInt(entity.slice(2), 16)
++          : parseInt(entity.slice(1), 10);
++        if (!Number.isFinite(code) || code <= 0 || code > 0x10FFFF
++          || (code >= 0xD800 && code <= 0xDFFF)) return match;
++        try {
++          return String.fromCodePoint(code);
++        } catch (err) {
++          return match;
++        }
++      }
++      const decoded = NAMED_ENTITIES[entity.toLowerCase()];
++      return (typeof decoded === 'string') ? decoded : match;
++    })
 +    .replace(/\s+/g, ' ')
 +    .trim();
 +}
@@ -21499,7 +22455,7 @@ index a23a71d..3d7e087 100644
      this.name = data.BotName;
      this.nickname = data.Nickname;
      this.steamid = data.s_SteamID;
-@@ -20,20 +86,58 @@ export class Bot {
+@@ -20,20 +112,58 @@ export class Bot {
      this.walletBalance = data.WalletBalance;
      this.walletBalanceDelayed = data.WalletBalanceDelayed;
      this.walletCurrency = data.WalletCurrency;
@@ -21522,17 +22478,17 @@ index a23a71d..3d7e087 100644
 +    this.playingBlocked = data.PlayingBlocked || false;
 +    this.playingBlockedAppID = data.PlayingBlockedAppID || 0;
 +    this.playingBlockedGameName = cleanGameName(data.PlayingBlockedGameName);
-+
-+    // Badge discovery throttled by Steam (HTTP 429): the server
-+    // reports the flag plus the epoch second the next discovery is
-+    // due. Older servers without the fields read as not blocked.
-+    this.badgeRateLimited = data.BadgeRateLimited || false;
-+    this.badgeDiscoveryBlockedUntil = data.BadgeDiscoveryBlockedUntil || null;
  
 -    this.paused = data.CardsFarmer.Paused;
 -    this.gamesToFarm = data.CardsFarmer.GamesToFarm;
 -    this.timeRemaining = data.CardsFarmer.TimeRemaining;
 -    this.currentGamesFarming = data.CardsFarmer.CurrentGamesFarming;
++    // Badge discovery throttled by Steam (HTTP 429): the server
++    // reports the flag plus the epoch second the next discovery is
++    // due. Older servers without the fields read as not blocked.
++    this.badgeRateLimited = data.BadgeRateLimited || false;
++    this.badgeDiscoveryBlockedUntil = data.BadgeDiscoveryBlockedUntil || null;
++
 +    // Defensive: one malformed payload (missing CardsFarmer,
 +    // non-array games) must not throw and take the whole poll
 +    // down with it. Missing pieces read as idle/empty.
@@ -21564,7 +22520,7 @@ index a23a71d..3d7e087 100644
      if (!this.active) return BotStatus.DISABLED;
      if (!this.isConnected) return BotStatus.OFFLINE;
      if (this.paused || this.timeRemaining === '00:00:00') return BotStatus.ONLINE;
-@@ -42,15 +146,47 @@ export class Bot {
+@@ -42,15 +172,47 @@ export class Bot {
    }
  
    get statusText() {
@@ -21614,7 +22570,7 @@ index a23a71d..3d7e087 100644
    get avatarURL() {
      if (!this.avatarHash) return (window.__BASE_PATH__) ? `${window.__BASE_PATH__}images/defaultAvatar.jpg` : '/images/defaultAvatar.jpg';
      return `https://avatars.akamai.steamstatic.com/${this.avatarHash}_full.jpg`;
-@@ -61,11 +197,16 @@ export class Bot {
+@@ -61,11 +223,18 @@ export class Bot {
    }
  
    get cardsRemaining() {
@@ -21630,10 +22586,12 @@ index a23a71d..3d7e087 100644
 +    const match = timeSpanRegex.exec(this.timeRemaining || '');
 +    if (!match) return 0;
 +    const [, days, hours, minutes, seconds] = match;
++    // Field ranges: "00:99:99" is not a duration the server sent.
++    if (Number(hours) > 23 || Number(minutes) > 59 || Number(seconds) > 59) return 0;
  
      let time = 0;
  
-@@ -128,6 +269,6 @@ export class Bot {
+@@ -128,6 +297,6 @@ export class Bot {
  }
  
  function getCurrencyCode(currency) {
@@ -22921,11 +23879,128 @@ index 329976c..254564a 100644
 +  "background_color": "#161c26",
 +  "theme_color": "#161c26"
  }
+diff --git a/src/store/modules/asf.js b/src/store/modules/asf.js
+deleted file mode 100644
+index 79ec151..0000000
+--- a/src/store/modules/asf.js
++++ /dev/null
+@@ -1,111 +0,0 @@
+-import * as humanizeDuration from 'humanize-duration';
+-import Vue from 'vue';
+-import * as http from '../../plugins/http';
+-import { getResponseBody } from '../../utils/swagger/parse';
+-
+-const humanizer = humanizeDuration.humanizer({
+-  language: 'shortEn',
+-  units: ['d', 'h', 'm', 's'],
+-  round: true,
+-  delimiter: ' ',
+-  languages: {
+-    shortEn: {
+-      d: () => 'd',
+-      h: () => 'h',
+-      m: () => 'm',
+-      s: () => 's',
+-    },
+-  },
+-});
+-
+-export const UPDATECHANNEL = {
+-  NONE: 0,
+-  STABLE: 1,
+-  PRERELEASE: 2,
+-};
+-
+-export const state = {
+-  memoryUsage: 0,
+-  startTime: null,
+-  buildVariant: null,
+-  version: null,
+-  uptime: '0s',
+-  updateChannel: 1,
+-  steamOwnerID: '0',
+-  headless: false,
+-  canUpdate: false,
+-  service: false,
+-  currencyCodes: {},
+-};
+-
+-export const mutations = {
+-  updateMemoryUsage: (state, memoryUsage) => (state.memoryUsage = memoryUsage),
+-  updateStartTime: (state, startTime) => (state.startTime = startTime),
+-  updateVersion: (state, version) => (state.version = version),
+-  updateBuildVariant: (state, buildVariant) => (state.buildVariant = buildVariant),
+-  updateBots: (state, bots) => (state.bots = bots),
+-  calculateUptime: state => {
+-    if (!state.startTime) return;
+-
+-    const timeDiff = Date.now() - state.startTime.getTime();
+-    state.uptime = (timeDiff > 0) ? humanizer(timeDiff) : Vue.i18n.translate('error');
+-  },
+-  updateUpdateChannel: (state, updateChannel) => (state.updateChannel = updateChannel),
+-  updateSteamOwnerID: (state, steamOwnerID) => (state.steamOwnerID = steamOwnerID),
+-  updateHeadless: (state, headless) => (state.headless = headless),
+-  updateCanUpdate: (state, canUpdate) => (state.canUpdate = canUpdate),
+-  updateService: (state, service) => (state.service = service),
+-  updateCurrencyCodes: (state, currencyCodes) => (state.currencyCodes = currencyCodes),
+-};
+-
+-export const actions = {
+-  init: async ({ dispatch, commit }) => {
+-    setInterval(() => commit('calculateUptime'), 1000);
+-    setInterval(() => dispatch('update'), 60000);
+-    dispatch('setCurrencyCodes');
+-  },
+-  onAuth: async ({ dispatch }) => {
+-    await dispatch('update');
+-  },
+-  update: async ({ dispatch, commit, rootGetters }) => {
+-    if (!rootGetters['auth/authenticated']) return;
+-
+-    try {
+-      const response = await http.get('asf');
+-      commit('updateMemoryUsage', response.MemoryUsage);
+-      commit('updateStartTime', new Date(response.ProcessStartTime));
+-      commit('updateVersion', response.Version);
+-      commit('updateBuildVariant', response.BuildVariant);
+-      commit('calculateUptime');
+-      commit('updateUpdateChannel', response.GlobalConfig.UpdateChannel);
+-      commit('updateSteamOwnerID', response.GlobalConfig.s_SteamOwnerID);
+-      commit('updateHeadless', response.GlobalConfig.Headless);
+-      commit('updateCanUpdate', response.CanUpdate);
+-      commit('updateService', response.Service);
+-    } catch (err) {
+-      dispatch('auth/updateStatus', '', { root: true });
+-    }
+-  },
+-  setCurrencyCodes: async ({ commit }) => {
+-    // Currency codes are the x-definition of the WalletCurrency enum of a bot, looked up through the response of GET /Api/Bot/{botNames}
+-    const { properties: { Result: bots } } = await getResponseBody('/Api/Bot/{botNames}');
+-    const codes = bots.additionalProperties.properties.WalletCurrency['x-definition'];
+-    commit('updateCurrencyCodes', codes);
+-  },
+-};
+-
+-export const getters = {
+-  memory: state => `${(state.memoryUsage / 1024).toFixed(2)} MB`,
+-  uptime: state => state.uptime,
+-  version: state => state.version,
+-  buildVariant: state => state.buildVariant,
+-  startTime: state => state.startTime,
+-  updateChannel: state => state.updateChannel,
+-  steamOwnerID: state => state.steamOwnerID,
+-  headless: state => state.headless,
+-  updatesEnabled: state => state.updateChannel !== 0,
+-  canUpdate: state => state.canUpdate,
+-  service: state => state.service,
+-  isRunningHeadless: state => state.headless || state.service,
+-  currencyCodes: state => state.currencyCodes,
+-};
 diff --git a/src/store/modules/auth.js b/src/store/modules/auth.js
-index 2f6acc3..43c9417 100644
+index 2f6acc3..fc73a9f 100644
 --- a/src/store/modules/auth.js
 +++ b/src/store/modules/auth.js
-@@ -15,6 +15,11 @@ function createDefer() {
+@@ -15,7 +15,17 @@ function createDefer() {
  
  const initializer = createDefer();
  
@@ -22935,10 +24010,19 @@ index 2f6acc3..43c9417 100644
 +let statusSequence = 0;
 +
  export const state = {
++  // Bumped whenever the credential/session changes (login,
++  // logout, password change, auth gained/lost). Polls capture it
++  // when issued and refuse to commit a response that was fetched
++  // under a previous session.
++  generation: 0,
    password: null,
    status: STATUS.NOT_CONNECTED,
-@@ -25,16 +30,20 @@ export const mutations = {
+   initialized: initializer.promise,
+@@ -23,18 +33,28 @@ export const state = {
+ 
+ export const mutations = {
    setPassword: (state, password) => {
++    state.generation += 1;
      state.password = password;
      authenticate(password);
 -    if (password) storage.set('ipc-password', password);
@@ -22948,8 +24032,14 @@ index 2f6acc3..43c9417 100644
 +    // read. It lives in memory for this tab session only; clear
 +    // the legacy stored copy wherever it still exists.
 +    storage.remove('ipc-password');
++  },
++  setStatus: (state, status) => {
++    const wasAuthenticated = state.status === STATUS.AUTHENTICATED;
++    const isAuthenticated = status === STATUS.AUTHENTICATED;
++    if (wasAuthenticated !== isAuthenticated) state.generation += 1;
++    state.status = status;
    },
-   setStatus: (state, status) => (state.status = status),
+-  setStatus: (state, status) => (state.status = status),
  };
  
  export const actions = {
@@ -22963,7 +24053,7 @@ index 2f6acc3..43c9417 100644
      await dispatch('updateStatus');
      initializer.resolve();
    },
-@@ -46,8 +55,25 @@ export const actions = {
+@@ -46,8 +66,25 @@ export const actions = {
      await state.initialized;
      return getters.status === STATUS.AUTHENTICATED;
    },
@@ -22990,11 +24080,18 @@ index 2f6acc3..43c9417 100644
      commit('setStatus', status);
    },
  };
+@@ -55,5 +92,6 @@ export const actions = {
+ export const getters = {
+   password: state => state.password,
+   authenticated: state => state.status === STATUS.AUTHENTICATED,
++  generation: state => state.generation,
+   status: state => state.status,
+ };
 diff --git a/src/store/modules/bots.js b/src/store/modules/bots.js
-index 8fcc50e..38fbd78 100644
+index 8fcc50e..12d30bc 100644
 --- a/src/store/modules/bots.js
 +++ b/src/store/modules/bots.js
-@@ -1,62 +1,232 @@
+@@ -1,62 +1,259 @@
 +import Vue from 'vue';
  import * as http from '../../plugins/http';
  import { Bot } from '../../models/Bot';
@@ -23010,6 +24107,11 @@ index 8fcc50e..38fbd78 100644
 +let fetchSequence = 0;
 +const committedSequences = {};
 +let updateBotsPromise = null;
++let updateBotsGeneration = null;
++
++function authGeneration(rootGetters) {
++  return (rootGetters && rootGetters['auth/generation']) || 0;
++}
 +
 +function nextFetchSequence() {
 +  fetchSequence += 1;
@@ -23103,7 +24205,13 @@ index 8fcc50e..38fbd78 100644
 +    // Callers that need the result (detectBots on the Welcome /
 +    // home route) await the SAME in-flight request instead of
 +    // reading a still-empty store and concluding "no bots".
-+    if (updateBotsPromise) return updateBotsPromise;
++    const generation = authGeneration(rootGetters);
++    // Share the in-flight poll only within the same auth
++    // generation: after a logout/login or password change the
++    // old request was issued with the old credential, and
++    // returning it would both commit its (stale-session) result
++    // and suppress the fresh fetch onAuth asked for.
++    if (updateBotsPromise && updateBotsGeneration === generation) return updateBotsPromise;
  
 -    try {
 -      const response = await http.get('bot/asf');
@@ -23113,9 +24221,15 @@ index 8fcc50e..38fbd78 100644
 -      dispatch('auth/updateStatus', '', { root: true });
 -    }
 +    const sequence = nextFetchSequence();
-+    updateBotsPromise = (async () => {
++    updateBotsGeneration = generation;
++    const promise = (async () => {
 +      try {
 +        const response = await http.get('bot/xrf');
++        // Session changed while fetching: this snapshot belongs
++        // to the previous login and must not commit over the new
++        // one (or repopulate the store after logout).
++        if (authGeneration(rootGetters) !== generation
++          || !rootGetters['auth/authenticated']) return false;
 +        const fresh = {};
 +        // Isolate malformed entries: one bad bot payload used to
 +        // throw inside forEach, fail the whole poll, and freeze
@@ -23176,15 +24290,25 @@ index 8fcc50e..38fbd78 100644
 +        if (!unchanged) commit('setBots', merged);
 +        return true;
 +      } catch (err) {
-+        dispatch('auth/updateStatus', '', { root: true });
++        // A failure from the previous session says nothing about
++        // the current one; do not probe/expire it on that basis.
++        if (authGeneration(rootGetters) === generation) {
++          dispatch('auth/updateStatus', '', { root: true });
++        }
 +        return false;
 +      } finally {
-+        updateBotsPromise = null;
++        if (updateBotsPromise === promise) {
++          updateBotsPromise = null;
++          updateBotsGeneration = null;
++        }
 +      }
 +    })();
++    updateBotsPromise = promise;
 +    return updateBotsPromise;
    },
-   async updateBot({ commit }, bot) {
+-  async updateBot({ commit }, bot) {
++  async updateBot({ commit, rootGetters }, bot) {
++    const generation = authGeneration(rootGetters);
      commit('updateBot', bot);
  
 +    const sequence = nextFetchSequence();
@@ -23192,6 +24316,7 @@ index 8fcc50e..38fbd78 100644
 -      const [response] = await http.get(`bot/${bot.name}`);
 -      commit('setBot', new Bot(response[bot.name]));
 +      const response = await http.get(`bot/${encodeURIComponent(bot.name)}`);
++      if (authGeneration(rootGetters) !== generation) return;
 +      if (!claimBotCommit(bot.name, sequence)) return;
 +      const data = response && response[bot.name];
 +      if (data && data.BotName) {
@@ -23382,10 +24507,10 @@ index 0bb898d..78d3f69 100644
    selectedBots: state => state.selectedBots,
    timestamps: state => state.timestamps,
 diff --git a/src/store/modules/storage.js b/src/store/modules/storage.js
-index 11ce0ec..46d45a1 100644
+index 11ce0ec..77faa50 100644
 --- a/src/store/modules/storage.js
 +++ b/src/store/modules/storage.js
-@@ -1,50 +1,182 @@
+@@ -1,50 +1,193 @@
  import * as http from '../../plugins/http';
  import * as storage from '../../utils/storage';
  
@@ -23420,11 +24545,22 @@ index 11ce0ec..46d45a1 100644
 +  };
 +}
 +
++let postChain = Promise.resolve();
++
 +function postSnapshot(state) {
-+  // Best effort: on the login page this 401s, local storage (with
-+  // its timestamp) already saved the choice, and the next load
-+  // re-posts the merged snapshot if local is newer.
-+  http.post('/storage/xrfui-settings', snapshot(state)).catch(() => {});
++  // Serialized: concurrent posts could land out of order (a slow
++  // first toggle resolving after the second), leaving the server
++  // with the older snapshot even though its timestamps are older
++  // - the endpoint replaces the whole value, it does not merge.
++  // Each queued post snapshots the state when it actually runs,
++  // so it always carries the newest choice. Best effort: on the
++  // login page this 401s, local storage (with its timestamp)
++  // already saved the choice, and the next load re-posts the
++  // merged snapshot if local is newer.
++  postChain = postChain
++    .then(() => http.post('/storage/xrfui-settings', snapshot(state)))
++    .catch(() => {});
++  return postChain;
 +}
 +
 +let accentPostTimer = null;
@@ -23598,79 +24734,50 @@ index 11ce0ec..46d45a1 100644
    darkMode: state => state.darkMode,
 +  accent: state => state.accent,
  };
-diff --git a/src/store/modules/asf.js b/src/store/modules/xrf.js
-similarity index 51%
-rename from src/store/modules/asf.js
-rename to src/store/modules/xrf.js
-index 79ec151..432bae4 100644
---- a/src/store/modules/asf.js
+diff --git a/src/store/modules/xrf.js b/src/store/modules/xrf.js
+new file mode 100644
+index 0000000..73db1dc
+--- /dev/null
 +++ b/src/store/modules/xrf.js
-@@ -1,28 +1,8 @@
--import * as humanizeDuration from 'humanize-duration';
- import Vue from 'vue';
+@@ -0,0 +1,127 @@
++import Vue from 'vue';
 +import { humanizeUptime } from '../../utils/humanizeDuration';
- import * as http from '../../plugins/http';
--import { getResponseBody } from '../../utils/swagger/parse';
- 
--const humanizer = humanizeDuration.humanizer({
--  language: 'shortEn',
--  units: ['d', 'h', 'm', 's'],
--  round: true,
--  delimiter: ' ',
--  languages: {
--    shortEn: {
--      d: () => 'd',
--      h: () => 'h',
--      m: () => 'm',
--      s: () => 's',
--    },
--  },
--});
--
--export const UPDATECHANNEL = {
--  NONE: 0,
--  STABLE: 1,
--  PRERELEASE: 2,
--};
++import * as http from '../../plugins/http';
++
 +let updateInFlight = false;
- 
- export const state = {
-   memoryUsage: 0,
-@@ -30,10 +10,8 @@ export const state = {
-   buildVariant: null,
-   version: null,
-   uptime: '0s',
--  updateChannel: 1,
-   steamOwnerID: '0',
-   headless: false,
--  canUpdate: false,
-   service: false,
-   currencyCodes: {},
- };
-@@ -43,54 +21,82 @@ export const mutations = {
-   updateStartTime: (state, startTime) => (state.startTime = startTime),
-   updateVersion: (state, version) => (state.version = version),
-   updateBuildVariant: (state, buildVariant) => (state.buildVariant = buildVariant),
--  updateBots: (state, bots) => (state.bots = bots),
-   calculateUptime: state => {
-     if (!state.startTime) return;
- 
-     const timeDiff = Date.now() - state.startTime.getTime();
--    state.uptime = (timeDiff > 0) ? humanizer(timeDiff) : Vue.i18n.translate('error');
++let updateGeneration = null;
++
++export const state = {
++  memoryUsage: 0,
++  startTime: null,
++  buildVariant: null,
++  version: null,
++  uptime: '0s',
++  steamOwnerID: '0',
++  headless: false,
++  service: false,
++  currencyCodes: {},
++};
++
++export const mutations = {
++  updateMemoryUsage: (state, memoryUsage) => (state.memoryUsage = memoryUsage),
++  updateStartTime: (state, startTime) => (state.startTime = startTime),
++  updateVersion: (state, version) => (state.version = version),
++  updateBuildVariant: (state, buildVariant) => (state.buildVariant = buildVariant),
++  calculateUptime: state => {
++    if (!state.startTime) return;
++
++    const timeDiff = Date.now() - state.startTime.getTime();
 +    state.uptime = (timeDiff > 0) ? humanizeUptime(timeDiff) : Vue.i18n.translate('error');
-   },
--  updateUpdateChannel: (state, updateChannel) => (state.updateChannel = updateChannel),
-   updateSteamOwnerID: (state, steamOwnerID) => (state.steamOwnerID = steamOwnerID),
-   updateHeadless: (state, headless) => (state.headless = headless),
--  updateCanUpdate: (state, canUpdate) => (state.canUpdate = canUpdate),
-   updateService: (state, service) => (state.service = service),
-   updateCurrencyCodes: (state, currencyCodes) => (state.currencyCodes = currencyCodes),
- };
- 
- export const actions = {
-   init: async ({ dispatch, commit }) => {
--    setInterval(() => commit('calculateUptime'), 1000);
--    setInterval(() => dispatch('update'), 60000);
++  },
++  updateSteamOwnerID: (state, steamOwnerID) => (state.steamOwnerID = steamOwnerID),
++  updateHeadless: (state, headless) => (state.headless = headless),
++  updateService: (state, service) => (state.service = service),
++  updateCurrencyCodes: (state, currencyCodes) => (state.currencyCodes = currencyCodes),
++};
++
++export const actions = {
++  init: async ({ dispatch, commit }) => {
 +    // Uptime/version polling pauses in a hidden tab (nothing is
 +    // on screen to update) and refreshes on return.
 +    setInterval(() => {
@@ -23685,51 +24792,53 @@ index 79ec151..432bae4 100644
 +        dispatch('update');
 +      }
 +    });
-     dispatch('setCurrencyCodes');
-   },
--  onAuth: async ({ dispatch }) => {
++    dispatch('setCurrencyCodes');
++  },
 +  onAuth: async ({ dispatch, state }) => {
-     await dispatch('update');
++    await dispatch('update');
 +    if (!Object.keys(state.currencyCodes).length) dispatch('setCurrencyCodes');
-   },
--  update: async ({ dispatch, commit, rootGetters }) => {
++  },
 +  update: async ({
 +    dispatch, commit, state, rootGetters,
 +  }) => {
-     if (!rootGetters['auth/authenticated']) return;
-+    if (updateInFlight) return;
++    if (!rootGetters['auth/authenticated']) return;
++    const generation = rootGetters['auth/generation'] || 0;
++    // Same auth-generation rule as the bots poll: an in-flight
++    // fetch from a previous session neither suppresses the fresh
++    // onAuth fetch nor commits over it.
++    if (updateInFlight && updateGeneration === generation) return;
 +    updateInFlight = true;
- 
-     try {
--      const response = await http.get('asf');
++    updateGeneration = generation;
++
++    try {
 +      const response = await http.get('xrf');
-       commit('updateMemoryUsage', response.MemoryUsage);
--      commit('updateStartTime', new Date(response.ProcessStartTime));
++      if ((rootGetters['auth/generation'] || 0) !== generation
++        || !rootGetters['auth/authenticated']) return;
++      commit('updateMemoryUsage', response.MemoryUsage);
 +      // A fresh Date object every poll invalidated uptime
 +      // watchers even when the process had not restarted.
 +      const startTime = new Date(response.ProcessStartTime);
 +      if (!state.startTime || state.startTime.getTime() !== startTime.getTime()) {
 +        commit('updateStartTime', startTime);
 +      }
-       commit('updateVersion', response.Version);
-       commit('updateBuildVariant', response.BuildVariant);
-       commit('calculateUptime');
--      commit('updateUpdateChannel', response.GlobalConfig.UpdateChannel);
-       commit('updateSteamOwnerID', response.GlobalConfig.s_SteamOwnerID);
-       commit('updateHeadless', response.GlobalConfig.Headless);
--      commit('updateCanUpdate', response.CanUpdate);
-       commit('updateService', response.Service);
-     } catch (err) {
-       dispatch('auth/updateStatus', '', { root: true });
++      commit('updateVersion', response.Version);
++      commit('updateBuildVariant', response.BuildVariant);
++      commit('calculateUptime');
++      commit('updateSteamOwnerID', response.GlobalConfig.s_SteamOwnerID);
++      commit('updateHeadless', response.GlobalConfig.Headless);
++      commit('updateService', response.Service);
++    } catch (err) {
++      if ((rootGetters['auth/generation'] || 0) === generation) {
++        dispatch('auth/updateStatus', '', { root: true });
++      }
 +    } finally {
-+      updateInFlight = false;
-     }
-   },
-   setCurrencyCodes: async ({ commit }) => {
--    // Currency codes are the x-definition of the WalletCurrency enum of a bot, looked up through the response of GET /Api/Bot/{botNames}
--    const { properties: { Result: bots } } = await getResponseBody('/Api/Bot/{botNames}');
--    const codes = bots.additionalProperties.properties.WalletCurrency['x-definition'];
--    commit('updateCurrencyCodes', codes);
++      if (updateGeneration === generation) {
++        updateInFlight = false;
++        updateGeneration = null;
++      }
++    }
++  },
++  setCurrencyCodes: async ({ commit }) => {
 +    try {
 +      // Currency codes are the x-definition of the WalletCurrency enum of a bot, looked up through the response of GET /Api/Bot/{botNames}
 +      // Loaded lazily: the swagger parser (and its lodash helpers)
@@ -23743,24 +24852,24 @@ index 79ec151..432bae4 100644
 +      // an unhandled rejection, and the next onAuth retries.
 +      console.warn(err.message);
 +    }
-   },
- };
- 
-@@ -100,11 +106,8 @@ export const getters = {
-   version: state => state.version,
-   buildVariant: state => state.buildVariant,
-   startTime: state => state.startTime,
--  updateChannel: state => state.updateChannel,
-   steamOwnerID: state => state.steamOwnerID,
-   headless: state => state.headless,
--  updatesEnabled: state => state.updateChannel !== 0,
--  canUpdate: state => state.canUpdate,
-   service: state => state.service,
-   isRunningHeadless: state => state.headless || state.service,
-   currencyCodes: state => state.currencyCodes,
++  },
++};
++
++export const getters = {
++  memory: state => `${(state.memoryUsage / 1024).toFixed(2)} MB`,
++  uptime: state => state.uptime,
++  version: state => state.version,
++  buildVariant: state => state.buildVariant,
++  startTime: state => state.startTime,
++  steamOwnerID: state => state.steamOwnerID,
++  headless: state => state.headless,
++  service: state => state.service,
++  isRunningHeadless: state => state.headless || state.service,
++  currencyCodes: state => state.currencyCodes,
++};
 diff --git a/src/style/_config-cards.scss b/src/style/_config-cards.scss
 new file mode 100644
-index 0000000..3d514aa
+index 0000000..dd277b4
 --- /dev/null
 +++ b/src/style/_config-cards.scss
 @@ -0,0 +1,713 @@
@@ -23913,7 +25022,7 @@ index 0000000..3d514aa
 +	}
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -24096,7 +25205,7 @@ index 0000000..3d514aa
 +	}
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -24158,7 +25267,7 @@ index 0000000..3d514aa
 +	width: 48px;
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -24318,7 +25427,7 @@ index 0000000..3d514aa
 +	}
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -24478,7 +25587,7 @@ index 0000000..3d514aa
 +	}
 +}
 diff --git a/src/style/_container.scss b/src/style/_container.scss
-index 1ce4eb8..9cd1036 100644
+index 1ce4eb8..82596a1 100644
 --- a/src/style/_container.scss
 +++ b/src/style/_container.scss
 @@ -1,15 +1,19 @@
@@ -24547,7 +25656,7 @@ index 1ce4eb8..9cd1036 100644
 +   bottom-center, follows scroll (user request 2026-12-11). */
 +.container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child,
 +.container:has(.config-editor) > .form-item > .button--confirm:first-child {
-+	bottom: 1.2rem;
++	bottom: calc(1.2rem + env(safe-area-inset-bottom, 0px));
 +	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 +	left: 50%;
 +	padding: 0.95em 2.6em;
@@ -24652,7 +25761,7 @@ index 1ce4eb8..9cd1036 100644
 +@media screen and (max-width: 700px) {
 +	.container:has(.config-editor) > .form-item .form-item__buttons > .button--confirm:first-child,
 +	.container:has(.config-editor) > .form-item > .button--confirm:first-child {
-+		bottom: 8.6rem;
++		bottom: calc(8.6rem + env(safe-area-inset-bottom, 0px));
 +	}
 +
 +	/* Sticky in-card buttons (bot config/create/copy) are not fixed
@@ -24915,7 +26024,7 @@ index 0807289..0fa050f 100644
 +}
 diff --git a/src/style/_mass-editor.scss b/src/style/_mass-editor.scss
 new file mode 100644
-index 0000000..8ad5afa
+index 0000000..db6047a
 --- /dev/null
 +++ b/src/style/_mass-editor.scss
 @@ -0,0 +1,853 @@
@@ -25015,7 +26124,7 @@ index 0000000..8ad5afa
 +	white-space: nowrap;
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -25167,7 +26276,7 @@ index 0000000..8ad5afa
 +	}
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -25246,7 +26355,7 @@ index 0000000..8ad5afa
 +	transition: border-color 0.15s, box-shadow 0.15s, opacity 0.15s;
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -25546,7 +26655,7 @@ index 0000000..8ad5afa
 +	}
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -25674,7 +26783,7 @@ index 0000000..8ad5afa
 +/* ---- Floating Back + Save pills ---- */
 +.mass-editor__applybar {
 +	align-items: center;
-+	bottom: 1.2rem;
++	bottom: calc(1.2rem + env(safe-area-inset-bottom, 0px));
 +	display: flex;
 +	gap: 0.75rem;
 +	left: 50%;
@@ -25683,7 +26792,7 @@ index 0000000..8ad5afa
 +	z-index: 200;
 +
 +	@media screen and (max-width: 700px) {
-+		bottom: 8.6rem;
++		bottom: calc(8.6rem + env(safe-area-inset-bottom, 0px));
 +	}
 +}
 +
@@ -25705,7 +26814,7 @@ index 0000000..8ad5afa
 +	}
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -25744,7 +26853,7 @@ index 0000000..8ad5afa
 +	}
 +
 +	&:focus-visible {
-+		outline: 2px solid var(--cfg-accent);
++		outline: 2px solid var(--accent-text);
 +		outline-offset: 2px;
 +	}
 +}
@@ -26129,10 +27238,10 @@ index 0000000..0d90425
 +}
 diff --git a/src/utils/botCreation.js b/src/utils/botCreation.js
 new file mode 100644
-index 0000000..0133002
+index 0000000..f0bb396
 --- /dev/null
 +++ b/src/utils/botCreation.js
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,243 @@
 +// Shared create/copy progress state: the bot must connect first
 +// (user rule), so both flows poll the registry while Steam Guard
 +// approval/code entry is pending, and cancelling deletes the
@@ -26151,6 +27260,9 @@ index 0000000..0133002
 +      codeRejected: false,
 +      rejectionsAtSubmit: null,
 +      cancelled: false,
++      cancelling: false,
++      cancelError: '',
++      cancelPostResolved: false,
 +      finished: false,
 +      postResolvedAt: null,
 +      creationStartedAt: null,
@@ -26182,6 +27294,9 @@ index 0000000..0133002
 +      this.creating = true;
 +      this.createError = '';
 +      this.cancelled = false;
++      this.cancelling = false;
++      this.cancelError = '';
++      this.cancelPostResolved = false;
 +      this.finished = false;
 +      this.postResolvedAt = null;
 +      this.creationStartedAt = Date.now();
@@ -26197,11 +27312,27 @@ index 0000000..0133002
 +      this.postResolvedAt = Date.now();
 +      if (this.cancelled) {
 +        // Cancel raced the creation POST and the POST won: delete
-+        // the bot the cancel already tried to remove.
-+        this.$http.del(`bot/${encodeURIComponent(this.pendingName)}`).catch(() => {});
++        // the bot the cancel already tried to remove. While the
++        // cancel's own delete is in flight, let it re-delete
++        // after it lands instead of firing a duplicate.
++        if (this.cancelling) {
++          this.cancelPostResolved = true;
++          return;
++        }
++        this.deletePendingBot();
 +        return;
 +      }
 +      this.pollCreation();
++    },
++    // Fire-and-forget deletes used to swallow failures whole: the
++    // modal closed as if cancelled while the half-created bot
++    // stayed on the server. Surface the failure instead.
++    deletePendingBot() {
++      const name = this.pendingName;
++      return this.$http.del(`bot/${encodeURIComponent(name)}`).catch(err => {
++        this.$error(`${this.$t('bot-create-cancel-failed', { name })} ${err.message}`);
++        throw err;
++      });
 +    },
 +    creationPostFailed(err) {
 +      if (!this.cancelled) {
@@ -26255,7 +27386,7 @@ index 0000000..0133002
 +      // server-side so no half-created bot is left behind.
 +      if (this.creationStartedAt && Date.now() - this.creationStartedAt > CREATION_TIMEOUT_MS) {
 +        this.cancelled = true;
-+        this.$http.del(`bot/${encodeURIComponent(this.pendingName)}`).catch(() => {});
++        this.deletePendingBot().catch(() => {});
 +        this.failCreation(this.$t('bot-create-timeout'));
 +        return;
 +      }
@@ -26287,7 +27418,7 @@ index 0000000..0133002
 +      if (this.creationComplete()) return;
 +      this.cancelled = true;
 +      this.stopPolling();
-+      this.$http.del(`bot/${encodeURIComponent(this.pendingName)}`).catch(() => {});
++      this.deletePendingBot().catch(() => {});
 +    },
 +    async submitCode() {
 +      if (!this.guardCode || this.codeSubmitting || !this.pendingName) return;
@@ -26308,20 +27439,43 @@ index 0000000..0133002
 +        this.codeSubmitting = false;
 +      }
 +    },
-+    cancelCreate() {
++    async cancelCreate() {
 +      // Deleting the bot server-side aborts the creation, so the
-+      // bot is simply never added. Fire and forget: the server
-+      // removes the bot from its registry first thing, but the
-+      // call itself can take a while to return while a
-+      // Guard-waiting logon unwinds.
++      // bot is simply never added. Await the delete (it can take
++      // a while while a Guard-waiting logon unwinds, hence the
++      // cancelling state) instead of closing on a fire-and-forget
++      // call whose failure left the bot behind with no sign.
++      if (this.cancelling) return;
 +      if (this.creationComplete()) {
 +        this.finishCreate();
 +        return;
 +      }
++      this.cancelling = true;
++      this.cancelError = '';
 +      this.cancelled = true;
 +      this.stopPolling();
-+      this.$http.del(`bot/${encodeURIComponent(this.pendingName)}`).catch(() => {});
-+      this.$parent.close(true);
++      try {
++        await this.$http.del(`bot/${encodeURIComponent(this.pendingName)}`);
++        if (this.cancelPostResolved) {
++          // The creation POST landed after our delete started:
++          // delete again so the bot it created does not survive.
++          this.cancelPostResolved = false;
++          await this.$http.del(`bot/${encodeURIComponent(this.pendingName)}`);
++        }
++        this.$parent.close(true);
++      } catch (err) {
++        // Still connecting on the server: stay in the progress
++        // view, say so, and resume polling so the Guard flow (or
++        // a second Cancel) can continue.
++        this.cancelled = false;
++        this.cancelling = false;
++        this.cancelPostResolved = false;
++        this.cancelError = `${this.$t('bot-create-cancel-failed', { name: this.pendingName })} ${err.message}`;
++        if (this.creating && !this.pollTimer) {
++          this.pollTimer = setInterval(() => this.pollCreation(), 2000);
++        }
++        this.pollCreation();
++      }
 +    },
 +    stopPolling() {
 +      if (this.pollTimer) {
@@ -26659,10 +27813,10 @@ index 9ecd8e2..9585e3a 100644
  };
 diff --git a/src/utils/configDraft.js b/src/utils/configDraft.js
 new file mode 100644
-index 0000000..29b3165
+index 0000000..fb980fa
 --- /dev/null
 +++ b/src/utils/configDraft.js
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,59 @@
 +// In-memory drafts for the hash/encrypt detour: clicking the key
 +// icon routes away from the config editor, which used to discard
 +// every unsaved edit on the page. The editor stashes its model here
@@ -26684,11 +27838,25 @@ index 0000000..29b3165
 +  drafts.delete(key);
 +}
 +
-+export function stashDraft(key, model) {
++export function stashDraft(key, model, baseSnapshot) {
 +  deleteDraft(key);
 +  const timer = setTimeout(() => drafts.delete(key), DRAFT_TTL_MS);
++  if (timer && typeof timer.unref === 'function') timer.unref();
++  // The base snapshot (the server config the edits were made
++  // against) travels with the draft. Restoring only the model
++  // and re-basing it on whatever the server holds on return
++  // made the save-time conflict check compare the server with
++  // itself, so a change saved elsewhere during the detour was
++  // silently overwritten by the restored draft.
++  let base;
++  if (typeof baseSnapshot === 'string' && baseSnapshot) {
++    try { base = JSON.parse(baseSnapshot); } catch (err) { base = undefined; }
++  } else if (baseSnapshot && typeof baseSnapshot === 'object') {
++    base = JSON.parse(JSON.stringify(baseSnapshot));
++  }
 +  drafts.set(key, {
 +    model: JSON.parse(JSON.stringify(model)),
++    base,
 +    expiresAt: Date.now() + DRAFT_TTL_MS,
 +    timer,
 +  });
@@ -26698,7 +27866,7 @@ index 0000000..29b3165
 +  const entry = drafts.get(key);
 +  deleteDraft(key);
 +  if (!entry || entry.expiresAt <= Date.now()) return undefined;
-+  return entry.model;
++  return { model: entry.model, base: entry.base };
 +}
 +
 +export function clearDraft(key) {
@@ -27319,6 +28487,56 @@ index db02699..2ca0e2a 100644
 +export default async function loadParameterDescriptions() {
 +  return parameterDescriptions;
  }
+diff --git a/src/utils/mobileViewport.js b/src/utils/mobileViewport.js
+new file mode 100644
+index 0000000..349c147
+--- /dev/null
++++ b/src/utils/mobileViewport.js
+@@ -0,0 +1,44 @@
++import { formatCompactDuration } from './humanizeDuration';
++
++// Reactive <=700px viewport flag for the compact duration form
++// (desktop "1Day 2Hour 3Min", mobile "1D 2H 3M", never seconds).
++// formatCompactDuration reads matchMedia at call time, but a
++// computed property does not re-evaluate when the window crosses
++// the breakpoint (resize / rotate), so the long form stuck on a
++// phone-width window and vice versa. Components using this mixin
++// re-render on the media-query change instead.
++export default {
++  data() {
++    return {
++      isMobileViewport: typeof window !== 'undefined' && !!window.matchMedia
++        && window.matchMedia('(max-width: 700px)').matches,
++    };
++  },
++  created() {
++    if (typeof window === 'undefined' || !window.matchMedia) return;
++    this._mobileViewportQuery = window.matchMedia('(max-width: 700px)');
++    this._mobileViewportChange = event => {
++      this.isMobileViewport = event.matches;
++    };
++    if (this._mobileViewportQuery.addEventListener) {
++      this._mobileViewportQuery.addEventListener('change', this._mobileViewportChange);
++    } else if (this._mobileViewportQuery.addListener) {
++      this._mobileViewportQuery.addListener(this._mobileViewportChange);
++    }
++  },
++  beforeDestroy() {
++    if (!this._mobileViewportQuery || !this._mobileViewportChange) return;
++    if (this._mobileViewportQuery.removeEventListener) {
++      this._mobileViewportQuery.removeEventListener('change', this._mobileViewportChange);
++    } else if (this._mobileViewportQuery.removeListener) {
++      this._mobileViewportQuery.removeListener(this._mobileViewportChange);
++    }
++    this._mobileViewportQuery = null;
++    this._mobileViewportChange = null;
++  },
++  methods: {
++    formatCompactDurationReactive(seconds) {
++      return formatCompactDuration(seconds, !this.isMobileViewport);
++    },
++  },
++};
 diff --git a/src/utils/parameterDescriptions.js b/src/utils/parameterDescriptions.js
 new file mode 100644
 index 0000000..c7392a7
@@ -28729,7 +29947,7 @@ index 45901f5..2d10734 100644
  </script>
 diff --git a/src/views/Config.vue b/src/views/Config.vue
 new file mode 100644
-index 0000000..e2a7d0a
+index 0000000..438b8c2
 --- /dev/null
 +++ b/src/views/Config.vue
 @@ -0,0 +1,160 @@
@@ -28880,10 +30098,10 @@ index 0000000..e2a7d0a
 +  }
 +
 +  .config-merged__save {
-+    bottom: 1.2rem;
++    bottom: calc(1.2rem + env(safe-area-inset-bottom, 0px));
 +
 +    @media screen and (max-width: 700px) {
-+      bottom: 8.6rem;
++      bottom: calc(8.6rem + env(safe-area-inset-bottom, 0px));
 +    }
 +    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 +    left: 50%;
@@ -28907,7 +30125,7 @@ index a6e3a40..67fbe8a 100644
    export default {
      name: 'Log',
 diff --git a/src/views/MassEditor.vue b/src/views/MassEditor.vue
-index d7afd61..cdbd4d4 100644
+index d7afd61..1dc1883 100644
 --- a/src/views/MassEditor.vue
 +++ b/src/views/MassEditor.vue
 @@ -1,74 +1,109 @@
@@ -29084,7 +30302,7 @@ index d7afd61..cdbd4d4 100644
      data() {
        return {
          loading: true,
-@@ -102,43 +154,100 @@
+@@ -102,43 +154,113 @@
          descriptions: {},
          categories: botCategories,
          config: {},
@@ -29097,6 +30315,7 @@ index d7afd61..cdbd4d4 100644
 +        loadStarted: false,
 +        loadAttempts: 0,
 +        loadRetryTimer: null,
++        deletedLoadRetries: 0,
 +        saving: false,
 +        savingCount: 0,
 +        savedConfig: false,
@@ -29165,8 +30384,20 @@ index d7afd61..cdbd4d4 100644
 +          // loading-flag check never loaded if the empty state had
 +          // already been shown.
 +          if (!this.bots.length) {
++            // Every bot went away (possibly the one the load is
++            // reading): cancel any pending error retry and show
++            // the empty state instead of spinning / erroring over
++            // bots that no longer exist. An in-flight load checks
++            // for its bot again when it settles (below) and
++            // discards itself; the next bot to appear loads fresh
++            // because loadStarted is cleared there / here when no
++            // load is running.
++            if (this.loadRetryTimer) clearTimeout(this.loadRetryTimer);
++            this.loadRetryTimer = null;
++            this.loadError = '';
++            this.loadAttempts = 0;
 +            this.noBotsFound = true;
-+            if (!this.loadStarted) this.loading = false;
++            this.loading = false;
 +          } else if (this.loadError) {
 +            // Bounded backoff/manual retry own recovery now; the
 +            // 2.5s bots poll must not hammer a failing load.
@@ -29199,7 +30430,7 @@ index d7afd61..cdbd4d4 100644
          return function(a, b) {
            return a.name - b.name;
          };
-@@ -160,18 +269,59 @@
+@@ -160,18 +282,122 @@
            return 1;
          };
        },
@@ -29207,8 +30438,14 @@ index d7afd61..cdbd4d4 100644
 +        if (this.loadRetryTimer) clearTimeout(this.loadRetryTimer);
 +        this.loadRetryTimer = null;
 +        this.loadAttempts = 0;
++        this.deletedLoadRetries = 0;
 +        this.loadError = '';
 +        this.loadStarted = false;
++        if (!this.bots.length) {
++          this.noBotsFound = true;
++          this.loading = false;
++          return;
++        }
 +        this.loading = true;
 +        this.loadBotConfig();
 +      },
@@ -29220,6 +30457,12 @@ index d7afd61..cdbd4d4 100644
 +        this.loadRetryTimer = setTimeout(() => {
 +          this.loadRetryTimer = null;
 +          this.loadError = '';
++          if (!this.bots.length) {
++            this.loadStarted = false;
++            this.noBotsFound = true;
++            this.loading = false;
++            return;
++          }
 +          this.loading = true;
 +          this.loadBotConfig();
 +        }, delay);
@@ -29261,16 +30504,67 @@ index d7afd61..cdbd4d4 100644
 +          ]);
 +        } catch (err) {
 +          this.loadStarted = false;
++          // The bot this load was reading was deleted mid-fetch:
++          // that is not a load failure to back off from, the next
++          // bot in the poll is a perfectly good schema source.
++          // Retry from it at once (bounded, so a farm being
++          // emptied bot by bot cannot loop this forever) instead
++          // of sitting on the error/spinner until the backoff
++          // retries happen to land on a live bot.
++          if (!this.bots.some(bot => bot.name === firstBot.name)) {
++            if (this.bots.length && this.deletedLoadRetries < 5) {
++              this.deletedLoadRetries += 1;
++              this.loading = true;
++              await this.loadBotConfig();
++              return;
++            }
++            if (!this.bots.length) {
++              this.noBotsFound = true;
++              this.loading = false;
++              return;
++            }
++          }
 +          this.loading = false;
 +          this.loadAttempts += 1;
 +          this.loadError = err.message;
 +          this.scheduleLoadRetry();
 +          return;
 +        }
++
++        if (!model || typeof model !== 'object' || !fields || typeof fields !== 'object') {
++          this.loadStarted = false;
++          this.loading = false;
++          this.loadAttempts += 1;
++          this.loadError = this.$t('mass-editor-load-error');
++          this.scheduleLoadRetry();
++          return;
++        }
++
++        // Deleted while the fetch was in flight but it still
++        // resolved: its model is not a live bot's defaults any
++        // more. Reload from a bot that exists, or show the empty
++        // state (clearing loadStarted so the next bot to appear
++        // triggers a fresh load instead of a stuck editor).
++        if (!this.bots.some(bot => bot.name === firstBot.name)) {
++          this.loadStarted = false;
++          if (this.bots.length && this.deletedLoadRetries < 5) {
++            this.deletedLoadRetries += 1;
++            this.loading = true;
++            await this.loadBotConfig();
++          } else if (!this.bots.length) {
++            this.noBotsFound = true;
++            this.loading = false;
++          } else {
++            this.loading = false;
++            this.loadError = this.$t('mass-editor-load-error');
++            this.scheduleLoadRetry();
++          }
++          return;
++        }
  
          Object.keys(model).forEach(key => {
            if (key.startsWith('s_')) delete model[key.substr(2)];
-@@ -185,17 +335,36 @@
+@@ -185,17 +411,37 @@
            SteamParentalCode: { placeholder: this.$t('keep-unchanged') },
          };
  
@@ -29297,6 +30591,7 @@ index d7afd61..cdbd4d4 100644
 +        this.syncGamesPickerBot();
          this.noBotsFound = false;
 +        this.loadAttempts = 0;
++        this.deletedLoadRetries = 0;
 +        this.loadError = '';
          this.loading = false;
        },
@@ -29313,7 +30608,7 @@ index d7afd61..cdbd4d4 100644
        updateSelectedBots(bot) {
          const selectedBotNames = this.selectedBots.map(bot => bot.name);
          if (selectedBotNames.includes(bot.name)) {
-@@ -204,76 +373,191 @@
+@@ -204,76 +450,205 @@
            this.selectedBots.push(bot);
          }
        },
@@ -29322,7 +30617,9 @@ index d7afd61..cdbd4d4 100644
 +      // the ones the search had hidden. Existing selections
 +      // outside the filter are kept.
 +      selectAllBots(filtered) {
-+        const pool = Array.isArray(filtered) && filtered.length ? filtered : this.bots;
++        // An empty filter result is a real (empty) scope: select
++        // none. Only a missing/non-array argument means "all".
++        const pool = Array.isArray(filtered) ? filtered : this.bots;
 +        const names = new Set(this.selectedBots.map(bot => bot.name));
 +        this.selectedBots = [
 +          ...this.selectedBots,
@@ -29330,7 +30627,9 @@ index d7afd61..cdbd4d4 100644
 +        ];
 +      },
 +      deselectAllBots(filtered) {
-+        if (!Array.isArray(filtered) || !filtered.length || filtered.length === this.bots.length) {
++        // Same empty-scope rule as select: deselecting an empty
++        // filter removes none, never the whole selection.
++        if (!Array.isArray(filtered)) {
 +          this.selectedBots = [];
 +          return;
 +        }
@@ -29427,7 +30726,7 @@ index d7afd61..cdbd4d4 100644
 +          this.$error(this.$t('config-invalid-values'));
 +          this.scrollToCard('mass-editor-values');
 +          return;
-         }
++        }
 +
 +        if (this.$refs.values && !this.$refs.values.validate()) {
 +          this.$error(this.$t('config-invalid-values'));
@@ -29449,6 +30748,9 @@ index d7afd61..cdbd4d4 100644
 +        // change what this save writes or how it reports.
 +        const bots = [...this.selectedBots];
 +        const config = JSON.parse(JSON.stringify(this.config));
++        const configText = JSON.stringify(config);
++        const botNamesText = JSON.stringify(bots.map(bot => bot.name));
++        const propertyNamesText = JSON.stringify(this.selectedProperties.map(property => property.paramName));
 +        const propertyCount = this.selectedProperties.length;
 +
 +        this.saving = true;
@@ -29479,12 +30781,19 @@ index d7afd61..cdbd4d4 100644
 +        } finally {
 +          this.saving = false;
 +          this.savingCount = 0;
-+        }
+         }
 +
 +        if (failures) this.$error(this.$t('mass-editor-check-partial', { n: failures, m: bots.length }));
 +        else if (this.savedConfig) this.$success(this.$t('mass-editor-check-saved', { n: bots.length }));
 +        else this.$info(this.$t('mass-editor-check-not-saved', { n: propertyCount, m: bots.length }));
-+        if (!failures) this.dirty = false;
++        // Edits made while the save was in flight were not part
++        // of the snapshot it wrote: they stay dirty (and keep the
++        // leave guard armed) instead of being marked saved.
++        if (!failures) {
++          this.dirty = JSON.stringify(this.config) !== configText
++            || JSON.stringify(this.selectedBots.map(bot => bot.name)) !== botNamesText
++            || JSON.stringify(this.selectedProperties.map(property => property.paramName)) !== propertyNamesText;
++        }
 +
 +        this.savedConfig = false;
        },
@@ -30467,10 +31776,10 @@ index 0000000..8b7ea53
 +</style>
 diff --git a/src/views/XRFConfig.vue b/src/views/XRFConfig.vue
 new file mode 100644
-index 0000000..fb32caf
+index 0000000..f30a498
 --- /dev/null
 +++ b/src/views/XRFConfig.vue
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,321 @@
 +<template>
 +  <main class="main-container main-container--fullheight">
 +    <div class="container">
@@ -30606,7 +31915,7 @@ index 0000000..fb32caf
 +      },
 +      stashUnsavedDraft() {
 +        if (this.loading || !this.isLoaded) return;
-+        if (this.hasUnsavedChanges()) stashDraft('global', this.model);
++        if (this.hasUnsavedChanges()) stashDraft('global', this.model, this.loadedSnapshot);
 +        else clearDraft('global');
 +      },
 +      async loadConfig() {
@@ -30640,7 +31949,13 @@ index 0000000..fb32caf
 +          this.loadedSnapshot = JSON.stringify(model);
 +
 +          const draft = takeDraft('global');
-+          if (draft) this.model = { ...this.model, ...draft };
++          if (draft) {
++            this.model = { ...this.model, ...draft.model };
++            // Conflict base stays the snapshot the edits were
++            // made against (see BotConfig): a server change made
++            // during the detour must not be silently overwritten.
++            if (draft.base) this.loadedSnapshot = JSON.stringify(draft.base);
++          }
 +
 +          // if we got routed to xrf-config with params, we propably
 +          // came from PasswordHash.vue and want to set ipc data from params
@@ -30767,7 +32082,7 @@ index 0000000..fb32caf
 +          // restart below replaces the page, so stash those edits
 +          // as a draft instead of dropping them with the reload.
 +          this.dirty = !isSameConfig(this.model, snapshot, { exact: true });
-+          if (this.dirty) stashDraft('global', this.model);
++          if (this.dirty) stashDraft('global', this.model, snapshotText);
 +          this.$info(this.$t('restart-initiated'));
 +          this.$router.push({ name: 'setup', params: { restart: true } });
 +          return 'saved';
@@ -30787,7 +32102,7 @@ index 0000000..fb32caf
 +  };
 +</script>
 diff --git a/src/views/modals/Bot.vue b/src/views/modals/Bot.vue
-index 15878f1..9bc536e 100644
+index 15878f1..894e52b 100644
 --- a/src/views/modals/Bot.vue
 +++ b/src/views/modals/Bot.vue
 @@ -3,9 +3,9 @@
@@ -30841,7 +32156,7 @@ index 15878f1..9bc536e 100644
    import { mapGetters } from 'vuex';
 -  import humanizeDuration from 'humanize-duration';
 -  import getLocaleForHD from '../../utils/getLocaleForHD';
-+  import { formatCompactDuration } from '../../utils/humanizeDuration';
++  import mobileViewport from '../../utils/mobileViewport';
    import BotAction from '../../components/Bot/Action.vue';
    import BotFarmingInfo from '../../components/Bot/FarmingInfo.vue';
    import BotGames from '../../components/Bot/Games.vue';
@@ -30855,7 +32170,7 @@ index 15878f1..9bc536e 100644
      components: {
        BotAction, BotFarmingInfo, BotGames, BotLink,
      },
-+    mixins: [lifecycleAction, botModal],
++    mixins: [lifecycleAction, botModal, mobileViewport],
      computed: {
        ...mapGetters({
 -        isRunningHeadless: 'asf/isRunningHeadless',
@@ -30868,7 +32183,7 @@ index 15878f1..9bc536e 100644
          if (this.bot.status !== 'farming') return '-';
 -        const language = getLocaleForHD();
 -        return humanizeDuration(this.bot.timeRemainingSeconds * 1000, { language });
-+        return formatCompactDuration(this.bot.timeRemainingSeconds);
++        return this.formatCompactDurationReactive(this.bot.timeRemainingSeconds);
        },
        gamesRemaining() {
          if (this.bot.status !== 'farming') return '-';
@@ -31617,7 +32932,7 @@ index 6f74261..00dbb04 100644
            this.resetting = false;
            this.state = 'input';
 diff --git a/src/views/modals/BotConfig.vue b/src/views/modals/BotConfig.vue
-index 35922a2..a40ce19 100644
+index 35922a2..ebfab1b 100644
 --- a/src/views/modals/BotConfig.vue
 +++ b/src/views/modals/BotConfig.vue
 @@ -1,30 +1,62 @@
@@ -31717,7 +33032,7 @@ index 35922a2..a40ce19 100644
 +      if ((to.name === 'password-encrypt' || to.name === 'setup') && this.loadedBotName) {
 +        // Only a dirty model is stashed: an unchanged draft would
 +        // still hold the bot's secrets for no reason.
-+        if (this.hasUnsavedChanges()) stashDraft(`bot:${this.loadedBotName}`, this.model);
++        if (this.hasUnsavedChanges()) stashDraft(`bot:${this.loadedBotName}`, this.model, this.loadedSnapshot);
 +        else clearDraft(`bot:${this.loadedBotName}`);
 +        next();
 +        return;
@@ -31748,7 +33063,7 @@ index 35922a2..a40ce19 100644
          fields: [],
          model: {},
          categories: botCategories,
-@@ -56,48 +126,95 @@
+@@ -56,48 +126,102 @@
      },
      computed: {
        ...mapGetters({
@@ -31852,11 +33167,18 @@ index 35922a2..a40ce19 100644
 +          this.loadedSnapshot = JSON.stringify(model);
 +
 +          const draft = takeDraft(`bot:${botName}`);
-+          if (draft) this.model = { ...this.model, ...draft };
++          if (draft) {
++            this.model = { ...this.model, ...draft.model };
++            // Keep the snapshot the edits were made against as
++            // the conflict base: if the server copy moved during
++            // the hash/encrypt/auth detour, Save must refuse
++            // instead of overwriting that change.
++            if (draft.base) this.loadedSnapshot = JSON.stringify(draft.base);
++          }
  
            // if we got routed to bot-config with params, we propably
            // came from PasswordEncrypt.vue and want to set password data from params
-@@ -111,8 +228,12 @@
+@@ -111,8 +235,12 @@
              }
            }
  
@@ -31870,7 +33192,7 @@ index 35922a2..a40ce19 100644
              SteamLogin: { placeholder: this.$t('keep-unchanged') },
              SteamPassword: { placeholder: this.$t('keep-unchanged') },
              SteamParentalCode: { placeholder: this.$t('keep-unchanged') },
-@@ -128,34 +249,113 @@
+@@ -128,34 +256,113 @@
  
            // Sort the config properties alphabetically to make them easier to find when not using config categories
            if (!this.displayCategories) this.fields = this.fields.sort((a, b) => a.paramName.localeCompare(b.paramName));
@@ -31994,7 +33316,7 @@ index 35922a2..a40ce19 100644
          } catch (err) {
            this.$error(err.message);
          } finally {
-@@ -163,7 +363,8 @@
+@@ -163,7 +370,8 @@
          }
        },
        async onDownload() {
@@ -32004,7 +33326,7 @@ index 35922a2..a40ce19 100644
        },
      },
    };
-@@ -173,4 +374,15 @@
+@@ -173,4 +381,15 @@
    .main-container--bot-config {
      max-width: 1000px;
    }
@@ -32021,10 +33343,10 @@ index 35922a2..a40ce19 100644
 +  }
  </style>
 diff --git a/src/views/modals/BotCopy.vue b/src/views/modals/BotCopy.vue
-index 45d2298..fa21eaf 100644
+index 45d2298..559e3e5 100644
 --- a/src/views/modals/BotCopy.vue
 +++ b/src/views/modals/BotCopy.vue
-@@ -2,20 +2,58 @@
+@@ -2,20 +2,59 @@
    <main v-if="bot" class="main-container main-container--bot-copy">
      <h2 class="title">{{ $t('bot-new') }}</h2>
  
@@ -32053,11 +33375,12 @@ index 45d2298..fa21eaf 100644
 +            <span v-else>{{ $t('bot-create-code-submit') }}</span>
            </button>
  
-+          <button class="button button--cancel pull-right" @click="cancelCreate">{{ $t('cancel') }}</button>
++          <button class="button button--cancel pull-right" :disabled="cancelling" @click="cancelCreate">{{ $t('cancel') }}</button>
 +        </div>
 +      </div>
 +
-+      <p v-if="codeRejected" class="bot-create-progress__error">{{ $t('bot-create-code-incorrect') }}</p>
++      <p v-if="cancelError" class="bot-create-progress__error">{{ cancelError }}</p>
++      <p v-else-if="codeRejected" class="bot-create-progress__error">{{ $t('bot-create-code-incorrect') }}</p>
 +      <p v-else-if="codeSent" class="bot-create-progress__info">{{ $t('bot-create-code-sent') }}</p>
 +      <p v-else-if="awaitingApproval" class="bot-create-progress__info">{{ $t('bot-create-approval-or-code') }}</p>
 +    </div>
@@ -32090,7 +33413,7 @@ index 45d2298..fa21eaf 100644
            </router-link>
          </div>
        </div>
-@@ -26,14 +64,29 @@
+@@ -26,14 +65,29 @@
  <script>
    import { mapGetters } from 'vuex';
    import ConfigEditor from '../../components/Config/Editor.vue';
@@ -32122,7 +33445,7 @@ index 45d2298..fa21eaf 100644
      data() {
        const fields = [
          {
-@@ -48,23 +101,22 @@
+@@ -48,23 +102,22 @@
            param: 'SteamLogin',
            paramName: 'SteamLogin',
            type: 'string',
@@ -32149,7 +33472,7 @@ index 45d2298..fa21eaf 100644
        };
      },
      computed: {
-@@ -72,56 +124,117 @@
+@@ -72,56 +125,117 @@
          displayCategories: 'settings/displayCategories',
          bots: 'bots/bots',
        }),
@@ -32289,7 +33612,7 @@ index 45d2298..fa21eaf 100644
          }
        },
      },
-@@ -137,4 +250,33 @@
+@@ -137,4 +251,33 @@
      text-align: center;
      margin-bottom: 2em;
    }
@@ -32324,10 +33647,10 @@ index 45d2298..fa21eaf 100644
 +
  </style>
 diff --git a/src/views/modals/BotCreate.vue b/src/views/modals/BotCreate.vue
-index 2e00f9c..e06e611 100644
+index 2e00f9c..1c2fec5 100644
 --- a/src/views/modals/BotCreate.vue
 +++ b/src/views/modals/BotCreate.vue
-@@ -2,23 +2,59 @@
+@@ -2,23 +2,60 @@
    <main class="main-container main-container--bot-create">
      <h2 class="title">{{ $t('bot-new') }}</h2>
  
@@ -32361,11 +33684,12 @@ index 2e00f9c..e06e611 100644
 -          <button class="button button--link pull-right" @click="onDownload">
 -            {{ $t('download-raw-config') }}
 -          </button>
-+          <button class="button button--cancel pull-right" @click="cancelCreate">{{ $t('cancel') }}</button>
++          <button class="button button--cancel pull-right" :disabled="cancelling" @click="cancelCreate">{{ $t('cancel') }}</button>
 +        </div>
 +      </div>
 +
-+      <p v-if="codeRejected" class="bot-create-progress__error">{{ $t('bot-create-code-incorrect') }}</p>
++      <p v-if="cancelError" class="bot-create-progress__error">{{ cancelError }}</p>
++      <p v-else-if="codeRejected" class="bot-create-progress__error">{{ $t('bot-create-code-incorrect') }}</p>
 +      <p v-else-if="codeSent" class="bot-create-progress__info">{{ $t('bot-create-code-sent') }}</p>
 +      <p v-else-if="awaitingApproval" class="bot-create-progress__info">{{ $t('bot-create-approval-or-code') }}</p>
 +    </div>
@@ -32398,7 +33722,7 @@ index 2e00f9c..e06e611 100644
          </div>
        </div>
      </div>
-@@ -28,62 +64,89 @@
+@@ -28,62 +65,89 @@
  <script>
    import { mapGetters } from 'vuex';
    import ConfigEditor from '../../components/Config/Editor.vue';
@@ -32526,7 +33850,7 @@ index 2e00f9c..e06e611 100644
          const { Name: name, ...config } = JSON.parse(JSON.stringify(this.model));
  
          if (!name) {
-@@ -91,8 +154,13 @@
+@@ -91,8 +155,13 @@
            return;
          }
  
@@ -32542,7 +33866,7 @@ index 2e00f9c..e06e611 100644
            return;
          }
  
-@@ -101,29 +169,95 @@
+@@ -101,29 +170,95 @@
            return;
          }
  

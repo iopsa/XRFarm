@@ -1196,7 +1196,7 @@ fn pics_owned_inner(
                         .collect(),
                     None => std::collections::HashMap::new(),
                 };
-            eprintln!(
+            crate::log_line!(
                 "AppID names: {} from cache, {} requested from Steam",
                 snapshot.len(),
                 to_fetch.len()
@@ -1221,7 +1221,7 @@ fn pics_owned_inner(
                     .map(|(_, ty)| ty.is_empty() || ty.eq_ignore_ascii_case("game"))
                     .unwrap_or(true)
             });
-            eprintln!(
+            crate::log_line!(
                 "owned games list: {} games kept, {} non-game entries (DLC/tool/etc.) filtered out",
                 named.len(),
                 before - named.len()
@@ -2152,7 +2152,7 @@ impl SteamClient for SteamKitClient {
                                         .and_then(|held| held.clone())
                                         .is_some()
                                 {
-                                    eprintln!(
+                                    crate::log_line!(
                                         "auth session for {}: logon completed with the Guard code submitted during the approval wait (session restarted to use it)",
                                         login_owned
                                     );
@@ -2175,7 +2175,7 @@ impl SteamClient for SteamKitClient {
                                 // session.
                                 if cancel.is_cancelled() && session_restarts < 3 {
                                     session_restarts += 1;
-                                    eprintln!(
+                                    crate::log_line!(
                                         "auth session for {}: a Guard code was submitted during the device-confirmation wait; restarting the auth session so the code is used",
                                         login_owned
                                     );
@@ -2789,7 +2789,7 @@ impl SteamClient for SteamKitClient {
                 Some((true, _))
             )
         {
-            eprintln!("games-played send suppressed: account occupied on another device");
+            crate::log_line!("games-played send suppressed: account occupied on another device");
             return;
         }
         self.send_games_played(app_ids);

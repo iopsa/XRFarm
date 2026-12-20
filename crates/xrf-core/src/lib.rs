@@ -407,7 +407,7 @@ impl WebSessionJob {
                     .proxy_error_logged
                     .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
-                    eprintln!(
+                    xrf_steam::log_line!(
                             "bot {}: {e} Web session refused; fix WebProxy in the bot config (traffic is NOT sent direct).",
                             self.name
                         );
@@ -710,7 +710,7 @@ impl<C: SteamClient> Bot<C> {
                 Some(true) => self.invite_backoff.note_success(&key),
                 Some(false) => {
                     if self.invite_backoff.note_failure(key, now) >= MAX_ITEM_ATTEMPTS {
-                        eprintln!(
+                        xrf_steam::log_line!(
                             "bot {}: friend invite from {steam_id} still refused after {MAX_ITEM_ATTEMPTS} attempts; leaving it pending until it disappears",
                             self.name
                         );
@@ -728,7 +728,7 @@ impl<C: SteamClient> Bot<C> {
                 if self.client.decline_group_invite(clan_id) {
                     self.invite_backoff.note_success(&key);
                 } else if self.invite_backoff.note_failure(key, now) >= MAX_ITEM_ATTEMPTS {
-                    eprintln!(
+                    xrf_steam::log_line!(
                         "bot {}: group invite from {clan_id} still refused after {MAX_ITEM_ATTEMPTS} attempts; leaving it pending until it disappears",
                         self.name
                     );
@@ -933,7 +933,7 @@ impl<C: SteamClient> Bot<C> {
     /// (say, a rate limit after an ordinary failure) moves the bot
     /// immediately instead of at some later tick.
     fn note_badge_failure(&mut self, kind: BadgeFailureKind, reason: &str) {
-        eprintln!("badge discovery for {} failed: {reason}", self.name);
+        xrf_steam::log_line!("badge discovery for {} failed: {reason}", self.name);
         self.farming.note_discovery_failure(kind);
         if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
             self.apply_play_selection();
@@ -944,7 +944,7 @@ impl<C: SteamClient> Bot<C> {
     /// rate-limited posture applies, but no scrape ran and no new
     /// 429 arrived, so the streak must not advance (audit-6).
     fn note_badge_deferred(&mut self, until: std::time::Instant, reason: &str) {
-        eprintln!("badge discovery for {} deferred: {reason}", self.name);
+        xrf_steam::log_line!("badge discovery for {} deferred: {reason}", self.name);
         self.discovery_deferred_until = Some(until);
         self.farming.note_discovery_deferred();
         if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
@@ -990,7 +990,7 @@ impl<C: SteamClient> Bot<C> {
                         ));
                     }
                     *wait_budget_secs -= wait;
-                    eprintln!(
+                    xrf_steam::log_line!(
                         "badge discovery for {name}: page {page} rate-limited (HTTP 429), retry {retries}/{BADGE_429_MAX_RETRIES} in {wait}s"
                     );
                     std::thread::sleep(std::time::Duration::from_secs(wait));
@@ -1032,7 +1032,7 @@ impl<C: SteamClient> Bot<C> {
         {
             Ok(outcome) => outcome,
             Err(_) => {
-                eprintln!(
+                xrf_steam::log_line!(
                     "badge discovery for {} panicked; treating it as a failed discovery",
                     job.name
                 );
@@ -1350,7 +1350,7 @@ impl<C: SteamClient> Bot<C> {
     /// discovery, config save or stop intervened) are discarded.
     pub fn finish_discovery(&mut self, outcome: DiscoveryOutcome) -> bool {
         if outcome.generation != self.discovery_generation {
-            eprintln!(
+            xrf_steam::log_line!(
                 "badge discovery for {} discarded: stale generation {} (current {})",
                 self.name, outcome.generation, self.discovery_generation
             );
@@ -1382,13 +1382,13 @@ impl<C: SteamClient> Bot<C> {
                 return false;
             }
         };
-        eprintln!(
+        xrf_steam::log_line!(
             "badge discovery for {}: {} game(s) with card drops remaining ({pages_scanned} page(s), {rows_scanned} badge row(s) scanned, {scan_stats})",
             self.name,
             games.len()
         );
         if capped {
-            eprintln!(
+            xrf_steam::log_line!(
                 "badge discovery for {}: WARNING hit the {BADGE_PAGE_CAP}-page cap with more badges still listed; games past page {BADGE_PAGE_CAP} were NOT scanned and will not farm until the library shrinks below the cap.",
                 self.name
             );
@@ -1461,7 +1461,7 @@ impl<C: SteamClient> Bot<C> {
         // Blind-fallback rotation: move the 32-game window on
         // schedule so games past the first window farm too.
         if self.farming.advance_fallback(elapsed) {
-            eprintln!(
+            xrf_steam::log_line!(
                 "fallback farming for {}: rotating to the next owned-games window",
                 self.name
             );
@@ -1551,7 +1551,7 @@ impl<C: SteamClient> Bot<C> {
                 // may latch the terminal state. The app layer
                 // clears the token from disk via
                 // refresh_token_rejected().
-                eprintln!(
+                xrf_steam::log_line!(
                     "bot {}: stored refresh token rejected; falling back to credentials logon",
                     self.name
                 );
@@ -1653,7 +1653,7 @@ impl<C: SteamClient> Bot<C> {
                     // later discovery succeeds. The posture change
                     // is announced once per transition into it.
                     if self.farming.enter_rate_limit_idle() {
-                        eprintln!(
+                        xrf_steam::log_line!(
                             "badge discovery rate-limited for {}; idling until a later discovery succeeds",
                             self.name
                         );
@@ -1691,7 +1691,7 @@ impl<C: SteamClient> Bot<C> {
                         let games_only = self.client.game_app_ids(&owned);
                         self.farming.begin_fallback(&games_only);
                     } else {
-                        eprintln!(
+                        xrf_steam::log_line!(
                             "bot {}: owned-games fallback not resolved yet; idling until the next discovery",
                             self.name
                         );
@@ -1791,12 +1791,12 @@ impl<C: SteamClient> Bot<C> {
             Some((true, app_id)) => {
                 if !self.playing_blocked {
                     if app_id != 0 {
-                        eprintln!(
+                        xrf_steam::log_line!(
                             "bot {}: account occupied, playing app {app_id} on another device; pausing play until it is free",
                             self.name
                         );
                     } else {
-                        eprintln!(
+                        xrf_steam::log_line!(
                             "bot {}: account occupied, playing on another device; pausing play until it is free",
                             self.name
                         );
@@ -1825,7 +1825,7 @@ impl<C: SteamClient> Bot<C> {
                 let now = std::time::Instant::now();
                 match self.playing_resume_at {
                     None => {
-                        eprintln!(
+                        xrf_steam::log_line!(
                             "bot {}: account free again; resuming play in {}s",
                             self.name,
                             PLAYING_UNBLOCK_COOLDOWN.as_secs()
@@ -1837,7 +1837,7 @@ impl<C: SteamClient> Bot<C> {
                         self.playing_blocked = false;
                         self.playing_blocked_app_id = 0;
                         self.playing_resume_at = None;
-                        eprintln!("bot {}: resuming play after occupation", self.name);
+                        xrf_steam::log_line!("bot {}: resuming play after occupation", self.name);
                         true
                     }
                     Some(_) => false,

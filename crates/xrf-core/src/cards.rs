@@ -50,19 +50,13 @@ fn last_element_text(html: &str, marker: &str) -> Option<String> {
 }
 
 fn decode_entities(text: &str) -> String {
-    // Badge titles render as "Name \t\t\t... &nbsp;<span ...>": the
-    // non-breaking space entity must decode too, or it leaks into
-    // the panel literally ("Banishers... &nbsp;").
-    text.replace("&nbsp;", " ")
-        .replace("&#160;", " ")
-        .replace("&#xA0;", " ")
-        .replace("&#xa0;", " ")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    // Badge titles render as "Name \t\t\t... &nbsp;<span ...>":
+    // entities must decode or they leak into the panel literally
+    // ("Banishers... &nbsp;"). Shared single-pass decoder
+    // (audit-7): numeric/named entities decode, and a literal
+    // `&quot;` served as `&amp;quot;` no longer double-decodes
+    // into a real quote the way the chained replaces did.
+    xrf_steam::app_id_cache::decode_html_entities(text)
 }
 
 /// Collapse every whitespace run (tabs/newlines/nbsp) to one space.
@@ -573,6 +567,26 @@ mod tests {
         assert_eq!(badge_page_app_ids(PAGE), vec![730, 570]);
         assert_eq!(parse_badge_page(PAGE).len(), 1);
         assert!(badge_page_app_ids("<html>no badges</html>").is_empty());
+    }
+
+    #[test]
+    fn audit7_badge_names_decode_entities_once() {
+        const ENTITY_PAGE: &str = r#"
+        <div class="badge_row"><div class="badge_row_inner">
+          <div class="badge_title">Pok&eacute;mon &amp;quot;Quest&amp;quot; &#8212; &#xC9;dition <span class="badge_view_details">View details</span></div>
+          <div class="badge_title_stats_content">
+            <div class="card_drop_info_dialog" id="card_drop_info_gamebadge_730_1_0"></div>
+            <span class="progress_info_bold">2</span>
+            <span class="progress_info">card drops remaining</span>
+            <div class="badge_title_stats_playtime">1 hrs on record</div>
+            <div class="card_drop_info_body">You can get 2 more trading cards by playing X.</div>
+          </div>
+        </div></div>"#;
+        let games = parse_badge_page(ENTITY_PAGE);
+        assert_eq!(games.len(), 1);
+        // Named + numeric decode; &amp;quot; stays a literal
+        // &quot; instead of double-decoding into a quote.
+        assert_eq!(games[0].name, "Pokémon &quot;Quest&quot; — Édition");
     }
 
     #[test]

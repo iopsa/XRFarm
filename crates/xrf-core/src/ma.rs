@@ -9,8 +9,10 @@
 //! web requests). The computation itself is pure, so here the secrets and
 //! the time are explicit parameters and an invalid secret yields `None`
 //! where ASF logs an error and returns `null`. ASF throws
-//! `ArgumentOutOfRangeException` for `time == 0`; this port panics, mirroring
-//! the throw.
+//! `ArgumentOutOfRangeException` for `time == 0`; this port returns
+//! `None` instead (audit-7): callers derive the time from the
+//! system clock with an epoch fallback, so a clock set before
+//! 1970 fed 0 straight into a panic in the request task.
 //!
 //! Not ported (needs live state): `GenerateToken` (fetches Steam server
 //! time), `GetSteamTime`, `GetConfirmations`, `HandleConfirmations`,
@@ -106,8 +108,9 @@ fn decode_secret_relaxed(input: &str) -> Option<Vec<u8>> {
 /// algorithm as ASF implements it.
 pub fn generate_token_for_time(shared_secret: &str, time: u64) -> Option<String> {
     if time == 0 {
-        // ASF: ArgumentOutOfRangeException.ThrowIfZero(time)
-        panic!("ArgumentOutOfRangeException: time");
+        // ASF throws ArgumentOutOfRangeException here; None is
+        // this port's error channel (see module docs).
+        return None;
     }
 
     let secret = decode_secret(shared_secret)?;
@@ -142,8 +145,9 @@ pub fn generate_confirmation_hash(
     tag: Option<&str>,
 ) -> Option<String> {
     if time == 0 {
-        // ASF: ArgumentOutOfRangeException.ThrowIfZero(time)
-        panic!("ArgumentOutOfRangeException: time");
+        // ASF throws ArgumentOutOfRangeException here; None is
+        // this port's error channel (see module docs).
+        return None;
     }
 
     let secret = decode_secret(identity_secret)?;
@@ -224,6 +228,20 @@ mod tests {
                 "secret={secret} time={time} tag={tag:?}"
             );
         }
+    }
+
+    #[test]
+    fn audit7_time_zero_is_none_not_a_panic() {
+        // A system clock before the epoch makes callers feed 0;
+        // that must be an honest error, never a request-task panic.
+        assert_eq!(
+            generate_token_for_time("KDHC3rsY8+CmiswnXJcE5e5dRfd=", 0),
+            None
+        );
+        assert_eq!(
+            generate_confirmation_hash("qrg+wW8/u/TDt2i/+FQuPhuVrmY=", 0, Some("conf")),
+            None
+        );
     }
 
     #[test]

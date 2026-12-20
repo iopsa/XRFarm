@@ -25,6 +25,14 @@ pub struct AppIdEntry {
     pub name: String,
     /// PICS `common/type` ("Game", "DLC", "Tool", ...); empty = unknown.
     pub app_type: String,
+    /// Whether `app_type` came from PICS (authoritative) rather
+    /// than the store appdetails document. The two vocabularies
+    /// disagree (FiveM: PICS "Application", store "advertising"),
+    /// and store artwork polls used to overwrite the PICS type,
+    /// then the next PICS fetch flipped it back — flip-flopping
+    /// playability/game filtering between polls (audit-7). Store
+    /// info may fill/refresh a store-sourced type, never a PICS one.
+    pub type_from_pics: bool,
     /// Store `header_image` URL; empty = not resolved yet. Newer store
     /// assets live under a hashed CDN path that cannot be derived from
     /// the AppID, so the URL itself has to be fetched and kept.
@@ -59,13 +67,191 @@ fn cap_string(mut value: String, max_bytes: usize) -> String {
 /// a polluted badge name can never overwrite a clean store name or
 /// leak entities/tabs into the panel, picker search, or disk.
 pub fn clean_app_name(name: &str) -> String {
-    name.replace("&nbsp;", " ")
-        .replace("&#160;", " ")
-        .replace("&#xA0;", " ")
-        .replace("&#xa0;", " ")
+    decode_html_entities(name)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Decode HTML entities in ONE pass (audit-7): numeric decimal
+/// (`&#233;`), numeric hex (`&#xE9;`) and the named entities game
+/// titles actually carry. Single-pass matters: the old chained
+/// `replace` calls decoded `&amp;` first, so a title literally
+/// containing `&quot;` (served as `&amp;quot;`) double-decoded
+/// into a real quote. Unknown/malformed entities pass through
+/// literally instead of being mangled or dropped.
+pub fn decode_html_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        // An entity is `&` + up to 32 body chars + `;`.
+        let decoded = tail[1..]
+            .find(';')
+            .filter(|end| *end <= 32)
+            .and_then(|end| {
+                let body = &tail[1..1 + end];
+                decode_entity_body(body).map(|c| (c, end + 2))
+            });
+        match decoded {
+            Some((c, consumed)) => {
+                out.push(c);
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity_body(body: &str) -> Option<char> {
+    if let Some(numeric) = body.strip_prefix('#') {
+        let value = if let Some(hex) = numeric
+            .strip_prefix('x')
+            .or_else(|| numeric.strip_prefix('X'))
+        {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            numeric.parse::<u32>().ok()?
+        };
+        // NUL and lone surrogates are not characters a title can
+        // carry; leave those entities literal.
+        if value == 0 {
+            return None;
+        }
+        return char::from_u32(value);
+    }
+    // Named entities: the XML five, whitespace, punctuation/
+    // symbols and the Latin-1 letters that show up in titles.
+    Some(match body {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "Tab" => '\t',
+        "NewLine" => '\n',
+        "copy" => '©',
+        "reg" => '®',
+        "trade" => '™',
+        "hellip" => '…',
+        "mdash" => '—',
+        "ndash" => '–',
+        "lsquo" => '‘',
+        "rsquo" => '’',
+        "ldquo" => '“',
+        "rdquo" => '”',
+        "laquo" => '«',
+        "raquo" => '»',
+        "iexcl" => '¡',
+        "iquest" => '¿',
+        "deg" => '°',
+        "plusmn" => '±',
+        "times" => '×',
+        "divide" => '÷',
+        "frac12" => '½',
+        "frac14" => '¼',
+        "frac34" => '¾',
+        "sup1" => '¹',
+        "sup2" => '²',
+        "sup3" => '³',
+        "micro" => 'µ',
+        "para" => '¶',
+        "middot" => '·',
+        "bull" => '•',
+        "dagger" => '†',
+        "Dagger" => '‡',
+        "permil" => '‰',
+        "prime" => '′',
+        "Prime" => '″',
+        "euro" => '€',
+        "pound" => '£',
+        "yen" => '¥',
+        "cent" => '¢',
+        "curren" => '¤',
+        "sect" => '§',
+        "uml" => '¨',
+        "ordf" => 'ª',
+        "ordm" => 'º',
+        "macr" => '¯',
+        "acute" => '´',
+        "cedil" => '¸',
+        "szlig" => 'ß',
+        "agrave" => 'à',
+        "aacute" => 'á',
+        "acirc" => 'â',
+        "atilde" => 'ã',
+        "auml" => 'ä',
+        "aring" => 'å',
+        "aelig" => 'æ',
+        "ccedil" => 'ç',
+        "egrave" => 'è',
+        "eacute" => 'é',
+        "ecirc" => 'ê',
+        "euml" => 'ë',
+        "igrave" => 'ì',
+        "iacute" => 'í',
+        "icirc" => 'î',
+        "iuml" => 'ï',
+        "ntilde" => 'ñ',
+        "ograve" => 'ò',
+        "oacute" => 'ó',
+        "ocirc" => 'ô',
+        "otilde" => 'õ',
+        "ouml" => 'ö',
+        "oslash" => 'ø',
+        "ugrave" => 'ù',
+        "uacute" => 'ú',
+        "ucirc" => 'û',
+        "uuml" => 'ü',
+        "yacute" => 'ý',
+        "yuml" => 'ÿ',
+        "Agrave" => 'À',
+        "Aacute" => 'Á',
+        "Acirc" => 'Â',
+        "Atilde" => 'Ã',
+        "Auml" => 'Ä',
+        "Aring" => 'Å',
+        "AElig" => 'Æ',
+        "Ccedil" => 'Ç',
+        "Egrave" => 'È',
+        "Eacute" => 'É',
+        "Ecirc" => 'Ê',
+        "Euml" => 'Ë',
+        "Igrave" => 'Ì',
+        "Iacute" => 'Í',
+        "Icirc" => 'Î',
+        "Iuml" => 'Ï',
+        "Ntilde" => 'Ñ',
+        "Ograve" => 'Ò',
+        "Oacute" => 'Ó',
+        "Ocirc" => 'Ô',
+        "Otilde" => 'Õ',
+        "Ouml" => 'Ö',
+        "Oslash" => 'Ø',
+        "Ugrave" => 'Ù',
+        "Uacute" => 'Ú',
+        "Ucirc" => 'Û',
+        "Uuml" => 'Ü',
+        "Yacute" => 'Ý',
+        "oelig" => 'œ',
+        "OElig" => 'Œ',
+        "scaron" => 'š',
+        "Scaron" => 'Š',
+        "fnof" => 'ƒ',
+        "circ" => 'ˆ',
+        "tilde" => '˜',
+        _ => return None,
+    })
 }
 
 fn cap_entry(entry: &mut AppIdEntry) {
@@ -139,9 +325,17 @@ impl AppIdCache {
                 .unwrap_or_default()
                 .to_owned();
             let fetched = entry.get("fetched").and_then(|v| v.as_u64()).unwrap_or(0);
+            // Legacy files carry no provenance: treat a recorded
+            // type as PICS-sourced (conservative — store polls
+            // then cannot flip it; a PICS refetch still can).
+            let type_from_pics = entry
+                .get("type_from_pics")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!app_type.is_empty());
             let mut entry = AppIdEntry {
                 name,
                 app_type,
+                type_from_pics,
                 image,
                 fetched,
             };
@@ -299,17 +493,31 @@ impl AppIdCache {
         hits
     }
 
-    /// Record a freshly fetched entry.
+    /// Record a freshly fetched PICS entry (the authoritative
+    /// name/type source; see `type_from_pics`).
     pub fn put(&mut self, id: u32, name: String, app_type: String, now: u64) {
         // PICS data carries no artwork: keep any resolved image.
-        let image = self
-            .entries
-            .get(&id)
-            .map(|e| e.image.clone())
-            .unwrap_or_default();
+        // An empty PICS name/type (partial product info) likewise
+        // keeps the recorded value instead of erasing it.
+        let old_entry = self.entries.get(&id);
+        let image = old_entry.map(|e| e.image.clone()).unwrap_or_default();
+        let (app_type, type_from_pics) = if app_type.is_empty() {
+            (
+                old_entry.map(|e| e.app_type.clone()).unwrap_or_default(),
+                old_entry.map(|e| e.type_from_pics).unwrap_or(false),
+            )
+        } else {
+            (app_type, true)
+        };
+        let name = if name.is_empty() {
+            old_entry.map(|e| e.name.clone()).unwrap_or_default()
+        } else {
+            name
+        };
         let mut entry = AppIdEntry {
             name,
             app_type,
+            type_from_pics,
             image,
             fetched: now,
         };
@@ -348,6 +556,7 @@ impl AppIdCache {
         let entry = self.entries.entry(id).or_insert_with(|| AppIdEntry {
             name: String::new(),
             app_type: String::new(),
+            type_from_pics: false,
             image: String::new(),
             fetched: 0,
         });
@@ -375,8 +584,12 @@ impl AppIdCache {
     }
 
     /// Record store metadata (from the public appdetails document):
-    /// refreshes name/type when provided and stores the header
-    /// artwork URL, which the PICS path cannot supply.
+    /// refreshes the name and stores the header artwork URL, which
+    /// the PICS path cannot supply. The store type only fills or
+    /// refreshes a store-sourced type: overwriting a PICS type
+    /// with the store vocabulary (FiveM "Application" ->
+    /// "advertising") flip-flopped playability between artwork
+    /// polls and PICS refetches (audit-7).
     pub fn put_store_info(
         &mut self,
         id: u32,
@@ -397,6 +610,7 @@ impl AppIdCache {
         let entry = self.entries.entry(id).or_insert_with(|| AppIdEntry {
             name: String::new(),
             app_type: String::new(),
+            type_from_pics: false,
             image: String::new(),
             fetched: 0,
         });
@@ -405,7 +619,7 @@ impl AppIdCache {
             entry.name = name;
             changed = true;
         }
-        if !app_type.is_empty() && entry.app_type != app_type {
+        if !app_type.is_empty() && !entry.type_from_pics && entry.app_type != app_type {
             entry.app_type = app_type;
             changed = true;
         }
@@ -479,6 +693,9 @@ fn write_cache_file(path: &std::path::Path, entries: &HashMap<u32, AppIdEntry>) 
         });
         if !entry.image.is_empty() {
             item["image"] = serde_json::Value::String(entry.image.clone());
+        }
+        if !entry.app_type.is_empty() {
+            item["type_from_pics"] = serde_json::Value::Bool(entry.type_from_pics);
         }
         object.insert(id.to_string(), item);
     }
@@ -1194,5 +1411,98 @@ mod audit5_tests {
         let entry = cache.fresh(3, 1_000).unwrap();
         assert!(entry.name.len() <= MAX_APP_NAME_BYTES);
         assert!(entry.image.len() <= MAX_APP_IMAGE_BYTES);
+    }
+
+    #[test]
+    fn audit7_store_info_never_overwrites_pics_type() {
+        // FiveM: PICS "Application" (playable), store
+        // "advertising" (inconclusive). Artwork polls must not
+        // flip the type, and a later PICS refetch must not need
+        // to flip it back.
+        let mut cache = AppIdCache::default();
+        cache.put(2676230, "FiveM".into(), "Application".into(), 1_000);
+        cache.put_store_info(
+            2676230,
+            "FiveM".into(),
+            "advertising".into(),
+            "https://cdn.example/header.jpg".into(),
+            2_000,
+        );
+        let entry = cache.fresh(2676230, 2_000).unwrap();
+        assert_eq!(entry.app_type, "Application");
+        assert!(entry.type_from_pics);
+        // Name/image/stamp from the store still land.
+        assert_eq!(entry.image, "https://cdn.example/header.jpg");
+        assert_eq!(entry.fetched, 2_000);
+        // Repeated polls stay stable (no flip-flop).
+        cache.put_store_info(
+            2676230,
+            "FiveM".into(),
+            "advertising".into(),
+            String::new(),
+            3_000,
+        );
+        assert_eq!(cache.fresh(2676230, 3_000).unwrap().app_type, "Application");
+
+        // A store-sourced type may still be refreshed by the
+        // store, and a PICS fetch then takes over for good.
+        cache.put_store_info(
+            730,
+            "CS2".into(),
+            "advertising".into(),
+            String::new(),
+            1_000,
+        );
+        cache.put_store_info(730, "CS2".into(), "game".into(), String::new(), 2_000);
+        assert_eq!(cache.fresh(730, 2_000).unwrap().app_type, "game");
+        cache.put(730, "CS2".into(), "Game".into(), 3_000);
+        cache.put_store_info(730, "CS2".into(), "dlc".into(), String::new(), 4_000);
+        assert_eq!(cache.fresh(730, 4_000).unwrap().app_type, "Game");
+
+        // Provenance survives a disk roundtrip; a legacy file
+        // without it treats the recorded type as PICS-sourced.
+        let path = std::env::temp_dir().join(format!(
+            "xrf-appid-cache-audit7-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(
+            &path,
+            r#"{"570": {"name": "Dota 2", "type": "Game", "fetched": 1000},
+                "440": {"name": "TF2", "type": "advertising", "type_from_pics": false, "fetched": 1000}}"#,
+        )
+        .unwrap();
+        let mut reloaded = AppIdCache::default();
+        reloaded.set_path(path.clone());
+        reloaded.put_store_info(570, "Dota 2".into(), "dlc".into(), String::new(), 2_000);
+        assert_eq!(reloaded.fresh(570, 2_000).unwrap().app_type, "Game");
+        reloaded.put_store_info(440, "TF2".into(), "game".into(), String::new(), 2_000);
+        assert_eq!(reloaded.fresh(440, 2_000).unwrap().app_type, "game");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn audit7_entity_decode_is_single_pass_numeric_and_named() {
+        // Double-decode regression: a literal `&quot;` in the
+        // title arrives as `&amp;quot;` and must stay `&quot;`.
+        assert_eq!(decode_html_entities("&amp;quot;"), "&quot;");
+        assert_eq!(decode_html_entities("&amp;amp;"), "&amp;");
+        assert_eq!(decode_html_entities("&quot;Hi&quot;"), "\"Hi\"");
+        assert_eq!(decode_html_entities("Tom &amp; Jerry"), "Tom & Jerry");
+        // Numeric decimal + hex, named Latin-1/punctuation.
+        assert_eq!(decode_html_entities("Pok&#233;mon"), "Pokémon");
+        assert_eq!(decode_html_entities("Pok&#xE9;mon"), "Pokémon");
+        assert_eq!(decode_html_entities("Pok&eacute;mon"), "Pokémon");
+        assert_eq!(decode_html_entities("a&nbsp;b"), "a\u{a0}b");
+        assert_eq!(decode_html_entities("it&#39;s &apos;ok&apos;"), "it's 'ok'");
+        assert_eq!(decode_html_entities("5 &lt; 6 &gt; 4"), "5 < 6 > 4");
+        // Unknown/malformed entities pass through literally.
+        assert_eq!(decode_html_entities("&nosuchentity;"), "&nosuchentity;");
+        assert_eq!(decode_html_entities("fish & chips"), "fish & chips");
+        assert_eq!(decode_html_entities("&#0; &#xD800;"), "&#0; &#xD800;");
+        assert_eq!(
+            clean_app_name("Pok&eacute;mon&nbsp;&amp;&nbsp;Co"),
+            "Pokémon & Co"
+        );
     }
 }

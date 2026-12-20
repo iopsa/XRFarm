@@ -407,6 +407,13 @@ pub struct AppState {
     /// failed-auth ban can accumulate. Memo hits and the plain
     /// format never take a permit.
     pub auth_verify_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Bumped on every real IPC password change (audit-7): log
+    /// websocket streams capture the epoch they authenticated
+    /// under and disconnect when it moves, so rotating (or
+    /// removing) the password actually evicts streams that
+    /// authenticated with the old one instead of letting them
+    /// read the log forever.
+    pub auth_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Failed-auth counters kept at most (see note_failed_auth).
@@ -452,6 +459,7 @@ impl AppState {
             // small enough that a guessing flood cannot saturate
             // the host. Excess attempts queue briefly, then shed.
             auth_verify_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            auth_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -494,7 +502,15 @@ impl AppState {
         }
         self.clear_bans();
         self.auth_memo.lock_recover().clear();
+        // Evict log streams authenticated under the old password
+        // (they poll this epoch and close themselves).
+        self.auth_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         true
+    }
+
+    fn auth_epoch(&self) -> u64 {
+        self.auth_epoch.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Client IP for ban bookkeeping: the LAST X-Forwarded-For entry
@@ -1151,7 +1167,14 @@ async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
     let fetched = tokio::task::spawn_blocking(move || fetch_text(&url)).await;
     match fetched {
         Ok(Ok(html)) => {
-            let mut fragment = extract_markdown_body(&html).unwrap_or(html);
+            // Fail closed when the fragment is absent (audit-7):
+            // serving the whole GitHub document into the panel
+            // DOM would inject its scripts/handlers into the
+            // panel origin; a missing markdown-body means the
+            // markup drifted and an honest error beats that.
+            let Some(mut fragment) = extract_markdown_body(&html) else {
+                return fail("Couldn't fetch the wiki page.");
+            };
             // XinuRustyFarm has no remote-communication feature (no ASF group
             // auto-join, no public listing), and the user asked for it to
             // disappear from the bot menu entirely: strip the parameter's
@@ -1260,6 +1283,18 @@ fn extract_markdown_body(html: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The `<main>...</main>` region of a page, when present in that
+/// order. Audit-7 panic: the old inline slice searched `<main`
+/// and `</main>` independently, so a document whose closing tag
+/// preceded the opening one (drifted/hostile markup) sliced
+/// `html[start..end + 7]` with start > end and panicked the
+/// request task.
+fn extract_main_content(html: &str) -> Option<String> {
+    let start = html.find("<main")?;
+    let end = html[start..].find("</main>")? + start + "</main>".len();
+    Some(html[start..end].to_owned())
 }
 
 /// GET Api/NLog/File?count=N&lastAt=M — ASF's log history endpoint with
@@ -2232,16 +2267,15 @@ async fn github_wiki_history_get(Path(page): Path<String>) -> Envelope {
     let fetched = tokio::task::spawn_blocking(move || fetch_text(&url)).await;
     match fetched {
         Ok(Ok(html)) => {
-            let fragment = extract_markdown_body(&html).unwrap_or_else(|| {
-                // The _history view has no markdown-body; ASF serves the
-                // page's main content region instead.
-                if let (Some(start), Some(end)) = (html.find("<main"), html.find("</main>")) {
-                    html[start..end + 7].to_owned()
-                } else {
-                    html.clone()
-                }
-            });
-            ok(fragment)
+            // The _history view has no markdown-body; ASF serves
+            // the page's main content region instead. Fail closed
+            // like the page proxy when neither fragment exists —
+            // never serve the whole GitHub document.
+            let fragment = extract_markdown_body(&html).or_else(|| extract_main_content(&html));
+            match fragment {
+                Some(fragment) => ok(fragment),
+                None => fail("Couldn't fetch the wiki history page."),
+            }
         }
         _ => fail("Couldn't fetch the wiki history page."),
     }
@@ -2299,11 +2333,26 @@ impl Drop for PendingWsGuard {
 #[derive(Clone)]
 struct PendingWsGuardOwns;
 
+/// Close a log stream as unauthorized (4401), best effort with
+/// the same send deadline as log frames.
+async fn close_log_ws_unauthorized(socket: &mut axum::extract::ws::WebSocket) {
+    use axum::extract::ws::Message;
+    let _ = tokio::time::timeout(
+        WS_SEND_TIMEOUT,
+        socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: 4401,
+            reason: "Unauthorized".into(),
+        }))),
+    )
+    .await;
+}
+
 /// GET /Api/NLog (websocket) — ASF's live log stream: backlog first,
 /// then every new line as it is logged.
 async fn nlog_ws(
     State(state): State<AppState>,
     pending: Option<axum::Extension<PendingWsAuth>>,
+    session_auth: Option<axum::Extension<WsSessionAuth>>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
     // Audit-5 stream cap: pending auth was capped at 32, but
@@ -2348,6 +2397,10 @@ async fn nlog_ws(
         use axum::extract::ws::Message;
         let _stream_guard = stream_guard;
         let mut guard = guard;
+        // Audit-7 revalidation identity: header/open-mode streams
+        // carry the middleware's pair; first-message streams set
+        // theirs below, at the moment they authenticate.
+        let mut session_auth = session_auth.map(|axum::Extension(auth)| auth);
         // First-message password auth for deferred upgrades: 5 s to
         // authenticate, failures count toward the ban, close 4401.
         if let Some(axum::Extension(pending)) = pending {
@@ -2357,6 +2410,11 @@ async fn nlog_ws(
                 Ok(Some(Ok(Message::Text(text)))) => parse_ws_auth_message(&text),
                 _ => None,
             };
+            // Epoch BEFORE the password snapshot: a rotation
+            // racing this auth then disconnects the stream at
+            // its first revalidation instead of letting an
+            // old-password stream survive under the new epoch.
+            let epoch = state.auth_epoch();
             let stored = state.ipc_password_snapshot();
             let outcome = match candidate {
                 Some(candidate)
@@ -2376,18 +2434,22 @@ async fn nlog_ws(
                 if outcome == AuthOutcome::Invalid {
                     state.note_failed_auth(&pending.ip);
                 }
-                let _ = tokio::time::timeout(
-                    WS_SEND_TIMEOUT,
-                    socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                        code: 4401,
-                        reason: "Unauthorized".into(),
-                    }))),
-                )
-                .await;
+                close_log_ws_unauthorized(&mut socket).await;
                 return;
             }
             state.clear_failed_auth(&pending.ip);
+            session_auth = Some(WsSessionAuth {
+                ip: pending.ip,
+                epoch,
+            });
         }
+        // Fallback only if the handler was reached without the
+        // auth middleware (never in the served router): current
+        // epoch, no ban identity.
+        let session_auth = session_auth.unwrap_or_else(|| WsSessionAuth {
+            ip: "unknown".into(),
+            epoch: state.auth_epoch(),
+        });
         // Authenticated (or never pending): the slot counts only
         // unauthenticated waits, not established log streams.
         drop(guard.take());
@@ -2395,6 +2457,14 @@ async fn nlog_ws(
         let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(30));
         ping_tick.tick().await;
         loop {
+            // Audit-7: revalidate before every batch — password
+            // rotation/removal or an IP ban accrued since connect
+            // disconnects this stream (the panel reconnects with
+            // the current password if it still has it).
+            if !ws_stream_still_authorized(&state, &session_auth.ip, session_auth.epoch) {
+                close_log_ws_unauthorized(&mut socket).await;
+                return;
+            }
             // Bounded batch per pass (audit-5 slow consumer): a
             // client that stops reading used to park this task in
             // send() forever holding the whole pending vec; now
@@ -2405,6 +2475,12 @@ async fn nlog_ws(
                 .log_entries_since(last_seq, MAX_WS_BATCH_ENTRIES);
             let batch_full = pending_entries.len() >= MAX_WS_BATCH_ENTRIES;
             for entry in &pending_entries {
+                // A slow batch must not keep delivering after a
+                // rotation/ban lands mid-batch.
+                if !ws_stream_still_authorized(&state, &session_auth.ip, session_auth.epoch) {
+                    close_log_ws_unauthorized(&mut socket).await;
+                    return;
+                }
                 let frame = serde_json::json!({
                     "Result": format_nlog_line(entry.1, &entry.2)
                 });
@@ -2672,6 +2748,37 @@ pub fn ipc_bind_addr(has_password: bool) -> &'static str {
     }
 }
 
+/// Resolve the IPC bind address with an operator override
+/// (`XRF_IPC_BIND_ADDR`, audit-7 firewall redundancy): the
+/// default binds all interfaces once a password is set, relying
+/// on the host firewall to keep 1242 off the public internet
+/// when a reverse proxy fronts the panel. An operator whose
+/// panel is proxy-only can pin the bind to loopback
+/// (`127.0.0.1:1242`) and stop depending on that firewall rule.
+/// The override can never widen exposure past the password
+/// rule: a non-loopback override without an IPC password is
+/// refused, and a malformed override is an error rather than a
+/// silent fallback to the default.
+pub fn resolve_ipc_bind_addr(
+    has_password: bool,
+    override_addr: Option<&str>,
+) -> Result<String, String> {
+    let Some(override_addr) = override_addr.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(ipc_bind_addr(has_password).to_owned());
+    };
+    let addr: std::net::SocketAddr = override_addr.parse().map_err(|_| {
+        format!(
+            "invalid XRF_IPC_BIND_ADDR {override_addr:?}: expected an IP:port address like 127.0.0.1:1242"
+        )
+    })?;
+    if !has_password && !addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing XRF_IPC_BIND_ADDR {addr}: no IPC password is set, so the panel must stay on loopback"
+        ));
+    }
+    Ok(addr.to_string())
+}
+
 /// Parse a `Host`-style authority (`host`, `host:port`, `[::1]:port`)
 /// into (lowercased host without brackets/trailing dot, port).
 /// Anything with userinfo, a path, whitespace or a bad port is
@@ -2824,6 +2931,25 @@ struct PendingWsAuth {
     ip: String,
 }
 
+/// Who a log websocket authenticated as, captured by the auth
+/// middleware at verification time (audit-7): the client IP (for
+/// ban revalidation) and the password epoch (for rotation
+/// revalidation). First-message-auth streams build the same pair
+/// in the handler instead.
+#[derive(Clone)]
+struct WsSessionAuth {
+    ip: String,
+    epoch: u64,
+}
+
+/// Whether an established log stream may keep reading: the
+/// password has not rotated since it authenticated, and its IP
+/// has not been banned since (a ban accrued through other
+/// requests must evict the stream too, not just new logins).
+fn ws_stream_still_authorized(state: &AppState, ip: &str, epoch: u64) -> bool {
+    state.auth_epoch() == epoch && !state.is_banned(ip)
+}
+
 /// Outcome of one IPC password verification. `Shed` is load
 /// shedding, not a wrong password: the attempt was never checked,
 /// so it must not count toward the failed-auth ban (a correct
@@ -2971,42 +3097,55 @@ fn parse_ws_auth_message(text: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-async fn require_authentication(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    request: axum::extract::Request,
-    next: Next,
-) -> Response {
-    let stored = state.ipc_password_snapshot();
-    let remote = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|c| c.0);
-    // An absolute-form request URI carries its own authority, which
-    // must not smuggle a foreign host past the Host checks below.
-    let uri_authority_ok = match request.uri().authority() {
+/// An absolute-form request URI carries its own authority, which
+/// must not smuggle a foreign host past the Host checks: loopback
+/// in open mode, equal to the `Host` header in password mode.
+fn uri_authority_ok(uri: &axum::http::Uri, headers: &HeaderMap, has_password: bool) -> bool {
+    match uri.authority() {
         None => true,
         Some(authority) => parse_authority(authority.as_str())
             .map(|(host, _)| {
-                if stored
-                    .password
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .is_none()
-                {
+                if !has_password {
                     is_loopback_host(&host)
                 } else {
-                    // Password mode: the URI authority, when present,
-                    // must agree with the Origin/Host pair checked
-                    // below; compare against Host directly.
-                    header_str(&headers, "host")
+                    header_str(headers, "host")
                         .and_then(parse_authority)
                         .map(|(host_header, _)| host_header == host)
                         .unwrap_or(false)
                 }
             })
             .unwrap_or(false),
-    };
+    }
+}
+
+async fn require_authentication(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    // Epoch BEFORE the password snapshot (audit-7): a log stream
+    // authenticated here captures this epoch, so a rotation
+    // racing the verification disconnects it at first
+    // revalidation instead of adopting it under the new epoch.
+    let epoch_at_start = state.auth_epoch();
+    let stored = state.ipc_password_snapshot();
+    let remote = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let has_password = stored
+        .password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .is_some();
+    let uri_authority_ok = uri_authority_ok(request.uri(), &headers, has_password);
+    let is_log_ws = request.uri().path().eq_ignore_ascii_case("/api/nlog")
+        && headers
+            .get("upgrade")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false);
     if stored
         .password
         .as_deref()
@@ -3057,13 +3196,7 @@ async fn require_authentication(
             // Log WS: defer unauthenticated upgrades to first-message
             // auth (origin + ban already checked above; query-password
             // removed). Pending cap 32.
-            let path = request.uri().path().to_lowercase();
-            let is_ws_upgrade = headers
-                .get("upgrade")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.eq_ignore_ascii_case("websocket"))
-                .unwrap_or(false);
-            if path == "/api/nlog" && is_ws_upgrade {
+            if is_log_ws {
                 use std::sync::atomic::Ordering;
                 if state.pending_ws_auth.fetch_add(1, Ordering::SeqCst) >= 32 {
                     state.pending_ws_auth.fetch_sub(1, Ordering::SeqCst);
@@ -3075,7 +3208,6 @@ async fn require_authentication(
                     )
                         .into_response();
                 }
-                let mut request = request;
                 request.extensions_mut().insert(PendingWsAuth { ip });
                 let response = next.run(request).await;
                 // Malformed upgrade (missing/invalid Sec-WebSocket-*
@@ -3114,6 +3246,59 @@ async fn require_authentication(
                 .into_response();
         }
         state.clear_failed_auth(&ip);
+    }
+    if is_log_ws {
+        // Header-authenticated (or open-mode) log stream: hand
+        // the handler the identity it must revalidate against
+        // password rotation and IP bans for its whole lifetime.
+        request.extensions_mut().insert(WsSessionAuth {
+            ip: AppState::client_ip(&headers, remote),
+            epoch: epoch_at_start,
+        });
+    }
+    next.run(request).await
+}
+
+/// Guard for the swagger document (audit-7). The document stays
+/// reachable without the IPC password in password mode — the
+/// panel fetches it with a bare request (no Authentication
+/// header) to build its API client, so requiring auth would
+/// break panel bootstrap — but it no longer bypasses the other
+/// boundaries: in open mode it answers loopback callers only
+/// (exactly like /Api/*; before, removing the password at
+/// runtime while bound to all interfaces left the full schema
+/// world-readable, and DNS-rebinding/relay shapes reached it
+/// too), and a banned IP gets nothing. /HealthCheck stays fully
+/// public by decision: it reveals only "Healthy", and external
+/// health monitors must not need credentials.
+async fn guard_swagger(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let stored = state.ipc_password_snapshot();
+    let remote = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let has_password = stored
+        .password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .is_some();
+    let allowed = if has_password {
+        !state.is_banned(&AppState::client_ip(&headers, remote))
+    } else {
+        open_mode_allowed(&headers, remote) && uri_authority_ok(request.uri(), &headers, false)
+    };
+    if !allowed {
+        let body = ApiResponse::<serde_json::Value>::fail("Unauthorized");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+        )
+            .into_response();
     }
     next.run(request).await
 }
@@ -3297,16 +3482,23 @@ pub fn router(state: AppState) -> Router {
         .route("/HealthCheck", get(health_check))
         .route("/healthcheck", get(health_check))
         .merge(api)
-        .route("/swagger/XRF/swagger.json", get(swagger_get))
+        .merge(
+            Router::new()
+                .route("/swagger/XRF/swagger.json", get(swagger_get))
+                .layer(middleware::from_fn_with_state(state.clone(), guard_swagger)),
+        )
         .fallback(static_fallback)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
 /// Security headers on every response (audit-6): API, static panel,
-/// swagger and errors alike. No HSTS here — TLS terminates at the
-/// reverse proxy / Cloudflare tunnel, and app-set HSTS would poison
-/// plain `http://localhost:1242` tunnel use. The panel shell carries
+/// swagger and errors alike. HSTS is set only when the request
+/// provably arrived over HTTPS at a non-loopback host (trusted
+/// loopback proxy reporting `X-Forwarded-Proto: https`, audit-7):
+/// unconditional HSTS would poison plain `http://localhost:1242`
+/// tunnel use, while the public https panel host gets the
+/// downgrade protection. The panel shell carries
 /// an inline `<script>` and inline styles, so script/style keep
 /// `'unsafe-inline'` (external loads, framing, plugins and base-uri
 /// hijack stay blocked); game header art and avatars come from the
@@ -3327,6 +3519,32 @@ async fn security_headers(
         || path == "/"
         || last_segment == "index.html"
         || !last_segment.contains('.');
+    // HSTS decision from the request as received (see above):
+    // only the loopback reverse proxy may vouch for the scheme,
+    // and loopback hosts never get HSTS.
+    let remote = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let from_proxy = remote.map(|a| a.ip().is_loopback()).unwrap_or(false);
+    let forwarded_https = from_proxy
+        && header_str(request.headers(), "x-forwarded-proto")
+            .and_then(|v| v.rsplit(',').next())
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+    let effective_host = if from_proxy {
+        header_str(request.headers(), "x-forwarded-host")
+            .and_then(|v| v.rsplit(',').next())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| header_str(request.headers(), "host"))
+    } else {
+        header_str(request.headers(), "host")
+    };
+    let hsts = forwarded_https
+        && effective_host
+            .and_then(parse_authority)
+            .is_some_and(|(host, _)| !is_loopback_host(&host));
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -3355,7 +3573,8 @@ async fn security_headers(
          https://avatars.akamai.steamstatic.com \
          https://shared.akamai.steamstatic.com \
          https://cdn.akamai.steamstatic.com \
-         https://shared.fastly.steamstatic.com; \
+         https://shared.fastly.steamstatic.com \
+         https://cdn.fastly.steamstatic.com; \
          font-src 'self' data:; connect-src 'self'; \
          frame-ancestors 'none'; base-uri 'none'; \
          form-action 'self'; object-src 'none'"
@@ -3366,6 +3585,12 @@ async fn security_headers(
         headers.insert(
             axum::http::header::CACHE_CONTROL,
             "no-store".parse().unwrap(),
+        );
+    }
+    if hsts {
+        headers.insert(
+            axum::http::header::STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000".parse().unwrap(),
         );
     }
     response
@@ -3699,6 +3924,9 @@ mod tests {
                 csp.contains("shared.akamai.steamstatic.com"),
                 "{uri}: {csp}"
             );
+            // Audit-7: store header_image also resolves onto the
+            // fastly CDN host; missing it blocked thumbnails.
+            assert!(csp.contains("cdn.fastly.steamstatic.com"), "{uri}: {csp}");
             assert_eq!(h["cache-control"], "no-store", "{uri}");
             assert!(!h.contains_key("strict-transport-security"), "{uri}");
         }
@@ -5127,7 +5355,10 @@ mod tests {
     #[tokio::test]
     async fn audit5_swagger_forwarded_headers_only_from_loopback_proxy() {
         // Direct remote caller: forwarded proto/host are ignored.
-        let app = router(test_state());
+        // (Password mode: the proxied-panel shape. In open mode
+        // the swagger guard refuses relayed/remote callers
+        // entirely — see audit7_swagger_guard.)
+        let app = router(test_state().with_ipc_password(Some("secret".into())));
         let mut request = get("/swagger/XRF/swagger.json");
         request
             .headers_mut()
@@ -5150,6 +5381,321 @@ mod tests {
             .insert("x-forwarded-proto", "https".parse().unwrap());
         let (_, json) = call(app, request).await;
         assert_eq!(json["servers"][0]["url"], "https://panel.example");
+    }
+
+    #[tokio::test]
+    async fn audit7_swagger_guard_open_mode_and_bans() {
+        // Open mode: loopback panel shape still bootstraps...
+        let app = router(test_state());
+        let (status, _) = call(app.clone(), get("/swagger/XRF/swagger.json")).await;
+        assert_eq!(status, StatusCode::OK);
+        // ...but a remote peer (password removed at runtime while
+        // bound wide, or a relay) no longer reads the schema.
+        let mut request = get("/swagger/XRF/swagger.json");
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "203.0.113.7:5000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let (status, _) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Relayed through a proxy in open mode: refused like /Api/*.
+        let mut request = get("/swagger/XRF/swagger.json");
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        let (status, _) = call(app, request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Password mode: panel bootstrap stays unauthenticated,
+        // but a banned IP gets nothing. HealthCheck stays public
+        // even for the banned IP (decision: monitors need it, it
+        // reveals only "Healthy").
+        let state = test_state().with_ipc_password(Some("secret".into()));
+        for _ in 0..5 {
+            state.note_failed_auth("203.0.113.7");
+        }
+        let app = router(state);
+        let (status, _) = call(app.clone(), get("/swagger/XRF/swagger.json")).await;
+        assert_eq!(status, StatusCode::OK, "loopback bootstrap unaffected");
+        let mut request = get("/swagger/XRF/swagger.json");
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "203.0.113.7:5000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let (status, _) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "banned IP refused");
+        let mut request = get("/HealthCheck");
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "203.0.113.7:5000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let (status, json) = call(app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Result"]["StatusText"], "Healthy");
+    }
+
+    #[tokio::test]
+    async fn audit7_hsts_only_for_proxied_https_non_loopback() {
+        let app = router(test_state());
+        let probe = |pairs: &[(&str, &str)], peer: &str| {
+            let mut request = Request::builder()
+                .method("GET")
+                .uri("/HealthCheck")
+                .body(Body::empty())
+                .unwrap();
+            for (k, v) in pairs {
+                request.headers_mut().insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                peer.parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            request
+        };
+        // Public https panel via the loopback proxy: HSTS.
+        let response = app
+            .clone()
+            .oneshot(probe(
+                &[
+                    ("host", "panel.example"),
+                    ("x-forwarded-proto", "https"),
+                    ("x-forwarded-host", "panel.example"),
+                ],
+                "127.0.0.1:8080",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()["strict-transport-security"],
+            "max-age=31536000"
+        );
+        // Plain http tunnel shape: no HSTS (would poison localhost).
+        let response = app
+            .clone()
+            .oneshot(probe(&[("host", "localhost:1242")], "127.0.0.1:5000"))
+            .await
+            .unwrap();
+        assert!(!response.headers().contains_key("strict-transport-security"));
+        // https to a loopback host: still no HSTS.
+        let response = app
+            .clone()
+            .oneshot(probe(
+                &[
+                    ("host", "localhost:1242"),
+                    ("x-forwarded-proto", "https"),
+                    ("x-forwarded-host", "localhost:1242"),
+                ],
+                "127.0.0.1:8080",
+            ))
+            .await
+            .unwrap();
+        assert!(!response.headers().contains_key("strict-transport-security"));
+        // A direct remote caller cannot vouch for its own scheme.
+        let response = app
+            .oneshot(probe(
+                &[
+                    ("host", "panel.example"),
+                    ("x-forwarded-proto", "https"),
+                    ("x-forwarded-host", "panel.example"),
+                ],
+                "203.0.113.7:5000",
+            ))
+            .await
+            .unwrap();
+        assert!(!response.headers().contains_key("strict-transport-security"));
+    }
+
+    #[test]
+    fn audit7_bind_override_never_widens_exposure() {
+        // Defaults unchanged.
+        assert_eq!(resolve_ipc_bind_addr(true, None).unwrap(), "0.0.0.0:1242");
+        assert_eq!(
+            resolve_ipc_bind_addr(false, None).unwrap(),
+            "127.0.0.1:1242"
+        );
+        assert_eq!(
+            resolve_ipc_bind_addr(true, Some("  ")).unwrap(),
+            "0.0.0.0:1242"
+        );
+        // Proxy-only deployment: pin loopback even with a password.
+        assert_eq!(
+            resolve_ipc_bind_addr(true, Some("127.0.0.1:1242")).unwrap(),
+            "127.0.0.1:1242"
+        );
+        assert_eq!(
+            resolve_ipc_bind_addr(false, Some("[::1]:1242")).unwrap(),
+            "[::1]:1242"
+        );
+        // Never wider than the password rule; never silent.
+        assert!(resolve_ipc_bind_addr(false, Some("0.0.0.0:1242")).is_err());
+        assert!(resolve_ipc_bind_addr(false, Some("192.168.1.5:1242")).is_err());
+        assert!(resolve_ipc_bind_addr(true, Some("panel.example:1242")).is_err());
+        assert!(resolve_ipc_bind_addr(true, Some("127.0.0.1")).is_err());
+    }
+
+    #[test]
+    fn audit7_wiki_main_extraction_cannot_panic() {
+        // Closing tag before the opening one used to slice
+        // start..end+7 with start > end and panic the task.
+        assert_eq!(extract_main_content("</main><main>late"), None);
+        assert_eq!(extract_main_content("<p>no main</p>"), None);
+        assert_eq!(
+            extract_main_content("pre<main class=\"x\">body</main>post").as_deref(),
+            Some("<main class=\"x\">body</main>")
+        );
+        // A stray earlier close does not hide a later real pair.
+        assert_eq!(
+            extract_main_content("</main><main>real</main>").as_deref(),
+            Some("<main>real</main>")
+        );
+    }
+
+    #[test]
+    fn audit7_ws_authorization_tracks_rotation_and_ban() {
+        let state = test_state().with_ipc_password(Some("old".into()));
+        let epoch = state.auth_epoch();
+        assert!(ws_stream_still_authorized(&state, "203.0.113.7", epoch));
+        // Unchanged save: no eviction.
+        assert!(!state.set_ipc_password(Some("old".into()), 0));
+        assert!(ws_stream_still_authorized(&state, "203.0.113.7", epoch));
+        // Rotation evicts streams from the old epoch...
+        assert!(state.set_ipc_password(Some("new".into()), 0));
+        assert!(!ws_stream_still_authorized(&state, "203.0.113.7", epoch));
+        // ...and so does removing the password entirely.
+        let epoch = state.auth_epoch();
+        assert!(state.set_ipc_password(None, 0));
+        assert!(!ws_stream_still_authorized(&state, "203.0.113.7", epoch));
+        // A ban accrued after connect evicts too.
+        let epoch = state.auth_epoch();
+        for _ in 0..5 {
+            state.note_failed_auth("203.0.113.7");
+        }
+        assert!(!ws_stream_still_authorized(&state, "203.0.113.7", epoch));
+        assert!(ws_stream_still_authorized(&state, "198.51.100.9", epoch));
+    }
+
+    /// Drive a real log-WS upgrade + first-message auth + ping,
+    /// returning the connected stream and server task.
+    async fn connect_authenticated_log_ws(
+        state: AppState,
+    ) -> (
+        tokio::net::TcpStream,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_listener(listener, state));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /api/nlog HTTP/1.1\r\nHost: localhost:1242\r\n\
+                  Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("handshake timed out")
+                .unwrap();
+            assert!(n > 0, "socket closed during handshake: {buf:?}");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        assert!(
+            String::from_utf8_lossy(&buf).contains("101"),
+            "expected 101 upgrade"
+        );
+        for payload in [
+            br#"{"type":"auth","password":"secret"}"#.as_slice(),
+            br#"{"type":"ping"}"#.as_slice(),
+        ] {
+            let mask = [1u8, 2, 3, 4];
+            let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+            frame.extend_from_slice(&mask);
+            frame.extend(
+                payload
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| b ^ mask[i % 4]),
+            );
+            stream.write_all(&frame).await.unwrap();
+        }
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !received.windows(4).any(|w| w == b"pong") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pong within 5s; received: {received:?}"
+            );
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read(&mut chunk),
+            )
+            .await
+            .expect("pong read timed out")
+            .unwrap();
+            assert!(n > 0, "socket closed before pong; received: {received:?}");
+            received.extend_from_slice(&chunk[..n]);
+        }
+        (stream, server)
+    }
+
+    /// Assert the server closes the stream (close frame or EOF)
+    /// within a few revalidation ticks.
+    async fn assert_log_ws_closed(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut chunk = [0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "log stream still open 5s after eviction trigger"
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read(&mut chunk),
+            )
+            .await
+            {
+                Ok(Ok(0)) => return, // EOF
+                Ok(Ok(n)) => {
+                    // Server close frame: FIN + opcode 0x8.
+                    if chunk[..n].iter().any(|b| *b == 0x88) {
+                        return;
+                    }
+                }
+                Ok(Err(_)) => return,
+                Err(_) => panic!("log stream still open 5s after eviction trigger"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audit7_log_ws_disconnects_on_password_rotation() {
+        let state = test_state().with_ipc_password(Some("secret".into()));
+        let (mut stream, server) = connect_authenticated_log_ws(state.clone()).await;
+        // Rotate: the stream authenticated with "secret" must be
+        // evicted even though it never re-authenticates.
+        assert!(state.set_ipc_password(Some("rotated".into()), 0));
+        assert_log_ws_closed(&mut stream).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn audit7_log_ws_disconnects_on_ip_ban() {
+        let state = test_state().with_ipc_password(Some("secret".into()));
+        let (mut stream, server) = connect_authenticated_log_ws(state.clone()).await;
+        // The stream's IP (127.0.0.1) accrues a ban through
+        // other requests: the established stream is evicted too.
+        for _ in 0..5 {
+            state.note_failed_auth("127.0.0.1");
+        }
+        assert_log_ws_closed(&mut stream).await;
+        server.abort();
     }
 }
 

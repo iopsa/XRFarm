@@ -1044,7 +1044,7 @@ impl WebSession {
                     start = Some(next);
                 }
                 _ => {
-                    eprintln!(
+                    crate::log_line!(
                         "inventory for {} truncated: Steam reported more items but no advancing cursor",
                         self.inner.steam_id
                     );
@@ -1052,7 +1052,7 @@ impl WebSession {
                 }
             }
         }
-        eprintln!(
+        crate::log_line!(
             "inventory for {} truncated at the 40-page cap (200000 items)",
             self.inner.steam_id
         );
@@ -1400,48 +1400,107 @@ fn app_id_from_href(href: &str) -> Option<u32> {
     path.trim_end_matches('/').rsplit('/').next()?.parse().ok()
 }
 
-fn href_after(body: &str, from: usize, needle: &str) -> Option<u32> {
-    let window = body.get(from..(from + 400).min(body.len()))?;
-    let start = window.find(needle)? + needle.len();
-    let rest = &window[start..];
-    let end = rest.find('"')?;
-    app_id_from_href(&rest[..end])
+/// First `gamecards/<appID>` href at or after `from`, within the
+/// given row segment. Other hrefs in the row (store/profile
+/// links after a href-less craft button) are skipped, never
+/// mistaken for the row's game.
+fn gamecards_app_id_after(row: &str, from: usize) -> Option<u32> {
+    let mut rest = row.get(from..)?;
+    loop {
+        let at = rest.find("href=\"")? + "href=\"".len();
+        rest = &rest[at..];
+        let end = rest.find('"')?;
+        let href = &rest[..end];
+        if href.contains("gamecards/") {
+            return app_id_from_href(href);
+        }
+        rest = &rest[end..];
+    }
+}
+
+/// One `badge_row` segment per badge (same segmentation as the
+/// farming parser in xrf-core): a segment runs from one
+/// `class="badge_row` opening to the next, excluding the
+/// `_inner`/`_overlay` sub-elements that share the prefix.
+fn badge_row_segments(body: &str) -> Vec<&str> {
+    let marker = "class=\"badge_row";
+    let mut starts = Vec::new();
+    let mut from = 0;
+    while let Some(at) = body[from..].find(marker) {
+        let start = from + at;
+        let after = &body[start + marker.len()..];
+        if after.starts_with('"') || after.starts_with(' ') {
+            starts.push(start);
+        }
+        from = start + marker.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| {
+            let end = starts.get(i + 1).copied().unwrap_or(body.len());
+            &body[start..end]
+        })
+        .collect()
+}
+
+/// The AppID a badge row itself names: its craft-button href,
+/// else its overlay href, else its card-dialog id. All lookups
+/// stay inside the row segment.
+fn badge_row_app_id(row: &str) -> Option<u32> {
+    if let Some(at) = row.find("badge_craft_button") {
+        if let Some(app_id) = gamecards_app_id_after(row, at) {
+            return Some(app_id);
+        }
+    }
+    if let Some(at) = row.find("badge_row_overlay") {
+        if let Some(app_id) = gamecards_app_id_after(row, at) {
+            return Some(app_id);
+        }
+    }
+    let dialog = row.find("card_drop_info_dialog")?;
+    let id_pos = row[dialog..].find("id=\"")?;
+    let id_start = dialog + id_pos + 4;
+    let id_end = row[id_start..].find('"')?;
+    let parts: Vec<&str> = row[id_start..id_start + id_end].split('_').collect();
+    let app_id = if parts.len() >= 5 {
+        parts[4].parse::<u32>().ok()
+    } else {
+        parts.iter().rev().find_map(|part| part.parse::<u32>().ok())
+    };
+    app_id.filter(|id| *id > 0)
+}
+
+/// Whether a row is already at badge level 5 ("Level 5," in the
+/// description; "Level 50" is a different badge, not this one).
+fn row_is_level_five(row: &str) -> bool {
+    let mut rest = row;
+    while let Some(at) = rest.find("Level 5") {
+        let after = &rest[at + "Level 5".len()..];
+        if !after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// The badges-page markers ASF's DOM queries select: craft buttons,
-/// and the row-overlay links of badges already at level 5.
+/// and the rows of badges already at level 5. Audit-7: every
+/// marker is resolved against ITS OWN row only. The old global
+/// scan took the next href after a craft button (crossing into
+/// the following row when the button carried none) and the
+/// nearest preceding overlay for any "Level 5" text (crediting
+/// the previous game when a non-game/event row, or page chrome,
+/// mentioned level 5) — Franken-appids the completed-sets round
+/// would then try to craft for the wrong game.
 fn extract_craftable_app_ids(body: &str, out: &mut std::collections::BTreeSet<u32>) {
-    let mut rest = body;
-    let mut offset = 0usize;
-    while let Some(pos) = rest.find("badge_craft_button") {
-        let absolute = offset + pos;
-        if let Some(app_id) = href_after(body, absolute, "href=\"") {
-            out.insert(app_id);
+    for row in badge_row_segments(body) {
+        if row.contains("badge_craft_button") || row_is_level_five(row) {
+            if let Some(app_id) = badge_row_app_id(row) {
+                out.insert(app_id);
+            }
         }
-        offset = absolute + "badge_craft_button".len();
-        rest = &body[offset..];
-    }
-    // Level 5 rows: take the nearest preceding badge_row_overlay href.
-    let mut overlays: Vec<(usize, u32)> = Vec::new();
-    let mut rest = body;
-    let mut offset = 0usize;
-    while let Some(pos) = rest.find("badge_row_overlay") {
-        let absolute = offset + pos;
-        if let Some(app_id) = href_after(body, absolute, "href=\"") {
-            overlays.push((absolute, app_id));
-        }
-        offset = absolute + "badge_row_overlay".len();
-        rest = &body[offset..];
-    }
-    let mut rest = body;
-    let mut offset = 0usize;
-    while let Some(pos) = rest.find("Level 5") {
-        let absolute = offset + pos;
-        if let Some((_, app_id)) = overlays.iter().rev().find(|(at, _)| *at < absolute) {
-            out.insert(*app_id);
-        }
-        offset = absolute + "Level 5".len();
-        rest = &body[offset..];
     }
 }
 
@@ -1810,6 +1869,47 @@ mod tests {
         assert!(!WebSession::looks_logged_in(
             "<a class='login_btn_signin'>Sign in</a>"
         ));
+    }
+
+    #[test]
+    fn audit7_craftable_ids_stay_inside_their_row() {
+        // Row 730: craftable via its own button href. Row 570:
+        // level 5 via its own overlay. Row 440: level 5 text but
+        // NO overlay/button/dialog of its own — the old scan
+        // credited the nearest preceding overlay (570 again, or
+        // worse the previous game). Row 10: a craft button with
+        // no href anywhere in its row, directly before row 20 —
+        // the old scan crossed the row boundary and took 20's
+        // overlay href. "Level 50" and page-chrome "Level 5"
+        // outside any row credit nothing.
+        let page = r#"
+        <div class="profile_level">Level 5</div>
+        <div class="badge_row is_link">
+          <a class="badge_row_overlay" href="https://steamcommunity.com/id/x/gamecards/730/"></a>
+          <div class="badge_row_inner"><a class="badge_craft_button" href="https://steamcommunity.com/id/x/gamecards/730/">Craft</a></div>
+        </div>
+        <div class="badge_row is_link">
+          <a class="badge_row_overlay" href="https://steamcommunity.com/id/x/gamecards/570/"></a>
+          <div class="badge_row_inner"><div>Level 5, 1000 XP</div></div>
+        </div>
+        <div class="badge_row">
+          <div class="badge_row_inner"><div>Event badge</div><div>Level 5, 100 XP</div></div>
+        </div>
+        <div class="badge_row">
+          <div class="badge_row_inner"><span class="badge_craft_button">Craft</span></div>
+        </div>
+        <div class="badge_row is_link">
+          <a class="badge_row_overlay" href="https://steamcommunity.com/id/x/gamecards/10/"></a>
+          <div class="badge_row_inner"><span class="badge_craft_button">Craft</span>
+          <a href="https://store.steampowered.com/app/20/">Store</a></div>
+        </div>
+        <div class="badge_row is_link">
+          <a class="badge_row_overlay" href="https://steamcommunity.com/id/x/gamecards/20/"></a>
+          <div class="badge_row_inner"><div>Level 50, 5000 XP</div></div>
+        </div>"#;
+        let mut out = std::collections::BTreeSet::new();
+        extract_craftable_app_ids(page, &mut out);
+        assert_eq!(out, std::collections::BTreeSet::from([10, 570, 730]));
     }
 
     #[test]
