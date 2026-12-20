@@ -2,12 +2,15 @@
 //! badges page and ASF's farming-order application.
 //!
 //! The parsing mirrors ASF's `CardsFarmer.CheckPage` semantics: one
-//! `badge_row_inner` block per badge; the appID comes from the
-//! `card_drop_info_dialog` element id (5th `_`-separated field), cards
-//! remaining from `progress_info_bold`, hours from
-//! `badge_title_stats_playtime`, the game name from the last
-//! `card_drop_info_body` ("… by playing <name>.") and the badge level
-//! from "Level N," in the badge description. Only games with cards
+//! `badge_row` per badge; the appID comes from the
+//! `card_drop_info_dialog` element id (5th `_`-separated field)
+//! inside that row's own `badge_title_stats_content`, cards
+//! remaining only from the adjacent "N card drops remaining" /
+//! "N more trading cards" phrasing (a bare `progress_info_bold`
+//! number is a task count on non-game badges), hours from
+//! `badge_title_stats_playtime`, the game name from the badge
+//! title (dialog body fallback) and the badge level from
+//! "Level N," in the badge description. Only games with cards
 //! remaining are returned (ASF's zero-remaining "risky discovery"
 //! re-check of individual game pages is not ported).
 
@@ -98,44 +101,68 @@ fn first_number(text: &str) -> Option<f32> {
     }
 }
 
-/// The AppID of one badge block, whether or not the game still
-/// has card drops: the card_drop_info_dialog element id first,
-/// then the row overlay's gamecards link (audit-6: a row whose
-/// dialog markup shifts must not vanish from discovery — and
-/// from the pagination id set — entirely).
-fn badge_block_app_id(block: &str) -> Option<u32> {
-    if let Some(dialog) = block.find("card_drop_info_dialog") {
-        if let Some(id_pos) = block[dialog..].find("id=\"") {
-            let id_start = dialog + id_pos + 4;
-            if let Some(id_end) = block[id_start..].find('"') {
-                let id_text = &block[id_start..id_start + id_end];
-                let parts: Vec<&str> = id_text.split('_').collect();
-                let app_id = if parts.len() >= 5 {
-                    parts[4].parse::<u32>().ok()
-                } else {
-                    parts.iter().rev().find_map(|p| p.parse::<u32>().ok())
-                };
-                if let Some(id) = app_id.filter(|id| *id > 0) {
-                    return Some(id);
-                }
-            }
+/// One `badge_row` segment per badge. Splitting on
+/// `badge_row_inner` (the old shape) glued the NEXT row's overlay
+/// anchor onto the previous block: the non-game "Pillar of
+/// Community" badge (no card dialog, its `progress_info_bold` is a
+/// community-task count like 14/18/19) then borrowed the next
+/// game's gamecards AppID and farmed a Franken-game named "Pillar
+/// of Community" with the task count as cards remaining. Rows are
+/// the unit ASF parses, so rows are the unit here: a segment runs
+/// from one `class="badge_row` opening to the next, excluding the
+/// `_inner`/`_overlay` sub-elements that share the prefix.
+fn badge_rows(html: &str) -> Vec<&str> {
+    // Row openings are `class="badge_row"` or
+    // `class="badge_row is_link"`; the `_inner`/`_overlay`
+    // sub-elements inside a row share the prefix and must not
+    // start (or truncate) a segment.
+    let marker = "class=\"badge_row";
+    let mut starts = Vec::new();
+    let mut from = 0;
+    while let Some(at) = html[from..].find(marker) {
+        let start = from + at;
+        let after = &html[start + marker.len()..];
+        if after.starts_with('"') || after.starts_with(' ') {
+            starts.push(start);
         }
+        from = start + marker.len();
     }
-    // A gamecards link inside this row's title area:
-    // .../gamecards/{appID}/... Restricted to before the stats
-    // block: the NEXT row's overlay anchor trails this block
-    // (blocks split on badge_row_inner, the overlay precedes it),
-    // and taking that id would farm the wrong game.
-    let title_area = match block.find("badge_title_stats") {
-        Some(at) => &block[..at],
-        None => block,
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| {
+            let end = starts.get(i + 1).copied().unwrap_or(html.len());
+            &html[start..end]
+        })
+        .collect()
+}
+
+/// The stats-content slice of one row, when present. The card
+/// dialog must live inside it (ASF parity): a dialog or gamecards
+/// link elsewhere in the row — or in a neighbouring row — never
+/// makes this badge a farmable game.
+fn stats_content(row: &str) -> Option<&str> {
+    let at = row.find("badge_title_stats_content")?;
+    Some(&row[at..])
+}
+
+/// The AppID of one badge row from its card_drop_info_dialog id
+/// inside the row's own stats content. Non-game badges (Pillar of
+/// Community, event badges) have no such dialog and yield None.
+fn badge_row_app_id(row: &str) -> Option<u32> {
+    let stats = stats_content(row)?;
+    let dialog = stats.find("card_drop_info_dialog")?;
+    let id_pos = stats[dialog..].find("id=\"")?;
+    let id_start = dialog + id_pos + 4;
+    let id_end = stats[id_start..].find('"')?;
+    let id_text = &stats[id_start..id_start + id_end];
+    let parts: Vec<&str> = id_text.split('_').collect();
+    let app_id = if parts.len() >= 5 {
+        parts[4].parse::<u32>().ok()
+    } else {
+        parts.iter().rev().find_map(|p| p.parse::<u32>().ok())
     };
-    let pos = title_area.find("/gamecards/")? + "/gamecards/".len();
-    let digits: String = title_area[pos..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<u32>().ok().filter(|id| *id > 0)
+    app_id.filter(|id| *id > 0)
 }
 
 /// The number immediately before `phrase` ("3 card drops
@@ -154,58 +181,74 @@ fn number_before(text: &str, phrase: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
+/// Tags stripped to spaces, so "3</span> <span>card drops
+/// remaining" reads as the adjacent phrase it renders as.
+fn strip_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Cards remaining for one row, only from phrasing adjacent to
+/// the drops text inside the row's stats content: "N card drops
+/// remaining" (the progress_info_bold number renders directly
+/// before that phrase) or the dialog body's "N more trading
+/// cards". A bare progress_info_bold number is NOT drops — on
+/// non-game badges it is a task count, and on game rows without
+/// the phrase Steam prints "No card drops remaining".
+fn cards_remaining(row: &str) -> u16 {
+    let Some(stats) = stats_content(row) else {
+        return 0;
+    };
+    let text = strip_tags(stats);
+    number_before(&text, "card drops remaining")
+        .or_else(|| number_before(&text, "more trading cards"))
+        .unwrap_or(0)
+}
+
 /// Every badge AppID on one badges page, including games with no
 /// drops left. Badge discovery pages through the whole list and
 /// uses this to tell "a page of exhausted badges" (keep going —
 /// later pages may still hold drops) apart from "Steam served an
-/// earlier page again past the end" (stop).
+/// earlier page again past the end" (stop). Non-game badges have
+/// no card dialog and contribute no AppID.
 pub fn badge_page_app_ids(html: &str) -> Vec<u32> {
-    html.split("badge_row_inner")
-        .skip(1)
-        .filter_map(badge_block_app_id)
-        .collect()
+    badge_rows(html).into_iter().filter_map(badge_row_app_id).collect()
 }
 
 /// Parse one badges page (`/my/badges/?l=english&p=N`) into the games
 /// that still have card drops, in page order.
 pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
     let mut games = Vec::new();
-    // Each badge block starts with the badge_row_inner div; the first
-    // split segment is the page preamble.
-    for block in html.split("badge_row_inner").skip(1) {
-        let Some(app_id) = badge_block_app_id(block) else {
+    for row in badge_rows(html) {
+        let Some(app_id) = badge_row_app_id(row) else {
             continue;
         };
-
-        // Cards remaining: digits inside progress_info_bold,
-        // falling back to the drops phrasing around it (audit-6:
-        // markup drift in that one span must not zero a game
-        // Steam says still has drops).
-        let cards_remaining = element_text(block, "progress_info_bold")
-            .and_then(|t| first_number(&t))
-            .map(|n| n.min(f32::from(u16::MAX)) as u16)
-            .filter(|n| *n > 0)
-            .or_else(|| number_before(block, "card drops remaining"))
-            .or_else(|| number_before(block, "more trading cards"))
-            .unwrap_or(0);
+        let cards_remaining = cards_remaining(row);
         if cards_remaining == 0 {
             continue;
         }
 
         // Hours played: decimal inside badge_title_stats_playtime.
-        let hours_played = element_text(block, "badge_title_stats_playtime")
+        let hours_played = element_text(row, "badge_title_stats_playtime")
             .and_then(|t| first_number(&t))
             .unwrap_or(0.0);
 
-        // Name: last card_drop_info_body, "… by playing <name>.",
-        // falling back to the badge title (audit-6: a dialog-body
-        // wording/markup change used to drop the game silently
-        // even though its drops parsed fine).
-        let body = last_element_text(block, "card_drop_info_body").unwrap_or_default();
-        // The badge title is the authoritative name; the dialog
-        // body is the fallback (its "by playing <name>" phrasing
-        // also matches generic text like "by playing this game").
-        let title = element_text(block, "class=\"badge_title\"")
+        // Name: the badge title is authoritative; the dialog
+        // body's "by playing <name>" is the fallback.
+        let body = last_element_text(row, "card_drop_info_body").unwrap_or_default();
+        let title = element_text(row, "class=\"badge_title\"")
             .map(|t| t.trim_end_matches("View details").trim().to_owned())
             .filter(|t| !t.is_empty());
         let name = if let Some(title) = title {
@@ -224,10 +267,10 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
         }
         let name = percent_decode(&name);
 
-        // Badge level: "Level N," inside the block (absent = level 0).
-        let badge_level = block
+        // Badge level: "Level N," inside the row (absent = level 0).
+        let badge_level = row
             .find("Level ")
-            .and_then(|i| first_number(&block[i + 6..]))
+            .and_then(|i| first_number(&row[i + 6..]))
             .map(|n| n.min(f32::from(u8::MAX)) as u8)
             .unwrap_or(0);
 
@@ -305,7 +348,7 @@ mod tests {
     use super::*;
 
     const PAGE: &str = r#"
-    <div class="badge_row_inner">
+    <div class="badge_row"><div class="badge_row_inner">
       <div class="badge_title_stats_content">
         <div class="card_drop_info_dialog" id="card_drop_info_1_730"></div>
         <span class="progress_info_bold">3</span>
@@ -314,7 +357,7 @@ mod tests {
       </div>
       <div class="badge_info_description"><div>Counter-Strike 2</div><div>Level 2, 100 XP</div></div>
     </div>
-    <div class="badge_row_inner">
+    <div class="badge_row"><div class="badge_row_inner">
       <div class="badge_title_stats_content">
         <div class="card_drop_info_dialog" id="card_drop_info_1_570"></div>
         <div class="badge_title_stats_playtime">0.4 hrs on record</div>
@@ -341,7 +384,7 @@ mod tests {
         // id is card_drop_info_gamebadge_<appID>_1_0 and games without
         // drops print no number in progress_info_bold.
         const LIVE: &str = r#"
-        <div class="badge_row_inner">
+        <div class="badge_row"><div class="badge_row_inner">
           <div class="badge_title_stats_content">
             <div class="card_drop_info_dialog" id="card_drop_info_gamebadge_730_1_0"></div>
             <span class="progress_info_bold">No card drops remaining</span>
@@ -349,7 +392,7 @@ mod tests {
             <div class="card_drop_info_body">You don't have any more drops remaining for Counter-Strike 2.</div>
           </div>
         </div>
-        <div class="badge_row_inner">
+        <div class="badge_row"><div class="badge_row_inner">
           <div class="badge_title_stats_content">
             <div class="card_drop_info_dialog" id="card_drop_info_gamebadge_440_1_0"></div>
             <span class="progress_info_bold">2</span>
@@ -432,6 +475,79 @@ mod tests {
         assert_eq!(games[0].app_id, 1493640);
         assert_eq!(games[0].cards_remaining, 3);
         assert_eq!(games[0].name, "Banishers: Ghosts of New Eden");
+    }
+
+    #[test]
+    fn pillar_of_community_is_not_a_franken_game() {
+        // Live regression: the non-game Pillar of Community badge
+        // (progress_info_bold = community-task count, no card
+        // dialog) sits directly before a game row whose overlay
+        // carries the gamecards AppID. Splitting on badge_row_inner
+        // glued that overlay onto the Pillar block, yielding a
+        // farmable "Pillar of Community" with the next game's
+        // AppID and the task count as cards remaining — Friday/
+        // Monday/Sunday/Tuesday all farmed such Franken-games.
+        const PILLAR: &str = r#"
+        <div class="badge_row">
+          <div class="badge_row_inner">
+            <div class="badge_title_row">
+              <div class="badge_title">Pillar of Community <span class="badge_view_details">View details</span></div>
+            </div>
+            <div class="badge_content">
+              <div class="badge_title_stats">
+                <div class="badge_title_stats_content">
+                  <span class="progress_info_bold">14</span>
+                  <span class="progress_info">tasks completed</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>"#;
+        const EXHAUSTED: &str = r#"
+        <div class="badge_row is_link">
+          <a class="badge_row_overlay" href="https://steamcommunity.com/profiles/76561198000000000/gamecards/282800/"></a>
+          <div class="badge_row_inner">
+            <div class="badge_title_row">
+              <div class="badge_title">Pillars of Eternity <span class="badge_view_details">View details</span></div>
+            </div>
+            <div class="badge_title_stats">
+              <div class="badge_title_stats_content">
+                <div class="badge_title_stats_drops">
+                  <span class="progress_info_bold">No card drops remaining</span>
+                  <span class="card_drop_info_dialog_ctn">
+                    <div class="card_drop_info_dialog" id="card_drop_info_gamebadge_282800_1_0" style="display: none;">
+                      <div class="card_drop_info_body">You don't have any more drops remaining for Pillars of Eternity.</div>
+                    </div>
+                  </span>
+                </div>
+                <div class="badge_title_stats_playtime">40 hrs on record</div>
+              </div>
+            </div>
+          </div>
+        </div>"#;
+        let page = format!("{PILLAR}{EXHAUSTED}");
+        assert_eq!(parse_badge_page(&page).len(), 0, "no Franken-game");
+        assert_eq!(badge_page_app_ids(&page), vec![282800]);
+
+        // Pillar before a game WITH drops: only the game farms,
+        // with its own name/AppID/count.
+        let page = format!(
+            "{PILLAR}{}",
+            EXHAUSTED
+                .replace(
+                    "<span class=\"progress_info_bold\">No card drops remaining</span>",
+                    "<span class=\"progress_info_bold\">2</span><span class=\"progress_info\">card drops remaining</span>",
+                )
+                .replace(
+                    "You don't have any more drops remaining for Pillars of Eternity.",
+                    "You can get 2 more trading cards by playing Pillars of Eternity.",
+                )
+        );
+        let games = parse_badge_page(&page);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].app_id, 282800);
+        assert_eq!(games[0].name, "Pillars of Eternity");
+        assert_eq!(games[0].cards_remaining, 2);
     }
 
     #[test]

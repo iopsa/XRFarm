@@ -2332,9 +2332,17 @@ async fn nlog_ws(
     // the first-message auth ever ran (and an authenticated
     // client could do the same with ping frames). Auth and ping
     // frames are tiny; cap both directions' buffering hard.
+    // tungstenite panics in the upgrade task when
+    // max_write_buffer_size <= write_buffer_size, and its default
+    // write_buffer_size is 128 KiB: capping only the max at 64 KiB
+    // (audit-5) made every log-WS upgrade panic after the 101 and
+    // drop the socket with no close frame (panel cycled
+    // Disconnected/Connecting forever). Lower both, keeping the
+    // max strictly above the flush threshold.
     let ws = ws
         .max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .write_buffer_size(16 * 1024)
         .max_write_buffer_size(64 * 1024);
     let mut response = ws.on_upgrade(move |mut socket| async move {
         use axum::extract::ws::Message;
@@ -4490,6 +4498,80 @@ mod tests {
                 "attempt {attempt} leaked a pending slot"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn log_ws_upgrade_auth_and_ping_round_trip() {
+        // Regression (audit-5 caps): max_write_buffer_size(64 KiB)
+        // alone is below tungstenite's default write_buffer_size
+        // (128 KiB), so the upgrade task panicked after the 101
+        // and dropped the socket with no close frame — the panel
+        // log cycled Disconnected/Connecting forever while every
+        // malformed-upgrade test still passed. This drives a real
+        // upgrade + first-message auth + ping/pong over TCP.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = test_state().with_ipc_password(Some("secret".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_listener(listener, state));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /api/nlog HTTP/1.1\r\nHost: localhost:1242\r\n\
+                  Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("handshake timed out")
+                .unwrap();
+            assert!(n > 0, "socket closed during handshake: {buf:?}");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let head = String::from_utf8_lossy(&buf);
+        assert!(head.contains("101"), "expected 101 upgrade, got: {head}");
+        // Client text frames must be masked. Send auth, then ping;
+        // the server answers the ping with a text "pong" only once
+        // authenticated and streaming.
+        for payload in [
+            br#"{"type":"auth","password":"secret"}"#.as_slice(),
+            br#"{"type":"ping"}"#.as_slice(),
+        ] {
+            let mask = [1u8, 2, 3, 4];
+            let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+            frame.extend_from_slice(&mask);
+            frame.extend(
+                payload
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| b ^ mask[i % 4]),
+            );
+            stream.write_all(&frame).await.unwrap();
+        }
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !received.windows(4).any(|w| w == b"pong") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pong within 5s; received: {received:?}"
+            );
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read(&mut chunk),
+            )
+            .await
+            .expect("pong read timed out")
+            .unwrap();
+            assert!(n > 0, "socket closed before pong; received: {received:?}");
+            received.extend_from_slice(&chunk[..n]);
+        }
+        server.abort();
     }
 
     #[tokio::test]
