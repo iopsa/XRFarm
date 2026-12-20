@@ -7862,7 +7862,7 @@ index 0000000..71a6e4d
 +  }
 +</style>
 diff --git a/src/components/MassEditor/Bots.vue b/src/components/MassEditor/Bots.vue
-index 431d125..040c522 100644
+index 431d125..d35f008 100644
 --- a/src/components/MassEditor/Bots.vue
 +++ b/src/components/MassEditor/Bots.vue
 @@ -1,77 +1,144 @@
@@ -7916,7 +7916,7 @@ index 431d125..040c522 100644
 +            <span class="mass-bot__name">{{ bot.viewableName }}</span>
 +            <span class="mass-bot__status">
 +              <span class="mass-bot__dot" :class="`mass-bot__dot--${bot.status}`"></span>
-+              {{ bot.statusText }}
++              <span class="mass-bot__status-text">{{ bot.statusText }}</span>
 +            </span>
 +          </button>
 +          <button v-if="filteredBots.length > visibleLimit" type="button" class="mass-bot mass-bot--more" @click="visibleLimit += 60">
@@ -10028,7 +10028,7 @@ diff --git a/src/components/ASF/FarmingInfo.vue b/src/components/XRF/FarmingInfo
 similarity index 54%
 rename from src/components/ASF/FarmingInfo.vue
 rename to src/components/XRF/FarmingInfo.vue
-index 9a2996f..2e2914e 100644
+index 9a2996f..8dc0ab6 100644
 --- a/src/components/ASF/FarmingInfo.vue
 +++ b/src/components/XRF/FarmingInfo.vue
 @@ -1,15 +1,14 @@
@@ -10045,7 +10045,7 @@ index 9a2996f..2e2914e 100644
    import { mapGetters } from 'vuex';
 -  import humanizeDuration from 'humanize-duration';
 -  import getLocaleForHD from '../../utils/getLocaleForHD';
-+  import humanizeDuration from '../../utils/humanizeDuration';
++  import { formatCompactDuration } from '../../utils/humanizeDuration';
    import AsfFarmingInfoCard from './FarmingInfoCard.vue';
  
    export default {
@@ -10074,7 +10074,7 @@ index 9a2996f..2e2914e 100644
      },
 +    methods: {
 +      formatDuration(seconds) {
-+        return humanizeDuration(seconds * 1000);
++        return formatCompactDuration(seconds);
 +      },
 +    },
    };
@@ -24824,10 +24824,10 @@ index 0807289..0fa050f 100644
 +}
 diff --git a/src/style/_mass-editor.scss b/src/style/_mass-editor.scss
 new file mode 100644
-index 0000000..ed229af
+index 0000000..8ad5afa
 --- /dev/null
 +++ b/src/style/_mass-editor.scss
-@@ -0,0 +1,843 @@
+@@ -0,0 +1,853 @@
 +/* Mass Editor "Modern cards" redesign (user-approved preview
 +   2026-12-12): one scrolling page, stepper pill on top, four
 +   stacked cards (Bots / Properties / Values / Check) in the same
@@ -25217,6 +25217,16 @@ index 0000000..ed229af
 +	gap: 0.32rem;
 +	justify-content: center;
 +	margin-top: 0.2rem;
++	overflow: hidden;
++	white-space: nowrap;
++}
++
++/* The status text needs its own box: text-overflow on the flex
++   container does not apply to the anonymous flex item the bare
++   text node becomes, so long game names clipped mid-glyph
++   (e.g. a trailing "&nt" fragment) instead of ellipsizing. */
++.mass-bot__status-text {
++	min-width: 0;
 +	overflow: hidden;
 +	text-overflow: ellipsis;
 +	white-space: nowrap;
@@ -27020,10 +27030,10 @@ index 50e6fe8..b2a134e 100644
  }
 diff --git a/src/utils/humanizeDuration.js b/src/utils/humanizeDuration.js
 new file mode 100644
-index 0000000..926346e
+index 0000000..3c74fe8
 --- /dev/null
 +++ b/src/utils/humanizeDuration.js
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,71 @@
 +// English-only duration formatting. The panel is English-only, so
 +// bundling humanize-duration with all of its locales (~47KB) for
 +// three call sites was pure weight. Output matches the library's
@@ -27052,6 +27062,32 @@ index 0000000..926346e
 +    }
 +  });
 +  return parts.length ? parts.join(', ') : '0 seconds';
++}
++
++// Compact time-remaining form for the header aggregate and bot
++// detail (user request): no seconds. Desktop reads
++// "0Day 12Hour 24Min", mobile (<=700px, the panel breakpoint)
++// "0D 12H 24M". Leading zero units are omitted sensibly: days
++// only when >0, then hours always show beside minutes once days
++// or hours are present ("1Day 0Hour 5Min", "2Hour 0Min",
++// "45Min"). Rounded up to whole minutes so a remaining 30
++// seconds never reads as finished.
++export function formatCompactDuration(seconds, longForm) {
++  const long = (longForm === undefined)
++    ? !(typeof window !== 'undefined' && window.matchMedia
++      && window.matchMedia('(max-width: 700px)').matches)
++    : longForm;
++  const unit = long
++    ? { d: 'Day', h: 'Hour', m: 'Min' }
++    : { d: 'D', h: 'H', m: 'M' };
++  if (!Number.isFinite(seconds) || seconds <= 0) return `0${unit.m}`;
++  const totalMinutes = Math.ceil(seconds / 60);
++  const days = Math.floor(totalMinutes / 1440);
++  const hours = Math.floor((totalMinutes % 1440) / 60);
++  const minutes = totalMinutes % 60;
++  if (days > 0) return `${days}${unit.d} ${hours}${unit.h} ${minutes}${unit.m}`;
++  if (hours > 0) return `${hours}${unit.h} ${minutes}${unit.m}`;
++  return `${minutes}${unit.m}`;
 +}
 +
 +// Uptime form: "2 d 3 h 4 m 5 s", rounded to whole seconds, units
@@ -30660,7 +30696,7 @@ index 0000000..fb32caf
 +  };
 +</script>
 diff --git a/src/views/modals/Bot.vue b/src/views/modals/Bot.vue
-index 15878f1..cfa85b5 100644
+index 15878f1..9bc536e 100644
 --- a/src/views/modals/Bot.vue
 +++ b/src/views/modals/Bot.vue
 @@ -3,9 +3,9 @@
@@ -30714,7 +30750,7 @@ index 15878f1..cfa85b5 100644
    import { mapGetters } from 'vuex';
 -  import humanizeDuration from 'humanize-duration';
 -  import getLocaleForHD from '../../utils/getLocaleForHD';
-+  import humanizeDuration from '../../utils/humanizeDuration';
++  import { formatCompactDuration } from '../../utils/humanizeDuration';
    import BotAction from '../../components/Bot/Action.vue';
    import BotFarmingInfo from '../../components/Bot/FarmingInfo.vue';
    import BotGames from '../../components/Bot/Games.vue';
@@ -30741,7 +30777,7 @@ index 15878f1..cfa85b5 100644
          if (this.bot.status !== 'farming') return '-';
 -        const language = getLocaleForHD();
 -        return humanizeDuration(this.bot.timeRemainingSeconds * 1000, { language });
-+        return humanizeDuration(this.bot.timeRemainingSeconds * 1000);
++        return formatCompactDuration(this.bot.timeRemainingSeconds);
        },
        gamesRemaining() {
          if (this.bot.status !== 'farming') return '-';
