@@ -471,10 +471,8 @@ pub struct DiscoveryJob {
 /// (games with drops, hit the page cap, pages scanned, badge
 /// rows scanned) — the scan stats make a false-empty discovery
 /// diagnosable from the log alone (audit-6 Banishers).
-type BadgeScrapeResult = Result<
-    (Vec<crate::cards::FarmGame>, bool, u32, usize, String),
-    (BadgeFailureKind, String),
->;
+type BadgeScrapeResult =
+    Result<(Vec<crate::cards::FarmGame>, bool, u32, usize, String), (BadgeFailureKind, String)>;
 
 /// Result of the lock-free scrape, applied under the bot mutex by
 /// `finish_discovery` (discarded when its generation is stale).
@@ -969,11 +967,12 @@ impl<C: SteamClient> Bot<C> {
         url: &str,
         page: u32,
         wait_budget_secs: &mut u64,
-    ) -> Result<(u16, String), (BadgeFailureKind, String)> {
+    ) -> Result<(u16, String, String), (BadgeFailureKind, String)> {
         let mut retries = 0u32;
         loop {
-            match session.get_with_retry_after(url) {
-                Ok((429, _, retry_after)) => {
+            match session.get_with_retry_after_final(url) {
+                Ok(got) if got.status == 429 => {
+                    let retry_after = got.retry_after;
                     if retries >= BADGE_429_MAX_RETRIES {
                         return Err((
                             BadgeFailureKind::RateLimited,
@@ -996,7 +995,7 @@ impl<C: SteamClient> Bot<C> {
                     );
                     std::thread::sleep(std::time::Duration::from_secs(wait));
                 }
-                Ok((status, body, _)) => return Ok((status, body)),
+                Ok(got) => return Ok((got.status, got.body, got.final_url)),
                 Err(e) => {
                     return Err((
                         BadgeFailureKind::Other,
@@ -1053,10 +1052,7 @@ impl<C: SteamClient> Bot<C> {
     /// turnstile (see scrape_discovery); everything else discovery does —
     /// session creation, failure handling, cache save, play
     /// selection — runs outside that lock.
-    fn scrape_badge_pages(
-        name: &str,
-        session: &xrf_steam::web::WebSession,
-    ) -> BadgeScrapeResult {
+    fn scrape_badge_pages(name: &str, session: &xrf_steam::web::WebSession) -> BadgeScrapeResult {
         let mut games = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         // Every badge AppID seen on any page, drops or not: this is
@@ -1080,6 +1076,11 @@ impl<C: SteamClient> Bot<C> {
         // from page 1: the walk never stops short of it on a
         // heuristic (audit-6), and never walks past it either.
         let mut total_pages: Option<u32> = None;
+        // Final URL of the last page fetched (redacted in the
+        // stats): `/id/<vanity>/badges` is the owner's page Steam
+        // canonicalizes `/my/badges/` to; `/login/...` or a public
+        // profile page here is the false-empty signature.
+        let mut last_final_url = String::new();
         for page in 1..=BADGE_PAGE_CAP {
             if page > 1 {
                 // Pacing between consecutive page fetches (see
@@ -1096,18 +1097,25 @@ impl<C: SteamClient> Bot<C> {
             // discovery of 0 games with drops, forever, while the
             // account's own page showed drops remaining. /my/
             // redirects a dead session to the login page, which
-            // the logged-in check below rejects as a failure
-            // (fallback/idle posture) instead of a false empty.
+            // the final-URL + logged-in checks below reject as a
+            // failure (fallback/idle posture) instead of a false
+            // empty. (The redirect hop itself must carry the
+            // session cookie — ureq strips it, so the web layer
+            // follows redirects manually; that strip was the
+            // actual 2026-12-20 root cause, token aud was fine.)
             let url = format!("https://steamcommunity.com/my/badges/?l=english&p={page}");
-            let (status, body) =
+            let (status, body, final_url) =
                 Self::fetch_badge_page(name, session, &url, page, &mut wait_budget_secs)?;
+            last_final_url = final_url;
             if status != 200 {
                 return Err((
                     BadgeFailureKind::Other,
                     format!("badge page answered HTTP {status}"),
                 ));
             }
-            if !xrf_steam::web::WebSession::looks_logged_in(&body) {
+            if xrf_steam::web::session_expired_url(&last_final_url)
+                || !xrf_steam::web::WebSession::looks_logged_in(&body)
+            {
                 // Marker stats only (never body/cookies): tells a
                 // dead session (login button, 0 rows) apart from a
                 // Steam markup change (rows, no login button).
@@ -1115,11 +1123,13 @@ impl<C: SteamClient> Bot<C> {
                     BadgeFailureKind::Other,
                     format!(
                         "badge page did not recognize the web session \
-                         (logged-out page; bytes={}, badge_rows={}, \
-                         login_button={}, account_pulldown={}, \
+                         (logged-out/public page; final={}, bytes={}, badge_rows={}, \
+                         progress_bold={}, login_button={}, account_pulldown={}, \
                          header_notification={}, persona_name={})",
+                        xrf_steam::web::redacted_url_for_log(&last_final_url),
                         body.len(),
                         body.matches("badge_row_inner").count(),
+                        body.matches("progress_info_bold").count(),
                         body.contains("login_btn_signin"),
                         body.contains("account_pulldown"),
                         body.contains("header_notification"),
@@ -1203,9 +1213,10 @@ impl<C: SteamClient> Bot<C> {
             format!(
                 "badge_ids={}, drops_phrase={drops_phrase}, \
                  no_drops_phrase={no_drops_phrase}, progress_bold={progress_bold}, \
-                 total_pages_stated={}",
+                 total_pages_stated={}, final={}",
                 seen_badges.len(),
                 total_pages.map_or("none".to_owned(), |t| t.to_string()),
+                xrf_steam::web::redacted_url_for_log(&last_final_url),
             ),
         ))
     }

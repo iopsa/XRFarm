@@ -7479,13 +7479,15 @@ async fn main() {
             match h.web_session() {
                 Some(session) => {
                     let url = "https://steamcommunity.com/my/badges/?l=english&p=1";
-                    match session.get(url) {
-                        Ok((status, body)) => elog(&format!(
-                            "Web check {}: HTTP {}, logged-in page: {}, badge rows: {}",
+                    match session.get_with_retry_after_final(url) {
+                        Ok(got) => elog(&format!(
+                            "Web check {}: HTTP {}, final: {}, logged-in page: {}, badge rows: {}, progress markers: {}",
                             h.name,
-                            status,
-                            xrf_steam::web::WebSession::looks_logged_in(&body),
-                            body.matches("badge_row_inner").count()
+                            got.status,
+                            xrf_steam::web::redacted_url_for_log(&got.final_url),
+                            xrf_steam::web::WebSession::looks_logged_in(&got.body),
+                            got.body.matches("badge_row_inner").count(),
+                            got.body.matches("progress_info_bold").count()
                         )),
                         Err(e) => elog(&format!("Web check {}: {e}", h.name)),
                     }

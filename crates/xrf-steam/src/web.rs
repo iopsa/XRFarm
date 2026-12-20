@@ -304,8 +304,19 @@ pub fn validate_proxy(cfg: &ProxyConfig) -> Result<(), String> {
 }
 
 fn build_agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    // Redirects are followed manually (see `get_with_retry_after_capped`
+    // / `post_form_impl`), never by ureq: ureq-proto strips the
+    // `Cookie` header from every redirected request, so Steam's
+    // `/my/badges/` -> `/id/<vanity>/badges` redirect arrived
+    // logged-out and served the PUBLIC badge list (earned badges
+    // only, no card-drop progress) — badge discovery reported a
+    // false "0 games with drops" for every bot while the access
+    // token (aud client+web, fresh) was perfectly valid. ASF's
+    // cookie container reapplies the session cookies on each hop;
+    // the manual loop below does the same.
     let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .max_redirects(0)
         .timeout_global(Some(std::time::Duration::from_secs(30)));
     if let Some(proxy) = proxy {
         builder = builder.proxy(Some(proxy));
@@ -383,6 +394,208 @@ fn absorb_cookie(cookies: &mut BTreeMap<String, String>, set_cookie: &str) {
         return;
     }
     cookies.insert(name.to_owned(), value.to_owned());
+}
+
+/// One completed web GET: status, body, the Retry-After delay when
+/// Steam sent one, and the final URL after redirects.
+#[derive(Debug, Clone)]
+pub struct WebGet {
+    pub status: u16,
+    pub body: String,
+    pub retry_after: Option<u64>,
+    pub final_url: String,
+}
+
+/// Redirect hops the manual loop follows before returning the
+/// last 3xx as-is (Steam needs one or two; ASF's HttpClient
+/// default is far more generous, but a loop must terminate).
+const MAX_REDIRECT_HOPS: usize = 10;
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Split an absolute URL into (scheme, authority, path+query).
+/// `None` for anything without `scheme://authority`.
+fn split_url(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    if authority.is_empty() {
+        return None;
+    }
+    Some((scheme, authority, if path.is_empty() { "/" } else { path }))
+}
+
+/// The host part of an authority (port and IPv6 brackets stripped).
+fn authority_host(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+/// Hosts the session cookie may be carried to on a redirect hop:
+/// Steam's own domains (ASF plants the cookie on community, store,
+/// help, checkout and the WebAPI host). Anything else is refused,
+/// so an open redirect can never exfiltrate `steamLoginSecure`.
+fn is_steam_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    ["steamcommunity.com", "steampowered.com"]
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+/// Resolve a `Location` header against `current`, or `None` when
+/// the hop must not be followed with the session cookie attached:
+/// non-Steam hosts, scheme downgrades, userinfo authorities and
+/// malformed locations are all refused. A same-authority hop is
+/// always allowed (the cookie already went to that authority on
+/// the first request, which callers hardcode to Steam).
+fn resolve_redirect(current: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty()
+        || location
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return None;
+    }
+    let location = location.split('#').next().unwrap_or_default();
+    if location.is_empty() {
+        return None;
+    }
+    let (scheme, authority, path) = split_url(current)?;
+    let same_authority = |candidate: &str| candidate.eq_ignore_ascii_case(authority);
+    let validate_absolute = |url: &str| -> Option<String> {
+        let (next_scheme, next_authority, _) = split_url(url)?;
+        if next_authority.contains('@') {
+            return None;
+        }
+        if same_authority(next_authority) {
+            // No downgrade even on the same authority.
+            if next_scheme.eq_ignore_ascii_case(scheme) || next_scheme.eq_ignore_ascii_case("https")
+            {
+                return Some(url.to_owned());
+            }
+            return None;
+        }
+        if !next_scheme.eq_ignore_ascii_case("https")
+            || !is_steam_host(authority_host(next_authority))
+        {
+            return None;
+        }
+        // Cross-host hops only to the default https port.
+        if let Some((_, port)) = next_authority.rsplit_once(':') {
+            if !next_authority.starts_with('[') && port != "443" {
+                return None;
+            }
+        }
+        Some(url.to_owned())
+    };
+    if location.contains("://") {
+        return validate_absolute(location);
+    }
+    // A scheme-like reference without "//" (javascript:, data:,
+    // mailto:) is never a Steam redirect we follow.
+    if location
+        .split(['/', '?'])
+        .next()
+        .is_some_and(|first| first.contains(':'))
+    {
+        return None;
+    }
+    if let Some(rest) = location.strip_prefix("//") {
+        return validate_absolute(&format!("{scheme}://{rest}"));
+    }
+    if location.starts_with('/') {
+        return Some(format!("{scheme}://{authority}{location}"));
+    }
+    let current_path = path.split('?').next().unwrap_or("/");
+    if location.starts_with('?') {
+        return Some(format!("{scheme}://{authority}{current_path}{location}"));
+    }
+    // Relative reference: merge into the current directory and
+    // collapse dot segments (Steam sends absolute locations; this
+    // is completeness, not a load-bearing path).
+    let (relative, query) = match location.split_once('?') {
+        Some((relative, query)) => (relative, Some(query)),
+        None => (location, None),
+    };
+    let directory = match current_path.rfind('/') {
+        Some(at) => &current_path[..=at],
+        None => "/",
+    };
+    let merged = format!("{directory}{relative}");
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in merged.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    let mut resolved = format!("{scheme}://{authority}/{}", segments.join("/"));
+    if relative.ends_with('/') && !resolved.ends_with('/') {
+        resolved.push('/');
+    }
+    if let Some(query) = query {
+        resolved.push('?');
+        resolved.push_str(query);
+    }
+    Some(resolved)
+}
+
+/// ASF's `IsSessionExpiredUri`: the final URI is Steam's login
+/// page (or the `lostauth` host), meaning the web session died.
+pub fn session_expired_url(url: &str) -> bool {
+    match split_url(url) {
+        Some((_, authority, path)) => {
+            authority_host(authority).eq_ignore_ascii_case("lostauth")
+                || path
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .starts_with("/login")
+        }
+        None => false,
+    }
+}
+
+/// A final URL safe to log: scheme, host and path only (no query,
+/// which can carry tokens on API URLs), with the vanity / profile
+/// id segment masked. Diagnostics keep the shape that matters —
+/// `/my/badges/` vs `/id/<vanity>/badges` vs `/login/...`.
+pub fn redacted_url_for_log(url: &str) -> String {
+    let Some((scheme, authority, path)) = split_url(url) else {
+        return "<unparsable-url>".to_owned();
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("/");
+    let mut segments: Vec<&str> = path.split('/').collect();
+    for i in 0..segments.len().saturating_sub(1) {
+        if segments[i] == "id" && !segments[i + 1].is_empty() {
+            segments[i + 1] = "<vanity>";
+        }
+        if segments[i] == "profiles" && !segments[i + 1].is_empty() {
+            segments[i + 1] = "<id>";
+        }
+    }
+    format!(
+        "{}://{}{}",
+        scheme.to_ascii_lowercase(),
+        authority_host(authority).to_ascii_lowercase(),
+        segments.join("/")
+    )
 }
 
 impl WebSession {
@@ -571,21 +784,23 @@ impl WebSession {
             }
             let url = format!("https://steamcommunity.com/my/badges/?l=english&p={page}");
             let mut retried = false;
-            let (status, body) = loop {
-                let (status, body, retry_after) = self.get_with_retry_after(&url).ok()?;
-                if status == 429 && !retried {
+            let got = loop {
+                let got = self.get_with_retry_after_final(&url).ok()?;
+                if got.status == 429 && !retried {
                     retried = true;
-                    let wait = retry_after.unwrap_or(5).min(120);
+                    let wait = got.retry_after.unwrap_or(5).min(120);
                     std::thread::sleep(std::time::Duration::from_secs(wait));
                     continue;
                 }
-                break (status, body);
+                break got;
             };
+            let (status, body) = (got.status, got.body);
             if status == 429 {
                 note_badge_rate_limited(self.inner.steam_id, min_delay_after_block_minutes);
                 return None;
             }
-            if status != 200 || !Self::looks_logged_in(&body) {
+            if status != 200 || session_expired_url(&got.final_url) || !Self::looks_logged_in(&body)
+            {
                 // A dead session redirects /my/ to the login page:
                 // that is a failure, not an empty craftable set
                 // (and must not clear the 429 latch below).
@@ -955,34 +1170,81 @@ impl WebSession {
         url: &str,
         cap: u64,
     ) -> Result<(u16, String, Option<u64>), String> {
-        let mut response = self
-            .inner
-            .agent
-            .get(url)
-            .header("Cookie", self.cookie_header())
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
-            )
-            .call()
-            .map_err(|e| format!("web GET failed: {e}"))?;
-        let status = response.status().as_u16();
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|text| text.trim().parse::<u64>().ok());
-        self.absorb_cookies(&response);
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(cap + 1)
-            .read_to_string()
-            .map_err(|e| format!("web GET body failed: {e}"))?;
-        if body.len() as u64 > cap {
-            return Err(format!("web GET body exceeds {cap} byte cap"));
+        let got = self.get_with_retry_after_final_capped(url, cap)?;
+        Ok((got.status, got.body, got.retry_after))
+    }
+
+    /// GET like `get_with_retry_after`, additionally reporting the
+    /// final URL after redirects. ASF checks that final URI
+    /// (`IsSessionExpiredUri`: a `/login` path means the session
+    /// died); badge discovery logs it (redacted) so a false-empty
+    /// scrape is diagnosable from the log alone.
+    pub fn get_with_retry_after_final(&self, url: &str) -> Result<WebGet, String> {
+        self.get_with_retry_after_final_capped(url, MAX_WEB_BODY_BYTES)
+    }
+
+    fn get_with_retry_after_final_capped(&self, url: &str, cap: u64) -> Result<WebGet, String> {
+        // Manual redirect loop, reapplying the session cookies on
+        // every hop (ASF's cookie container does this; ureq strips
+        // the Cookie header on redirect — see `build_agent`).
+        // Steam canonicalizes `/my/badges/` to `/id/<vanity>/badges`
+        // and `/my/gamecards/<id>/` likewise, so without this every
+        // account-private page arrives as its public variant.
+        let mut current = url.to_owned();
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            let mut response = self
+                .inner
+                .agent
+                .get(&current)
+                .header("Cookie", self.cookie_header())
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
+                )
+                .call()
+                .map_err(|e| format!("web GET failed: {e}"))?;
+            let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|text| text.trim().parse::<u64>().ok());
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            self.absorb_cookies(&response);
+            if is_redirect_status(status) && hop < MAX_REDIRECT_HOPS {
+                if let Some(next) = location
+                    .as_deref()
+                    .and_then(|loc| resolve_redirect(&current, loc))
+                {
+                    current = next;
+                    continue;
+                }
+                // A redirect we must not follow (off-Steam host,
+                // downgrade, userinfo): return it as-is so the
+                // caller sees the 3xx and fails honestly instead
+                // of leaking the session cookie to that host.
+            }
+            let body = response
+                .body_mut()
+                .with_config()
+                .limit(cap + 1)
+                .read_to_string()
+                .map_err(|e| format!("web GET body failed: {e}"))?;
+            if body.len() as u64 > cap {
+                return Err(format!("web GET body exceeds {cap} byte cap"));
+            }
+            return Ok(WebGet {
+                status,
+                body,
+                retry_after,
+                final_url: current,
+            });
         }
-        Ok((status, body, retry_after))
+        unreachable!("redirect loop returns on its last hop")
     }
 
     /// POST a form (application/x-www-form-urlencoded) with the session
@@ -1031,55 +1293,105 @@ impl WebSession {
             .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
             .collect();
         let body = body.join("&");
-        let request = self
-            .inner
-            .agent
-            .post(url)
-            .header("Cookie", self.cookie_header())
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
-            );
-        let request = match referer {
-            Some(referer) => request.header("Referer", referer),
-            None => request,
-        };
-        let mut response = request
-            .send(body.as_bytes())
-            .map_err(|e| format!("web POST failed: {e}"))?;
-        let status = response.status().as_u16();
-        self.absorb_cookies(&response);
-        let text = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_WEB_BODY_BYTES + 1)
-            .read_to_string()
-            .map_err(|e| format!("web POST body failed: {e}"))?;
-        if text.len() as u64 > MAX_WEB_BODY_BYTES {
-            return Err("web POST body exceeds cap".to_owned());
+        // Manual redirect loop like the GET path: session cookies
+        // reapplied on every hop (ureq would strip them). 307/308
+        // resend the form; 301/302/303 become a GET, as browsers
+        // and ASF's HttpClient do. A chain that lands on Steam's
+        // login page means the session is dead — that is an error,
+        // never a 200 the caller could mistake for success
+        // (ASF's `IsSessionExpiredUri` check on the final URI).
+        let initial_authority = split_url(url).map(|(_, authority, _)| authority.to_owned());
+        let mut current = url.to_owned();
+        let mut send_body = true;
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            let mut response = if send_body {
+                let request = self
+                    .inner
+                    .agent
+                    .post(&current)
+                    .header("Cookie", self.cookie_header())
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
+                    );
+                let request = match referer {
+                    Some(referer)
+                        if split_url(&current).map(|(_, a, _)| a)
+                            == initial_authority.as_deref() =>
+                    {
+                        request.header("Referer", referer)
+                    }
+                    _ => request,
+                };
+                request
+                    .send(body.as_bytes())
+                    .map_err(|e| format!("web POST failed: {e}"))?
+            } else {
+                self.inner
+                    .agent
+                    .get(&current)
+                    .header("Cookie", self.cookie_header())
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XinuRustyFarm",
+                    )
+                    .call()
+                    .map_err(|e| format!("web POST failed: {e}"))?
+            };
+            let status = response.status().as_u16();
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            self.absorb_cookies(&response);
+            if is_redirect_status(status) && hop < MAX_REDIRECT_HOPS {
+                if let Some(next) = location
+                    .as_deref()
+                    .and_then(|loc| resolve_redirect(&current, loc))
+                {
+                    if !matches!(status, 307 | 308) {
+                        send_body = false;
+                    }
+                    current = next;
+                    continue;
+                }
+            }
+            let text = response
+                .body_mut()
+                .with_config()
+                .limit(MAX_WEB_BODY_BYTES + 1)
+                .read_to_string()
+                .map_err(|e| format!("web POST body failed: {e}"))?;
+            if text.len() as u64 > MAX_WEB_BODY_BYTES {
+                return Err("web POST body exceeds cap".to_owned());
+            }
+            if session_expired_url(&current) {
+                return Err("web session expired (Steam redirected to the login page)".to_owned());
+            }
+            return Ok((status, text));
         }
-        Ok((status, text))
+        unreachable!("redirect loop returns on its last hop")
     }
 
-    /// True when `body` looks like a page served to a logged-in user
-    /// rather than the sign-in page. Callers fetch `/my/badges/`
-    /// only: that URL is account-private, so a dead session is
-    /// redirected to the sign-in page (login button, no badge
-    /// rows), while a live session gets the account's own badge
-    /// list. Badge rows / persona therefore DO prove the session
-    /// here — the Banishers bug was fetching the PUBLIC
-    /// `/profiles/{id}/badges/` URL, where rows prove nothing;
-    /// the fix is the `/my/` URL, not rejecting rows. (Live
-    /// 2026-12-20: every bot's `/my/badges/` answered without
-    /// `account_pulldown`/`header_notification`, so a header-only
-    /// check failed every discovery as "logged-out".)
+    /// True when `body` looks like a page served to a logged-in
+    /// user rather than a public or sign-in page. Only header /
+    /// identity markers count: badge rows and the persona name
+    /// also render on the PUBLIC profile badges page, which is
+    /// exactly what a cookie-stripped redirect served for weeks
+    /// (discovery "succeeded" with the earned-badge list and 0
+    /// drops). Live 2026-12-20 with the cookie reapplied on the
+    /// redirect hop, Main's own badges page carries
+    /// `account_pulldown`, `header_notification` and a quoted
+    /// `g_steamID`; the public page and the login page carry none
+    /// of those. A page without them is a failed discovery
+    /// (fallback/idle posture), never a false empty.
     pub fn looks_logged_in(body: &str) -> bool {
         !body.contains("login_btn_signin")
             && (body.contains("account_pulldown")
                 || body.contains("header_notification")
-                || body.contains("badge_row_inner")
-                || body.contains("persona_name"))
+                || body.contains("g_steamID = \""))
     }
 }
 
@@ -1480,10 +1792,14 @@ mod tests {
         assert!(WebSession::looks_logged_in(
             "<a id='account_pulldown'>user</a><div class='badge_row_inner'></div>"
         ));
-        // /my/badges/ with rows + persona but no account header
-        // markers is a live session (Steam's current header does
-        // not render account_pulldown on this page).
         assert!(WebSession::looks_logged_in(
+            "<script>g_steamID = \"76561198000000000\";</script>"
+        ));
+        // The public profile badges page (what a cookie-stripped
+        // redirect served): rows + persona, no identity markers.
+        // That must read as logged-out, never as an empty owner
+        // page — it was the false "0 drops" for every bot.
+        assert!(!WebSession::looks_logged_in(
             "<div class='persona_name'>user</div><div class='badge_row_inner'></div>"
         ));
         // Dead session: /my/ redirects to sign-in, even if the
@@ -1494,6 +1810,113 @@ mod tests {
         assert!(!WebSession::looks_logged_in(
             "<a class='login_btn_signin'>Sign in</a>"
         ));
+    }
+
+    #[test]
+    fn redirect_resolution_keeps_cookie_on_steam_only() {
+        let badges = "https://steamcommunity.com/my/badges/?l=english&p=1";
+        // Steam's canonicalization of /my/badges/ (live 2026-12-20).
+        assert_eq!(
+            resolve_redirect(
+                badges,
+                "https://steamcommunity.com/id/SomeVanity/badges?l=english&p=1"
+            )
+            .as_deref(),
+            Some("https://steamcommunity.com/id/SomeVanity/badges?l=english&p=1")
+        );
+        assert_eq!(
+            resolve_redirect(badges, "/login/home/?goto=%2Fmy%2Fbadges%2F").as_deref(),
+            Some("https://steamcommunity.com/login/home/?goto=%2Fmy%2Fbadges%2F")
+        );
+        // Cross-host within Steam is fine; off-Steam, downgrade and
+        // userinfo hops must never carry the session cookie.
+        assert!(resolve_redirect(badges, "https://store.steampowered.com/account/").is_some());
+        assert!(resolve_redirect(badges, "https://evil.example/badges").is_none());
+        assert!(resolve_redirect(badges, "https://steamcommunity.com.evil.example/").is_none());
+        assert!(resolve_redirect(badges, "http://steamcommunity.com/id/x/badges").is_none());
+        assert!(resolve_redirect(badges, "https://user@steamcommunity.com/").is_none());
+        assert!(resolve_redirect(badges, "//evil.example/x").is_none());
+        assert!(resolve_redirect(badges, "javascript:alert(1)").is_none());
+        assert!(session_expired_url(
+            "https://steamcommunity.com/login/home/?goto=%2Fmy%2Fbadges%2F"
+        ));
+        assert!(!session_expired_url(
+            "https://steamcommunity.com/id/SomeVanity/badges?l=english&p=1"
+        ));
+        assert_eq!(
+            redacted_url_for_log("https://steamcommunity.com/id/SomeVanity/badges?l=english&p=1"),
+            "https://steamcommunity.com/id/<vanity>/badges"
+        );
+        assert_eq!(
+            redacted_url_for_log(
+                "https://api.steampowered.com/IEconService/GetTradeOffers/v1?access_token=secret"
+            ),
+            "https://api.steampowered.com/IEconService/GetTradeOffers/v1"
+        );
+    }
+
+    /// Regression fixture for the Banishers false-empty: Steam
+    /// answers `/my/badges/` with a 302 to the canonical profile
+    /// URL, and ureq strips the Cookie header on redirect, so the
+    /// second hop used to arrive logged-out and serve the public
+    /// badge list. The manual loop must reapply the session
+    /// cookie (plus cookies absorbed from the redirect response)
+    /// on the hop, exactly like ASF's cookie container.
+    #[test]
+    fn redirect_hop_reapplies_session_cookie() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for hop in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let read = stream.read(&mut buf).unwrap();
+                requests.push(String::from_utf8_lossy(&buf[..read]).into_owned());
+                if hop == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /id/SomeVanity/badges?l=english&p=1\r\nSet-Cookie: browserid=fixture-browser; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                } else {
+                    let body = "<a id=\"account_pulldown\">u</a><span class=\"progress_info_bold\">3</span>";
+                    stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .unwrap();
+                }
+            }
+            requests
+        });
+        let session = WebSession::new(76561198000000000, "fixture-token");
+        let got = session
+            .get_with_retry_after_final(&format!(
+                "http://127.0.0.1:{port}/my/badges/?l=english&p=1"
+            ))
+            .expect("redirect walk succeeds");
+        let requests = server.join().unwrap();
+        assert_eq!(got.status, 200);
+        assert!(got
+            .final_url
+            .ends_with("/id/SomeVanity/badges?l=english&p=1"));
+        assert!(WebSession::looks_logged_in(&got.body));
+        for (hop, request) in requests.iter().enumerate() {
+            assert!(
+                request.contains("steamLoginSecure=76561198000000000%7C%7Cfixture-token"),
+                "hop {hop} lost the session cookie: {request}"
+            );
+        }
+        assert!(
+            requests[1].contains("browserid=fixture-browser"),
+            "cookie absorbed from the redirect response must ride the next hop"
+        );
     }
 
     #[test]
