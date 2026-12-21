@@ -1,6 +1,9 @@
-# Panel parity — Vue (`panel/`) vs Rust/WASM (`panel-rust/`)
+# Panel parity — former Vue panel vs Rust/WASM (`panel-rust/`)
 
-Checklist for replacing the Vue panel with the Rust/Leptos panel.
+Checklist used for replacing the Vue panel with the Rust/Leptos panel.
+Cutover went live and was verified 2026-12-21; the Vue panel source
+(`panel/`) was then deleted from the repo the same day. Kept as the
+record of what was checked and the remaining gaps.
 The Rust panel must match the Vue panel's behaviour and design
 before cutover; cutover/rollback mechanics are in
 [`README.md`](README.md).
@@ -57,9 +60,8 @@ Not yet verified against real bots/Steam — that is the cutover gate.
   cutover must ship the backend fix first or together.
 - **Separate build toolchain:** the Rust panel builds with Trunk +
   the `wasm32-unknown-unknown` target, outside the backend Cargo
-  workspace. Release packaging that copies `panel/dist` to `www/`
-  must be pointed at `panel-rust/dist` instead; that pipeline
-  change is not done yet.
+  workspace. Release packaging must copy `panel-rust/dist` to `www/`
+  (build/sync scripts updated 2026-12-21).
 - **Zero-bot backend quirk (both panels):** with no bots,
   `GET /Api/Bot/XRF` returns HTTP 200 with `Success: false`
   ("Couldn't find any bot named XRF!"). Pre-existing backend
@@ -75,7 +77,7 @@ Not yet verified against real bots/Steam — that is the cutover gate.
   Secret fields keep-unchanged semantics work without them.
 - **Mass editor enums** render as numeric inputs without schema
   option labels; apply is sequential (Vue: 4-parallel).
-- **i18n:** the Vue panel carries an i18n scaffold
-  (`panel/src/i18n/`, English-only in practice). The Rust panel is
+- **i18n:** the former Vue panel carried an i18n scaffold
+  (English-only in practice). The Rust panel is
   English-only with no i18n layer; adding locales later means
   retrofitting string handling.

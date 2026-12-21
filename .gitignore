@@ -2,7 +2,5 @@
 config/*.json
 !config/ASF.json
 *.db
-/panel/node_modules
-/panel/dist
 /panel-rust/dist
 /panel-rust/target

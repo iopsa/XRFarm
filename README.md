@@ -13,8 +13,8 @@ browser. No Steam client needs to be running, and it uses very little memory
 a Raspberry Pi.
 
 It is a from-scratch Rust rewrite inspired by
-[ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm), with XRF-ui, a web
-interface based on ASF-ui. If you have used ASF before, XRFarm will feel
+[ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm) — backend and
+web panel alike. If you have used ASF before, XRFarm will feel
 familiar — but it is a single small program with no runtime to install.
 
 ![Bots overview](docs/screenshots/bots-overview.png)
@@ -168,7 +168,7 @@ You need: a computer or server that stays on, and a Steam account.
 
 This repository is a monorepo: the Rust backend lives at the repository root
 and the web panel lives in the `panel-rust/` subfolder (Leptos, compiled to
-WebAssembly). The previous Vue panel (XRF-ui) remains in `panel/` for now.
+WebAssembly). The whole project is Rust — no Node.js anywhere.
 
 You need a recent [Rust toolchain](https://rustup.rs), the
 `wasm32-unknown-unknown` target, and [Trunk](https://trunkrs.dev). Then:
@@ -202,9 +202,8 @@ that never connects to Steam.
 
 Run the backend tests with `cargo test --workspace`.
 
-> **Note on the panel stack:** the panel is now written in Rust (Leptos →
-> WebAssembly, `panel-rust/`). The legacy Vue 2.7 panel in `panel/` is kept
-> only as a fallback. Either way the panel is a local admin interface —
+> **Note on the panel stack:** the panel is written in Rust (Leptos →
+> WebAssembly, `panel-rust/`). It is a local admin interface —
 > keep it behind a password and do not expose it directly to the internet.
 
 ## License and credits
@@ -213,12 +212,12 @@ Xinu Rusty Farm is licensed under the [MIT License](LICENSE) —
 Copyright (c) 2026 Viko.
 
 XRFarm is inspired by [ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm)
-(Apache-2.0), whose behaviour served as the specification for this rewrite; no
-ASF code is copied. The web panel, XRF-ui, is a fork of
-[ASF-ui](https://github.com/JustArchiNET/ASF-ui) and lives in the `panel/`
-subfolder of this repository under its own
-[Apache-2.0 license](panel/LICENSE). Attributions for ASF-derived material
-are kept in the source where they appear.
+(Apache-2.0) and its web interface
+[ASF-ui](https://github.com/JustArchiNET/ASF-ui), whose behaviour and design
+served as the specification for this rewrite; no ASF or ASF-ui code is copied.
+The entire repository — backend and panel — is MIT. The one exception is the
+vendored `vendor/steamkit-rs` crate, which keeps its own license
+(see `vendor/steamkit-rs/LICENSE`).
 
 ## Disclaimer
 

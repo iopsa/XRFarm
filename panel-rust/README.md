@@ -2,7 +2,8 @@
 
 The XRFarm web panel rewritten in Rust with [Leptos](https://leptos.dev/)
 (client-side rendering, compiled to WebAssembly). It talks to the exact
-same IPC API as the Vue panel in [`../panel/`](../panel/) — same routes,
+same IPC API as the former Vue panel (removed from the repo
+2026-12-21 after this panel went live) — same routes,
 same `{ Success, Message, Result }` envelope, same `Authentication`
 header — so the backend does not care which panel is served. This crate
 is an original implementation (MIT, see `Cargo.toml`); design values
@@ -39,9 +40,8 @@ dist/
   xrfarm-panel-rust-<hash>_bg.wasm            (hashed; immutable cache)
 ```
 
-Trunk puts the hashed bundles at the `dist/` root (not under
-`assets/` like the Vue/Vite build). The backend cache policy knows
-both shapes.
+Trunk puts the hashed bundles at the `dist/` root. The backend
+cache policy knows that shape.
 
 For design work without a backend, `trunk serve` also works, and
 `?mock=1` (below) seeds fake data.
@@ -165,8 +165,7 @@ Two backend details make the WASM panel work at all
 Cache policy (`cache_control_for`): `index.html` revalidates every
 load (`no-cache`, and the security-headers middleware upgrades the
 shell to `no-store`); Trunk's hashed root bundles
-(`name-<hex>.js`, `name-<hex>_bg.wasm`, `style-<hex>.css`) and
-Vite's hashed `assets/` bundles are
+(`name-<hex>.js`, `name-<hex>_bg.wasm`, `style-<hex>.css`) are
 `public, max-age=31536000, immutable`; everything else (e.g.
 `logo.png`) caches for an hour.
 
