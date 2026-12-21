@@ -6,6 +6,7 @@
 //! bot's config, grouped by the same categories as the previous panel.
 
 use crate::api;
+use crate::pages::bots::{chip_text, BotAvatar};
 use crate::state::{use_app, Route};
 use crate::ui;
 use leptos::prelude::*;
@@ -120,13 +121,22 @@ struct Draft {
     epoch: u64,
 }
 
+/// Exact key only: a response without this bot's entry is an
+/// error, never a fallback to some other bot's config (which a
+/// mass save would then write back over this bot).
 fn extract_config(response: &Value, name: &str) -> Option<Map<String, Value>> {
     response
         .get(name)
         .and_then(|bot| bot.get("BotConfig"))
-        .or_else(|| response.get("BotConfig"))
         .and_then(Value::as_object)
         .cloned()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GridState {
+    Loading,
+    Empty,
+    Grid,
 }
 
 fn build_drafts(config: &Map<String, Value>, epoch: u64) -> Vec<Draft> {
@@ -601,20 +611,71 @@ pub fn MassPage() -> impl IntoView {
     let load_error = RwSignal::new(Option::<String>::None);
     let epoch = StoredValue::new(0u64);
     let load_generation = StoredValue::new(0u64);
+    let results = RwSignal::new(Vec::<(String, bool, String)>::new());
+    // Memos gate every subtree below: refresh_bots sets
+    // bots_loaded=true and replaces the bot list on each poll,
+    // and `selected` changes on every toggle, so subscribing a
+    // view closure to those raw signals would remount the bot
+    // grid / field cards (losing focus, reloading avatars) on
+    // every poll and every selection change. Memos only notify
+    // when their value actually changes.
+    let has_selected = Memo::new(move |_| selected.with(|list| !list.is_empty()));
+    let grid_state = Memo::new(move |_| {
+        if !app.bots_loaded.get() {
+            GridState::Loading
+        } else if app.bots.with(|bots| bots.is_empty()) {
+            GridState::Empty
+        } else {
+            GridState::Grid
+        }
+    });
+    // (selected, total) for the header line.
+    let counts = Memo::new(move |_| {
+        (
+            selected.with(|list| list.len()),
+            app.bots.with(|bots| bots.len()),
+        )
+    });
+    // Visible bot names; equal across status-only polls, so
+    // <For> keeps every grid button mounted.
+    let visible_names = Memo::new(move |_| {
+        let query = bot_search.get().to_lowercase();
+        app.bots.with(|bots| {
+            bots.iter()
+                .filter(|bot| {
+                    query.is_empty() || bot.name.to_lowercase().contains(&query)
+                })
+                .map(|bot| bot.name.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    let applied_count = Memo::new(move |_| {
+        drafts.with(|list| list.iter().filter(|draft| draft.apply).count())
+    });
+    let chosen_drafts = Memo::new(move |_| {
+        drafts.with(|list| {
+            list.iter()
+                .filter(|draft| draft.apply)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let has_results = Memo::new(move |_| results.with(|list| !list.is_empty()));
     let confirm = RwSignal::new(false);
     let applying = RwSignal::new(false);
     let progress = RwSignal::new((0usize, 0usize));
-    let results = RwSignal::new(Vec::<(String, bool, String)>::new());
 
     // Keep the selection pointing at live bots: a deleted bot
     // must not stay selected (and get saved to) forever.
     Effect::new(move |_| {
-        if !app.bots_loaded.get() {
-            return;
-        }
+        // Subscribed to the bot list only; bots_loaded is set on
+        // every poll and must not retrigger this effect.
         let names: Vec<String> = app
             .bots
             .with(|bots| bots.iter().map(|bot| bot.name.clone()).collect());
+        if !app.bots_loaded.get_untracked() {
+            return;
+        }
         if selected.with_untracked(|list| list.iter().any(|name| !names.contains(name))) {
             selected.update(|list| list.retain(|name| names.contains(name)));
         }
@@ -763,11 +824,10 @@ pub fn MassPage() -> impl IntoView {
                         </p>
                         <div style="display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin-bottom:1rem">
                             <span style="font-weight:600">
-                                {move || format!(
-                                    "{} of {} selected",
-                                    selected.with(|list| list.len()),
-                                    app.bots.with(|bots| bots.len())
-                                )}
+                                {move || {
+                                    let (chosen, total) = counts.get();
+                                    format!("{chosen} of {total} selected")
+                                }}
                             </span>
                             <button type="button" class="button button--small button--ghost"
                                 on:click=move |_| {
@@ -796,15 +856,14 @@ pub fn MassPage() -> impl IntoView {
                                     }
                                 }/>
                         </div>
-                        {move || {
-                            if !app.bots_loaded.get() {
-                                view! {
+                        {move || match grid_state.get() {
+                            GridState::Loading => view! {
                                     <p class="empty-note">
                                         {ui::icon("spinner")} " Loading bots…"
                                     </p>
                                 }
-                                .into_any()
-                            } else if app.bots.with(|bots| bots.is_empty()) {
+                                .into_any(),
+                            GridState::Empty => {
                                 view! {
                                     <div class="empty-note">
                                         <p>"No bots found"</p>
@@ -815,46 +874,46 @@ pub fn MassPage() -> impl IntoView {
                                     </div>
                                 }
                                 .into_any()
-                            } else {
+                            }
+                            GridState::Grid => {
                                 view! {
                                     <div class="mass-grid">
                                         <For
-                                            each=move || {
-                                                let query = bot_search.get().to_lowercase();
-                                                app.bots.with(|bots| {
-                                                    bots.iter()
-                                                        .filter(|bot| {
-                                                            query.is_empty()
-                                                                || bot
-                                                                    .name
-                                                                    .to_lowercase()
-                                                                    .contains(&query)
-                                                        })
-                                                        .map(|bot| bot.name.clone())
-                                                        .collect::<Vec<_>>()
-                                                })
-                                            }
+                                            each=move || visible_names.get()
                                             key=|name| name.clone()
                                             children=move |name| {
-                                                let name_class = name.clone();
                                                 let name_click = name.clone();
-                                                let name_badge = name.clone();
-                                                let name_avatar = name.clone();
-                                                let name_status = name.clone();
-                                                let name_chip = name.clone();
+                                                let name_selected = name.clone();
+                                                let name_info = name.clone();
+                                                // Per-bot memos: toggling another
+                                                // bot or a status-only poll does
+                                                // not touch this button's DOM.
+                                                let is_selected = Memo::new(move |_| {
+                                                    selected.with(|list| {
+                                                        list.contains(&name_selected)
+                                                    })
+                                                });
+                                                // (status text, chip, status class)
+                                                let info = Memo::new(move |_| {
+                                                    app.bot(&name_info).map(|bot| {
+                                                        (
+                                                            bot.status_text(),
+                                                            chip_text(&bot),
+                                                            bot.status().class(),
+                                                        )
+                                                    })
+                                                });
                                                 view! {
                                                     <button type="button"
-                                                        class=move || if selected.with(|list| {
-                                                            list.contains(&name_class)
-                                                        }) {
+                                                        class=move || if is_selected.get() {
                                                             "mass-bot mass-bot--selected"
                                                         } else {
                                                             "mass-bot"
                                                         }
                                                         style="position:relative"
-                                                        aria-pressed=move || selected.with(|list| {
-                                                            list.contains(&name)
-                                                        }).to_string()
+                                                        aria-pressed=move || {
+                                                            is_selected.get().to_string()
+                                                        }
                                                         on:click=move |_| {
                                                             selected.update(|list| {
                                                                 if let Some(pos) = list
@@ -869,41 +928,30 @@ pub fn MassPage() -> impl IntoView {
                                                                 }
                                                             });
                                                         }>
-                                                        {move || selected.with(|list| {
-                                                            list.contains(&name_badge)
-                                                        }).then(|| view! {
+                                                        {move || is_selected.get().then(|| view! {
                                                             <span style="position:absolute;top:.45em;right:.45em;width:1.35em;height:1.35em;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;font-size:.75em">
                                                                 {ui::icon("check")}
                                                             </span>
                                                         })}
-                                                        <span class="bot__avatar">
-                                                            <img
-                                                                src=move || app.bot(&name_avatar)
-                                                                    .map(|bot| bot.avatar_url())
-                                                                    .unwrap_or_else(|| {
-                                                                        "/images/defaultAvatar.jpg"
-                                                                            .to_string()
-                                                                    })
-                                                                alt=""/>
-                                                        </span>
+                                                        <BotAvatar name=name.clone()
+                                                            class="bot__avatar"/>
                                                         <span class="bot__status">
                                                             <span class="bot__status-property bot__status-property--name">
-                                                                {name_status.clone()}
+                                                                {name.clone()}
                                                             </span>
                                                             <span class="bot__status-property bot__status-property--text">
-                                                                {move || app.bot(&name_status)
-                                                                    .map(|bot| bot.status_text())
+                                                                {move || info.get()
+                                                                    .map(|i| i.0)
                                                                     .unwrap_or_default()}
                                                             </span>
                                                         </span>
-                                                        {move || app.bot(&name_chip).map(|bot| {
+                                                        {move || info.get().map(|(_, chip, class)| {
                                                             view! {
                                                                 <span class=format!(
-                                                                    "bot__chip {}",
-                                                                    bot.status().class()
+                                                                    "bot__chip {class}"
                                                                 )>
                                                                     <span class="bot__chip-dot"></span>
-                                                                    {bot.status().chip()}
+                                                                    {chip}
                                                                 </span>
                                                             }
                                                         })}
@@ -917,19 +965,14 @@ pub fn MassPage() -> impl IntoView {
                         }}
                     </section>
 
-                    {move || selected.with(|list| !list.is_empty()).then(|| view! {
+                    {move || has_selected.get().then(|| view! {
                         <div>
                             <div style="display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:1.4rem 0 1rem">
                                 <h2 style="font-size:1.15rem;margin:0">
                                     "Choose fields to apply"
                                 </h2>
                                 <span style="color:var(--color-text-secondary);font-size:.9em">
-                                    {move || {
-                                        let count = drafts.with(|list| {
-                                            list.iter().filter(|draft| draft.apply).count()
-                                        });
-                                        format!("{count} chosen")
-                                    }}
+                                    {move || format!("{} chosen", applied_count.get())}
                                 </span>
                                 <input class="search" type="search"
                                     placeholder="Search properties…"
@@ -979,7 +1022,7 @@ pub fn MassPage() -> impl IntoView {
                         </div>
                     })}
 
-                    {move || selected.with(|list| !list.is_empty()).then(|| {
+                    {move || has_selected.get().then(|| {
                         categories.clone().into_iter().map(|(name, description, fields)| {
                             let in_category = move |draft: &Draft| match fields {
                                 Some(list) => list.contains(&draft.key.as_str()),
@@ -1030,7 +1073,7 @@ pub fn MassPage() -> impl IntoView {
                         }).collect_view()
                     })}
 
-                    {move || selected.with(|list| !list.is_empty()).then(|| view! {
+                    {move || has_selected.get().then(|| view! {
                         <section class="card">
                             <h3 class="card__title">"Check"</h3>
                             <p class="card__desc">
@@ -1043,12 +1086,7 @@ pub fn MassPage() -> impl IntoView {
                                 {move || selected.get().join(", ")}
                             </p>
                             {move || {
-                                let chosen: Vec<Draft> = drafts.with(|list| {
-                                    list.iter()
-                                        .filter(|draft| draft.apply)
-                                        .cloned()
-                                        .collect()
-                                });
+                                let chosen: Vec<Draft> = chosen_drafts.get();
                                 if chosen.is_empty() {
                                     view! {
                                         <p class="empty-note">
@@ -1074,7 +1112,7 @@ pub fn MassPage() -> impl IntoView {
                                     .into_any()
                                 }
                             }}
-                            {move || (!results.with(|list| list.is_empty())).then(|| view! {
+                            {move || has_results.get().then(|| view! {
                                 <div style="margin-top:1.2em">
                                     <p><b>"Result"</b></p>
                                     <ul style="line-height:1.8;margin:0;padding-left:1.3em">
@@ -1092,14 +1130,9 @@ pub fn MassPage() -> impl IntoView {
                         </section>
                     })}
 
-                    {move || selected.with(|list| !list.is_empty()).then(|| view! {
+                    {move || has_selected.get().then(|| view! {
                         <button type="button" class="button floating-save"
-                            disabled=move || {
-                                applying.get()
-                                    || drafts.with(|list| {
-                                        !list.iter().any(|draft| draft.apply)
-                                    })
-                            }
+                            disabled=move || applying.get() || applied_count.get() == 0
                             on:pointermove=move |ev| ui::magnetic(&ev)
                             on:pointerleave=move |ev| ui::magnetic_reset(&ev)
                             on:click=move |_| {
@@ -1122,7 +1155,7 @@ pub fn MassPage() -> impl IntoView {
                                 let (done, total) = progress.get();
                                 format!("Saving {done}/{total}...")
                             } else {
-                                let count = selected.with(|list| list.len());
+                                let count = counts.get().0;
                                 format!(
                                     "Save to {count} {}",
                                     if count == 1 { "bot" } else { "bots" }

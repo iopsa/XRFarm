@@ -3,7 +3,7 @@
 //! magnetic buttons). Original code; design values match the
 //! current panel.
 
-use crate::model::humanize_uptime;
+use crate::model::{avatar_fallback_url, humanize_uptime};
 use crate::state::{use_app, Route};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -46,10 +46,45 @@ pub fn icon(name: &str) -> impl IntoView {
     }
 }
 
+/// True when the user asked the OS/browser for reduced motion.
+/// Animated effects (count-up, magnetic pull, dot spotlight) check
+/// this and jump straight to their end state instead.
+pub fn prefers_reduced_motion() -> bool {
+    web_sys::window()
+        .and_then(|w| {
+            w.match_media("(prefers-reduced-motion: reduce)")
+                .ok()
+                .flatten()
+        })
+        .map(|mq| mq.matches())
+        .unwrap_or(false)
+}
+
+/// `on:error` handler for avatar `<img>`s: swap in the fallback
+/// asset exactly once (guarded, so a missing fallback cannot loop).
+/// Pages rendering `bot.avatar_url()` should attach this — or render
+/// `bot.avatar_initial()` — so a broken Steam CDN image never shows.
+pub fn avatar_fallback_on_error(ev: &web_sys::Event) {
+    let Some(target) = ev.current_target() else { return };
+    let Ok(img) = target.dyn_into::<web_sys::HtmlElement>() else {
+        return;
+    };
+    let fallback = avatar_fallback_url();
+    if img.get_attribute("src").as_deref() != Some(fallback) {
+        let _ = img.set_attribute("src", fallback);
+    }
+}
+
 /// Cursor spotlight dot-grid: CSS vars on <html>, smoothed with lerp
 /// in requestAnimationFrame (locked 0.30 strength / 140px in CSS).
+/// Registered once, and not at all under reduced-motion.
 pub fn use_dot_tracking() {
+    let started = StoredValue::new(false);
     Effect::new(move |_| {
+        if started.get_value() || prefers_reduced_motion() {
+            return;
+        }
+        started.set_value(true);
         let Some(window) = web_sys::window() else { return };
         let target = std::rc::Rc::new(std::cell::Cell::new((0.0f64, 0.0f64)));
         let current = std::rc::Rc::new(std::cell::Cell::new((0.0f64, 0.0f64)));
@@ -116,46 +151,85 @@ pub fn use_dot_tracking() {
 }
 
 /// Count-up ease-out cubic over 1.1s toward a reactive target.
+///
+/// Cleanup/correctness: retargeting mid-animation cancels the
+/// previous interval (generation guard + handle clear) and animates
+/// from the currently shown value, unmounting clears the interval
+/// via on_cleanup, ticks use try_set so racing disposal cannot
+/// panic, and reduced-motion (or a non-finite target) sets the
+/// value instantly with no interval at all.
 pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
     let (shown, set_shown) = signal(0.0);
-    let from = StoredValue::new(0.0f64);
+    let handle = StoredValue::new(None::<IntervalHandle>);
+    let generation = StoredValue::new(0u64);
+    on_cleanup(move || {
+        generation.update_value(|g| *g = g.wrapping_add(1));
+        if let Some(interval) = handle.get_value() {
+            interval.clear();
+        }
+        handle.set_value(None);
+    });
     Effect::new(move |_| {
         let goal = target();
-        let start_value = from.get_value();
-        if (goal - start_value).abs() < 0.5 {
+        // Cancel any in-flight animation before deciding the next.
+        generation.update_value(|g| *g = g.wrapping_add(1));
+        let gen = generation.get_value();
+        if let Some(interval) = handle.get_value() {
+            interval.clear();
+            handle.set_value(None);
+        }
+        if !goal.is_finite() {
+            set_shown.set(0.0);
+            return;
+        }
+        let start_value = shown.get_untracked();
+        if prefers_reduced_motion() || (goal - start_value).abs() < 0.5 {
             set_shown.set(goal);
-            from.set_value(goal);
             return;
         }
         let start = js_sys::Date::now();
-        let handle = std::rc::Rc::new(std::cell::Cell::new(0));
-        let handle2 = handle.clone();
-        let tick = Closure::wrap(Box::new(move || {
+        let tick = move || {
+            if generation.get_value() != gen {
+                return; // superseded or unmounted; interval cleared
+            }
             let p = ((js_sys::Date::now() - start) / 1100.0).min(1.0);
             let eased = 1.0 - (1.0 - p).powi(3);
-            set_shown.set(start_value + (goal - start_value) * eased);
-            if p >= 1.0 {
-                from.set_value(goal);
-                if let Some(w) = web_sys::window() {
-                    w.clear_interval_with_handle(handle2.get());
+            if set_shown
+                .try_set(start_value + (goal - start_value) * eased)
+                .is_some()
+            {
+                // Disposed mid-animation: stop ticking.
+                if let Some(interval) = handle.get_value() {
+                    interval.clear();
                 }
+                handle.set_value(None);
+                return;
             }
-        }) as Box<dyn FnMut()>);
-        if let Some(w) = web_sys::window() {
-            if let Ok(id) = w.set_interval_with_callback_and_timeout_and_arguments_0(
-                tick.as_ref().unchecked_ref(),
-                16,
-            ) {
-                handle.set(id);
+            if p >= 1.0 {
+                if let Some(interval) = handle.get_value() {
+                    interval.clear();
+                }
+                handle.set_value(None);
             }
+        };
+        if let Ok(interval) = set_interval_with_handle(
+            tick,
+            std::time::Duration::from_millis(16),
+        ) {
+            handle.set_value(Some(interval));
+        } else {
+            set_shown.set(goal);
         }
-        tick.forget();
     });
     shown
 }
 
 /// Magnetic pull toward the cursor for primary buttons (desktop).
+/// No-op under reduced-motion.
 pub fn magnetic(ev: &web_sys::PointerEvent) {
+    if prefers_reduced_motion() {
+        return;
+    }
     let Some(target) = ev.current_target() else { return };
     let Ok(element) = target.dyn_into::<web_sys::HtmlElement>() else {
         return;
@@ -199,6 +273,12 @@ pub fn Header() -> impl IntoView {
     let do_action = move |action: &'static str| {
         set_confirm.set(None);
         set_menu_open.set(false);
+        if crate::api::mock_mode() {
+            // Mock mode: restart/shutdown are no-ops (the api layer
+            // would refuse them anyway; say so plainly here).
+            app.err("Mock mode — no action was sent.");
+            return;
+        }
         leptos::task::spawn_local(async move {
             match crate::api::post(&format!("xrf/{action}"), serde_json::json!({})).await {
                 Ok(_) => app.ok(if action == "restart" {
@@ -302,6 +382,11 @@ pub fn Footer() -> impl IntoView {
                     " -".to_string()
                 }
             }}
+            {move || (app.bots_stale.get() || app.xrf_stale.get()).then(|| view! {
+                <span title="Connection problem — showing the last good data">
+                    <span class="footer__separator">"·"</span>" stale"
+                </span>
+            })}
         </footer>
         <footer class="footer footer--version">
             <span class="footer__statistic-name">"XRF"</span>
@@ -366,6 +451,7 @@ pub fn Skeleton() -> impl IntoView {
     view! {
         <div class="skeleton-wrap" aria-hidden="true">
             <div class="skeleton skeleton--summary"></div>
+            <div class="skeleton skeleton--toolbar"></div>
             <div class="skeleton-grid">
                 {(0..5).map(|_| view! { <div class="skeleton skeleton--card"></div> }).collect_view()}
             </div>

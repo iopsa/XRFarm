@@ -46,40 +46,53 @@ pub(crate) fn chip_text(bot: &Bot) -> String {
 pub(crate) fn BotAvatar(name: String, class: &'static str) -> impl IntoView {
     let app = use_app();
     let name_store = StoredValue::new(name);
-    // (avatar url, display name); memoised so a poll that only
-    // changes e.g. time remaining does not recreate the <img>.
-    let info = Memo::new(move |_| {
+    // Url and label memoised separately: a poll that only changes
+    // e.g. time remaining (or the nickname) must not recreate the
+    // <img> and reload the avatar.
+    let url = Memo::new(move |_| {
+        app.bot(&name_store.get_value()).map(|bot| bot.avatar_url())
+    });
+    let label = Memo::new(move |_| {
         app.bot(&name_store.get_value())
-            .map(|bot| (bot.avatar_url(), display_name(app, &bot)))
+            .map(|bot| display_name(app, &bot))
+            .unwrap_or_else(|| name_store.get_value())
     });
     let failed_url = RwSignal::new(None::<String>);
 
     view! {
         <span class=class aria-hidden="true">
-            {move || match info.get() {
-                Some((url, label)) if failed_url.get().as_deref() != Some(url.as_str()) => {
+            {move || match url.get() {
+                Some(url) if failed_url.get().as_deref() != Some(url.as_str()) => {
                     let url_for_error = url.clone();
-                    let _ = label;
                     view! {
                         <img src=url alt="" loading="lazy" decoding="async"
                             on:error=move |_| failed_url.set(Some(url_for_error.clone()))/>
                     }.into_any()
                 }
-                other => {
-                    let initial = other
-                        .map(|(_, label)| label)
-                        .unwrap_or_else(|| name_store.get_value())
-                        .chars()
-                        .next()
-                        .map(|c| c.to_uppercase().to_string())
-                        .unwrap_or_else(|| "?".to_string());
-                    view! {
-                        <span style="align-items:center;background:linear-gradient(135deg,var(--accent),var(--accent-text));border-radius:50%;display:flex;height:100%;justify-content:center;width:100%">{initial}</span>
-                    }.into_any()
-                }
+                _ => view! {
+                    <span style="align-items:center;background:linear-gradient(135deg,var(--accent),var(--accent-text));border-radius:50%;display:flex;height:100%;justify-content:center;width:100%">
+                        {move || label.get()
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "?".to_string())}
+                    </span>
+                }.into_any(),
             }}
         </span>
     }
+}
+
+/// Cards that have already played their entrance animation.
+/// Opening a bot modal remounts this page (route branch swap in
+/// main.rs); without this every card would re-animate and every
+/// avatar would reload on each modal open/close.
+fn first_card_mount(name: &str) -> bool {
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashSet<String>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
+    }
+    SEEN.with(|seen| seen.borrow_mut().insert(name.to_string()))
 }
 
 #[component]
@@ -99,15 +112,33 @@ fn BotCard(name: String, index: usize) -> impl IntoView {
         })
     });
     let href = Route::Bot(name.clone()).path();
+    // The entrance animation lives on `.bot` in style.css, so a
+    // repeat mount opts out inline and only first mounts carry
+    // the `bot--enter` class.
+    let enter = first_card_mount(&name);
+    let style = if enter {
+        format!("--i:{index}")
+    } else {
+        format!("--i:{index};animation:none")
+    };
 
     view! {
-        <a class=move || format!("bot {}", info.get().map(|i| i.3).unwrap_or("status--offline"))
+        <a class=move || format!(
+                "bot {}{}",
+                info.get().map(|i| i.3).unwrap_or("status--offline"),
+                if enter { " bot--enter" } else { "" },
+            )
             href=href
-            style=format!("--i:{index}")
+            style=style
             title=name.clone()
             on:click=move |ev: web_sys::MouseEvent| {
                 // Keep middle-click / ctrl-click "open in new tab".
-                if ev.button() != 0 || ev.ctrl_key() || ev.meta_key() || ev.shift_key() {
+                if ev.button() != 0
+                    || ev.ctrl_key()
+                    || ev.meta_key()
+                    || ev.shift_key()
+                    || ev.alt_key()
+                {
                     return;
                 }
                 ev.prevent_default();
@@ -234,7 +265,7 @@ fn visible_entries(app: AppState) -> Vec<CardEntry> {
         .collect()
 }
 
-fn farming_totals(app: AppState) -> (usize, f64, i64, bool) {
+fn farming_totals(app: AppState) -> (usize, f64, i64) {
     app.bots.with(|bots| {
         let farming: Vec<&Bot> = bots
             .iter()
@@ -247,7 +278,7 @@ fn farming_totals(app: AppState) -> (usize, f64, i64, bool) {
             .map(|bot| timespan_seconds(&bot.time_remaining))
             .fold(0.0f64, f64::max);
         let cards = farming.iter().map(|bot| bot.cards_remaining()).sum();
-        (games, time, cards, !farming.is_empty())
+        (games, time, cards)
     })
 }
 
@@ -266,23 +297,55 @@ fn create_bot_button(app: AppState, label: &'static str) -> impl IntoView {
 pub fn BotsPage() -> impl IntoView {
     let app = use_app();
 
-    let games_shown = ui::count_up(move || farming_totals(app).0 as f64);
-    let time_shown = ui::count_up(move || farming_totals(app).1);
-    let cards_shown = ui::count_up(move || farming_totals(app).2 as f64);
+    // One totals memo: count-up effects and the summary text only
+    // rerun when a total actually changes, not on every poll.
+    let totals = Memo::new(move |_| farming_totals(app));
+    let games_shown = ui::count_up(move || totals.get().0 as f64);
+    let time_shown = ui::count_up(move || totals.get().1);
+    let cards_shown = ui::count_up(move || totals.get().2 as f64);
+
+    let online = Memo::new(move |_| {
+        app.bots
+            .with(|bots| bots.iter().filter(|bot| bot.connected).count())
+    });
+    // Entry list memoised: a status-only poll leaves it equal, so
+    // <For> is not even re-diffed and cards stay mounted.
+    let entries = Memo::new(move |_| visible_entries(app));
+    let is_empty = Memo::new(move |_| app.bots.with(|bots| bots.is_empty()));
+    // Some((shown, total)) while the status filter is on.
+    let filter_state = Memo::new(move |_| {
+        let filter_active = app
+            .setting("selectedBots", json!([]))
+            .as_array()
+            .map(|list| !list.is_empty())
+            .unwrap_or(false);
+        filter_active.then(|| {
+            (
+                entries.get().len(),
+                app.bots.with(|bots| bots.len()),
+            )
+        })
+    });
 
     // Skeleton only until the first list lands (2.5s fallback if
-    // that fetch fails, same as the previous grid).
+    // that fetch fails, same as the previous grid). `ready` is a
+    // memo because refresh_bots sets bots_loaded=true on every
+    // poll: subscribing the page subtree to the raw signal would
+    // remount the whole grid (replaying card animations and
+    // reloading avatars) every 2.5s. The memo only notifies on
+    // the false -> true edge.
     let waited = RwSignal::new(false);
     set_timeout(
         move || waited.set(true),
         std::time::Duration::from_millis(2500),
     );
+    let ready = Memo::new(move |_| app.bots_loaded.get() || waited.get());
 
     view! {
         <div class="content">
             <main class="main-container bots-overview">
                 {move || {
-                    if !app.bots_loaded.get() && !waited.get() {
+                    if !ready.get() {
                         return view! { <ui::Skeleton/> }.into_any();
                     }
                     view! {
@@ -290,11 +353,10 @@ pub fn BotsPage() -> impl IntoView {
                             <div class="info-card">
                                 <div class="info-card__body">
                                     <p class="info-card__value">
-                                        {move || if farming_totals(app).3 {
-                                            format!("{}", games_shown.get().round() as i64)
-                                        } else {
-                                            "-".to_string()
-                                        }}
+                                        {move || format!(
+                                            "{}",
+                                            games_shown.get().round() as i64
+                                        )}
                                     </p>
                                     <p class="info-card__title">"games remaining"</p>
                                 </div>
@@ -302,10 +364,13 @@ pub fn BotsPage() -> impl IntoView {
                             <div class="info-card">
                                 <div class="info-card__body">
                                     <p class="info-card__value">
-                                        {move || if farming_totals(app).3 {
-                                            humanize_remaining(time_shown.get(), false)
-                                        } else {
-                                            "-".to_string()
+                                        {move || {
+                                            let seconds = time_shown.get();
+                                            if seconds <= 0.0 {
+                                                "0Min".to_string()
+                                            } else {
+                                                humanize_remaining(seconds, false)
+                                            }
                                         }}
                                     </p>
                                     <p class="info-card__title">"time remaining"</p>
@@ -314,11 +379,10 @@ pub fn BotsPage() -> impl IntoView {
                             <div class="info-card">
                                 <div class="info-card__body">
                                     <p class="info-card__value">
-                                        {move || if farming_totals(app).3 {
-                                            format!("{}", cards_shown.get().round() as i64)
-                                        } else {
-                                            "-".to_string()
-                                        }}
+                                        {move || format!(
+                                            "{}",
+                                            cards_shown.get().round() as i64
+                                        )}
                                     </p>
                                     <p class="info-card__title">"cards remaining"</p>
                                 </div>
@@ -329,12 +393,7 @@ pub fn BotsPage() -> impl IntoView {
                             <h1 class="bots-toolbar__title">
                                 "Bots "
                                 <span class="bots-toolbar__count">
-                                    {move || {
-                                        let online = app.bots.with(|bots| {
-                                            bots.iter().filter(|bot| bot.connected).count()
-                                        });
-                                        format!("— {online} online")
-                                    }}
+                                    {move || format!("— {} online", online.get())}
                                 </span>
                             </h1>
                             <div class="bots-toolbar__tools">
@@ -344,7 +403,7 @@ pub fn BotsPage() -> impl IntoView {
 
                         <div class="bots">
                             <For
-                                each=move || visible_entries(app)
+                                each=move || entries.get()
                                 key=|entry| entry.name.clone()
                                 children=move |entry: CardEntry| view! {
                                     <BotCard name=entry.name index=entry.index/>
@@ -353,8 +412,7 @@ pub fn BotsPage() -> impl IntoView {
                         </div>
 
                         {move || {
-                            let total = app.bots.with(|bots| bots.len());
-                            (total == 0).then(|| view! {
+                            is_empty.get().then(|| view! {
                                 <div class="empty-note">
                                     <p>"Welcome to XRFarm — no bots yet."</p>
                                     <p>"Create your first bot to start farming cards."</p>
@@ -364,17 +422,7 @@ pub fn BotsPage() -> impl IntoView {
                         }}
 
                         {move || {
-                            let filter_active = app
-                                .setting("selectedBots", json!([]))
-                                .as_array()
-                                .map(|list| !list.is_empty())
-                                .unwrap_or(false);
-                            if !filter_active {
-                                return None;
-                            }
-                            let total = app.bots.with(|bots| bots.len());
-                            let shown = visible_entries(app).len();
-                            Some(view! {
+                            filter_state.get().map(|(shown, total)| view! {
                                 <p class="empty-note">
                                     {format!("Showing {shown} of {total} bots (status filter is on). ")}
                                     <button type="button" class="button button--ghost button--small"

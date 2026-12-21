@@ -39,7 +39,34 @@ pub struct Game {
     pub header_image: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Fallback shown when a bot has no (valid) Steam avatar hash or the
+/// avatar image fails to load. Pages should use this (or
+/// [`Bot::avatar_fallback_url`]) instead of hard-coding the path.
+pub const DEFAULT_AVATAR_URL: &str = "/images/defaultAvatar.jpg";
+
+/// Steam avatar URL for a hash, at the `_medium` (64px) size: cards
+/// render avatars at ~38-52px, so `_full` (184px) only wastes
+/// bandwidth on every poll-driven grid. A missing or malformed hash
+/// (anything but hex, so a hostile/buggy payload cannot inject path
+/// segments) yields [`DEFAULT_AVATAR_URL`].
+pub fn avatar_url_for_hash(hash: Option<&str>) -> String {
+    match hash {
+        Some(hash)
+            if (32..=64).contains(&hash.len())
+                && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            format!("https://avatars.akamai.steamstatic.com/{hash}_medium.jpg")
+        }
+        _ => DEFAULT_AVATAR_URL.to_string(),
+    }
+}
+
+/// The fallback avatar URL, for `on:error` handlers and placeholders.
+pub fn avatar_fallback_url() -> &'static str {
+    DEFAULT_AVATAR_URL
+}
+
+#[derive(Debug, Clone)]
 pub struct Bot {
     pub name: String,
     pub nickname: Option<String>,
@@ -65,6 +92,66 @@ pub struct Bot {
     pub time_remaining: String,
     pub current_farming: Vec<Game>,
     pub current_playing: Vec<Game>,
+}
+
+/// Coarse, display-oriented equality — deliberately NOT exact.
+///
+/// Two bots compare equal when everything a card / modal / summary
+/// can show is the same, even if volatile payload details moved:
+/// `time_remaining` is bucketed to whole minutes (the UI never shows
+/// seconds; zero stays distinct because it flips Farming -> Online)
+/// and `config` only contributes the keys reactive readers use
+/// (`Enabled`, `SteamLogin`), so per-poll config churn does not
+/// re-render the grid. The store still silently refreshes the stored
+/// copy when only those volatile parts changed (see
+/// `AppState::refresh_bots`), so untracked readers such as Copy-bot
+/// and the Mass Editor fallback always see fresh config/time. Use
+/// [`Bot::exact_eq`] when every field really must match.
+impl PartialEq for Bot {
+    fn eq(&self, other: &Self) -> bool {
+        fn remaining_bucket(bot: &Bot) -> (bool, i64) {
+            let seconds = timespan_seconds(&bot.time_remaining);
+            (seconds <= 0.0, (seconds / 60.0).ceil() as i64)
+        }
+        fn config_key<'a>(bot: &'a Bot, key: &str) -> Option<&'a Value> {
+            bot.config.get(key)
+        }
+        self.name == other.name
+            && self.nickname == other.nickname
+            && self.steam_id == other.steam_id
+            && self.avatar_hash == other.avatar_hash
+            && self.bgr_count == other.bgr_count
+            && self.wallet_balance == other.wallet_balance
+            && self.wallet_currency == other.wallet_currency
+            && self.required_input == other.required_input
+            && self.awaiting_device_confirmation == other.awaiting_device_confirmation
+            && self.guard_code_rejected == other.guard_code_rejected
+            && self.keep_running == other.keep_running
+            && config_key(self, "Enabled") == config_key(other, "Enabled")
+            && config_key(self, "SteamLogin") == config_key(other, "SteamLogin")
+            && self.connected == other.connected
+            && self.lifecycle == other.lifecycle
+            && self.playing_blocked == other.playing_blocked
+            && self.playing_blocked_app_id == other.playing_blocked_app_id
+            && self.playing_blocked_game == other.playing_blocked_game
+            && self.badge_rate_limited == other.badge_rate_limited
+            && self.badge_blocked_until == other.badge_blocked_until
+            && self.paused == other.paused
+            && self.games_to_farm == other.games_to_farm
+            && remaining_bucket(self) == remaining_bucket(other)
+            && self.current_farming == other.current_farming
+            && self.current_playing == other.current_playing
+    }
+}
+
+impl Bot {
+    /// Exact field-for-field equality, including the full config and
+    /// the un-bucketed `time_remaining` string.
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        self == other
+            && self.config == other.config
+            && self.time_remaining == other.time_remaining
+    }
 }
 
 fn s(value: &Value, key: &str) -> Option<String> {
@@ -138,6 +225,62 @@ fn games(value: Option<&Value>) -> Vec<Game> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Parse and validate a whole `bot/xrf` payload (map of name -> bot),
+/// sorted by bot name.
+///
+/// Strict on purpose: a non-object payload, a non-object entry, a
+/// missing/blank `BotName`, a `BotName` that disagrees with its map
+/// key, duplicate names (case-insensitive — they would collide in
+/// routes), or structurally malformed `BotConfig` / `CardsFarmer` /
+/// game lists reject the WHOLE payload. The caller keeps the last
+/// good list and flags it stale instead of silently dropping a bot
+/// or wiping the grid on one corrupt entry. Scalar fields keep the
+/// tolerant defaults of [`Bot::from_value`].
+pub fn parse_bot_map(value: &Value) -> Result<Vec<Bot>, &'static str> {
+    let map = value.as_object().ok_or("bot list is not an object")?;
+    let mut seen: Vec<String> = Vec::with_capacity(map.len());
+    let mut bots: Vec<Bot> = Vec::with_capacity(map.len());
+    for (key, entry) in map {
+        if !entry.is_object() {
+            return Err("bot entry is not an object");
+        }
+        let bot = Bot::from_value(entry).ok_or("bot entry has no BotName")?;
+        if bot.name.trim().is_empty() || bot.name != *key {
+            return Err("bot name does not match its key");
+        }
+        let folded = bot.name.to_lowercase();
+        if seen.contains(&folded) {
+            return Err("duplicate bot name");
+        }
+        seen.push(folded);
+        if let Some(config) = entry.get("BotConfig") {
+            if !config.is_null() && !config.is_object() {
+                return Err("BotConfig is not an object");
+            }
+        }
+        if let Some(farmer) = entry.get("CardsFarmer") {
+            if !farmer.is_null() && !farmer.is_object() {
+                return Err("CardsFarmer is not an object");
+            }
+            for field in ["GamesToFarm", "CurrentGamesFarming", "CurrentGamesPlaying"] {
+                if let Some(list) = farmer.get(field) {
+                    let list = list.as_array().ok_or("game list is not an array")?;
+                    for game in list {
+                        if !game.is_object()
+                            || game.get("AppID").and_then(Value::as_u64).is_none()
+                        {
+                            return Err("game entry is malformed");
+                        }
+                    }
+                }
+            }
+        }
+        bots.push(bot);
+    }
+    bots.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(bots)
 }
 
 impl Bot {
@@ -267,13 +410,30 @@ impl Bot {
         status.chip().to_string()
     }
 
+    /// Avatar image URL at card size (`_medium`, 64px), or the
+    /// fallback asset when there is no valid hash.
     pub fn avatar_url(&self) -> String {
-        match &self.avatar_hash {
-            Some(hash) => {
-                format!("https://avatars.akamai.steamstatic.com/{hash}_full.jpg")
-            }
-            None => "/images/defaultAvatar.jpg".to_string(),
-        }
+        avatar_url_for_hash(self.avatar_hash.as_deref())
+    }
+
+    /// Fallback avatar URL for `on:error` handlers: swap the `<img>`
+    /// src to this (once) when [`Bot::avatar_url`] fails to load, or
+    /// render [`Bot::avatar_initial`] instead.
+    pub fn avatar_fallback_url(&self) -> &'static str {
+        avatar_fallback_url()
+    }
+
+    /// First letter of the display name, for an initial-letter
+    /// avatar fallback when the image is missing or fails.
+    pub fn avatar_initial(&self) -> String {
+        self.nickname
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.name)
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_string())
     }
 
     pub fn cards_remaining(&self) -> i64 {

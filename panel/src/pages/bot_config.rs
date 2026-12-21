@@ -3,6 +3,7 @@
 //! form bottom, rename-on-save and an unsaved-changes guard.
 
 use crate::api;
+use crate::pages::bots::BotAvatar;
 use crate::pages::config_editor::{
     bot_categories, category_slug, download_config, load_schema, merge_config_changes, name_field,
     normalize_model, scroll_to_id, strip_for_post, validate_model, Category, ConfigEditor,
@@ -43,6 +44,29 @@ fn bot_name_error(name: &str) -> Option<&'static str> {
     None
 }
 
+/// This bot's config from a `bot/{name}` response, exact key
+/// only. A missing entry (deleted/renamed bot, stale deep link)
+/// is an error state — never fall back to another bot's config,
+/// which Save would then write over this bot.
+fn exact_config(response: &Value, name: &str) -> Option<Value> {
+    response
+        .get(name)
+        .and_then(|bot| bot.get("BotConfig"))
+        .filter(|config| config.is_object())
+        .cloned()
+}
+
+fn not_found(name: &str) -> String {
+    format!("Bot \"{name}\" was not found. It may have been deleted or renamed.")
+}
+
+#[derive(Clone, PartialEq)]
+enum ConfigView {
+    Loading,
+    Error(String),
+    Ready,
+}
+
 #[component]
 pub fn BotConfigPage(name: String) -> impl IntoView {
     let app = use_app();
@@ -62,7 +86,25 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
     // "close" | "copy" | "reload" awaiting confirmation.
     let pending_leave = RwSignal::new(Option::<&'static str>::None);
 
-    let dirty = move || loaded.get() && model.get() != snapshot.get();
+    // Memos gate the modal subtrees: model changes on every
+    // keystroke and the bot list on every poll, so raw-signal
+    // subscriptions would remount the header/editor constantly.
+    let dirty = Memo::new(move |_| loaded.get() && model.get() != snapshot.get());
+    let profile_status = Memo::new(move |_| {
+        app.bot(&bot_name.get_value())
+            .map(|bot| bot.status_text())
+            .unwrap_or_default()
+    });
+    let view_state = Memo::new(move |_| {
+        if loading.get() {
+            ConfigView::Loading
+        } else if load_error.with(|message| !message.is_empty()) {
+            ConfigView::Error(load_error.get())
+        } else {
+            ConfigView::Ready
+        }
+    });
+    let load_generation = StoredValue::new(0u64);
 
     // Load (and reload) the schema + current bot config. The model
     // carries a synthetic `Name` key for the rename field; it is
@@ -74,6 +116,8 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
         loaded.set(false);
         load_error.set(String::new());
         pending_leave.set(None);
+        let generation = load_generation.get_value() + 1;
+        load_generation.set_value(generation);
         leptos::task::spawn_local(async move {
             let display_categories = app.settings.with_untracked(|settings| {
                 settings
@@ -83,15 +127,18 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             });
             let schema_result = load_schema(SchemaKind::Bot).await;
             let config_result = api::get(&format!("bot/{}", api::encode(&name))).await;
+            if load_generation.get_value() != generation {
+                return;
+            }
             match (schema_result, config_result) {
                 (Ok(mut fields), Ok(response)) => {
-                    let mut config = response
-                        .as_object()
-                        .and_then(|bots| bots.get(&name).or_else(|| bots.values().next()))
-                        .and_then(|bot| bot.get("BotConfig"))
-                        .filter(|config| config.is_object())
-                        .cloned()
-                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    let Some(mut config) = exact_config(&response, &name) else {
+                        let message = not_found(&name);
+                        load_error.set(message.clone());
+                        app.err(message);
+                        loading.set(false);
+                        return;
+                    };
                     normalize_model(&mut config, &fields);
                     if let Some(object) = config.as_object_mut() {
                         object.insert("Name".to_string(), json!(name));
@@ -123,7 +170,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
     });
 
     let request_leave = move |action: &'static str| {
-        if dirty() {
+        if dirty.get() {
             pending_leave.set(Some(action));
         } else {
             match action {
@@ -195,6 +242,12 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             )
             .await;
             saving.set(false);
+            // The user may have navigated away (browser back /
+            // header nav bypass the unsaved guard) while saving:
+            // report the outcome, but only navigate if this
+            // config modal is still the current route.
+            let still_here =
+                app.route.get_untracked() == Route::BotConfig(name.clone());
             match result {
                 SaveOutcome::NoChanges => {
                     app.ok("You did not make any changes!");
@@ -204,7 +257,9 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                         "This config was changed elsewhere ({}). Reload to see the current values; your edits will be discarded.",
                         fields.join(", ")
                     ));
-                    pending_leave.set(Some("reload"));
+                    if still_here {
+                        pending_leave.set(Some("reload"));
+                    }
                 }
                 SaveOutcome::Saved { renamed } => {
                     app.refresh_bots().await;
@@ -214,7 +269,9 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                         } else {
                             "Bot config saved!".to_string()
                         });
-                        app.navigate(Route::Bots);
+                        if still_here {
+                            app.navigate(Route::Bots);
+                        }
                     } else {
                         // Edited again while saving: stay open, the
                         // new edits are still unsaved.
@@ -239,19 +296,22 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
     };
 
     let tabs = move || {
+        // Untracked: tabs() runs while building the Ready branch,
+        // and tracked reads here would subscribe that whole
+        // branch (editor included) to schema/categories.
         let present: Vec<String> = schema
-            .get()
+            .get_untracked()
             .iter()
             .map(|field| field.param.clone())
             .collect();
         let mut tabs: Vec<(String, String)> = categories
-            .get()
+            .get_untracked()
             .into_iter()
             .filter(|cat| cat.fields.iter().any(|field| present.contains(field)))
             .map(|cat| (format!("bot-{}", category_slug(&cat.name)), cat.name))
             .collect();
         let categorized: Vec<String> = categories
-            .get()
+            .get_untracked()
             .into_iter()
             .flat_map(|cat| cat.fields)
             .collect();
@@ -267,47 +327,28 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             on_close=Callback::new(move |_| request_leave("close"))
         >
             <div class="modal-form">
-                {move || {
-                    let bot = app.bots.with(|bots| {
-                        bots.iter().find(|bot| bot.name == bot_name.get_value()).cloned()
-                    });
-                    view! {
-                        <div class="bot-profile">
-                            {match &bot {
-                                Some(bot) => view! {
-                                    <div class="bot-profile__avatar">
-                                        <img src=bot.avatar_url() alt=bot.name.clone() />
-                                    </div>
-                                }.into_any(),
-                                None => view! {
-                                    <div class="bot-profile__avatar">
-                                        {bot_name.get_value().chars().next().unwrap_or('?').to_string()}
-                                    </div>
-                                }.into_any(),
-                            }}
-                            <div class="bot-profile__meta">
-                                <h3 class="bot-profile__name">{bot_name.get_value()}</h3>
-                                <p class="bot-profile__status">
-                                    {bot.as_ref().map(|bot| bot.status_text()).unwrap_or_default()}
-                                    {move || dirty().then(|| view! {
-                                        <span style="color:var(--accent-text);font-weight:700">
-                                            " ● Unsaved changes"
-                                        </span>
-                                    })}
-                                </p>
-                            </div>
-                        </div>
-                    }
-                }}
+                <div class="bot-profile">
+                    <BotAvatar name=bot_name.get_value() class="bot-profile__avatar"/>
+                    <div class="bot-profile__meta">
+                        <h3 class="bot-profile__name">{bot_name.get_value()}</h3>
+                        <p class="bot-profile__status">
+                            {move || profile_status.get()}
+                            {move || dirty.get().then(|| view! {
+                                <span style="color:var(--accent-text);font-weight:700">
+                                    " ● Unsaved changes"
+                                </span>
+                            })}
+                        </p>
+                    </div>
+                </div>
 
-                {move || if loading.get() {
-                    view! {
+                {move || match view_state.get() {
+                    ConfigView::Loading => view! {
                         <p class="empty-note">{icon("spinner")}" Loading…"</p>
-                    }.into_any()
-                } else if !load_error.get().is_empty() {
-                    view! {
+                    }.into_any(),
+                    ConfigView::Error(message) => view! {
                         <p class="empty-note">
-                            {format!("Could not load this config: {}", load_error.get())}
+                            {format!("Could not load this config: {message}")}
                         </p>
                         <div style="text-align:center">
                             <button
@@ -318,10 +359,9 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                                 "Retry"
                             </button>
                         </div>
-                    }.into_any()
-                } else {
-                    view! {
-                        {(!categories.get().is_empty()).then(|| view! {
+                    }.into_any(),
+                    ConfigView::Ready => view! {
+                        {(!categories.get_untracked().is_empty()).then(|| view! {
                             <nav class="tabs" aria-label="Sections" style="margin-top:1.2em">
                                 {tabs().into_iter().map(|(id, label)| {
                                     let id_click = id.clone();
@@ -372,7 +412,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                                 {icon("download")}" Download raw config file"
                             </button>
                         </div>
-                    }.into_any()
+                    }.into_any(),
                 }}
 
                 {move || pending_leave.get().map(|action| view! {
@@ -465,13 +505,9 @@ async fn save_bot(
         Ok(response) => response,
         Err(err) => return SaveOutcome::Failed(err.message),
     };
-    let mut current = current_response
-        .as_object()
-        .and_then(|bots| bots.get(name).or_else(|| bots.values().next()))
-        .and_then(|bot| bot.get("BotConfig"))
-        .filter(|config| config.is_object())
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
+    let Some(mut current) = exact_config(&current_response, name) else {
+        return SaveOutcome::Failed(not_found(name));
+    };
     normalize_model(&mut current, &schema.get_untracked());
     if let Some(object) = current.as_object_mut() {
         object.insert("Name".to_string(), json!(name));
