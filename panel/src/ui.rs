@@ -115,12 +115,17 @@ pub fn avatar_fallback_on_error(ev: &web_sys::Event) {
 /// in requestAnimationFrame (locked 0.30 strength / 140px in CSS).
 /// Always-on by design (user-locked): lit from first paint at the
 /// CSS default position (50%/40%) and never fades out on pointer
-/// leave / window blur. Registered once, and not at all under
+/// leave / window blur. Registered once. Deliberately NOT gated
+/// by prefers-reduced-motion, hover, pointer type, or viewport
+/// width (user order 2026-12-21: the glow must always be lit,
+/// including on coarse-pointer / narrow / reduced-motion setups;
+/// it follows touch drags via pointermove and otherwise stays
+/// lit at the last position). Other effects still honor
 /// reduced-motion.
 pub fn use_dot_tracking() {
     let started = StoredValue::new(false);
     Effect::new(move |_| {
-        if started.get_value() || prefers_reduced_motion() {
+        if started.get_value() {
             return;
         }
         started.set_value(true);

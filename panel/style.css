@@ -46,15 +46,14 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .app--dark-mode .status--online{--color-status:#178a42}
 .status--farming{--color-status:var(--accent)}
 
-/* Spotlight dot grid */
-.dot-glow,.dot-halo{inset:0;opacity:var(--dot-alpha,0);pointer-events:none;position:fixed;transition:opacity .4s;z-index:1}
-@media(hover:hover) and (pointer:fine) and (min-width:701px){
+/* Spotlight dot grid: always lit on every viewport/pointer and
+   under prefers-reduced-motion (user order 2026-12-21). */
+.dot-glow,.dot-halo{inset:0;opacity:var(--dot-alpha,1);pointer-events:none;position:fixed;transition:opacity .4s;z-index:1}
   .dot-glow{background-image:radial-gradient(circle,rgba(var(--accent-rgb),.30) 1.6px,transparent 2.2px);background-size:22px 22px;
     mask-image:radial-gradient(circle 140px at var(--dot-x,50%) var(--dot-y,40%),black 0%,rgba(0,0,0,.55) 45%,transparent 72%);
     -webkit-mask-image:radial-gradient(circle 140px at var(--dot-x,50%) var(--dot-y,40%),black 0%,rgba(0,0,0,.55) 45%,transparent 72%)}
   .dot-halo{background:radial-gradient(circle 190px at var(--dot-x,50%) var(--dot-y,40%),rgba(var(--accent-rgb),.05),transparent 70%)}
   .app--dark-mode .dot-halo{background:radial-gradient(circle 190px at var(--dot-x,50%) var(--dot-y,40%),rgba(var(--accent-rgb),.07),transparent 70%)}
-}
 
 /* Edge blur strips */
 .edge-blur{backdrop-filter:blur(12px) saturate(1.4);-webkit-backdrop-filter:blur(12px) saturate(1.4);left:0;pointer-events:none;position:fixed;right:0;z-index:90}
@@ -456,7 +455,6 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
   .status--online .bot__chip-dot::after,.status--farming .bot__chip-dot::after{animation:none}
   /* Loading spinner: slowed, not frozen, so progress stays visible. */
   .fa--spin{animation:fa-spin 2.4s linear infinite!important}
-  .dot-glow,.dot-halo{display:none}
 }
 /* iOS Safari zooms the page when a focused field is under 16px, and the
    root font-size scaling above puts .9375em fields at ~11px on phones.
