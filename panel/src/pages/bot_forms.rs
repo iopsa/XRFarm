@@ -164,8 +164,53 @@ fn password_field(
 const CREATION_TIMEOUT_MS: f64 = 10.0 * 60.0 * 1000.0;
 const APPEAR_TIMEOUT_MS: f64 = 60_000.0;
 
+/// Outcome flags that must survive the component (and its
+/// signals) being disposed: the creation POST can settle after
+/// the user navigated away or after finish() already navigated
+/// to the new bot, and those two cases need opposite handling
+/// (delete the half-created bot vs. never touch the finished
+/// one). Signals cannot tell them apart once disposed, so the
+/// flags live in this registry keyed by creation id. An entry
+/// is created by start() and removed when the POST settles;
+/// setters are no-ops once it is gone.
+#[derive(Clone, Copy, Default)]
+struct CreationFlags {
+    /// User left / cancelled / timed out: delete server-side.
+    abandoned: bool,
+    /// Creation completed: never delete, never hijack.
+    finished: bool,
+}
+
+thread_local! {
+    static CREATION_FLAGS: std::cell::RefCell<
+        std::collections::HashMap<u64, CreationFlags>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static NEXT_CREATION_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+fn next_creation_id() -> u64 {
+    NEXT_CREATION_ID.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    })
+}
+
+fn creation_flags(id: u64) -> CreationFlags {
+    CREATION_FLAGS.with(|flags| flags.borrow().get(&id).copied().unwrap_or_default())
+}
+
+fn creation_flag_set(id: u64, update: impl FnOnce(&mut CreationFlags)) {
+    CREATION_FLAGS.with(|flags| {
+        if let Some(entry) = flags.borrow_mut().get_mut(&id) {
+            update(entry);
+        }
+    });
+}
+
 #[derive(Clone, Copy)]
 struct CreationState {
+    id: u64,
     app: AppState,
     name: StoredValue<String>,
     config: StoredValue<Value>,
@@ -205,15 +250,50 @@ impl CreationState {
     }
 
     fn current_bot(self) -> Option<Bot> {
-        self.pending
-            .try_get_untracked()
-            .flatten()
-            .or_else(|| self.app.bot(&self.name.get_value()))
+        self.pending.try_get_untracked().flatten().or_else(|| {
+            self.name
+                .try_get_value()
+                .and_then(|name| self.app.bot(&name))
+        })
+    }
+
+    /// The creation form is still on screen: its signals are
+    /// alive and the route is still the one this creation
+    /// started on. Checked after every await before touching
+    /// UI, toasting, or navigating — otherwise a late poll /
+    /// cancel / finish hijacks whatever page the user moved to.
+    fn still_here(self) -> bool {
+        self.creating.try_get_untracked().is_some()
+            && self
+                .expected_route
+                .try_get_value()
+                .is_some_and(|expected| self.app.route.get_untracked() == expected)
+    }
+
+    /// The user left (or the component was disposed) before the
+    /// bot finished connecting: mark abandoned so a late POST
+    /// deletes what it created, and delete now. A bot that did
+    /// finish connecting is marked finished instead and left
+    /// alone — no delete, no navigation, no toast.
+    async fn abandon(self, name: &str, bot: Option<&Bot>) {
+        if creation_flags(self.id).finished {
+            return; // finish() already claimed this creation
+        }
+        if Self::complete(bot) {
+            creation_flag_set(self.id, |flags| flags.finished = true);
+            return;
+        }
+        creation_flag_set(self.id, |flags| flags.abandoned = true);
+        let _ = self.cancelled.try_set(true);
+        let _ = api::del(&format!("bot/{}", api::encode(name))).await;
     }
 
     fn start(self) {
         let run = self.run_generation.try_get_untracked().unwrap_or(0) + 1;
         self.run_generation.set(run);
+        CREATION_FLAGS.with(|flags| {
+            flags.borrow_mut().insert(self.id, CreationFlags::default());
+        });
         self.creating.set(true);
         self.error.set(None);
         self.pending.set(None);
@@ -245,20 +325,40 @@ impl CreationState {
                 api::CREATION_TIMEOUT_MS,
             )
             .await;
-            if self.run_generation.try_get_untracked().unwrap_or(0) != run {
-                return;
+            // A newer run (Retry) superseded this POST; it owns
+            // the outcome. A disposed signal is NOT superseded:
+            // the user left or finish() navigated away, and the
+            // flags below decide what happens to what was made.
+            if let Some(current) = self.run_generation.try_get_untracked() {
+                if current != run {
+                    return;
+                }
             }
+            let flags = creation_flags(self.id);
+            CREATION_FLAGS.with(|all| {
+                all.borrow_mut().remove(&self.id);
+            });
             match result {
                 Ok(_) => {
-                    self.post_resolved_at.set(Some(js_sys::Date::now()));
-                    if self.cancelled.try_get_untracked().unwrap_or(true) {
+                    let _ = self.post_resolved_at.try_set(Some(js_sys::Date::now()));
+                    // Delete what the POST created when the user
+                    // cancelled/abandoned, or when the form is
+                    // gone without finishing (left before the
+                    // poll noticed). A finished creation is
+                    // never deleted, even if this POST settles
+                    // after finish() navigated to the new bot.
+                    let gone_unfinished =
+                        self.creating.try_get_untracked().is_none() && !flags.finished;
+                    if !flags.finished
+                        && (flags.abandoned
+                            || gone_unfinished
+                            || self.cancelled.try_get_untracked().unwrap_or(true))
+                    {
                         if self.cancelling.try_get_untracked().unwrap_or(false) {
                             // Cancel's delete is in flight; let it
                             // delete again after it lands.
-                            self.cancel_post_resolved.set(true);
+                            let _ = self.cancel_post_resolved.try_set(true);
                         } else {
-                            // Cancel already finished and the POST
-                            // won the race: remove what it created.
                             let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
                         }
                     }
@@ -269,7 +369,7 @@ impl CreationState {
                     // error view must still surface instead of
                     // spinning until the overall timeout. A
                     // successful cancel has already navigated away.
-                    self.post_error.set(Some(err.message));
+                    let _ = self.post_error.try_set(Some(err.message));
                 }
             }
         });
@@ -278,6 +378,9 @@ impl CreationState {
     }
 
     fn spawn_poll(self) {
+        if !self.still_here() {
+            return; // left already: no poll to resume
+        }
         let poll = self.poll_generation.try_get_untracked().unwrap_or(0) + 1;
         self.poll_generation.set(poll);
         leptos::task::spawn_local(async move {
@@ -312,25 +415,28 @@ impl CreationState {
         let Some(name) = self.name.try_get_value() else {
             return;
         };
-        let Some(expected_route) = self.expected_route.try_get_value() else {
-            return;
-        };
         loop {
-            if self.poll_generation.try_get_untracked().unwrap_or(0) != poll
-                || self.finished.try_get_untracked().unwrap_or(true)
-                || self.cancelled.try_get_untracked().unwrap_or(true)
+            // Superseded by a newer poll, finished, or cancelled
+            // (cancel owns the delete): stop. Disposed signals
+            // (None) are none of those — they mean the user left,
+            // which the still_here check below abandons.
+            if matches!(self.poll_generation.try_get_untracked(), Some(gen) if gen != poll)
+                || self.finished.try_get_untracked() == Some(true)
+                || self.cancelled.try_get_untracked() == Some(true)
             {
                 return;
             }
-            // Navigated away (header nav / browser back) while
-            // creating: abandon server-side instead of leaving a
-            // Guard-waiting bot behind or hijacking the route when
-            // it eventually connects.
-            if self.app.route.get_untracked() != expected_route {
-                if !Self::complete(self.current_bot().as_ref()) {
-                    let _ = self.cancelled.try_set(true);
-                    let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
-                }
+            // Navigated away (header nav / browser back) or the
+            // form was disposed while creating: abandon
+            // server-side instead of leaving a Guard-waiting bot
+            // behind or hijacking the route when it eventually
+            // connects. Fetch fresh state first so a bot that
+            // finished connecting while away is not deleted on
+            // a stale pending snapshot.
+            if !self.still_here() {
+                let (fresh, _absent) = self.fetch_pending().await;
+                let bot = fresh.or_else(|| self.current_bot());
+                self.abandon(&name, bot.as_ref()).await;
                 return;
             }
             // Hidden tab: poll slowly instead of every 2s; the
@@ -345,22 +451,28 @@ impl CreationState {
             }
 
             let (pending_bot, absent) = self.fetch_pending().await;
-            if self.poll_generation.try_get_untracked().unwrap_or(0) != poll
-                || self.cancelled.try_get_untracked().unwrap_or(true)
+            if matches!(self.poll_generation.try_get_untracked(), Some(gen) if gen != poll)
+                || self.cancelled.try_get_untracked() == Some(true)
             {
                 return;
             }
+            // Left during the fetch: abandon-delete (unless it
+            // finished) and never touch UI/navigate from here.
+            if !self.still_here() {
+                self.abandon(&name, pending_bot.as_ref()).await;
+                return;
+            }
             if pending_bot.is_some() {
-                self.seen_pending.set(true);
+                let _ = self.seen_pending.try_set(true);
                 let changed = match (self.pending.try_get_untracked().flatten(), &pending_bot) {
                     (Some(old), Some(new)) => !old.exact_eq(new),
                     _ => true,
                 };
                 if changed {
-                    self.pending.set(pending_bot.clone());
+                    let _ = self.pending.try_set(pending_bot.clone());
                 }
             } else if absent {
-                self.pending.set(None);
+                let _ = self.pending.try_set(None);
             }
             let bot = pending_bot.as_ref();
 
@@ -375,9 +487,9 @@ impl CreationState {
                     (self.rejections_at_submit.try_get_untracked().flatten(), bot)
                 {
                     if bot.guard_code_rejected > baseline {
-                        self.code_sent.set(false);
-                        self.code_rejected.set(true);
-                        self.rejections_at_submit.set(None);
+                        let _ = self.code_sent.try_set(false);
+                        let _ = self.code_rejected.try_set(true);
+                        let _ = self.rejections_at_submit.try_set(None);
                     }
                 }
             }
@@ -412,13 +524,16 @@ impl CreationState {
             if bot.is_none() && absent {
                 if let Some(resolved_at) = self.post_resolved_at.try_get_untracked().flatten() {
                     if js_sys::Date::now() - resolved_at > APPEAR_TIMEOUT_MS {
+                        creation_flag_set(self.id, |flags| flags.abandoned = true);
                         let _ = self.cancelled.try_set(true);
                         let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
-                        self.fail(
-                            "The bot did not appear after creation. Check the \
-                             log, then try again."
-                                .to_string(),
-                        );
+                        if self.still_here() {
+                            self.fail(
+                                "The bot did not appear after creation. Check the \
+                                 log, then try again."
+                                    .to_string(),
+                            );
+                        }
                         return;
                     }
                 }
@@ -433,13 +548,16 @@ impl CreationState {
                     .unwrap_or_else(js_sys::Date::now)
                 > CREATION_TIMEOUT_MS
             {
+                creation_flag_set(self.id, |flags| flags.abandoned = true);
                 let _ = self.cancelled.try_set(true);
                 let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
-                self.fail(
-                    "The bot did not appear after creation. Check the log, \
-                     then try again."
-                        .to_string(),
-                );
+                if self.still_here() {
+                    self.fail(
+                        "The bot did not appear after creation. Check the log, \
+                         then try again."
+                            .to_string(),
+                    );
+                }
                 return;
             }
 
@@ -448,7 +566,17 @@ impl CreationState {
     }
 
     async fn finish(self) {
-        if self.finished.try_get_untracked().unwrap_or(true) {
+        // finish() is only called for a completed bot (poll /
+        // cancel-complete). Mark finished first, even if the
+        // form was already disposed, so a late POST/abandon can
+        // never delete the created bot.
+        if creation_flags(self.id).finished || self.finished.try_get_untracked() == Some(true) {
+            return;
+        }
+        creation_flag_set(self.id, |flags| flags.finished = true);
+        // Left before completion was noticed: keep the bot,
+        // but never toast/navigate over the user's current page.
+        if !self.still_here() {
             return;
         }
         let Some(name) = self.name.try_get_value() else {
@@ -457,11 +585,17 @@ impl CreationState {
         let _ = self.finished.try_set(true);
         let _ = self.creating.try_set(false);
         self.app.refresh_bots().await;
+        if !self.still_here() {
+            return;
+        }
         self.app.ok(format!("Bot {name} created"));
         self.app.navigate_replace(Route::Bot(name));
     }
 
     fn fail(self, message: String) {
+        if !self.still_here() {
+            return;
+        }
         let _ = self.creating.try_set(false);
         let _ = self.error.try_set(Some(message));
     }
@@ -478,7 +612,10 @@ impl CreationState {
             .map(|bot| bot.guard_code_rejected)
             .unwrap_or(0);
         let required = pending.map(|bot| bot.required_input).unwrap_or(0);
-        let kind = if required == 3 || required == 5 {
+        // Preserve the kind Steam is actually waiting for,
+        // including the parental (Family View) code; anything
+        // else falls back to the authenticator code.
+        let kind = if matches!(required, 3 | 4 | 5) {
             required
         } else {
             5
@@ -488,15 +625,19 @@ impl CreationState {
             let path = format!("bot/{}/input", api::encode(&name));
             let result =
                 api::post_with_timeout(&path, json!({ "type": kind, "value": code }), 30_000).await;
-            self.code_submitting.set(false);
+            let _ = self.code_submitting.try_set(false);
             match result {
                 Ok(_) => {
-                    self.rejections_at_submit.set(Some(baseline));
-                    self.code_sent.set(true);
-                    self.code_rejected.set(false);
-                    self.guard_code.set(String::new());
+                    let _ = self.rejections_at_submit.try_set(Some(baseline));
+                    let _ = self.code_sent.try_set(true);
+                    let _ = self.code_rejected.try_set(false);
+                    let _ = self.guard_code.try_set(String::new());
                 }
-                Err(err) => self.app.err(err.message),
+                Err(err) => {
+                    if self.still_here() {
+                        self.app.err(err.message);
+                    }
+                }
             }
         });
     }
@@ -511,6 +652,7 @@ impl CreationState {
             });
             return;
         }
+        creation_flag_set(self.id, |flags| flags.abandoned = true);
         self.cancelling.set(true);
         self.cancel_error.set(None);
         self.cancelled.set(true);
@@ -524,29 +666,49 @@ impl CreationState {
                     .try_get_untracked()
                     .unwrap_or(false)
             {
-                self.cancel_post_resolved.set(false);
+                let _ = self.cancel_post_resolved.try_set(false);
                 result = api::del(&format!("bot/{}", api::encode(&name))).await;
             }
             match result {
                 Ok(_) => {
-                    self.cancelling.set(false);
+                    let _ = self.cancelling.try_set(false);
                     self.app.refresh_bots().await;
-                    self.app.navigate(close_route);
+                    // Navigate only if the user is still on this
+                    // form; if they left during the delete, their
+                    // current page is theirs.
+                    if self.still_here() {
+                        self.app.navigate(close_route);
+                    }
                 }
                 Err(err) => {
-                    // Still connecting on the server: stay, say so,
-                    // and resume polling so the Guard flow (or a
-                    // second Cancel) can continue.
-                    self.cancelled.set(false);
-                    self.cancelling.set(false);
-                    self.cancel_post_resolved.set(false);
-                    self.cancel_error.set(Some(format!(
-                        "Cancelling {name} failed, so it may still be \
-                         connecting. Try Cancel again. ({})",
-                        err.message
-                    )));
-                    if self.creating.try_get_untracked().unwrap_or(false) {
-                        self.spawn_poll();
+                    // Still connecting on the server. If the user
+                    // is still here: stay, say so, and resume
+                    // polling so the Guard flow (or a second
+                    // Cancel) can continue. If they left: do not
+                    // resume a poll for a form nobody sees; keep
+                    // cancelled/abandoned set so the POST settling
+                    // deletes what it created, and retry the
+                    // delete once now if the POST already settled.
+                    let _ = self.cancelling.try_set(false);
+                    let _ = self.cancel_post_resolved.try_set(false);
+                    if self.still_here() {
+                        let _ = self.cancelled.try_set(false);
+                        creation_flag_set(self.id, |flags| flags.abandoned = false);
+                        let _ = self.cancel_error.try_set(Some(format!(
+                            "Cancelling {name} failed, so it may still be \
+                             connecting. Try Cancel again. ({})",
+                            err.message
+                        )));
+                        if self.creating.try_get_untracked().unwrap_or(false) {
+                            self.spawn_poll();
+                        }
+                    } else if self
+                        .post_resolved_at
+                        .try_get_untracked()
+                        .flatten()
+                        .is_some()
+                    {
+                        let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
                     }
                 }
             }
@@ -566,6 +728,7 @@ fn ConnectBot(
 ) -> impl IntoView {
     let app = use_app();
     let state = CreationState {
+        id: next_creation_id(),
         app,
         name: StoredValue::new(name),
         config: StoredValue::new(config),
@@ -607,6 +770,17 @@ fn ConnectBot(
     // and subscribing the form subtree to it remounted the Guard
     // input each poll (losing focus/caret mid-code). The form DOM
     // below is static; only status/notice text react.
+    // Input kind Steam is waiting for (3 Guard, 4 parental /
+    // Family View, 5 authenticator). A narrow memo: label and
+    // input attributes react to it in place, without remounting
+    // the form (focus/caret survive a kind change mid-code).
+    let input_kind = Memo::new(move |_| {
+        state
+            .pending
+            .get()
+            .map(|bot| bot.required_input)
+            .unwrap_or(0)
+    });
     let status = Memo::new(move |_| {
         if !state.connect {
             "Creating bot…".to_string()
@@ -616,6 +790,11 @@ fn ConnectBot(
                     "Waiting for approval in the Steam app. Approve \
                      the sign-in there — or enter the code from the \
                      app below instead."
+                        .to_string()
+                }
+                Some(bot) if bot.required_input == 4 => {
+                    "Steam Family View is waiting for the parental code. \
+                     Enter it below."
                         .to_string()
                 }
                 Some(bot) if bot.required_input == 3 || bot.required_input == 5 => {
@@ -665,11 +844,34 @@ fn ConnectBot(
                                 }>
                                     <div class="field">
                                         <label class="field__label" for="guard-code">
-                                            "Steam Guard code"
+                                            {move || if input_kind.get() == 4 {
+                                                "Steam Parental code"
+                                            } else {
+                                                "Steam Guard code"
+                                            }}
                                         </label>
-                                        <input id="guard-code" class="input" type="text"
-                                            autocomplete="one-time-code" autofocus=true
-                                            inputmode="text" autocapitalize="characters"
+                                        <input id="guard-code" class="input"
+                                            type=move || if input_kind.get() == 4 {
+                                                "password"
+                                            } else {
+                                                "text"
+                                            }
+                                            autocomplete=move || if input_kind.get() == 4 {
+                                                "off"
+                                            } else {
+                                                "one-time-code"
+                                            }
+                                            autofocus=true
+                                            inputmode=move || if input_kind.get() == 4 {
+                                                "numeric"
+                                            } else {
+                                                "text"
+                                            }
+                                            autocapitalize=move || if input_kind.get() == 4 {
+                                                "off"
+                                            } else {
+                                                "characters"
+                                            }
                                             spellcheck="false"
                                             prop:value=move || state.guard_code.get()
                                             on:input=move |ev| {
@@ -804,9 +1006,7 @@ pub fn CreateBot() -> impl IntoView {
             // Cancel/Close must not trip the guard (the half-made
             // bot is rolled back server-side instead).
             phase.get() == Phase::Form
-                && (!name.get().is_empty()
-                    || !login.get().is_empty()
-                    || !password.get().is_empty())
+                && (!name.get().is_empty() || !login.get().is_empty() || !password.get().is_empty())
         }),
     );
 
@@ -1623,16 +1823,18 @@ impl BgrState {
                     // { <name>: { UnusedKeys: {key: name}, UsedKeys: {...} } }
                     let entry = value.get(&name).cloned().unwrap_or(value);
                     let entry = entry.get("Result").cloned().unwrap_or(entry);
-                    self.unused.set(entries_from_map(entry.get("UnusedKeys")));
-                    self.used.set(entries_from_map(entry.get("UsedKeys")));
-                    self.loaded.set(true);
+                    let _ = self
+                        .unused
+                        .try_set(entries_from_map(entry.get("UnusedKeys")));
+                    let _ = self.used.try_set(entries_from_map(entry.get("UsedKeys")));
+                    let _ = self.loaded.try_set(true);
                 }
                 Err(err) => {
-                    self.loaded.set(false);
-                    self.load_error.set(Some(err.message));
+                    let _ = self.loaded.try_set(false);
+                    let _ = self.load_error.try_set(Some(err.message));
                 }
             }
-            self.loading.set(false);
+            let _ = self.loading.try_set(false);
         });
     }
 
@@ -1658,8 +1860,8 @@ impl BgrState {
             map.insert(key.clone(), json!(name));
         }
         self.busy.set(true);
+        let name = self.name.get_value();
         leptos::task::spawn_local(async move {
-            let name = self.name.get_value();
             let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
             let result = api::post_with_timeout(
                 &path,
@@ -1676,13 +1878,13 @@ impl BgrState {
                     let entry = value.get(&name).cloned().unwrap_or(value);
                     let entry = entry.get("Result").cloned().unwrap_or(entry);
                     let returned = entries_from_map(Some(&entry));
-                    self.activated.set(if returned.is_empty() {
+                    let _ = self.activated.try_set(if returned.is_empty() {
                         new_keys.clone()
                     } else {
                         returned
                     });
-                    self.input.set(String::new());
-                    self.confirm_clear.set(false);
+                    let _ = self.input.try_set(String::new());
+                    let _ = self.confirm_clear.try_set(false);
                     self.app.ok(format!(
                         "{} {} added to the background redeemer",
                         new_keys.len(),
@@ -1701,17 +1903,17 @@ impl BgrState {
             return;
         }
         self.busy.set(true);
+        let name = self.name.get_value();
         leptos::task::spawn_local(async move {
-            let name = self.name.get_value();
             let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
             let result = api::del_with_timeout(&path, api::ACTION_TIMEOUT_MS).await;
             let _ = self.busy.try_set(false);
-            self.confirm_clear.set(false);
+            let _ = self.confirm_clear.try_set(false);
             match result {
                 Ok(_) => {
-                    self.unused.set(Vec::new());
-                    self.used.set(Vec::new());
-                    self.activated.set(Vec::new());
+                    let _ = self.unused.try_set(Vec::new());
+                    let _ = self.used.try_set(Vec::new());
+                    let _ = self.activated.try_set(Vec::new());
                     self.app.ok("Background redeemer keys cleared".to_string());
                     self.load();
                     self.app.refresh_bots().await;
@@ -1770,12 +1972,12 @@ pub fn BgrPage(name: String) -> impl IntoView {
 
     // Parse once per input change, not per view closure.
     let parsed_count = Memo::new(move |_| parse_keys(&state.input.get()).len());
+    // Pasted-but-not-added keys are unsaved work: register with
+    // the global guard so header nav / browser back / close all
+    // ask through the single Unsaved changes dialog (no native
+    // confirm here, or the user gets asked twice).
+    register_dirty(app, Memo::new(move |_| !state.input.get().is_empty()));
     let close = Callback::new(move |_| {
-        if !state.input.get_untracked().trim().is_empty()
-            && !confirm_dialog("Discard the keys you pasted?")
-        {
-            return;
-        }
         app.navigate(Route::Bot(name_store.get_value()));
     });
 

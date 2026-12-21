@@ -24,6 +24,11 @@ const MAX_LINES: usize = 2000;
 const MAX_RECONNECT_ATTEMPTS: u32 = 8;
 const PING_INTERVAL_MS: i32 = 20_000;
 const WATCHDOG_TIMEOUT_MS: f64 = 55_000.0;
+/// After silence past the watchdog timeout (typical when a
+/// hidden tab's timers were throttled and it becomes visible
+/// again), one grace ping is sent and the socket gets this
+/// long to answer before it is declared dead.
+const WATCHDOG_GRACE_MS: f64 = 10_000.0;
 const HANDSHAKE_TIMEOUT_MS: i32 = 10_000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,8 +124,125 @@ fn parse_entry(id: u64, raw: String) -> LogEntry {
     }
 }
 
-/// `time` is "yyyy-MM-dd HH:MM:SS"; formats mirror the Vue
-/// logTimestamp setting without a Date parse.
+/// Parse "yyyy-MM-dd HH:MM:SS" into its UTC components.
+fn parse_utc_parts(time: &str) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let (date, clock) = time.split_once(' ')?;
+    let mut date_parts = date.split('-');
+    let mut clock_parts = clock.split(':');
+    let year: u32 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    let hour: u32 = clock_parts.next()?.parse().ok()?;
+    let minute: u32 = clock_parts.next()?.parse().ok()?;
+    let second: u32 = clock_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some()
+        || clock_parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    Some((year, month, day, hour, minute, second))
+}
+
+/// Milliseconds since the Unix epoch for UTC components
+/// (days-from-civil), so no local-timezone Date constructor
+/// ever touches the server timestamp.
+fn utc_epoch_millis(parts: (u32, u32, u32, u32, u32, u32)) -> f64 {
+    let (year, month, day, hour, minute, second) = parts;
+    let (y, m) = if month <= 2 {
+        (year as i64 - 1, month as i64 + 9)
+    } else {
+        (year as i64, month as i64 - 3)
+    };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let year_of_era = y - era * 400;
+    let day_of_year = (153 * m + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = days * 86_400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64;
+    seconds as f64 * 1000.0
+}
+
+thread_local! {
+    /// Browser locale, read once: `navigator.language`.
+    static BROWSER_LOCALE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Cached Intl option objects (time-only, date+time).
+    static LOCALE_OPTIONS: RefCell<Option<(JsValue, JsValue)>> =
+        const { RefCell::new(None) };
+}
+
+fn locale_options(with_date: bool) -> JsValue {
+    LOCALE_OPTIONS.with(|cache| {
+        if cache.borrow().is_none() {
+            let build = |with_date: bool| {
+                let options = js_sys::Object::new();
+                let set = |key: &str, value: &str| {
+                    let _ = js_sys::Reflect::set(
+                        &options,
+                        &JsValue::from_str(key),
+                        &JsValue::from_str(value),
+                    );
+                };
+                if with_date {
+                    set("year", "numeric");
+                    set("month", "2-digit");
+                    set("day", "2-digit");
+                }
+                set("hour", "2-digit");
+                set("minute", "2-digit");
+                set("second", "2-digit");
+                JsValue::from(options)
+            };
+            *cache.borrow_mut() = Some((build(false), build(true)));
+        }
+        let cache = cache.borrow();
+        let (time_only, date_time) = cache.as_ref().expect("just built");
+        if with_date {
+            date_time.clone()
+        } else {
+            time_only.clone()
+        }
+    })
+}
+
+fn browser_locale() -> String {
+    BROWSER_LOCALE.with(|cache| {
+        if let Some(locale) = cache.borrow().as_ref() {
+            return locale.clone();
+        }
+        let locale = window()
+            .map(|window| window.navigator())
+            .and_then(|navigator| navigator.language())
+            .filter(|language| !language.trim().is_empty())
+            .unwrap_or_else(|| "en-GB".to_string());
+        *cache.borrow_mut() = Some(locale.clone());
+        locale
+    })
+}
+
+/// Locale formats: the server timestamp is UTC, so build the
+/// instant as UTC and let the browser render it in its own
+/// locale and timezone. (The EU/US formats below deliberately
+/// show the server clock as written.)
+fn format_time_locale(time: &str, with_date: bool) -> Option<String> {
+    let parts = parse_utc_parts(time)?;
+    let date = js_sys::Date::new(&JsValue::from_f64(utc_epoch_millis(parts)));
+    let locale = browser_locale();
+    let options = locale_options(with_date);
+    let rendered = if with_date {
+        date.to_locale_string(&locale, &options)
+    } else {
+        date.to_locale_time_string_with_options(&locale, &options)
+    };
+    rendered.as_string().filter(|text| !text.is_empty())
+}
+
+/// `time` is "yyyy-MM-dd HH:MM:SS" (UTC); formats mirror the
+/// logTimestamp setting.
 fn format_time(time: &str, format: &str) -> String {
     let (date, clock) = time.split_once(' ').unwrap_or(("", time));
     let mut date_parts = date.split('-');
@@ -143,8 +265,9 @@ fn format_time(time: &str, format: &str) -> String {
         "timeOnlyUs" => us_clock(clock),
         "timeDateEu" => format!("{day}.{month}.{short_year} {clock}"),
         "timeDateUs" => format!("{month}/{day}/{short_year} {}", us_clock(clock)),
-        "timeDateLocale" => time.to_string(),
-        // timeOnlyEu / timeOnlyLocale / anything else
+        "timeDateLocale" => format_time_locale(time, true).unwrap_or_else(|| time.to_string()),
+        "timeOnlyLocale" => format_time_locale(time, false).unwrap_or_else(|| clock.to_string()),
+        // timeOnlyEu / anything else
         _ => clock.to_string(),
     }
 }
@@ -153,28 +276,81 @@ fn format_time(time: &str, format: &str) -> String {
 enum Conn {
     Connecting,
     Connected,
-    Disconnected,
+    /// Socket is (probably) still open but stopped proving it:
+    /// an error event, or silence past the watchdog timeout
+    /// while a grace ping is outstanding.
+    Degraded,
+    /// Closed; automatic reconnect attempt `n` is scheduled.
+    Backoff(u32),
+    /// Closed and automatic reconnects are used up; only the
+    /// manual Reconnect button will try again.
+    Exhausted,
     AuthError,
     Mock,
 }
 
 impl Conn {
-    fn text(self) -> &'static str {
+    fn text(self) -> String {
         match self {
-            Conn::Connecting => "Connecting…",
-            Conn::Connected => "Live",
-            Conn::Disconnected => "Disconnected — reconnecting…",
-            Conn::AuthError => "Log connection rejected (authentication)",
-            Conn::Mock => "Mock mode — live log is offline",
+            Conn::Connecting => "Connecting…".to_string(),
+            Conn::Connected => "Live".to_string(),
+            Conn::Degraded => "Connection unstable — waiting for the log stream…".to_string(),
+            Conn::Backoff(attempt) => format!(
+                "Disconnected — reconnecting (attempt {attempt} of {MAX_RECONNECT_ATTEMPTS})…"
+            ),
+            Conn::Exhausted => format!(
+                "Disconnected — automatic reconnect stopped after \
+                 {MAX_RECONNECT_ATTEMPTS} attempts"
+            ),
+            Conn::AuthError => "Log connection rejected (authentication)".to_string(),
+            Conn::Mock => "Mock mode — live log is offline".to_string(),
         }
     }
     fn color(self) -> &'static str {
         match self {
-            Conn::Connecting => "#f59e0b",
+            Conn::Connecting | Conn::Degraded | Conn::Backoff(_) | Conn::Mock => "#f59e0b",
             Conn::Connected => "#22c55e",
-            Conn::Disconnected | Conn::AuthError => "#ef4444",
-            Conn::Mock => "#f59e0b",
+            Conn::Exhausted | Conn::AuthError => "#ef4444",
         }
+    }
+}
+
+/// Cancellation token for history/download requests: Clear and
+/// unmount invalidate it, so a late completion cannot prepend,
+/// save a file, or toast over the cleared view. Starting a new
+/// request mints a fresh token; a stale completion must not
+/// touch the busy flags either, because a newer request may
+/// own them by then.
+#[derive(Clone)]
+struct Generation(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Generation {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
+    }
+    fn begin(&self) -> u64 {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+    fn invalidate(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn is_current(&self, token: u64) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == token
+    }
+}
+
+/// Next paging cursor after a history page. A short or empty
+/// page means the start of the retained log was reached, so
+/// the cursor ends (0 = "Full log loaded") instead of trusting
+/// arithmetic against a TotalLines that may have moved.
+fn next_cursor(initialized: Option<u64>, fetched: u64, total: u64, count: u64) -> Option<u64> {
+    if fetched == 0 || fetched < count {
+        return Some(0);
+    }
+    match initialized {
+        None if fetched <= total => Some(total - fetched),
+        Some(at) if fetched <= at => Some(at - fetched),
+        _ => None,
     }
 }
 
@@ -257,6 +433,8 @@ struct WsInner {
     delay_ms: i32,
     auth_proven: bool,
     last_seen_ms: f64,
+    /// Deadline for the watchdog grace ping; 0 = none sent.
+    grace_until_ms: f64,
     reconnect_handle: Option<i32>,
     handshake_handle: Option<i32>,
     stable_handle: Option<i32>,
@@ -309,7 +487,18 @@ fn stop_heartbeat(inner: &mut WsInner) {
 
 fn prove_auth(ctx: Ctx, shared: &Shared, generation: u64) {
     let mut inner = shared.borrow_mut();
-    if inner.destroyed || inner.generation != generation || inner.auth_proven {
+    if inner.destroyed || inner.generation != generation {
+        return;
+    }
+    inner.grace_until_ms = 0.0;
+    if inner.auth_proven {
+        // A pong/line after a Degraded spell proves the socket
+        // again; the stable-timer bookkeeping below is only
+        // for the first proof.
+        drop(inner);
+        if ctx.conn.try_get_untracked() == Some(Conn::Degraded) {
+            let _ = ctx.conn.try_set(Conn::Connected);
+        }
         return;
     }
     inner.auth_proven = true;
@@ -340,6 +529,7 @@ fn handle_close(ctx: Ctx, shared: &Shared, generation: u64, code: u16) {
         clear_timeout(&mut inner.stable_handle);
         stop_heartbeat(&mut inner);
         inner.auth_proven = false;
+        inner.grace_until_ms = 0.0;
         inner.ws = None;
         if code == 4401 {
             // Auth rejected (wrong/changed password or banned):
@@ -355,11 +545,14 @@ fn handle_close(ctx: Ctx, shared: &Shared, generation: u64, code: u16) {
             });
             return;
         }
-        let _ = ctx.conn.try_set(Conn::Disconnected);
         inner.attempts += 1;
         if inner.attempts > MAX_RECONNECT_ATTEMPTS {
+            // Honest end state: nothing is reconnecting any
+            // more until the user presses Reconnect now.
+            let _ = ctx.conn.try_set(Conn::Exhausted);
             return;
         }
+        let _ = ctx.conn.try_set(Conn::Backoff(inner.attempts));
         let delay = inner.delay_ms;
         inner.delay_ms = (inner.delay_ms * 2).min(30_000);
         delay
@@ -399,6 +592,7 @@ fn connect(ctx: Ctx, shared: &Shared) {
         inner.closures.clear();
         inner.generation += 1;
         inner.auth_proven = false;
+        inner.grace_until_ms = 0.0;
         inner.last_seen_ms = js_sys::Date::now();
         inner.generation
     };
@@ -475,6 +669,7 @@ fn connect(ctx: Ctx, shared: &Shared) {
                     return;
                 }
                 inner.last_seen_ms = js_sys::Date::now();
+                inner.grace_until_ms = 0.0;
             }
             let Some(data) = event.data().as_string() else {
                 return;
@@ -511,14 +706,17 @@ fn connect(ctx: Ctx, shared: &Shared) {
     {
         let shared_error = shared.clone();
         let on_error = Closure::wrap(Box::new(move |_: web_sys::Event| {
-            // The close event that follows owns reconnect/backoff;
-            // just stop claiming the log is live.
+            // The close event that follows owns reconnect/backoff.
+            // Until it arrives the socket may still be open, so
+            // say Degraded rather than claiming a disconnect (or
+            // that the log is still live).
             let inner = shared_error.borrow();
             if !inner.destroyed
                 && inner.generation == generation
+                && inner.auth_proven
                 && ctx.conn.try_get_untracked() == Some(Conn::Connected)
             {
-                let _ = ctx.conn.try_set(Conn::Disconnected);
+                let _ = ctx.conn.try_set(Conn::Degraded);
             }
         }) as Box<dyn FnMut(web_sys::Event)>);
         ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -559,19 +757,54 @@ fn start_heartbeat(ctx: Ctx, shared: &Shared, generation: u64, ws: &web_sys::Web
         if hidden {
             return;
         }
-        let dead = {
+        #[derive(PartialEq)]
+        enum Verdict {
+            Alive,
+            GracePing,
+            Dead,
+        }
+        let verdict = {
             let mut inner = shared_watchdog.borrow_mut();
+            let now = js_sys::Date::now();
             if inner.destroyed || inner.generation != generation {
-                false
-            } else if js_sys::Date::now() - inner.last_seen_ms > WATCHDOG_TIMEOUT_MS {
+                Verdict::Alive
+            } else if now - inner.last_seen_ms <= WATCHDOG_TIMEOUT_MS {
+                inner.grace_until_ms = 0.0;
+                Verdict::Alive
+            } else if inner.grace_until_ms == 0.0 {
+                // First visible tick after a hidden spell: ping
+                // pongs were throttled too, so silence alone
+                // does not prove death yet. Send one grace ping
+                // and give it WATCHDOG_GRACE_MS to answer; any
+                // frame clears the deadline in onmessage.
+                match &inner.ws {
+                    Some(ws) if ws.ready_state() == web_sys::WebSocket::OPEN => {
+                        let _ = ws.send_with_str(&json!({ "type": "ping" }).to_string());
+                        inner.grace_until_ms = now + WATCHDOG_GRACE_MS;
+                        Verdict::GracePing
+                    }
+                    _ => {
+                        close_socket(&mut inner);
+                        Verdict::Dead
+                    }
+                }
+            } else if now > inner.grace_until_ms {
                 close_socket(&mut inner);
-                true
+                Verdict::Dead
             } else {
-                false
+                Verdict::GracePing
             }
         };
-        if dead {
-            handle_close(ctx, &shared_watchdog, generation, 1006);
+        match verdict {
+            Verdict::Alive => {}
+            Verdict::GracePing => {
+                if ctx.conn.try_get_untracked() == Some(Conn::Connected) {
+                    let _ = ctx.conn.try_set(Conn::Degraded);
+                }
+            }
+            Verdict::Dead => {
+                handle_close(ctx, &shared_watchdog, generation, 1006);
+            }
         }
     }) as Box<dyn FnMut()>);
     let watchdog_handle = window
@@ -641,6 +874,7 @@ pub fn LogPage() -> impl IntoView {
         delay_ms: 1000,
         auth_proven: false,
         last_seen_ms: js_sys::Date::now(),
+        grace_until_ms: 0.0,
         reconnect_handle: None,
         handshake_handle: None,
         stable_handle: None,
@@ -651,6 +885,10 @@ pub fn LogPage() -> impl IntoView {
     let last_at = RwSignal::new(Option::<u64>::None);
     let loading = RwSignal::new(false);
     let downloading = RwSignal::new(false);
+    // Clear/unmount invalidate these so in-flight history and
+    // download completions land nowhere.
+    let history_generation = Generation::new();
+    let download_generation = Generation::new();
     let visible_count = RwSignal::new(400usize);
     let log_ref = NodeRef::<leptos::html::Div>::new();
     // (total loaded, latest visible window): clone only the
@@ -685,72 +923,86 @@ pub fn LogPage() -> impl IntoView {
     // History page load: first call fetches the newest page and
     // dedupes against live lines that arrived meanwhile; later
     // calls page backwards with lastAt.
-    let load_previous: Rc<dyn Fn(bool)> = Rc::new(move |auto: bool| {
-        if api::mock_mode() || loading.get_untracked() {
-            return;
-        }
-        let initialized = last_at.get_untracked();
-        if initialized == Some(0) {
-            return;
-        }
-        if !auto {
-            ctx.follow.set(false);
-        }
-        loading.set(true);
-        let count = page_count();
-        leptos::task::spawn_local(async move {
-            let path = match initialized {
-                None => format!("nlog/file?count={count}"),
-                Some(at) => format!("nlog/file?count={count}&lastAt={at}"),
-            };
-            match api::get_with_timeout(&path, 30_000).await {
-                Ok(response) => match parse_page(&response, count) {
-                    Some((content, total)) => {
-                        let fetched = content.len() as u64;
-                        let cursor = match initialized {
-                            None if fetched <= total => Some(total - fetched),
-                            Some(at) if fetched <= at => Some(at - fetched),
-                            _ => None,
-                        };
-                        match cursor {
-                            Some(cursor) => {
-                                let _ = last_at.try_set(Some(cursor));
-                                prepend(ctx, content, initialized.is_none(), auto, log_ref);
-                            }
-                            None => {
-                                if !auto {
-                                    app.err(
-                                        "Log history response was inconsistent; \
-                                             cursor left unchanged."
-                                            .to_string(),
+    let load_previous: Rc<dyn Fn(bool)> = Rc::new({
+        let history_generation = history_generation.clone();
+        move |auto: bool| {
+            if api::mock_mode() || loading.get_untracked() {
+                return;
+            }
+            let initialized = last_at.get_untracked();
+            if initialized == Some(0) {
+                return;
+            }
+            if !auto {
+                ctx.follow.set(false);
+            }
+            loading.set(true);
+            let token = history_generation.begin();
+            let generation = history_generation.clone();
+            let count = page_count();
+            leptos::task::spawn_local(async move {
+                let path = match initialized {
+                    None => format!("nlog/file?count={count}"),
+                    Some(at) => format!("nlog/file?count={count}&lastAt={at}"),
+                };
+                let outcome = api::get_with_timeout(&path, 30_000).await;
+                // Clear/unmount (or a newer load) cancelled this
+                // one: no cursor move, no prepend, no toast, and
+                // do not clear a busy flag a newer load owns.
+                if !generation.is_current(token) {
+                    return;
+                }
+                let _ = loading.try_set(false);
+                match outcome {
+                    Ok(response) => match parse_page(&response, count) {
+                        Some((content, total)) => {
+                            let fetched = content.len() as u64;
+                            match next_cursor(initialized, fetched, total, count) {
+                                Some(cursor) => {
+                                    let _ = last_at.try_set(Some(cursor));
+                                    prepend(
+                                        ctx,
+                                        content,
+                                        initialized.is_none(),
+                                        auto,
+                                        visible_count,
+                                        log_ref,
                                     );
+                                }
+                                None => {
+                                    if !auto {
+                                        app.err(
+                                            "Log history response was inconsistent; \
+                                                 cursor left unchanged."
+                                                .to_string(),
+                                        );
+                                    }
                                 }
                             }
                         }
-                    }
-                    None => {
-                        if !auto {
-                            app.err(
-                                "Log history response was malformed; \
-                                     cursor left unchanged."
-                                    .to_string(),
-                            );
+                        None => {
+                            if !auto {
+                                app.err(
+                                    "Log history response was malformed; \
+                                         cursor left unchanged."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    },
+                    Err(err) => {
+                        if err.message.to_lowercase().contains("log is empty") {
+                            let _ = last_at.try_set(Some(0));
+                        } else if !auto {
+                            // The automatic first load failing must not
+                            // toast over a working live stream; the
+                            // button remains the manual retry.
+                            app.err(err.message);
                         }
                     }
-                },
-                Err(err) => {
-                    if err.message.to_lowercase().contains("log is empty") {
-                        let _ = last_at.try_set(Some(0));
-                    } else if !auto {
-                        // The automatic first load failing must not
-                        // toast over a working live stream; the
-                        // button remains the manual retry.
-                        app.err(err.message);
-                    }
                 }
-            }
-            let _ = loading.try_set(false);
-        });
+            });
+        }
     });
 
     if api::mock_mode() {
@@ -774,7 +1026,13 @@ pub fn LogPage() -> impl IntoView {
         // Park the Rc in a thread_local registry and capture only
         // the id (WASM is single-threaded, this is sound here).
         let cleanup_id = register_cleanup(shared.clone());
-        on_cleanup(move || run_cleanup(cleanup_id));
+        let history_cleanup = history_generation.clone();
+        let download_cleanup = download_generation.clone();
+        on_cleanup(move || {
+            history_cleanup.invalidate();
+            download_cleanup.invalidate();
+            run_cleanup(cleanup_id);
+        });
     }
 
     // Autoscroll while following the tail.
@@ -808,84 +1066,116 @@ pub fn LogPage() -> impl IntoView {
         }
     });
 
-    let download = move || {
-        if downloading.get_untracked() {
-            return;
-        }
-        if api::mock_mode() {
-            let text = ctx.lines.with_untracked(|list| {
-                list.iter()
-                    .map(|entry| entry.raw.clone())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
-            save_text_file("xrfarm-mock.log", &text);
-            return;
-        }
-        downloading.set(true);
-        leptos::task::spawn_local(async move {
-            // Page backwards through the whole retained log
-            // (500-line pages) instead of only the latest page,
-            // capped so a huge buffer cannot wedge the tab.
-            const MAX_DOWNLOAD_LINES: usize = 10_000;
-            let mut pages: Vec<Vec<String>> = Vec::new();
-            let mut collected = 0usize;
-            let mut last_at: Option<u64> = None;
-            let mut total = 0u64;
-            let mut failure: Option<String> = None;
-            loop {
-                let path = match last_at {
-                    None => "nlog/file?count=500".to_string(),
-                    Some(at) => format!("nlog/file?count=500&lastAt={at}"),
-                };
-                match api::get_with_timeout(&path, 30_000).await {
-                    Ok(response) => {
-                        let Some((content, page_total)) = parse_page(&response, 500) else {
-                            failure = Some("Log history response was malformed.".to_string());
-                            break;
-                        };
-                        total = page_total;
-                        let fetched = content.len() as u64;
-                        if fetched == 0 {
-                            break;
-                        }
-                        let cursor = match last_at {
-                            None if fetched <= total => total - fetched,
-                            Some(at) if fetched <= at => at - fetched,
-                            _ => {
+    let download = {
+        let download_generation = download_generation.clone();
+        move || {
+            if downloading.get_untracked() {
+                return;
+            }
+            if api::mock_mode() {
+                ctx.flush_pending();
+                let text = ctx.lines.with_untracked(|list| {
+                    list.iter()
+                        .map(|entry| entry.raw.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                match save_text_file("xrfarm-mock.log", &text) {
+                    Ok(()) => app.ok("Downloaded the mock log."),
+                    Err(message) => app.err(message),
+                }
+                return;
+            }
+            downloading.set(true);
+            let token = download_generation.begin();
+            let generation = download_generation.clone();
+            leptos::task::spawn_local(async move {
+                // Page backwards through the log XRFarm retains
+                // in memory (500-line pages), capped so a huge
+                // buffer cannot wedge the tab. This is not the
+                // on-disk log file, and the label/toasts say so.
+                const MAX_DOWNLOAD_LINES: usize = 10_000;
+                let mut pages: Vec<Vec<String>> = Vec::new();
+                let mut collected = 0usize;
+                let mut cursor_at: Option<u64> = None;
+                let mut total = 0u64;
+                let mut failure: Option<String> = None;
+                let mut reached_start = false;
+                loop {
+                    // Stop paging as soon as Clear/unmount (or a
+                    // newer download) cancels this one.
+                    if !generation.is_current(token) {
+                        return;
+                    }
+                    let path = match cursor_at {
+                        None => "nlog/file?count=500".to_string(),
+                        Some(at) => format!("nlog/file?count=500&lastAt={at}"),
+                    };
+                    match api::get_with_timeout(&path, 30_000).await {
+                        Ok(response) => {
+                            let Some((content, page_total)) = parse_page(&response, 500) else {
+                                failure = Some("Log history response was malformed.".to_string());
+                                break;
+                            };
+                            total = page_total;
+                            let fetched = content.len() as u64;
+                            if fetched == 0 {
+                                reached_start = pages.is_empty() || total == 0;
+                                break;
+                            }
+                            let Some(cursor) = next_cursor(cursor_at, fetched, total, 500) else {
                                 failure =
                                     Some("Log history response was inconsistent.".to_string());
                                 break;
+                            };
+                            collected += content.len();
+                            pages.push(content);
+                            if cursor == 0 {
+                                reached_start = true;
+                                break;
                             }
-                        };
-                        collected += content.len();
-                        pages.push(content);
-                        if cursor == 0 || fetched < 500 || collected >= MAX_DOWNLOAD_LINES {
+                            if collected >= MAX_DOWNLOAD_LINES {
+                                break;
+                            }
+                            cursor_at = Some(cursor);
+                        }
+                        Err(err) => {
+                            failure = Some(err.message);
                             break;
                         }
-                        last_at = Some(cursor);
-                    }
-                    Err(err) => {
-                        failure = Some(err.message);
-                        break;
                     }
                 }
-            }
-            let _ = downloading.try_set(false);
-            if pages.is_empty() {
-                app.err(failure.unwrap_or_else(|| "Log is empty.".to_string()));
-                return;
-            }
-            pages.reverse();
-            let lines: Vec<String> = pages.into_iter().flatten().collect();
-            save_text_file("xrfarm.log", &lines.join("\n"));
-            if failure.is_some() || (total as usize) > lines.len() {
-                app.ok(format!(
-                    "Downloaded {} log lines (the retained log may hold more).",
-                    lines.len()
-                ));
-            }
-        });
+                if !generation.is_current(token) {
+                    return;
+                }
+                let _ = downloading.try_set(false);
+                if pages.is_empty() {
+                    app.err(failure.unwrap_or_else(|| "Log is empty.".to_string()));
+                    return;
+                }
+                pages.reverse();
+                let lines: Vec<String> = pages.into_iter().flatten().collect();
+                // Partial means partial: a failed page, the line
+                // cap, or a retained total beyond what was
+                // collected must not toast as a full success.
+                let partial = failure.is_some() || !reached_start || (total as usize) > lines.len();
+                match save_text_file("xrfarm-retained.log", &lines.join("\n")) {
+                    Ok(()) if partial => {
+                        let reason = failure
+                            .map(|message| format!(" ({message})"))
+                            .unwrap_or_default();
+                        app.err(format!(
+                            "Partial download saved: {} of {} retained log \
+                             lines{reason}. The rest was not included.",
+                            lines.len(),
+                            total.max(lines.len() as u64),
+                        ));
+                    }
+                    Ok(()) => app.ok(format!("Downloaded {} retained log lines.", lines.len())),
+                    Err(message) => app.err(message),
+                }
+            });
+        }
     };
 
     let load_button = load_previous.clone();
@@ -921,7 +1211,10 @@ pub fn LogPage() -> impl IntoView {
                             )></span>
                             {move || ctx.conn.get().text()}
                         </span>
-                        {move || matches!(ctx.conn.get(), Conn::Disconnected | Conn::AuthError)
+                        {move || matches!(
+                                ctx.conn.get(),
+                                Conn::Backoff(_) | Conn::Exhausted | Conn::AuthError | Conn::Degraded
+                            )
                             .then(|| {
                                 view! {
                                     <button type="button" class="button button--small"
@@ -952,6 +1245,13 @@ pub fn LogPage() -> impl IntoView {
                             </button>
                             <button type="button" class="button button--small button--ghost"
                                 on:click=move |_| {
+                                    // Cancel in-flight history/download
+                                    // completions: they must not refill
+                                    // or save over the cleared view.
+                                    history_generation.invalidate();
+                                    download_generation.invalidate();
+                                    loading.set(false);
+                                    downloading.set(false);
                                     ctx.clear_pending();
                                     ctx.lines.set(Vec::new());
                                     ctx.new_count.set(0);
@@ -965,12 +1265,18 @@ pub fn LogPage() -> impl IntoView {
                                 "Clear view"
                             </button>
                             <button type="button" class="button button--small button--ghost"
+                                title="Downloads the log XRFarm retains in memory \
+                                       (up to 10,000 lines), not the on-disk log file"
                                 disabled=move || downloading.get()
                                 on:click=move |_| download()>
                                 {move || if downloading.get() {
                                     view! { {ui::icon("spinner")} " Downloading…" }.into_any()
+                                } else if api::mock_mode() {
+                                    view! { {ui::icon("download")} " Download mock log" }.into_any()
                                 } else {
-                                    view! { {ui::icon("download")} " Download log" }.into_any()
+                                    view! {
+                                        {ui::icon("download")} " Download retained log"
+                                    }.into_any()
                                 }}
                             </button>
                         </span>
@@ -1104,30 +1410,38 @@ fn overlap_len(page: &[String], live: &[String]) -> usize {
     }
     let mut matched = 0usize;
     for line in page {
-        while matched > 0 && *line != live[matched] {
+        // No early return on a full match: later page lines can
+        // break it (page [A,B,C] vs live [A,B] overlaps by 0,
+        // not 2). Fall back through the prefix function and
+        // keep scanning, exactly like KMP search.
+        while matched > 0 && (matched == live.len() || *line != live[matched]) {
             matched = pi[matched - 1];
         }
         if *line == live[matched] {
             matched += 1;
-        }
-        if matched == live.len() {
-            // Whole live buffer overlaps; more page lines would
-            // extend past it, which cannot dedupe further.
-            return live.len().min(page.len());
         }
     }
     matched.min(page.len())
 }
 
 /// Prepend a history page, optionally deduping the overlap with
-/// live lines (initial load) and keeping the reader's place.
+/// live lines (initial load). A manual load widens the visible
+/// window by the number of rows actually inserted — otherwise
+/// the new rows land above the rendered tail window and the
+/// button appears to do nothing — and scrolls to the boundary
+/// between the newly loaded rows and what was already shown.
 fn prepend(
     ctx: Ctx,
     content: Vec<String>,
     dedupe_tail: bool,
     auto: bool,
+    visible_count: RwSignal<usize>,
     log_ref: NodeRef<leptos::html::Div>,
 ) {
+    // Live lines still in the coalescing buffer are part of the
+    // live tail: flush first or dedupe compares against a
+    // truncated tail and duplicates them.
+    ctx.flush_pending();
     let mut lines = content;
     if dedupe_tail {
         let live: Vec<String> = ctx
@@ -1146,10 +1460,11 @@ fn prepend(
     if lines.is_empty() {
         return;
     }
-    let (old_height, old_top) = log_ref
+    let inserted = lines.len();
+    let old_height = log_ref
         .get()
-        .map(|element| (element.scroll_height(), element.scroll_top()))
-        .unwrap_or((0, 0));
+        .map(|element| element.scroll_height())
+        .unwrap_or(0);
     let entries: Vec<LogEntry> = lines.into_iter().map(|raw| ctx.make_entry(raw)).collect();
     let _ = ctx.lines.try_update(|list| {
         let mut next = entries;
@@ -1159,6 +1474,9 @@ fn prepend(
         next.truncate(MAX_LINES);
         *list = next;
     });
+    if !auto {
+        let _ = visible_count.try_update(|count| *count += inserted);
+    }
     let element = log_ref.get();
     set_timeout(
         move || {
@@ -1167,8 +1485,16 @@ fn prepend(
                     if auto {
                         element.set_scroll_top(element.scroll_height());
                     } else {
+                        // The inserted block sits at the top, so
+                        // its height is the scroll-height delta
+                        // and the boundary with the previously
+                        // shown rows is at that offset. Land with
+                        // the boundary near the bottom of the
+                        // viewport: the last newly loaded rows
+                        // are on screen, older ones above.
                         let delta = element.scroll_height() - old_height;
-                        element.set_scroll_top(old_top + delta);
+                        let target = (delta - element.client_height() + 48).max(0);
+                        element.set_scroll_top(target);
                     }
                 }
             }
@@ -1177,26 +1503,62 @@ fn prepend(
     );
 }
 
-fn save_text_file(name: &str, text: &str) {
-    let Some(window) = window() else { return };
-    let Some(document) = window.document() else {
-        return;
-    };
+/// Save text as a downloaded file. Returns Err with a
+/// user-facing message instead of failing silently, so callers
+/// never toast success for a file that was not saved.
+fn save_text_file(name: &str, text: &str) -> Result<(), String> {
+    let fail = || "Download failed — the browser would not save the file.".to_string();
+    let window = window().ok_or_else(fail)?;
+    let document = window.document().ok_or_else(fail)?;
     let parts = js_sys::Array::of1(&JsValue::from_str(text));
-    let Ok(blob) = web_sys::Blob::new_with_str_sequence(&parts) else {
-        return;
-    };
-    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
-        return;
-    };
-    if let Ok(element) = document.create_element("a") {
-        if let Ok(anchor) = element.dyn_into::<web_sys::HtmlAnchorElement>() {
-            anchor.set_href(&url);
-            anchor.set_download(name);
-            anchor.click();
-        }
-    }
-    let _ = web_sys::Url::revoke_object_url(&url);
+    // BlobPropertyBag is not in this crate's web-sys features,
+    // so build the options object and construct Blob through
+    // Reflect to still get the text/plain MIME type.
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &options,
+        &JsValue::from_str("type"),
+        &JsValue::from_str("text/plain;charset=utf-8"),
+    )
+    .map_err(|_| fail())?;
+    let blob_constructor = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("Blob"))
+        .map_err(|_| fail())?
+        .dyn_into::<js_sys::Function>()
+        .map_err(|_| fail())?;
+    let args = js_sys::Array::of2(&parts, &options);
+    let blob = js_sys::Reflect::construct(&blob_constructor, &args)
+        .map_err(|_| fail())?
+        .dyn_into::<web_sys::Blob>()
+        .map_err(|_| fail())?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(|_| fail())?;
+    let anchor = document
+        .create_element("a")
+        .map_err(|_| fail())?
+        .dyn_into::<web_sys::HtmlAnchorElement>()
+        .map_err(|_| fail())?;
+    anchor.set_href(&url);
+    anchor.set_download(name);
+    // Some browsers ignore clicks on detached anchors: attach,
+    // click, detach.
+    let body = document.body().ok_or_else(|| {
+        let _ = web_sys::Url::revoke_object_url(&url);
+        fail()
+    })?;
+    body.append_child(&anchor).map_err(|_| {
+        let _ = web_sys::Url::revoke_object_url(&url);
+        fail()
+    })?;
+    anchor.click();
+    let _ = body.remove_child(&anchor);
+    // Revoking synchronously can cancel the download in some
+    // browsers; give it a moment to start.
+    set_timeout(
+        move || {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        },
+        std::time::Duration::from_millis(1000),
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1219,6 +1581,80 @@ mod tests {
         );
         assert_eq!(overlap_len(&lines(&["a", "b"]), &lines(&["c"])), 0);
         assert_eq!(overlap_len(&lines(&[]), &lines(&["a"])), 0);
+    }
+
+    #[test]
+    fn overlap_full_match_can_be_broken_by_later_lines() {
+        // Regression: an early return on the full [A,B] match
+        // claimed overlap 2 even though the page ends in C.
+        assert_eq!(
+            overlap_len(&lines(&["A", "B", "C"]), &lines(&["A", "B"])),
+            0
+        );
+        assert_eq!(overlap_len(&lines(&["X", "A", "Y"]), &lines(&["A"])), 0);
+        // Genuine full overlaps still count in full.
+        assert_eq!(overlap_len(&lines(&["A", "B"]), &lines(&["A", "B"])), 2);
+        assert_eq!(
+            overlap_len(&lines(&["X", "A", "B"]), &lines(&["A", "B", "C"])),
+            2
+        );
+        // KMP fallback: suffix [A,B] of [A,B,A,B] prefixes [A,B,C].
+        assert_eq!(
+            overlap_len(&lines(&["A", "B", "A", "B"]), &lines(&["A", "B", "C"])),
+            2
+        );
+    }
+
+    #[test]
+    fn cursor_ends_on_short_or_empty_page() {
+        // Short page: start of retained log reached.
+        assert_eq!(next_cursor(None, 30, 1000, 50), Some(0));
+        assert_eq!(next_cursor(Some(40), 40, 1000, 50), Some(0));
+        assert_eq!(next_cursor(None, 0, 1000, 50), Some(0));
+        assert_eq!(next_cursor(Some(500), 0, 1000, 50), Some(0));
+        // Full pages page backwards by arithmetic.
+        assert_eq!(next_cursor(None, 50, 1000, 50), Some(950));
+        assert_eq!(next_cursor(Some(950), 50, 1000, 50), Some(900));
+        assert_eq!(next_cursor(Some(50), 50, 1000, 50), Some(0));
+        // Inconsistent full page: no cursor move.
+        assert_eq!(next_cursor(None, 50, 40, 50), None);
+        assert_eq!(next_cursor(Some(40), 50, 1000, 50), None);
+    }
+
+    #[test]
+    fn generation_invalidation_cancels_completion() {
+        let generation = Generation::new();
+        let token = generation.begin();
+        assert!(generation.is_current(token));
+        generation.invalidate();
+        assert!(!generation.is_current(token));
+        // A newer request mints a fresh token; the stale one
+        // stays stale.
+        let newer = generation.begin();
+        assert!(generation.is_current(newer));
+        assert!(!generation.is_current(token));
+    }
+
+    #[test]
+    fn utc_parts_parsing() {
+        assert_eq!(
+            parse_utc_parts("2026-12-22 01:02:03"),
+            Some((2026, 12, 22, 1, 2, 3))
+        );
+        assert_eq!(parse_utc_parts("2026-13-22 01:02:03"), None);
+        assert_eq!(parse_utc_parts("2026-12-22 25:02:03"), None);
+        assert_eq!(parse_utc_parts("not a time"), None);
+        assert_eq!(utc_epoch_millis((1970, 1, 1, 0, 0, 0)), 0.0);
+        assert_eq!(
+            utc_epoch_millis((2026, 12, 22, 1, 2, 3)),
+            1_797_901_323_000.0
+        );
+        // Non-locale formats show the server clock as written.
+        assert_eq!(format_time("2026-12-22 01:02:03", "timeOnlyEu"), "01:02:03");
+        assert_eq!(
+            format_time("2026-12-22 13:02:03", "timeDateUs"),
+            "12/22/26 1:02:03 PM"
+        );
     }
 
     #[test]

@@ -519,12 +519,18 @@ pub async fn create_session() {
 
 /// Revoke the persistent session server-side and clear the
 /// cookie. Awaited by logout so a refresh right after cannot
-/// resurrect the session.
-pub async fn delete_session() {
+/// resurrect the session. Returns whether the session is gone:
+/// a 401 counts as success (already logged out server-side),
+/// any other failure means the cookie may still be valid and
+/// the caller must not claim logged-out.
+pub async fn delete_session() -> bool {
     if mock_mode() {
-        return;
+        return false;
     }
-    let _ = del_with_timeout("session", 8_000).await;
+    match del_with_timeout("session", 8_000).await {
+        Ok(_) => true,
+        Err(err) => err.is_unauthorized(),
+    }
 }
 
 pub async fn probe_status() -> AuthStatus {

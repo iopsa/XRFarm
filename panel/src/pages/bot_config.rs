@@ -5,9 +5,9 @@
 use crate::api;
 use crate::pages::bots::BotAvatar;
 use crate::pages::config_editor::{
-    bot_categories, category_slug, download_config, load_schema, merge_config_changes, name_field,
-    normalize_model, scroll_to_id, strip_for_post, validate_model, Category, ConfigEditor,
-    FieldSchema, SchemaKind,
+    bot_categories, category_slug, download_config, load_schema, merge_config_changes,
+    models_semantically_equal, name_field, normalize_model, scroll_to_id, strip_for_post,
+    validate_changed, Category, ConfigEditor, FieldSchema, PendingEntries, SchemaKind,
 };
 use crate::state::{use_app, Route};
 use crate::ui::{icon, magnetic, magnetic_reset, Modal};
@@ -87,11 +87,26 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
     // page (close/copy) is guarded once by the global unsaved
     // dialog on navigate; no inline leave prompt here.
     let pending_reload = RwSignal::new(false);
+    // Un-added list/dictionary entry text counts as unsaved.
+    let pending = PendingEntries::new();
+    // While a rename save is in flight the editor is locked:
+    // editing (or leaving) mid-rename could act on a stale bot
+    // identity once the rename lands. Non-rename saves do not
+    // lock; edits during those stay dirty as before.
+    let rename_lock = RwSignal::new(false);
 
     // Memos gate the modal subtrees: model changes on every
     // keystroke and the bot list on every poll, so raw-signal
     // subscriptions would remount the header/editor constantly.
-    let dirty = Memo::new(move |_| loaded.get() && model.get() != snapshot.get());
+    let dirty = Memo::new(move |_| {
+        (loaded.get()
+            && model.with(|model| {
+                snapshot.with(|snapshot| {
+                    schema.with(|schema| !models_semantically_equal(model, snapshot, schema))
+                })
+            }))
+            || pending.any()
+    });
     Effect::new(move |_| app.set_unsaved(dirty.get()));
     on_cleanup(move || app.set_unsaved(false));
     let profile_status = Memo::new(move |_| {
@@ -187,9 +202,14 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
 
     // Navigate directly: when dirty, the global unsaved guard
     // intercepts and shows the single modal confirmation.
-    let request_leave = move |action: &'static str| match action {
-        "copy" => app.navigate(Route::BotCopy(bot_name.get_value())),
-        _ => app.navigate(Route::Bots),
+    let request_leave = move |action: &'static str| {
+        if rename_lock.get_untracked() {
+            return;
+        }
+        match action {
+            "copy" => app.navigate(Route::BotCopy(bot_name.get_value())),
+            _ => app.navigate(Route::Bots),
+        }
     };
     let confirm_reload = move |_| {
         pending_reload.set(false);
@@ -209,7 +229,9 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             .to_string();
         let renaming = new_name != name;
 
-        let errors = validate_model(&ours, &schema.get_untracked());
+        // Only changed fields validate: an unchanged legacy
+        // value already in the file must not block this save.
+        let errors = validate_changed(&ours, &snapshot.get_untracked(), &schema.get_untracked());
         if !errors.is_empty() {
             app.err(format!(
                 "Some values are invalid. Fix the highlighted fields and try again. ({})",
@@ -246,6 +268,9 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             return;
         }
         saving.set(true);
+        if renaming {
+            rename_lock.set(true);
+        }
         let snapshot_value = snapshot.get_untracked();
         let schema_value = schema.get_untracked();
         leptos::task::spawn_local(async move {
@@ -262,6 +287,9 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             )
             .await;
             let _ = saving.try_set(false);
+            // rename_lock is released per outcome below, after
+            // any navigation, so the editor cannot be touched
+            // between the rename landing and the route change.
             // The user may have navigated away (browser back /
             // header nav bypass the unsaved guard) while saving:
             // report the outcome, but only navigate if this
@@ -269,6 +297,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             let still_here = app.route.get_untracked() == Route::BotConfig(name.clone());
             match result {
                 SaveOutcome::NoChanges => {
+                    let _ = rename_lock.try_set(false);
                     // Rebase to the model as submitted (ours),
                     // not the live model: edits made while saving
                     // are still unsaved and must stay dirty.
@@ -277,6 +306,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                     app.ok("You did not make any changes!");
                 }
                 SaveOutcome::Conflict(fields) => {
+                    let _ = rename_lock.try_set(false);
                     app.err(format!(
                         "This config was changed elsewhere ({}). Reload to see the current values; your edits will be discarded.",
                         fields.join(", ")
@@ -300,15 +330,20 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                             // Back cannot reopen the old name.
                             app.navigate_replace(Route::Bot(new_name.clone()));
                         }
+                        let _ = rename_lock.try_set(false);
                     } else {
                         // Edited again while saving: stay open, the
                         // new edits are still unsaved.
                         let _ = snapshot.try_set(ours.clone());
                         let _ = pending_reload.try_set(false);
+                        let _ = rename_lock.try_set(false);
                         app.ok("Bot config saved!");
                     }
                 }
-                SaveOutcome::Failed(message) => app.err(message),
+                SaveOutcome::Failed(message) => {
+                    let _ = rename_lock.try_set(false);
+                    app.err(message);
+                }
             }
         });
     };
@@ -391,6 +426,17 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                         </div>
                     }.into_any(),
                     ConfigView::Ready => view! {
+                        {move || rename_lock.get().then(|| view! {
+                            <p class="empty-note" role="status">
+                                {icon("spinner")}
+                                " Renaming and saving… the editor is locked until this finishes."
+                            </p>
+                        })}
+                        <fieldset
+                            disabled=move || rename_lock.get()
+                            aria-busy=move || rename_lock.get().to_string()
+                            style="border:0;margin:0;padding:0;min-width:0"
+                        >
                         {(!categories.get_untracked().is_empty()).then(|| view! {
                             <nav class="tabs" aria-label="Sections" style="margin-top:1.2em">
                                 {tabs().into_iter().map(|(id, label)| {
@@ -422,6 +468,8 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                             view! {
                                 <ConfigEditor
                                     model=model
+                                    snapshot=snapshot
+                                    pending=pending
                                     schema=schema.get_untracked()
                                     categories=categories.get_untracked()
                                     bot_name=bot_name.get_value()
@@ -442,6 +490,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                                 {icon("download")}" Download raw config file"
                             </button>
                         </div>
+                        </fieldset>
                     }.into_any(),
                 }}
 
@@ -492,7 +541,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                     <button
                         type="button"
                         class="button button--ghost"
-                        disabled=move || !loaded.get()
+                        disabled=move || !loaded.get() || rename_lock.get()
                         on:pointermove=move |ev| magnetic(&ev)
                         on:pointerleave=move |ev| magnetic_reset(&ev)
                         on:click=move |_| request_leave("copy")
@@ -541,13 +590,13 @@ async fn save_bot(
         object.insert("Name".to_string(), json!(name));
     }
 
-    if *ours == current {
+    if !renaming && models_semantically_equal(ours, &current, &schema) {
         return SaveOutcome::NoChanges;
     }
 
     let base = snapshot_value;
     if base != current {
-        let (merged, conflicts) = merge_config_changes(&base, ours, &current);
+        let (merged, conflicts) = merge_config_changes(&base, ours, &current, &schema);
         if !conflicts.is_empty() {
             return SaveOutcome::Conflict(conflicts);
         }
@@ -555,7 +604,7 @@ async fn save_bot(
         let _ = model.try_set(ours.clone());
         let _ = editor_key.try_update(|key| *key += 1);
         app.ok("Config changed elsewhere; your edits were merged in.");
-        if *ours == current {
+        if !renaming && models_semantically_equal(ours, &current, &schema) {
             return SaveOutcome::NoChanges;
         }
     }
@@ -570,7 +619,7 @@ async fn save_bot(
     if let Some(object) = current_posted.as_object_mut() {
         object.remove("Name");
     }
-    if posted != current_posted {
+    if !models_semantically_equal(&posted, &current_posted, &schema) {
         if let Err(err) = api::post_with_timeout(
             &format!("bot/{}", api::encode(name)),
             json!({ "botConfig": strip_for_post(&posted) }),

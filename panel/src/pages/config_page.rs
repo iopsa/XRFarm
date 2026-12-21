@@ -6,9 +6,9 @@
 
 use crate::api;
 use crate::pages::config_editor::{
-    download_config, global_categories, load_schema, merge_config_changes, normalize_model,
-    scroll_to_id, strip_for_post, validate_model, Category, ConfigEditor, FieldSchema, SchemaKind,
-    Toggle,
+    download_config, global_categories, load_schema, merge_config_changes,
+    models_semantically_equal, normalize_model, scroll_to_id, strip_for_post, validate_changed,
+    Category, ConfigEditor, FieldSchema, PendingEntries, SchemaKind, Toggle,
 };
 use crate::state::{storage_get, storage_set, use_app};
 use crate::ui::{icon, magnetic, magnetic_reset};
@@ -287,6 +287,18 @@ const ACCENT_SWATCHES: [(&str, &str); 8] = [
     ("Gold", "#d97706"),
 ];
 
+/// Parse an `ipc/bans` response: a JSON array of IP strings.
+/// Anything else is malformed (an error), never an empty list.
+fn parse_bans(response: &Value) -> Result<Vec<String>, String> {
+    match response.as_array() {
+        Some(items) if items.iter().all(|item| item.is_string()) => Ok(items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()),
+        _ => Err("The IP ban list response was malformed.".to_string()),
+    }
+}
+
 #[component]
 pub fn ConfigPage() -> impl IntoView {
     let app = use_app();
@@ -295,7 +307,6 @@ pub fn ConfigPage() -> impl IntoView {
     let xrf_model = RwSignal::new(Value::Object(Map::new()));
     let xrf_snapshot = RwSignal::new(Value::Null);
     let xrf_schema = RwSignal::new(Vec::<FieldSchema>::new());
-    let xrf_categories = RwSignal::new(Vec::<Category>::new());
     let xrf_loading = RwSignal::new(true);
     let xrf_error = RwSignal::new(String::new());
     let xrf_loaded = RwSignal::new(false);
@@ -309,6 +320,10 @@ pub fn ConfigPage() -> impl IntoView {
     // IP bans section.
     let bans = RwSignal::new(Vec::<String>::new());
     let bans_loading = RwSignal::new(true);
+    let bans_error = RwSignal::new(String::new());
+    let bans_generation = StoredValue::new(0u64);
+    // Un-added list/dictionary entry text counts as unsaved.
+    let pending = PendingEntries::new();
     let bans_visible = RwSignal::new(100usize);
     let bans_removing = RwSignal::new(Option::<String>::None);
     let bans_confirm_all = RwSignal::new(false);
@@ -317,22 +332,48 @@ pub fn ConfigPage() -> impl IntoView {
     let active_tab = RwSignal::new("config-section-xrf".to_string());
 
     let dirty_memo = Memo::new(move |_| {
-        (xrf_loaded.get() && xrf_model.get() != xrf_snapshot.get())
-            || ui_model.get() != ui_snapshot.get()
+        (xrf_loaded.get()
+            && xrf_model.with(|model| {
+                xrf_snapshot.with(|snapshot| {
+                    xrf_schema.with(|schema| !models_semantically_equal(model, snapshot, schema))
+                })
+            }))
+            || ui_model.with(|model| {
+                ui_snapshot
+                    .with(|snapshot| !models_semantically_equal(model, snapshot, &ui_schema()))
+            })
+            || pending.any()
     });
     let dirty = move || dirty_memo.get();
     Effect::new(move |_| app.set_unsaved(dirty_memo.get()));
     on_cleanup(move || app.set_unsaved(false));
-    // Saved setting, not the UI draft: toggling the draft must
-    // not regroup/remount both editors (losing field buffers and
-    // focus) before Save is even pressed. It applies on save.
-    let display_categories_memo = Memo::new(move |_| {
-        app.settings.with(|settings| {
-            settings
-                .get("displayCategories")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-        })
+    // displayCategories is frozen at mount (untracked): neither
+    // toggling the UI draft nor an async preferences fetch
+    // landing later may regroup/remount both editors (losing
+    // field buffers, pending entry text and focus). It updates
+    // only when Save actually applies the UI settings.
+    let display_categories = RwSignal::new(
+        ui_model
+            .get_untracked()
+            .get("displayCategories")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    );
+    // Rebase the UI draft onto app.settings whenever they change
+    // underneath us (async fetch_preferences landing, another
+    // tab/client sync) — but only while the UI section itself is
+    // clean, so a local draft is never clobbered. Without this,
+    // Save would re-apply (and re-post, with a fresh timestamp)
+    // the stale mount-time values over the newer ones.
+    Effect::new(move |_| {
+        app.settings.with(|_| ());
+        if ui_model.get_untracked() == ui_snapshot.get_untracked() {
+            let rebased = initial_ui_model(app);
+            if rebased != ui_model.get_untracked() {
+                ui_model.set(rebased.clone());
+                ui_snapshot.set(rebased);
+            }
+        }
     });
 
     let xrf_load_generation = StoredValue::new(0u64);
@@ -344,7 +385,6 @@ pub fn ConfigPage() -> impl IntoView {
         xrf_loaded.set(false);
         xrf_error.set(String::new());
         xrf_conflict.set(false);
-        let categorized_at_load = display_categories_memo.get_untracked();
         leptos::task::spawn_local(async move {
             let schema_result = load_schema(SchemaKind::Global).await;
             let config_result = if api::mock_mode() {
@@ -356,7 +396,7 @@ pub fn ConfigPage() -> impl IntoView {
                 return;
             }
             match (schema_result, config_result) {
-                (Ok(mut fields), Ok(response)) => {
+                (Ok(fields), Ok(response)) => {
                     // Malformed payload must not become an empty
                     // model whose save overwrites the real config.
                     let Some(mut config) = response
@@ -371,12 +411,10 @@ pub fn ConfigPage() -> impl IntoView {
                         return;
                     };
                     normalize_model(&mut config, &fields);
-                    if categorized_at_load {
-                        xrf_categories.set(global_categories());
-                    } else {
-                        fields.sort_by(|a, b| a.param_name.cmp(&b.param_name));
-                        xrf_categories.set(Vec::new());
-                    }
+                    // Categorisation is decided at render time
+                    // from the frozen displayCategories value
+                    // (schema sorted there when uncategorised),
+                    // so the two can never disagree.
                     xrf_schema.set(fields);
                     xrf_snapshot.set(config.clone());
                     xrf_model.set(config);
@@ -397,8 +435,14 @@ pub fn ConfigPage() -> impl IntoView {
     });
 
     let refresh_bans = move || {
+        // Generation guard: a slower earlier refresh (or one
+        // started before a removal) must never overwrite a newer
+        // list or clear a newer error/loading state.
+        let generation = bans_generation.get_value() + 1;
+        bans_generation.set_value(generation);
         if api::mock_mode() {
             bans.set(Vec::new());
+            bans_error.set(String::new());
             bans_loading.set(false);
             return;
         }
@@ -407,19 +451,25 @@ pub fn ConfigPage() -> impl IntoView {
         }
         bans_loading.set(true);
         leptos::task::spawn_local(async move {
-            match api::get_with_timeout("ipc/bans", 30_000).await {
-                Ok(response) => match response.as_array() {
-                    Some(items) if items.iter().all(|item| item.is_string()) => {
-                        bans.set(
-                            items
-                                .iter()
-                                .filter_map(|item| item.as_str().map(str::to_string))
-                                .collect(),
-                        );
-                    }
-                    _ => app.err("The IP ban list response was malformed."),
-                },
-                Err(err) => app.err(err.message),
+            let outcome = match api::get_with_timeout("ipc/bans", 30_000).await {
+                Ok(response) => parse_bans(&response),
+                Err(err) => Err(err.message),
+            };
+            if bans_generation.try_get_value() != Some(generation) {
+                return;
+            }
+            match outcome {
+                Ok(list) => {
+                    bans.set(list);
+                    bans_error.set(String::new());
+                }
+                Err(message) => {
+                    // Keep the last known list (labelled stale in
+                    // the view); with no list yet this is a plain
+                    // error state, distinct from "no banned IPs".
+                    bans_error.set(message.clone());
+                    app.err(message);
+                }
             }
             bans_loading.set(false);
         });
@@ -452,6 +502,13 @@ pub fn ConfigPage() -> impl IntoView {
     };
 
     let apply_ui_settings = move || {
+        // Only when the UI section actually changed: applying a
+        // stale-but-clean draft would overwrite newer settings
+        // (async fetch / another client) and bump the sync
+        // timestamp so the stale copy wins everywhere.
+        if ui_model.get_untracked() == ui_snapshot.get_untracked() {
+            return;
+        }
         let model = ui_model.get_untracked();
         // Timestamp first so cross-tab/server sync sees the new
         // updated-at with the values, not after them.
@@ -477,6 +534,16 @@ pub fn ConfigPage() -> impl IntoView {
             }
         }
         app.post_preferences();
+        // The frozen categorisation updates only now that Save
+        // has applied the setting (and only if it changed, so
+        // the editors do not remount on every save).
+        let categorized = model
+            .get("displayCategories")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if display_categories.get_untracked() != categorized {
+            display_categories.set(categorized);
+        }
         ui_snapshot.set(model);
     };
 
@@ -487,7 +554,13 @@ pub fn ConfigPage() -> impl IntoView {
         // Validate everything before applying anything: a bad
         // XRF value must not leave UI settings half-saved behind
         // an error toast.
-        let ui_errors = validate_model(&ui_model.get_untracked(), &ui_schema());
+        // Changed fields only: unchanged legacy values (in the
+        // XRF file or stored UI settings) never block a save.
+        let ui_errors = validate_changed(
+            &ui_model.get_untracked(),
+            &ui_snapshot.get_untracked(),
+            &ui_schema(),
+        );
         if !ui_errors.is_empty() {
             app.err(format!(
                 "Some UI settings are invalid. ({})",
@@ -497,15 +570,17 @@ pub fn ConfigPage() -> impl IntoView {
         }
         if xrf_loaded.get_untracked() {
             let ours = xrf_model.get_untracked();
-            if ours != xrf_snapshot.get_untracked() {
-                let errors = validate_model(&ours, &xrf_schema.get_untracked());
-                if !errors.is_empty() {
-                    app.err(format!(
-                        "Some values are invalid. Fix the highlighted fields and try again. ({})",
-                        errors.join("; ")
-                    ));
-                    return;
-                }
+            let errors = validate_changed(
+                &ours,
+                &xrf_snapshot.get_untracked(),
+                &xrf_schema.get_untracked(),
+            );
+            if !errors.is_empty() {
+                app.err(format!(
+                    "Some values are invalid. Fix the highlighted fields and try again. ({})",
+                    errors.join("; ")
+                ));
+                return;
             }
         }
         apply_ui_settings();
@@ -522,7 +597,11 @@ pub fn ConfigPage() -> impl IntoView {
             return;
         }
         let mut ours = xrf_model.get_untracked();
-        if ours == xrf_snapshot.get_untracked() {
+        if models_semantically_equal(
+            &ours,
+            &xrf_snapshot.get_untracked(),
+            &xrf_schema.get_untracked(),
+        ) {
             app.ok("Settings saved!");
             return;
         }
@@ -682,11 +761,21 @@ pub fn ConfigPage() -> impl IntoView {
                                 })}
                                 {move || {
                                     let _key = xrf_editor_key.get();
-                                    let categorized = display_categories_memo.get();
+                                    let categorized = display_categories.get();
+                                    // Consistent with the frozen
+                                    // value: categorised groups in
+                                    // category order, uncategorised
+                                    // one alphabetical list.
+                                    let mut schema = xrf_schema.get_untracked();
+                                    if !categorized {
+                                        schema.sort_by(|a, b| a.param_name.cmp(&b.param_name));
+                                    }
                                     view! {
                                         <ConfigEditor
                                             model=xrf_model
-                                            schema=xrf_schema.get_untracked()
+                                            snapshot=xrf_snapshot
+                                            pending=pending
+                                            schema=schema
                                             categories=if categorized {
                                                 global_categories()
                                             } else {
@@ -769,9 +858,35 @@ pub fn ConfigPage() -> impl IntoView {
                                     }
                                 })}
                             </div>
-                            {move || if bans_loading.get() && bans.get().is_empty() {
+                            {move || if bans_loading.get() && bans.get().is_empty()
+                                && bans_error.get().is_empty()
+                            {
                                 view! {
                                     <p class="empty-note">{icon("spinner")}" Loading…"</p>
+                                }.into_any()
+                            } else if bans.get().is_empty() && !bans_error.get().is_empty() {
+                                // Error, not empty: never claim there
+                                // are no bans when the list failed
+                                // to load.
+                                view! {
+                                    <div>
+                                        <p class="empty-note">
+                                            {format!(
+                                                "Could not load the IP ban list: {}",
+                                                bans_error.get()
+                                            )}
+                                        </p>
+                                        <div style="text-align:center">
+                                            <button
+                                                type="button"
+                                                class="button"
+                                                disabled=move || bans_loading.get()
+                                                on:click=move |_| refresh_bans()
+                                            >
+                                                "Retry"
+                                            </button>
+                                        </div>
+                                    </div>
                                 }.into_any()
                             } else if bans.get().is_empty() {
                                 view! {
@@ -780,6 +895,29 @@ pub fn ConfigPage() -> impl IntoView {
                             } else {
                                 view! {
                                     <div>
+                                        {move || (!bans_error.get().is_empty()).then(|| view! {
+                                            <p class="empty-note" role="status">
+                                                {format!(
+                                                    "Showing the last known list; refreshing it failed: {}",
+                                                    bans_error.get()
+                                                )}
+                                            </p>
+                                            <div style="text-align:center;margin-bottom:1em">
+                                                <button
+                                                    type="button"
+                                                    class="button button--ghost button--small"
+                                                    disabled=move || bans_loading.get()
+                                                    on:click=move |_| refresh_bans()
+                                                >
+                                                    "Retry"
+                                                </button>
+                                            </div>
+                                        })}
+                                        {move || bans_loading.get().then(|| view! {
+                                            <p class="empty-note" role="status">
+                                                {icon("spinner")}" Refreshing…"
+                                            </p>
+                                        })}
                                         {move || bans.get().into_iter()
                                             .take(bans_visible.get())
                                             .map(|ip| {
@@ -904,11 +1042,17 @@ pub fn ConfigPage() -> impl IntoView {
                         </div>
 
                         {move || {
-                            let categorized = display_categories_memo.get();
+                            let categorized = display_categories.get();
+                            let mut schema = ui_schema();
+                            if !categorized {
+                                schema.sort_by(|a, b| a.param_name.cmp(&b.param_name));
+                            }
                             view! {
                                 <ConfigEditor
                                     model=ui_model
-                                    schema=ui_schema()
+                                    snapshot=ui_snapshot
+                                    pending=pending
+                                    schema=schema
                                     categories=if categorized {
                                         ui_categories()
                                     } else {
@@ -979,12 +1123,12 @@ async fn save_global(
     };
     normalize_model(&mut current, &schema);
 
-    if *ours == current {
+    if models_semantically_equal(ours, &current, &schema) {
         return GlobalOutcome::NoChanges;
     }
     let base = snapshot;
     if base != current {
-        let (merged, conflicts) = merge_config_changes(&base, ours, &current);
+        let (merged, conflicts) = merge_config_changes(&base, ours, &current, &schema);
         if !conflicts.is_empty() {
             return GlobalOutcome::Conflict(conflicts);
         }
@@ -992,7 +1136,7 @@ async fn save_global(
         let _ = model.try_set(ours.clone());
         let _ = editor_key.try_update(|key| *key += 1);
         app.ok("XRF config changed elsewhere; your edits were merged in.");
-        if *ours == current {
+        if models_semantically_equal(ours, &current, &schema) {
             return GlobalOutcome::NoChanges;
         }
     }
@@ -1060,5 +1204,22 @@ async fn save_global(
     GlobalOutcome::Saved {
         password_changed,
         password_cleared,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bans_distinguishes_error_from_empty() {
+        assert_eq!(parse_bans(&json!([])).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_bans(&json!(["203.0.113.7"])).unwrap(),
+            vec!["203.0.113.7".to_string()]
+        );
+        assert!(parse_bans(&json!({})).is_err());
+        assert!(parse_bans(&json!([42])).is_err());
+        assert!(parse_bans(&Value::Null).is_err());
     }
 }

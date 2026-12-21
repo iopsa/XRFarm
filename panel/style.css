@@ -326,6 +326,10 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .button--danger::after{background:#fff}
 @media(hover:hover) and (pointer:fine){.button--danger:hover{background:#991b1b}}
 .button:disabled{opacity:.55;cursor:wait}
+/* aria-disabled instead of disabled where disabling would drop
+   focus from a static-DOM button (bot modal action rows) */
+.bot-action[aria-disabled="true"],.button[aria-disabled="true"]{opacity:.55;cursor:wait}
+.header-logout:disabled{opacity:.55;cursor:wait}
 .button--small{min-height:2.2em;padding:.35em 1.1em;font-size:.85em}
 .brand-wrap{justify-self:start;position:relative}
 .brand{border:0;font:inherit}

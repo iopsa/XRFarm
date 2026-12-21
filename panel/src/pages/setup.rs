@@ -58,6 +58,12 @@ pub fn SetupPage() -> impl IntoView {
         }
         let typed = password.get_untracked();
         let typed_nonempty = !typed.is_empty();
+        // The route the user actually asked for (deep link to a
+        // bot / page, or the Setup/Bots landing). Captured now:
+        // after login only a Setup/Bots landing runs the
+        // home/Welcome logic; a deep link stays where it pointed
+        // instead of being hijacked to Bots.
+        let intended = app.route.get_untracked();
         busy.set(true);
         error.set(None);
         // Capture the element now: reading the NodeRef after the
@@ -74,8 +80,6 @@ pub fn SetupPage() -> impl IntoView {
                     api::set_password(Some(typed));
                     api::probe_status().await
                 };
-            // try_set: popstate may have disposed this page.
-            let _ = busy.try_set(false);
             match status {
                 AuthStatus::Authenticated => {
                     // Persist this login until manual logout. Only
@@ -85,31 +89,47 @@ pub fn SetupPage() -> impl IntoView {
                     if typed_nonempty {
                         api::create_session().await;
                     }
-                    app.auth.set(Some(AuthStatus::Authenticated));
                     app.fetch_preferences().await;
                     app.refresh_xrf().await;
+                    // Load bots BEFORE flipping auth: the moment
+                    // auth lands, the deep-linked overlay/page
+                    // renders, and an empty list would trip its
+                    // missing-bot redirect to Bots.
                     let loaded = app.refresh_bots().await;
+                    app.auth.set(Some(AuthStatus::Authenticated));
+                    let _ = busy.try_set(false);
+                    // Route changed while logging in (popstate):
+                    // the user is already somewhere else on
+                    // purpose; do not navigate over them.
+                    if app.route.get_untracked() != intended {
+                        return;
+                    }
                     let has_bots = app.bots.with_untracked(|bots| !bots.is_empty());
-                    // Home logic from the previous router: no bots and
-                    // setup never completed -> Welcome (which leads
-                    // to creating the first bot); bots present ->
-                    // setup is complete for good.
-                    let setup_complete = storage_get("setup-complete") == Some(json!(true));
                     if loaded && has_bots {
                         storage_set("setup-complete", &json!(true));
-                        app.navigate_replace(Route::Bots);
-                    } else if loaded && !setup_complete {
-                        app.navigate_replace(Route::Welcome);
-                    } else {
-                        app.navigate_replace(Route::Bots);
+                    }
+                    // Home logic from the previous router, only
+                    // for a Setup/Bots landing: no bots and setup
+                    // never completed -> Welcome (which leads to
+                    // creating the first bot); otherwise Bots. A
+                    // deep link (bot, config, commands, Welcome,
+                    // ...) stays exactly where it pointed.
+                    if matches!(intended, Route::Setup | Route::Bots) {
+                        let setup_complete = storage_get("setup-complete") == Some(json!(true));
+                        if loaded && !has_bots && !setup_complete {
+                            app.navigate_replace(Route::Welcome);
+                        } else {
+                            app.navigate_replace(Route::Bots);
+                        }
                     }
                 }
                 AuthStatus::Unauthorized => {
                     api::set_password(None);
+                    let _ = busy.try_set(false);
                     let _ = password.try_set(String::new());
                     let _ = show_password.try_set(false);
                     app.auth.set(Some(AuthStatus::Unauthorized));
-                    error.set(Some(
+                    let _ = error.try_set(Some(
                         "Invalid password! Repeated failures temporarily ban this address."
                             .to_string(),
                     ));
@@ -123,8 +143,9 @@ pub fn SetupPage() -> impl IntoView {
                     // Keep the typed password for a retry, but do
                     // not leave it armed in the API client.
                     api::set_password(None);
+                    let _ = busy.try_set(false);
                     app.auth.set(Some(other));
-                    error.set(status_message(other).map(str::to_string));
+                    let _ = error.try_set(status_message(other).map(str::to_string));
                 }
             }
         });

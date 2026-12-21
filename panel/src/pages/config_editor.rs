@@ -367,12 +367,12 @@ fn parameter_help(param: &str) -> Option<&'static str> {
         "MatchableTypes" => "Item types that may be traded when SteamTradeMatcher is on. Default: trading cards only.",
         "OnlineFlags" => "Extra details shown with the bot's Steam status, e.g. appearing on mobile or in VR. Most people leave this empty. Default: nothing ticked.",
         "OnlineStatus" => "Status shown on the bot's Steam profile after login: Online, Busy, Away, Snooze, LookingToTrade, LookingToPlay or Invisible. Default: Online.",
-        "PasswordFormat" => "How the Steam password is stored: plain text, encrypted (AES), or read from a file/environment variable. Default: PlainText.",
+        "PasswordFormat" => "How the Steam password is stored: plain text, encrypted (AES), or read from a file/environment variable. In this panel, pick the format, type the real password above and Save — XRFarm encrypts it for storage itself. Do NOT paste output from the Password Encrypt tool here; that output is only for editing the config file directly. With EnvironmentVariable, SteamPassword holds the variable name; with File, the file path. Default: PlainText.",
         "RedeemingPreferences" => "What happens to game keys received in Steam chat: forward to the master, share with other bots, or keep keys for owned games. Default: nothing ticked, keys redeem on this bot.",
         "SendTradePeriod" => "How often, in days, farmed items are automatically sent to the master account. 0 turns this off. Default: 0.",
         "SteamLogin" => "The Steam account name this bot logs in with. Always fill it in here; empty only for bots that should ask at startup.",
         "SteamParentalCode" => "Steam Family View PIN for this account, if Family View is on. Leave empty otherwise. An untouched field keeps the stored PIN.",
-        "SteamPassword" => "Password of the Steam account above, stored in the bot's config file on this server. Leave the field untouched to keep the stored password.",
+        "SteamPassword" => "Password of the Steam account above. In this panel, type the real password and Save — XRFarm encrypts it for storage itself (see PasswordFormat). Do NOT paste an encrypted value from the Password Encrypt tool here; that tool's output is only for editing the config file directly. If PasswordFormat is EnvironmentVariable, enter the variable name here instead; if File, enter the file path. Leave the field untouched to keep the stored password.",
         "SteamTradeToken" => "Trade token so other accounts can send trade offers without being friends (Steam trade offer privacy settings). Empty if the bot only trades with friends.",
         "SteamUserPermissions" => "Steam accounts that may command this bot: FamilySharing (borrow the library), Operator (most commands) or Master (full control, receives loot). One SteamID per row.",
         "TradeCheckPeriod" => "How often, in seconds, the bot checks for trade offers to accept automatically, e.g. donations. Default: 60.",
@@ -381,8 +381,8 @@ fn parameter_help(param: &str) -> Option<&'static str> {
         // Global config
         "Blacklist" => "Games the bots must never farm, by AppID, e.g. a game you play yourself. Default: empty.",
         "FarmingDelay" => "How often, in minutes, bots check for new games to farm. Lower reacts quicker but asks Steam more often. Default: 15.",
-        "IPCPassword" => "Password for this web panel. Empty means no password, and the panel then only listens on this computer (127.0.0.1). Always set one before exposing the panel. A new password takes effect as soon as you save; leave the field untouched to keep the current one.",
-        "IPCPasswordFormat" => "How the panel password is stored: plain text, or hashed (SCrypt/Pbkdf2) so it cannot be read back. Changing the format requires entering the actual password. Default: PlainText.",
+        "IPCPassword" => "Password for this web panel. In this panel, type the real password and Save — XRFarm hashes it for storage itself (see IPCPasswordFormat). Do NOT paste a hash from the IPC Hash tool here; that tool's output is only for editing the config file directly. Empty means no password, and the panel then only listens on this computer (127.0.0.1). Always set one before exposing the panel. A new password takes effect as soon as you save; leave the field untouched to keep the current one.",
+        "IPCPasswordFormat" => "How the panel password is stored: plain text, or hashed (SCrypt/Pbkdf2) so it cannot be read back. In this panel, pick the format, type the real password above and Save — XRFarm hashes it itself. Do NOT paste output from the IPC Hash tool here; that output is only for editing the config file directly. Changing the format requires entering the actual password. Default: PlainText.",
         "MaxFarmingTime" => "Longest time, in hours, a bot farms one game in a single session before moving on. Default: 10.",
         "MaxTradeHoldDuration" => "Trade offers with a hold longer than this many days are not accepted automatically. Default: 15.",
         "MinFarmingDelayAfterBlock" => "After Steam rate-limits a bot, wait at least this many minutes before checking for cards again. Default: 60.",
@@ -868,11 +868,101 @@ pub fn strip_for_post(model: &Value) -> Value {
     copy
 }
 
+/// JSON equality tolerant of int/float spelling (`15` vs `15.0`)
+/// without losing precision on big integers: integer-like numbers
+/// compare exactly, a float only compares equal below 2^53.
+fn json_value_eq(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Value::Number(a), Value::Number(b)) = (a, b) else {
+        return false;
+    };
+    match (a.as_i64(), b.as_i64()) {
+        (Some(a), Some(b)) => return a == b,
+        _ => {}
+    }
+    match (a.as_u64(), b.as_u64()) {
+        (Some(a), Some(b)) => return a == b,
+        _ => {}
+    }
+    match (a.as_f64(), b.as_f64()) {
+        (Some(a), Some(b)) => {
+            a == b && a.abs() < 9_007_199_254_740_992.0 && b.abs() < 9_007_199_254_740_992.0
+        }
+        _ => false,
+    }
+}
+
+/// Does `value` spell the field's schema default? UInt64 fields
+/// live in the model as their exact `s_` string twin while the
+/// schema default is numeric, so compare decimal text there.
+fn is_schema_default(field: &FieldSchema, value: &Value) -> bool {
+    let Some(default) = &field.default else {
+        return false;
+    };
+    if json_value_eq(value, default) {
+        return true;
+    }
+    if field.kind == FieldKind::UInt64 {
+        let text = |v: &Value| match v {
+            Value::String(text) => Some(text.trim().to_string()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        };
+        return text(value).is_some() && text(value) == text(default);
+    }
+    false
+}
+
+/// Semantic equality of one config key across two models: an
+/// absent key equals a present key holding exactly the schema
+/// default (the server applies that default anyway), so merely
+/// materialising a default is not a change. Careful with null:
+/// absent equals present-null ONLY when null IS the schema
+/// default; an explicit null on a nullable field with a non-null
+/// default is a real change, and security-critical fields (no
+/// default) never equate absent with anything. Unknown keys
+/// (not in the schema) compare exactly.
+pub fn field_semantically_equal(
+    key: &str,
+    a: Option<&Value>,
+    b: Option<&Value>,
+    schema: &[FieldSchema],
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => json_value_eq(a, b),
+        (Some(present), None) | (None, Some(present)) => schema
+            .iter()
+            .find(|field| field.param_name == key)
+            .is_some_and(|field| is_schema_default(field, present)),
+    }
+}
+
+/// Whole-model semantic equality (see `field_semantically_equal`).
+/// Used for dirty checks only; payloads are never rewritten, so
+/// an explicit default already in the model is still posted
+/// as-is when something else changes.
+pub fn models_semantically_equal(a: &Value, b: &Value, schema: &[FieldSchema]) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    a.keys()
+        .chain(b.keys())
+        .all(|key| field_semantically_equal(key, a.get(key), b.get(key), schema))
+}
+
 /// Three-way merge for a save-time conflict: keys only the local
 /// model changed apply onto the current server copy, keys only the
 /// server changed are kept, keys both sides changed differently are
 /// reported as conflicts. Deletions count as changes.
-pub fn merge_config_changes(base: &Value, local: &Value, server: &Value) -> (Value, Vec<String>) {
+pub fn merge_config_changes(
+    base: &Value,
+    local: &Value,
+    server: &Value,
+    schema: &[FieldSchema],
+) -> (Value, Vec<String>) {
     let empty = Map::new();
     let base = base.as_object().unwrap_or(&empty);
     let local = local.as_object().unwrap_or(&empty);
@@ -888,7 +978,10 @@ pub fn merge_config_changes(base: &Value, local: &Value, server: &Value) -> (Val
         let in_base = base.get(key);
         let in_local = local.get(key);
         let in_server = server.get(key);
-        let local_changed = in_local != in_base;
+        // Semantic: materialising a schema default the base
+        // omitted is not a local change, so it can neither
+        // conflict with nor overwrite a real server change.
+        let local_changed = !field_semantically_equal(key, in_local, in_base, schema);
         let server_changed = in_server != in_base;
         if !local_changed {
             continue;
@@ -904,7 +997,7 @@ pub fn merge_config_changes(base: &Value, local: &Value, server: &Value) -> (Val
             }
             continue;
         }
-        if in_local != in_server {
+        if !field_semantically_equal(key, in_local, in_server, schema) {
             conflicts.push(key.clone());
         }
     }
@@ -1122,6 +1215,7 @@ fn validate_value(value: &Value, field: &FieldSchema, errors: &mut Vec<String>) 
 /// whitelist. The previous validator treats it as a whitelist, which
 /// would flag every real SteamOwnerID and the default
 /// LootableTypes; that behaviour is deliberately not mirrored.
+#[allow(dead_code)] // kept for whole-model validation consumers
 pub fn validate_model(model: &Value, schema: &[FieldSchema]) -> Vec<String> {
     let mut errors = Vec::new();
     for field in schema {
@@ -1130,6 +1224,34 @@ pub fn validate_model(model: &Value, schema: &[FieldSchema]) -> Vec<String> {
             .cloned()
             .or_else(|| field.default.clone());
         let Some(value) = value else {
+            continue;
+        };
+        let mut field_errors = Vec::new();
+        validate_value(&value, field, &mut field_errors);
+        field_errors.sort();
+        field_errors.dedup();
+        for error in field_errors {
+            errors.push(format!("{}: {}", field.display_label(), error));
+        }
+    }
+    errors
+}
+
+/// Validate only fields that changed (semantically) versus the
+/// loaded snapshot. A legacy value already stored in the file
+/// that the current schema rejects (unknown enum member, out of
+/// range, ...) must not block saving unrelated edits forever:
+/// unchanged, it passes through untouched; the moment the user
+/// edits that field, the new value is validated normally.
+pub fn validate_changed(model: &Value, snapshot: &Value, schema: &[FieldSchema]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for field in schema {
+        let current = model.get(&field.param_name);
+        let loaded = snapshot.get(&field.param_name);
+        if field_semantically_equal(&field.param_name, current, loaded, schema) {
+            continue;
+        }
+        let Some(value) = current.cloned().or_else(|| field.default.clone()) else {
             continue;
         };
         let mut field_errors = Vec::new();
@@ -1421,9 +1543,95 @@ fn buffer_set(key: &str, value: &str) {
     });
 }
 
+/// Registry of un-added list/dictionary entry text, so typing an
+/// entry without pressing Add still counts as unsaved changes
+/// (the text lives only in the control, not the model). A page
+/// creates one registry, passes it to `ConfigEditor`, and folds
+/// `any()` into its dirty check. Editors mounted without a
+/// registry (the default) register nowhere: a no-op, so other
+/// consumers of the editor are unaffected.
+#[derive(Clone, Copy)]
+pub struct PendingEntries {
+    entries: RwSignal<HashMap<String, bool>>,
+}
+
+impl PendingEntries {
+    pub fn new() -> PendingEntries {
+        PendingEntries {
+            entries: RwSignal::new(HashMap::new()),
+        }
+    }
+
+    /// Tracked read for dirty memos.
+    pub fn any(&self) -> bool {
+        self.entries
+            .with(|entries| entries.values().any(|pending| *pending))
+    }
+
+    fn set(&self, id: &str, pending: bool) {
+        let current = self
+            .entries
+            .with_untracked(|entries| entries.get(id).copied().unwrap_or(false));
+        if current == pending {
+            return;
+        }
+        self.entries.update(|entries| {
+            if pending {
+                entries.insert(id.to_string(), true);
+            } else {
+                entries.remove(id);
+            }
+        });
+    }
+}
+
+impl Default for PendingEntries {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whitespace-only entry text is not a pending change.
+fn pending_text_dirty(texts: &[&str]) -> bool {
+    texts.iter().any(|text| !text.trim().is_empty())
+}
+
+/// One control's slot in the pending registry (absent registry =
+/// no-op). Deregisters on cleanup so a remounted/unmounted
+/// control never leaves phantom dirt behind.
+#[derive(Clone, Copy)]
+struct PendingHandle {
+    registry: Option<PendingEntries>,
+    id: StoredValue<String>,
+}
+
+impl PendingHandle {
+    fn update_texts(&self, texts: &[&str]) {
+        if let Some(registry) = self.registry {
+            registry.set(&self.id.get_value(), pending_text_dirty(texts));
+        }
+    }
+
+    fn clear(&self) {
+        if let Some(registry) = self.registry {
+            registry.set(&self.id.get_value(), false);
+        }
+    }
+}
+
+fn pending_handle(control_id: &str) -> PendingHandle {
+    let handle = PendingHandle {
+        registry: use_context::<PendingEntries>(),
+        id: StoredValue::new(control_id.to_string()),
+    };
+    on_cleanup(move || handle.clear());
+    handle
+}
+
 #[component]
 fn FieldControl(
     model: RwSignal<Value>,
+    snapshot: Option<RwSignal<Value>>,
     schema: FieldSchema,
     id_prefix: String,
     bot_name: Option<String>,
@@ -1554,17 +1762,24 @@ fn FieldControl(
                 buffer_set(&buffer_key, "");
             }
             let (restored_typed, restored_cleared, restored_initial) = restored.unwrap_or_default();
-            let initial = StoredValue::new(if restored_initial.is_null() {
+            // Reactive, not frozen at mount: after a save the
+            // snapshot catches up with the model and the effect
+            // below rebases this state onto the committed value,
+            // so "Clear stored value"/"Keep stored value" never
+            // resurrect a secret that was just cleared/replaced.
+            let initial = RwSignal::new(if restored_initial.is_null() {
                 model_value.clone()
             } else {
                 Some(restored_initial)
             });
-            let has_stored = initial
-                .get_value()
-                .as_ref()
-                .and_then(Value::as_str)
-                .map(|text| !text.is_empty())
-                .unwrap_or(false);
+            let has_stored = Signal::derive(move || {
+                initial
+                    .get()
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(|text| !text.is_empty())
+                    .unwrap_or(false)
+            });
             let typed = RwSignal::new(restored_typed);
             let visible = RwSignal::new(false);
             // Explicit clear: emptying the input alone restores
@@ -1581,17 +1796,75 @@ fn FieldControl(
                         &json!({
                             "typed": typed_text,
                             "cleared": cleared_now,
-                            "initial": initial.get_value(),
+                            "initial": initial.get_untracked(),
                         })
                         .to_string(),
                     );
                 }
             };
-            let placeholder = if has_stored {
-                "<keep unchanged>".to_string()
-            } else {
-                default_placeholder(&field.get_value())
-            };
+            let fallback_placeholder = default_placeholder(&field.get_value());
+            // Rebase onto the committed (snapshot) value once
+            // this field is clean versus the snapshot. While a
+            // save is in flight the snapshot still holds the old
+            // value, so a typed/cleared edit (model != snapshot)
+            // is never clobbered; an edit made during the save
+            // likewise keeps model != snapshot afterwards and
+            // survives. Only a truly clean field rebases.
+            if let Some(snapshot) = snapshot {
+                let param_name = field.get_value().param_name.clone();
+                let committed_param = param_name.clone();
+                let buffer_key_rebase = buffer_key.clone();
+                let clean = Memo::new(move |_| {
+                    let current = model.with(|model| model.get(&param_name).cloned());
+                    let loaded = snapshot.with(|snapshot| snapshot.get(&param_name).cloned());
+                    (current == loaded).then_some(current)
+                });
+                Effect::new(move |_| {
+                    let Some(committed) = clean.get() else {
+                        return;
+                    };
+                    if initial.get_untracked() != committed
+                        || !typed.get_untracked().is_empty()
+                        || cleared.get_untracked()
+                    {
+                        initial.set(committed);
+                        typed.set(String::new());
+                        cleared.set(false);
+                        visible.set(false);
+                        buffer_set(&buffer_key_rebase, "");
+                    }
+                });
+                // A save landing while a further edit is in
+                // progress (model != snapshot, so the clean
+                // rebase above must not clobber typed/cleared)
+                // still moves the restore target: emptying the
+                // input or "Keep stored value" must restore the
+                // newly committed value, not the pre-save one.
+                // Only a snapshot *change* counts, so a restored
+                // buffer at mount keeps its original initial.
+                let committed = Memo::new(move |_| {
+                    snapshot.with(|snapshot| snapshot.get(&committed_param).cloned())
+                });
+                let previous_committed = StoredValue::new(None::<Option<Value>>);
+                let store_buffer_commit = store_buffer.clone();
+                Effect::new(move |_| {
+                    let committed = committed.get();
+                    let previous = previous_committed.get_value();
+                    if previous.as_ref() == Some(&committed) {
+                        return;
+                    }
+                    previous_committed.set_value(Some(committed.clone()));
+                    if previous.is_none() {
+                        return;
+                    }
+                    if initial.get_untracked() != committed {
+                        initial.set(committed);
+                        if !typed.get_untracked().is_empty() || cleared.get_untracked() {
+                            store_buffer_commit(&typed.get_untracked(), cleared.get_untracked());
+                        }
+                    }
+                });
+            }
             view! {
                 <div>
                 <div class="input-wrap">
@@ -1603,8 +1876,10 @@ fn FieldControl(
                         autocomplete="off"
                         placeholder=move || if cleared.get() {
                             "<will be cleared on save>".to_string()
+                        } else if has_stored.get() {
+                            "<keep unchanged>".to_string()
                         } else {
-                            placeholder.clone()
+                            fallback_placeholder.clone()
                         }
                         prop:value=move || typed.get()
                         on:input={
@@ -1615,7 +1890,7 @@ fn FieldControl(
                             cleared.set(false);
                             store_buffer(&text, false);
                             if text.is_empty() {
-                                match initial.get_value() {
+                                match initial.get_untracked() {
                                     Some(value) => set_value(value),
                                     None => {
                                         let param_name = field.get_value().param_name.clone();
@@ -1641,7 +1916,9 @@ fn FieldControl(
                         {move || if visible.get() { icon("eye-off") } else { icon("eye") }}
                     </button>
                 </div>
-                {(has_stored).then(|| view! {
+                {move || has_stored.get().then(|| {
+                    let store_buffer = store_buffer.clone();
+                    view! {
                     <div style="margin-top:.45em">
                         {move || if cleared.get() {
                             view! {
@@ -1654,7 +1931,7 @@ fn FieldControl(
                                         move |_| {
                                         cleared.set(false);
                                         store_buffer("", false);
-                                        match initial.get_value() {
+                                        match initial.get_untracked() {
                                             Some(value) => set_value(value),
                                             None => set_value(Value::Null),
                                         }
@@ -1680,6 +1957,7 @@ fn FieldControl(
                             }.into_any()
                         }}
                     </div>
+                    }
                 })}
                 </div>
             }
@@ -1862,20 +2140,38 @@ fn FieldControl(
         .into_any(),
     };
 
+    // An invalid value that is unchanged versus the loaded
+    // snapshot is legacy data: shown, but non-blocking (saving
+    // validates changed fields only). Editing it makes it a
+    // normal blocking error until it is valid or reverted.
+    let legacy_field = field.get_value();
+    let legacy_unchanged = Memo::new(move |_| match snapshot {
+        Some(snapshot) => model.with(|model| {
+            snapshot.with(|snapshot| {
+                field_semantically_equal(
+                    &legacy_field.param_name,
+                    model.get(&legacy_field.param_name),
+                    snapshot.get(&legacy_field.param_name),
+                    std::slice::from_ref(&legacy_field),
+                )
+            })
+        }),
+        None => false,
+    });
     let errors = Memo::new(move |_| {
         let value = field_value.get();
         if value.is_null() && field.get_value().default.is_none() {
-            return Vec::new();
+            return (Vec::new(), true);
         }
         // A masked secret is not the real value; never flag its shape.
         if field.get_value().is_secret() {
-            return Vec::new();
+            return (Vec::new(), true);
         }
         let mut errors = Vec::new();
         validate_value(&value, &field.get_value(), &mut errors);
         errors.sort();
         errors.dedup();
-        errors
+        (errors, !legacy_unchanged.get())
     });
 
     view! {
@@ -1884,9 +2180,26 @@ fn FieldControl(
             {help.map(|help| view! { <p class="field__help" id=help_id>{help}</p> })}
             {control}
             <div id=error_id>
-                {move || errors.get().into_iter().map(|error| view! {
-                    <p class="field__error" role="alert">{format!("Value {error}!")}</p>
-                }).collect_view()}
+                {move || {
+                    let (errors, blocking) = errors.get();
+                    errors.into_iter().map(|error| {
+                        if blocking {
+                            view! {
+                                <p class="field__error" role="alert">
+                                    {format!("Value {error}!")}
+                                </p>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <p class="field__help">
+                                    {format!(
+                                        "Stored value {error}. It is unchanged, so it will not block saving; edit it to fix it."
+                                    )}
+                                </p>
+                            }.into_any()
+                        }
+                    }).collect_view()
+                }}
             </div>
         </div>
     }
@@ -2018,6 +2331,7 @@ fn scalar_list_control(
     };
     let entry = RwSignal::new(String::new());
     let error = RwSignal::new(String::new());
+    let pending = pending_handle(&control_id);
     let element_schema = StoredValue::new((*element).clone());
     let add = move || {
         let text = entry.get_untracked().trim().to_string();
@@ -2057,6 +2371,7 @@ fn scalar_list_control(
             set_value(Value::Array(items));
         }
         entry.set(String::new());
+        pending.clear();
         error.set(String::new());
     };
     view! {
@@ -2095,7 +2410,11 @@ fn scalar_list_control(
                 }
                 aria-label=label
                 prop:value=move || entry.get()
-                on:input=move |ev| entry.set(event_target_value(&ev))
+                on:input=move |ev| {
+                    let text = event_target_value(&ev);
+                    pending.update_texts(&[&text]);
+                    entry.set(text);
+                }
                 on:keydown=move |ev: web_sys::KeyboardEvent| {
                     if ev.key() == "Enter" {
                         ev.prevent_default();
@@ -2141,7 +2460,9 @@ fn dictionary_control(
             .unwrap_or(Value::Null),
         _ => Value::String(String::new()),
     };
-    let entry_value = RwSignal::new(initial_entry_value);
+    let entry_value = RwSignal::new(initial_entry_value.clone());
+    let initial_entry_value = StoredValue::new(initial_entry_value);
+    let pending = pending_handle(&control_id);
     let datalist_id = format!("{control_id}-bots");
 
     let add = move || {
@@ -2177,6 +2498,15 @@ fn dictionary_control(
         object.insert(key_text, entry_value.get_untracked());
         set_value(Value::Object(object));
         entry_key.set(String::new());
+        // Reset a typed text value too, so the pending registry
+        // deregistration below is truthful; an enum selection is
+        // kept for the next entry and never counts as pending.
+        if matches!(value_schema.get_value().kind, FieldKind::Enum { .. }) {
+            // keep selection
+        } else {
+            entry_value.set(initial_entry_value.get_value());
+        }
+        pending.clear();
         entry_error.set(String::new());
     };
 
@@ -2204,7 +2534,12 @@ fn dictionary_control(
                 style="flex:1;min-width:10em"
                 aria-label=format!("{label} value")
                 prop:value=move || value_text(&entry_value.get())
-                on:input=move |ev| entry_value.set(Value::String(event_target_value(&ev)))
+                on:input=move |ev| {
+                    let text = event_target_value(&ev);
+                    let key = entry_key.get_untracked();
+                    pending.update_texts(&[&key, &text]);
+                    entry_value.set(Value::String(text));
+                }
             />
         }
         .into_any(),
@@ -2222,7 +2557,20 @@ fn dictionary_control(
                 list=if is_permissions { datalist_id.clone() } else { String::new() }
                 aria-label=label
                 prop:value=move || entry_key.get()
-                on:input=move |ev| entry_key.set(event_target_value(&ev))
+                on:input=move |ev| {
+                    let text = event_target_value(&ev);
+                    let value = value_text(&entry_value.get_untracked());
+                    // An enum value selection alone is not pending
+                    // text; only a typed text value counts.
+                    let value_text_pending =
+                        if matches!(value_schema.get_value().kind, FieldKind::Enum { .. }) {
+                            ""
+                        } else {
+                            value.as_str()
+                        };
+                    pending.update_texts(&[&text, value_text_pending]);
+                    entry_key.set(text);
+                }
                 on:keydown=move |ev: web_sys::KeyboardEvent| {
                     if ev.key() == "Enter" {
                         ev.prevent_default();
@@ -2318,6 +2666,40 @@ thread_local! {
         RefCell::new(HashSet::new());
 }
 
+/// Parse a `GamesSearch` response envelope: `{ "<bot>": [...] }`.
+/// A missing/non-array bot entry is a malformed response (an
+/// error), never an empty result list; likewise a non-empty list
+/// with no parseable game. Selected games are excluded and at
+/// most 10 results are returned.
+fn parse_games_search(
+    response: &Value,
+    bot_name: &str,
+    selected: &[u64],
+) -> Result<Vec<(u64, String)>, String> {
+    let Some(list) = response.get(bot_name).and_then(Value::as_array) else {
+        return Err("The game search response was malformed.".to_string());
+    };
+    let games: Vec<(u64, String)> = list
+        .iter()
+        .filter_map(|game| {
+            let app_id = game.get("AppID")?.as_u64()?;
+            let name = clean_game_name(game.get("Name").and_then(Value::as_str).unwrap_or(""));
+            Some((app_id, name))
+        })
+        .filter(|(app_id, _)| !selected.contains(app_id))
+        .take(10)
+        .collect();
+    if games.is_empty()
+        && !list.is_empty()
+        && list
+            .iter()
+            .all(|game| game.get("AppID").and_then(Value::as_u64).is_none())
+    {
+        return Err("The game search response was malformed.".to_string());
+    }
+    Ok(games)
+}
+
 #[component]
 fn GamesPicker(
     model: RwSignal<Value>,
@@ -2334,8 +2716,13 @@ fn GamesPicker(
     let query = RwSignal::new(String::new());
     let results = RwSignal::new(Vec::<(u64, String)>::new());
     let loading = RwSignal::new(false);
-    let unavailable = RwSignal::new(false);
+    // Search failed (distinct from "no game found"); the online
+    // hint is only set when the bot is actually offline.
+    let search_failed = RwSignal::new(false);
+    let offline_hint = RwSignal::new(false);
     let error = RwSignal::new(String::new());
+    let pending = pending_handle(&control_id);
+    let app = use_app();
     let search_seq = RwSignal::new(0u64);
     let active_index = RwSignal::new(None::<usize>);
     let input_ref = NodeRef::<leptos::html::Input>::new();
@@ -2473,6 +2860,10 @@ fn GamesPicker(
             controller.abort();
         }
         query.set(String::new());
+        pending.clear();
+        error.set(String::new());
+        search_failed.set(false);
+        offline_hint.set(false);
         results.set(Vec::new());
         active_index.set(None);
         let _ = search_seq.try_update(|seq| *seq += 1);
@@ -2486,8 +2877,11 @@ fn GamesPicker(
 
     let on_search_input = move |ev: web_sys::Event| {
         let text = event_target_value(&ev);
+        pending.update_texts(&[&text]);
         query.set(text.clone());
         error.set(String::new());
+        search_failed.set(false);
+        offline_hint.set(false);
         active_index.set(None);
         let seq = search_seq.try_get_untracked().unwrap_or(0) + 1;
         let _ = search_seq.try_set(seq);
@@ -2498,7 +2892,6 @@ fn GamesPicker(
         if text.trim().is_empty() {
             results.set(Vec::new());
             loading.set(false);
-            unavailable.set(false);
             return;
         }
         loading.set(true);
@@ -2533,49 +2926,51 @@ fn GamesPicker(
                         return;
                     }
                     match outcome {
-                        Ok(response) => {
-                            let list = response
-                                .get(&bot_name)
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default();
-                            let games: Vec<(u64, String)> = list
-                                .iter()
-                                .filter_map(|game| {
-                                    let app_id = game.get("AppID")?.as_u64()?;
-                                    let name = clean_game_name(
-                                        game.get("Name").and_then(Value::as_str).unwrap_or(""),
-                                    );
-                                    Some((app_id, name))
-                                })
-                                .filter(|(app_id, _)| !selected().contains(app_id))
-                                .take(10)
-                                .collect();
-                            for (app_id, name) in &games {
-                                GAME_NAME_CACHE.with(|cache| {
-                                    cache
-                                        .borrow_mut()
-                                        .insert((bot_name.clone(), *app_id), name.clone());
-                                });
-                            }
-                            let _ = names.try_update(|names| {
+                        Ok(response) => match parse_games_search(&response, &bot_name, &selected())
+                        {
+                            Ok(games) => {
                                 for (app_id, name) in &games {
-                                    names.insert(*app_id, name.clone());
+                                    GAME_NAME_CACHE.with(|cache| {
+                                        cache
+                                            .borrow_mut()
+                                            .insert((bot_name.clone(), *app_id), name.clone());
+                                    });
                                 }
-                            });
-                            let _ = results.try_set(games);
-                            let _ = unavailable.try_set(false);
-                        }
+                                let _ = names.try_update(|names| {
+                                    for (app_id, name) in &games {
+                                        names.insert(*app_id, name.clone());
+                                    }
+                                });
+                                let _ = results.try_set(games);
+                            }
+                            Err(message) => {
+                                // Malformed envelope: an error, not
+                                // "no game found", and no online
+                                // hint (the server did answer).
+                                let _ = results.try_set(Vec::new());
+                                let _ = search_failed.try_set(true);
+                                let _ = error.try_set(message);
+                            }
+                        },
                         Err(err) => {
                             if err.kind == api::ApiErrorKind::Aborted {
                                 return;
                             }
                             let _ = results.try_set(Vec::new());
-                            let _ = unavailable.try_set(true);
-                            if api::mock_mode() {
-                                let _ = error
-                                    .try_set("Mock mode — game search was not sent.".to_string());
-                            }
+                            let _ = search_failed.try_set(true);
+                            // The online hint only when this bot
+                            // is actually offline; otherwise the
+                            // real error message stands alone.
+                            let bot_offline = app
+                                .bots
+                                .with_untracked(|bots| {
+                                    bots.iter()
+                                        .find(|bot| bot.name == bot_name)
+                                        .map(|bot| !bot.connected)
+                                })
+                                .unwrap_or(false);
+                            let _ = offline_hint.try_set(bot_offline);
+                            let _ = error.try_set(err.message);
                         }
                     }
                     if search_seq.try_get_untracked() == Some(seq) {
@@ -2674,6 +3069,7 @@ fn GamesPicker(
                             }
                             let _ = search_seq.try_update(|seq| *seq += 1);
                             query.set(String::new());
+                            pending.clear();
                             results.set(Vec::new());
                             active_index.set(None);
                             loading.set(false);
@@ -2696,8 +3092,12 @@ fn GamesPicker(
                         view! {
                             <p class="empty-note" style="padding:.6em 1em;text-align:left"
                                 role="status">
-                                {if unavailable.get() {
-                                    "Could not load the games of this bot, which requires it to be online."
+                                {if search_failed.get() {
+                                    if offline_hint.get() {
+                                        "Game search failed. This bot is offline, and searching its games requires it to be online."
+                                    } else {
+                                        "Game search failed."
+                                    }
                                 } else {
                                     "No playable game found."
                                 }}
@@ -2752,7 +3152,12 @@ fn GamesPicker(
 /// that field falls back to plain AppID chips). `delete_defaults`
 /// removes a key from the model when it is set back to its schema
 /// default (Mass Editor semantics); whole-config editors pass false
-/// and post the loaded model back whole.
+/// and post the loaded model back whole. `snapshot` (the loaded
+/// model) lets secret fields rebase after a save and legacy
+/// invalid values render non-blocking; `pending` collects
+/// un-added list/dictionary entry text for the page's dirty
+/// check. Both are optional: without them those behaviours are
+/// simply off, so other consumers are unaffected.
 #[component]
 pub fn ConfigEditor(
     model: RwSignal<Value>,
@@ -2761,8 +3166,13 @@ pub fn ConfigEditor(
     #[prop(optional)] bot_name: Option<String>,
     #[prop(optional, into)] id_prefix: String,
     #[prop(optional)] delete_defaults: bool,
+    #[prop(optional)] snapshot: Option<RwSignal<Value>>,
+    #[prop(optional)] pending: Option<PendingEntries>,
     on_change: Option<Callback<String>>,
 ) -> impl IntoView {
+    if let Some(pending) = pending {
+        provide_context(pending);
+    }
     let id_prefix = if id_prefix.is_empty() {
         "config".to_string()
     } else {
@@ -2833,6 +3243,7 @@ pub fn ConfigEditor(
                         {fields.into_iter().map(|field| view! {
                             <FieldControl
                                 model=model
+                                snapshot=snapshot
                                 schema=field
                                 id_prefix=id_prefix.clone()
                                 bot_name=bot_name.clone()
@@ -2846,4 +3257,182 @@ pub fn ConfigEditor(
         </div>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema() -> Vec<FieldSchema> {
+        let mut nullable = FieldSchema::blank("Nullable", FieldKind::Text);
+        nullable.nullable = true;
+        nullable.default = Some(json!("fallback"));
+        let mut null_default = FieldSchema::blank("NullDefault", FieldKind::Text);
+        null_default.nullable = true;
+        null_default.default = Some(Value::Null);
+        let mut secret = FieldSchema::blank("SteamPassword", FieldKind::Text);
+        secret.security_critical = true;
+        let mut owner = FieldSchema::blank("SteamOwnerID", FieldKind::UInt64);
+        owner.param_name = "s_SteamOwnerID".to_string();
+        owner.default = Some(json!(0));
+        vec![
+            FieldSchema::boolean("Enabled", "Enabled", "", false),
+            FieldSchema::enumeration(
+                "OnlineStatus",
+                "OnlineStatus",
+                "",
+                vec![("Online".to_string(), json!(1))],
+                json!(1),
+            ),
+            nullable,
+            null_default,
+            secret,
+            owner,
+        ]
+    }
+
+    #[test]
+    fn explicit_default_is_not_dirty() {
+        let schema = schema();
+        assert!(models_semantically_equal(
+            &json!({ "Enabled": false, "OnlineStatus": 1 }),
+            &json!({}),
+            &schema
+        ));
+        assert!(!models_semantically_equal(
+            &json!({ "Enabled": true }),
+            &json!({}),
+            &schema
+        ));
+        // Unknown keys compare exactly.
+        assert!(!models_semantically_equal(
+            &json!({ "Legacy": false }),
+            &json!({}),
+            &schema
+        ));
+    }
+
+    #[test]
+    fn null_semantics_are_careful() {
+        let schema = schema();
+        // Explicit null on a nullable field with a non-null
+        // default is a real change, not the default.
+        assert!(!models_semantically_equal(
+            &json!({ "Nullable": null }),
+            &json!({}),
+            &schema
+        ));
+        // Null IS the default here: absent == present null.
+        assert!(models_semantically_equal(
+            &json!({ "NullDefault": null }),
+            &json!({}),
+            &schema
+        ));
+        // Security-critical (no default): absent != null/empty.
+        assert!(!models_semantically_equal(
+            &json!({ "SteamPassword": null }),
+            &json!({}),
+            &schema
+        ));
+        assert!(!models_semantically_equal(
+            &json!({ "SteamPassword": "" }),
+            &json!({}),
+            &schema
+        ));
+    }
+
+    #[test]
+    fn uint64_string_twin_matches_numeric_default() {
+        let schema = schema();
+        assert!(models_semantically_equal(
+            &json!({ "s_SteamOwnerID": "0" }),
+            &json!({}),
+            &schema
+        ));
+        assert!(!models_semantically_equal(
+            &json!({ "s_SteamOwnerID": "76561198000000000" }),
+            &json!({}),
+            &schema
+        ));
+    }
+
+    #[test]
+    fn merge_ignores_materialised_default_locally() {
+        let schema = schema();
+        // Local only materialised the default; server really
+        // changed it: server wins, no conflict.
+        let (merged, conflicts) = merge_config_changes(
+            &json!({}),
+            &json!({ "Enabled": false }),
+            &json!({ "Enabled": true }),
+            &schema,
+        );
+        assert!(conflicts.is_empty());
+        assert_eq!(merged, json!({ "Enabled": true }));
+        // A real local change still applies / conflicts.
+        let (merged, conflicts) = merge_config_changes(
+            &json!({ "Enabled": false }),
+            &json!({ "Enabled": true }),
+            &json!({ "Enabled": false }),
+            &schema,
+        );
+        assert!(conflicts.is_empty());
+        assert_eq!(merged, json!({ "Enabled": true }));
+    }
+
+    #[test]
+    fn unchanged_legacy_value_does_not_block() {
+        let schema = schema();
+        let snapshot = json!({ "OnlineStatus": 99, "Enabled": false });
+        // Unrelated edit: legacy enum value passes through.
+        assert!(validate_changed(
+            &json!({ "OnlineStatus": 99, "Enabled": true }),
+            &snapshot,
+            &schema
+        )
+        .is_empty());
+        // Editing the legacy field to another invalid value blocks.
+        assert!(!validate_changed(
+            &json!({ "OnlineStatus": 98, "Enabled": false }),
+            &snapshot,
+            &schema
+        )
+        .is_empty());
+        // Fixing it passes.
+        assert!(validate_changed(
+            &json!({ "OnlineStatus": 1, "Enabled": false }),
+            &snapshot,
+            &schema
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn pending_text_whitespace_is_not_dirty() {
+        assert!(!pending_text_dirty(&["", "  ", "\t\n"]));
+        assert!(pending_text_dirty(&["", " 730 "]));
+        assert!(pending_text_dirty(&["76561198000000000", ""]));
+    }
+
+    #[test]
+    fn games_search_envelope_parsing() {
+        let ok = json!({ "Friday": [{ "AppID": 730, "Name": "Counter-Strike 2" }] });
+        assert_eq!(
+            parse_games_search(&ok, "Friday", &[]).unwrap(),
+            vec![(730, "Counter-Strike 2".to_string())]
+        );
+        // Selected excluded, empty list is a real empty result.
+        assert!(parse_games_search(&ok, "Friday", &[730])
+            .unwrap()
+            .is_empty());
+        assert!(parse_games_search(&json!({ "Friday": [] }), "Friday", &[])
+            .unwrap()
+            .is_empty());
+        // Malformed envelopes are errors, not empty results.
+        assert!(parse_games_search(&json!({}), "Friday", &[]).is_err());
+        assert!(parse_games_search(&json!({ "Friday": "nope" }), "Friday", &[]).is_err());
+        assert!(
+            parse_games_search(&json!({ "Friday": [{ "Name": "?" }] }), "Friday", &[]).is_err()
+        );
+    }
 }

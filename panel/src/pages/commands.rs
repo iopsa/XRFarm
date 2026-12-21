@@ -22,8 +22,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("balance [<Bots>]", "Master", "Shows the Steam wallet balance of the bot's account."),
     ("bgr [<Bots>]", "Master", "Shows game keys that are waiting to be redeemed in the background."),
     ("bgrclear [<Bots>]", "Master", "Clears the list of game keys waiting to be redeemed in the background."),
-    ("encrypt <Method> <Text>", "Owner", "Encrypts text with a PasswordFormat method (PlainText, AES, ProtectedDataForCurrentUser, EnvironmentVariable or File), for a bot config's SteamPassword. See also the Password Encrypt page."),
-    ("hash <Method> <Text>", "Owner", "Hashes text with an IPCPasswordFormat method (PlainText, SCrypt or Pbkdf2), for the global config's IPCPassword. See also the IPC Hash page."),
+    ("encrypt <Method> <Text>", "Owner", "Encrypts text with a PasswordFormat method (PlainText, AES, ProtectedDataForCurrentUser, EnvironmentVariable or File). The result is only for editing a bot's config file (<bot>.json) directly on the server: paste it there as SteamPassword, set PasswordFormat to the same method, and restart XRFarm. Do not paste the result into the panel — in the panel's bot config, enter the actual Steam password, choose PasswordFormat, and Save; the backend encrypts it. For EnvironmentVariable/File, the panel's SteamPassword field holds only the variable name or file path. See also the Password Encrypt page."),
+    ("hash <Method> <Text>", "Owner", "Hashes text with an IPCPasswordFormat method (PlainText, SCrypt or Pbkdf2). The result is only for editing the global config file (XRF.json) directly on the server: paste it there as IPCPassword, set IPCPasswordFormat to the same method, and restart XRFarm. Do not paste the result into the panel — in the panel's global config, enter the actual panel password, choose IPCPasswordFormat, and Save; the backend hashes it. See also the IPC Hash page."),
     ("exit", "Owner", "Shuts XRFarm down. Only works from the server console, not from this panel or Steam chat."),
     ("help", "FamilySharing", "Shows the list of available commands."),
     ("farm [<Bots>]", "Master", "Shows which games the bot still has to farm for trading cards, and how many card drops are left."),
@@ -168,12 +168,311 @@ fn now_time() -> String {
     )
 }
 
+/// Tab completes; Shift+Tab (and modified Tab) passes through
+/// so keyboard focus navigation keeps working.
+fn tab_completes(shift: bool, ctrl: bool, alt: bool, meta: bool) -> bool {
+    !shift && !ctrl && !alt && !meta
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum CompletionKind {
+    Command,
+    Param { command: String, param: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CompletionContext {
+    fragment: String,
+    replace_start: usize,
+    replace_end: usize,
+    kind: CompletionKind,
+}
+
+/// Work out what Tab would complete at the caret/selection.
+/// Caret-aware: text after the completed token is preserved,
+/// and the whole token segment around the caret is replaced.
+/// An empty fragment (right after a space or comma) is a valid
+/// completion point. Returns None past the command template's
+/// parameters — there is nothing honest to complete there.
+fn completion_context(input: &str, sel_start: usize, sel_end: usize) -> Option<CompletionContext> {
+    let clamp_boundary = |mut pos: usize| {
+        pos = pos.min(input.len());
+        while pos > 0 && !input.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
+    };
+    let sel_start = clamp_boundary(sel_start);
+    let sel_end = clamp_boundary(sel_end.max(sel_start));
+    let head = &input[..sel_start];
+    let selected = &input[sel_start..sel_end];
+    if selected.contains([' ', '\t', ',']) {
+        return None;
+    }
+    let fragment_start = head.rfind([' ', '\t', ',']).map(|pos| pos + 1).unwrap_or(0);
+    let typed = &head[fragment_start..];
+    // A selected placeholder (<Bots>, [<Nickname>], …) completes
+    // as an empty fragment; a selected word completes as itself.
+    let selected_is_placeholder = selected.starts_with('<') || selected.starts_with('[');
+    let (fragment, mut replace_start) = if !typed.is_empty() {
+        (typed.to_string(), fragment_start)
+    } else if selected_is_placeholder {
+        (String::new(), sel_start)
+    } else {
+        (selected.to_string(), sel_start)
+    };
+    let replace_end = input[sel_end..]
+        .find([' ', '\t', ','])
+        .map(|pos| sel_end + pos)
+        .unwrap_or(input.len());
+
+    let tokens: Vec<&str> = head.split_whitespace().collect();
+    let token_index = if head.ends_with(',') {
+        tokens.len().saturating_sub(1)
+    } else if head.is_empty() || head.ends_with([' ', '\t']) {
+        tokens.len()
+    } else {
+        tokens.len().saturating_sub(1)
+    };
+    let kind = if token_index == 0 {
+        CompletionKind::Command
+    } else {
+        let command = tokens.first()?.trim_start_matches('!').to_lowercase();
+        let template = template_for(&command)?;
+        let params: Vec<&str> = template.split_whitespace().skip(1).collect();
+        let param = params.get(token_index - 1)?;
+        CompletionKind::Param {
+            command,
+            param: param.trim_matches(['[', ']', '<', '>']).to_lowercase(),
+        }
+    };
+    // Preserve a leading ! (command position, or a help topic):
+    // match without it and replace only after it.
+    let fragment = if fragment.starts_with('!') && matches!(&kind, CompletionKind::Command)
+        || (fragment.starts_with('!')
+            && matches!(&kind, CompletionKind::Param { param, .. } if param == "command"))
+    {
+        replace_start += 1;
+        fragment[1..].to_string()
+    } else {
+        fragment
+    };
+    Some(CompletionContext {
+        fragment,
+        replace_start,
+        replace_end,
+        kind,
+    })
+}
+
+fn completion_candidates(context: &CompletionContext, bot_names: &[String]) -> Vec<String> {
+    let all: Vec<String> = match &context.kind {
+        CompletionKind::Command => all_names().into_iter().map(str::to_string).collect(),
+        CompletionKind::Param { command, param } => match param.as_str() {
+            "bots" | "destinationbot" => bot_names
+                .iter()
+                .cloned()
+                .chain(
+                    ["XRF", "@ALL", "@FARMING", "@IDLE", "@OFFLINE", "@ONLINE"]
+                        .into_iter()
+                        .map(str::to_string),
+                )
+                .collect(),
+            "command" => all_names().into_iter().map(str::to_string).collect(),
+            "modes" => ["FD", "FF", "FKMD", "SD", "SF", "SI", "SKMG", "V"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            "type" => [
+                "DeviceID",
+                "Login",
+                "Password",
+                "SteamGuard",
+                "SteamParentalCode",
+                "TwoFactorAuthentication",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            "settings" => ["Private", "FriendsOnly", "Public"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            "method" => match command.as_str() {
+                "encrypt" => [
+                    "PlainText",
+                    "AES",
+                    "ProtectedDataForCurrentUser",
+                    "EnvironmentVariable",
+                    "File",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                "hash" => ["PlainText", "SCrypt", "Pbkdf2"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
+    };
+    let fragment = context.fragment.to_lowercase();
+    let mut seen: Vec<String> = Vec::new();
+    all.into_iter()
+        .filter(|candidate| candidate.to_lowercase().starts_with(&fragment))
+        .filter(|candidate| {
+            let key = candidate.to_lowercase();
+            if seen.contains(&key) {
+                false
+            } else {
+                seen.push(key);
+                true
+            }
+        })
+        .collect()
+}
+
+/// Longest common prefix, compared case-insensitively and
+/// rendered in the first candidate's casing.
+fn common_prefix(candidates: &[String]) -> String {
+    let Some(first) = candidates.first() else {
+        return String::new();
+    };
+    let mut prefix = String::new();
+    for (index, ch) in first.chars().enumerate() {
+        let matches_all = candidates.iter().all(|candidate| {
+            candidate
+                .chars()
+                .nth(index)
+                .is_some_and(|other| other.to_lowercase().eq(ch.to_lowercase()))
+        });
+        if !matches_all {
+            break;
+        }
+        prefix.push(ch);
+    }
+    prefix
+}
+
+/// State between Tabs: first Tab inserts the common prefix,
+/// further Tabs (with the input untouched) cycle candidates.
+#[derive(Debug, Clone, PartialEq)]
+struct CompletionCycle {
+    result: String,
+    prefix: String,
+    suffix: String,
+    candidates: Vec<String>,
+    index: Option<usize>,
+}
+
+/// One Tab press. Returns (new input, caret byte offset, cycle
+/// state to keep for the next Tab).
+fn next_completion(
+    cycle: Option<&CompletionCycle>,
+    input: &str,
+    sel_start: usize,
+    sel_end: usize,
+    bot_names: &[String],
+) -> Option<(String, usize, CompletionCycle)> {
+    if let Some(cycle) = cycle {
+        if cycle.result == input && !cycle.candidates.is_empty() {
+            let index = cycle
+                .index
+                .map_or(0, |index| (index + 1) % cycle.candidates.len());
+            let inserted = &cycle.candidates[index];
+            let result = format!("{}{}{}", cycle.prefix, inserted, cycle.suffix);
+            let caret = cycle.prefix.len() + inserted.len();
+            return Some((
+                result.clone(),
+                caret,
+                CompletionCycle {
+                    result,
+                    index: Some(index),
+                    ..cycle.clone()
+                },
+            ));
+        }
+    }
+    let context = completion_context(input, sel_start, sel_end)?;
+    let candidates = completion_candidates(&context, bot_names);
+    if candidates.is_empty() {
+        return None;
+    }
+    let inserted = common_prefix(&candidates);
+    let prefix = input[..context.replace_start].to_string();
+    let suffix = input[context.replace_end..].to_string();
+    let result = format!("{prefix}{inserted}{suffix}");
+    let caret = prefix.len() + inserted.len();
+    Some((
+        result.clone(),
+        caret,
+        CompletionCycle {
+            result,
+            prefix,
+            suffix,
+            candidates,
+            index: None,
+        },
+    ))
+}
+
+/// Commands whose response may itself be a secret (an encrypted
+/// password, a hash, a Guard-code answer): Ctrl+L during one
+/// discards the response instead of printing it into the
+/// just-cleared terminal.
+fn discards_on_clear(name: &str) -> bool {
+    matches!(name, "encrypt" | "hash" | "input")
+}
+
+const DISCARDED_NOTICE: &str = "Response discarded — the terminal was cleared while it ran.";
+
+fn response_after_clear(discard: bool, cleared: bool, text: String) -> String {
+    if discard && cleared {
+        DISCARDED_NOTICE.to_string()
+    } else {
+        text
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct TermLine {
     id: u64,
     command: bool,
     time: String,
     text: String,
+}
+
+/// The command currently executing (queued commands have no
+/// lines yet, so Ctrl+L cannot touch them).
+#[derive(Debug, Clone, PartialEq)]
+struct InFlight {
+    echo_id: u64,
+    response_id: u64,
+    discard_on_clear: bool,
+    cleared: bool,
+}
+
+/// Ctrl+L: drop completed lines but keep the in-flight
+/// command echo and its response placeholder, so the response
+/// still lands somewhere visible. For a discard-on-clear
+/// command the placeholder says the response will be dropped.
+fn clear_terminal_lines(lines: &[TermLine], in_flight: Option<&InFlight>) -> Vec<TermLine> {
+    let Some(in_flight) = in_flight else {
+        return Vec::new();
+    };
+    lines
+        .iter()
+        .filter(|line| line.id == in_flight.echo_id || line.id == in_flight.response_id)
+        .map(|line| {
+            let mut line = line.clone();
+            if in_flight.discard_on_clear && line.id == in_flight.response_id {
+                line.text = "… (response will be discarded — terminal cleared)".to_string();
+            }
+            line
+        })
+        .collect()
 }
 
 #[component]
@@ -211,7 +510,10 @@ pub fn CommandsPage() -> impl IntoView {
     let queue: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<String>>> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
     let queue_running = std::rc::Rc::new(std::cell::Cell::new(false));
+    let in_flight: std::rc::Rc<std::cell::RefCell<Option<InFlight>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
     let last_tab_ms = StoredValue::new(0.0f64);
+    let completion_cycle = StoredValue::new(Option::<CompletionCycle>::None);
     let input_ref = NodeRef::<leptos::html::Input>::new();
     let output_ref = NodeRef::<leptos::html::Div>::new();
 
@@ -268,6 +570,7 @@ pub fn CommandsPage() -> impl IntoView {
         id
     };
 
+    let in_flight_execute = in_flight.clone();
     let execute: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |raw: String| {
         let command = raw.trim().to_string();
         if command.is_empty() {
@@ -284,6 +587,7 @@ pub fn CommandsPage() -> impl IntoView {
         queue_running.set(true);
         let queue = queue.clone();
         let queue_running = queue_running.clone();
+        let in_flight = in_flight_execute.clone();
         wasm_bindgen_futures::spawn_local(async move {
             loop {
                 let Some(command) = queue.borrow_mut().pop_front() else {
@@ -300,23 +604,39 @@ pub fn CommandsPage() -> impl IntoView {
                         }
                     });
                 }
-                push_line(true, mask_command(&command));
-                let response_id = push_line(false, "…".to_string());
-                let finish = move |text: String| {
-                    let _ = lines.try_update(|list| {
-                        if let Some(line) = list.iter_mut().find(|line| line.id == response_id) {
-                            line.text = text.trim().to_string();
-                            line.time = now_time();
-                        }
-                    });
-                };
-
                 let mut parts = command.split_whitespace();
                 let name = parts
                     .next()
                     .unwrap_or_default()
                     .trim_start_matches('!')
                     .to_lowercase();
+                let echo_id = push_line(true, mask_command(&command));
+                let response_id = push_line(false, "…".to_string());
+                let discard_on_clear = discards_on_clear(&name);
+                *in_flight.borrow_mut() = Some(InFlight {
+                    echo_id,
+                    response_id,
+                    discard_on_clear,
+                    cleared: false,
+                });
+                let in_flight_finish = in_flight.clone();
+                let finish = move |text: String| {
+                    // Ctrl+L during encrypt/hash/input discards
+                    // the (secret-bearing) response with a notice
+                    // instead of printing it after the clear.
+                    let cleared = in_flight_finish
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|flight| flight.response_id == response_id && flight.cleared);
+                    let text =
+                        response_after_clear(discard_on_clear, cleared, text.trim().to_string());
+                    let _ = lines.try_update(|list| {
+                        if let Some(line) = list.iter_mut().find(|line| line.id == response_id) {
+                            line.text = text;
+                            line.time = now_time();
+                        }
+                    });
+                };
                 match name.as_str() {
                     "commands" => {
                         let server: Vec<&str> = COMMANDS
@@ -383,6 +703,15 @@ pub fn CommandsPage() -> impl IntoView {
                         Err(err) => finish(format!("Error: {}", err.message)),
                     },
                 }
+                {
+                    let mut flight = in_flight.borrow_mut();
+                    if flight
+                        .as_ref()
+                        .is_some_and(|flight| flight.response_id == response_id)
+                    {
+                        *flight = None;
+                    }
+                }
                 let _ = busy_count.try_update(|count| *count = count.saturating_sub(1));
             }
             queue_running.set(false);
@@ -394,112 +723,115 @@ pub fn CommandsPage() -> impl IntoView {
         move || {
             let command = input.get_untracked();
             input.set(String::new());
+            let _ = completion_cycle.try_set_value(None);
             execute(command);
         }
     });
     let submit_click = submit.clone();
     let submit_key = submit.clone();
 
-    // Tab completion: command names first, then parameter values
-    // (bot names/groups, help topics, modes, input types, privacy
-    // settings) based on the command template.
+    // Tab completion: first Tab inserts the candidates' common
+    // prefix, further Tabs cycle them. Command names first,
+    // then parameter values (bot names/groups, help topics,
+    // modes, input types, privacy settings, encrypt/hash
+    // methods) based on the command template — never beyond
+    // the template's parameters.
     let autocomplete = move || {
         let current = input.get_untracked();
-        let trimmed = current.trim_start().to_string();
-        if trimmed.is_empty() {
+        let cycle = completion_cycle.get_value();
+        let cycling = cycle.as_ref().is_some_and(|cycle| cycle.result == current);
+        if current.trim().is_empty() {
             // Double-tab on an empty line lists the commands.
             let now = js_sys::Date::now();
             if now - last_tab_ms.get_value() <= 500.0 {
-                input.set("commands".to_string());
+                let leading = &current[..current.len() - current.trim_start().len()];
+                input.set(format!("{leading}commands"));
+                let _ = completion_cycle.try_set_value(None);
             }
             last_tab_ms.set_value(now);
             return;
         }
-        // Alias expansion, as in the previous terminal.
-        match trimmed.as_str() {
-            "oa" => return input.set("owns XRF".to_string()),
-            "sa" => return input.set("status XRF".to_string()),
-            "r" => return input.set("redeem".to_string()),
-            "r^" => return input.set("redeem^".to_string()),
-            _ => {}
-        }
-        let tokens: Vec<&str> = trimmed.split(' ').collect();
-        if tokens.len() == 1 {
-            let prefix = tokens[0].to_lowercase();
-            if let Some(found) = all_names()
-                .into_iter()
-                .find(|name| name.to_lowercase().starts_with(&prefix))
-            {
-                input.set(found.to_string());
+        // Alias expansion, as in the previous terminal (but not
+        // while cycling candidates through the alias text).
+        if !cycling {
+            let trimmed = current.trim();
+            let expansion = match trimmed.trim_start_matches('!') {
+                "oa" => Some("owns XRF"),
+                "sa" => Some("status XRF"),
+                "r" => Some("redeem"),
+                "r^" => Some("redeem^"),
+                _ => None,
+            };
+            if let Some(expansion) = expansion {
+                let bang = if trimmed.starts_with('!') { "!" } else { "" };
+                input.set(format!("{bang}{expansion}"));
+                let _ = completion_cycle.try_set_value(None);
+                return;
             }
-            return;
         }
-        let name = tokens[0].to_lowercase();
-        let Some(template) = template_for(&name) else {
-            return;
-        };
-        let params: Vec<&str> = template.split_whitespace().skip(1).collect();
-        if params.is_empty() {
-            return;
-        }
-        let param_index = (tokens.len() - 2).min(params.len() - 1);
-        let param = params[param_index].to_lowercase();
-        let last = tokens[tokens.len() - 1];
-        let (head, fragment) = match last.rfind(',') {
-            Some(pos) => (&last[..=pos], &last[pos + 1..]),
-            None => ("", last),
-        };
-        if fragment.is_empty() {
-            return;
-        }
-        let candidates: Vec<String> = match param.as_str() {
-            "<bots>" | "[<bots>]" | "<destinationbot>" => app
-                .bots
-                .with_untracked(|bots| bots.iter().map(|bot| bot.name.clone()).collect::<Vec<_>>())
-                .into_iter()
-                .chain(
-                    ["XRF", "@ALL", "@FARMING", "@IDLE", "@OFFLINE", "@ONLINE"]
-                        .into_iter()
-                        .map(str::to_string),
+        let element = input_ref.get();
+        let (sel_start, sel_end) = element
+            .as_ref()
+            .map(|element| {
+                let start = element
+                    .selection_start()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| utf16_len(&current)) as usize;
+                let end = element
+                    .selection_end()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(start as u32) as usize;
+                (
+                    utf16_offset_to_byte(&current, start),
+                    utf16_offset_to_byte(&current, end),
                 )
-                .collect(),
-            "<command>" => all_names().into_iter().map(str::to_string).collect(),
-            "<modes>" => ["FD", "FF", "FKMD", "SD", "SF", "SI", "SKMG", "V"]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-            "<type>" => [
-                "DeviceID",
-                "Login",
-                "Password",
-                "SteamGuard",
-                "SteamParentalCode",
-                "TwoFactorAuthentication",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-            "<settings>" => ["Private", "FriendsOnly", "Public"]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-            _ => return,
+            })
+            .unwrap_or((current.len(), current.len()));
+        let bot_names: Vec<String> = app
+            .bots
+            .with_untracked(|bots| bots.iter().map(|bot| bot.name.clone()).collect());
+        let Some((next, caret, next_cycle)) =
+            next_completion(cycle.as_ref(), &current, sel_start, sel_end, &bot_names)
+        else {
+            return;
         };
-        let fragment_lower = fragment.to_lowercase();
-        if let Some(found) = candidates
-            .into_iter()
-            .find(|candidate| candidate.to_lowercase().starts_with(&fragment_lower))
-        {
-            let mut next: Vec<String> = tokens[..tokens.len() - 1]
-                .iter()
-                .map(|t| t.to_string())
-                .collect();
-            next.push(format!("{head}{found}"));
-            input.set(next.join(" "));
+        let _ = completion_cycle.try_set_value(Some(next_cycle));
+        let caret_utf16 = utf16_len(&next[..caret]);
+        input.set(next);
+        // The value prop update can move the caret; put it back
+        // right after the inserted completion.
+        if let Some(element) = element {
+            set_timeout(
+                move || {
+                    if element.is_connected() {
+                        let _ = element.set_selection_range(caret_utf16, caret_utf16);
+                    }
+                },
+                std::time::Duration::from_millis(0),
+            );
+        }
+    };
+
+    // Ctrl+L: clear completed lines, keep the in-flight command
+    // and its placeholder (queued commands have no lines yet
+    // and are unaffected).
+    let clear_terminal = {
+        let in_flight = in_flight.clone();
+        move || {
+            let mut flight = in_flight.borrow_mut();
+            if let Some(flight) = flight.as_mut() {
+                flight.cleared = true;
+            }
+            let retained = clear_terminal_lines(&lines.get_untracked(), flight.as_ref());
+            drop(flight);
+            lines.set(retained);
         }
     };
 
     let history_move = move |delta: i32| {
+        let _ = completion_cycle.try_set_value(None);
         let list = history.get_untracked();
         if list.is_empty() {
             return;
@@ -528,6 +860,7 @@ pub fn CommandsPage() -> impl IntoView {
     };
 
     let fill_input = move |template: &'static str| {
+        let _ = completion_cycle.try_set_value(None);
         input.set(template.to_string());
         if let Some(element) = input_ref.get() {
             let _ = element.focus();
@@ -637,8 +970,18 @@ pub fn CommandsPage() -> impl IntoView {
                                     match ev.key().as_str() {
                                         "Enter" => submit_key(),
                                         "Tab" => {
-                                            ev.prevent_default();
-                                            autocomplete();
+                                            // Shift+Tab (and modified
+                                            // Tab) passes through for
+                                            // focus navigation.
+                                            if tab_completes(
+                                                ev.shift_key(),
+                                                ev.ctrl_key(),
+                                                ev.alt_key(),
+                                                ev.meta_key(),
+                                            ) {
+                                                ev.prevent_default();
+                                                autocomplete();
+                                            }
                                         }
                                         "ArrowUp" => {
                                             ev.prevent_default();
@@ -650,7 +993,7 @@ pub fn CommandsPage() -> impl IntoView {
                                         }
                                         "l" | "L" if ev.ctrl_key() => {
                                             ev.prevent_default();
-                                            lines.set(Vec::new());
+                                            clear_terminal();
                                         }
                                         "a" | "A" if ev.ctrl_key() => {
                                             ev.prevent_default();
@@ -793,6 +1136,173 @@ mod tests {
         assert_eq!(mask_command("status Friday"), "status Friday");
         assert!(COMMANDS.iter().any(|(c, _, _)| c.starts_with("encrypt ")));
         assert!(COMMANDS.iter().any(|(c, _, _)| c.starts_with("hash ")));
+    }
+
+    fn bots() -> Vec<String> {
+        vec![
+            "Friday".to_string(),
+            "Frank".to_string(),
+            "Main".to_string(),
+        ]
+    }
+
+    fn tab(
+        cycle: Option<&CompletionCycle>,
+        input: &str,
+    ) -> Option<(String, usize, CompletionCycle)> {
+        next_completion(cycle, input, input.len(), input.len(), &bots())
+    }
+
+    #[test]
+    fn completion_common_prefix_then_cycle() {
+        // First Tab: common prefix of Friday/Frank.
+        let (first, caret, cycle) = tab(None, "status F").unwrap();
+        assert_eq!(first, "status Fr");
+        assert_eq!(caret, first.len());
+        // Further Tabs cycle the candidates, then wrap.
+        let (second, _, cycle) = tab(Some(&cycle), &first).unwrap();
+        assert_eq!(second, "status Friday");
+        let (third, _, cycle) = tab(Some(&cycle), &second).unwrap();
+        assert_eq!(third, "status Frank");
+        let (fourth, _, _) = tab(Some(&cycle), &third).unwrap();
+        assert_eq!(fourth, "status Friday");
+    }
+
+    #[test]
+    fn completion_empty_fragment_after_space_and_comma() {
+        // After a space: common prefix is empty, cycling starts
+        // at the first candidate.
+        let (first, _, cycle) = tab(None, "status ").unwrap();
+        assert_eq!(first, "status ");
+        let (second, _, cycle) = tab(Some(&cycle), &first).unwrap();
+        assert_eq!(second, "status Friday");
+        let (third, _, _) = tab(Some(&cycle), &second).unwrap();
+        assert_eq!(third, "status Frank");
+        // After a comma inside the bot list.
+        let (first, _, cycle) = tab(None, "status Main,").unwrap();
+        assert_eq!(first, "status Main,");
+        let (second, _, _) = tab(Some(&cycle), &first).unwrap();
+        assert_eq!(second, "status Main,Friday");
+        // Partial fragment after a comma.
+        let (only, _, _) = tab(None, "status Main,Fr").unwrap();
+        assert_eq!(only, "status Main,Fr");
+    }
+
+    #[test]
+    fn completion_preserves_bang_and_caret() {
+        let (first, _, cycle) = tab(None, "!st").unwrap();
+        assert_eq!(first, "!st");
+        let (second, _, _) = tab(Some(&cycle), &first).unwrap();
+        assert!(second.starts_with('!'), "{second}");
+        assert_ne!(second, "!st");
+        let (first, _, _) = tab(None, "!status F").unwrap();
+        assert_eq!(first, "!status Fr");
+        // Caret mid-line: suffix after the token is preserved
+        // and the caret lands after the insertion.
+        let input = "transfer F Main";
+        let caret = "transfer F".len();
+        let (next, new_caret, _) = next_completion(None, input, caret, caret, &bots()).unwrap();
+        assert_eq!(next, "transfer Fr Main");
+        assert_eq!(new_caret, "transfer Fr".len());
+        // Selected placeholder completes as an empty fragment.
+        let input = "status <Bots>";
+        let start = "status ".len();
+        let (next, _, cycle) = next_completion(None, input, start, input.len(), &bots()).unwrap();
+        assert_eq!(next, "status ");
+        let (next, _, _) = tab(Some(&cycle), &next).unwrap();
+        assert_eq!(next, "status Friday");
+    }
+
+    #[test]
+    fn completion_never_beyond_template_params() {
+        assert!(tab(None, "status Friday ").is_none());
+        assert!(tab(None, "version x").is_none());
+        assert!(tab(None, "help status extra").is_none());
+        assert!(tab(None, "encrypt AES secret ").is_none());
+        assert!(tab(None, "nosuchcommand ").is_none());
+        // The last real parameter still completes.
+        assert!(tab(None, "transfer Friday M").is_some());
+    }
+
+    #[test]
+    fn completion_encrypt_hash_methods() {
+        let (next, _, _) = tab(None, "encrypt A").unwrap();
+        assert_eq!(next, "encrypt AES");
+        let (next, _, _) = tab(None, "hash S").unwrap();
+        assert_eq!(next, "hash SCrypt");
+        // P matches PlainText + ProtectedData… / Pbkdf2: common
+        // prefix first, then cycle only that command's methods.
+        let (first, _, cycle) = tab(None, "encrypt P").unwrap();
+        assert_eq!(first, "encrypt P");
+        let (second, _, cycle) = tab(Some(&cycle), &first).unwrap();
+        assert_eq!(second, "encrypt PlainText");
+        let (third, _, _) = tab(Some(&cycle), &second).unwrap();
+        assert_eq!(third, "encrypt ProtectedDataForCurrentUser");
+        let (first, _, cycle) = tab(None, "hash ").unwrap();
+        assert_eq!(first, "hash ");
+        let (second, _, _) = tab(Some(&cycle), &first).unwrap();
+        assert_eq!(second, "hash PlainText");
+    }
+
+    #[test]
+    fn shift_tab_passes_through() {
+        assert!(tab_completes(false, false, false, false));
+        assert!(!tab_completes(true, false, false, false));
+        assert!(!tab_completes(false, true, false, false));
+    }
+
+    #[test]
+    fn clear_keeps_in_flight_and_discards_sensitive_response() {
+        let line = |id: u64, command: bool, text: &str| TermLine {
+            id,
+            command,
+            time: String::new(),
+            text: text.to_string(),
+        };
+        let lines = vec![
+            line(1, true, "status Friday"),
+            line(2, false, "online"),
+            line(3, true, "encrypt ••••••"),
+            line(4, false, "…"),
+        ];
+        // No in-flight command: everything goes.
+        assert!(clear_terminal_lines(&lines, None).is_empty());
+        // In-flight: echo + placeholder survive.
+        let flight = InFlight {
+            echo_id: 3,
+            response_id: 4,
+            discard_on_clear: false,
+            cleared: true,
+        };
+        let kept = clear_terminal_lines(&lines, Some(&flight));
+        assert_eq!(
+            kept.iter().map(|line| line.id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert_eq!(kept[1].text, "…");
+        // Sensitive: placeholder warns, response is discarded.
+        let flight = InFlight {
+            discard_on_clear: true,
+            ..flight
+        };
+        let kept = clear_terminal_lines(&lines, Some(&flight));
+        assert!(kept[1].text.contains("discarded"), "{}", kept[1].text);
+        assert_eq!(
+            response_after_clear(true, true, "secret".to_string()),
+            DISCARDED_NOTICE
+        );
+        assert_eq!(
+            response_after_clear(true, false, "secret".to_string()),
+            "secret"
+        );
+        assert_eq!(
+            response_after_clear(false, true, "online".to_string()),
+            "online"
+        );
+        assert!(discards_on_clear("encrypt"));
+        assert!(discards_on_clear("hash"));
+        assert!(discards_on_clear("input"));
+        assert!(!discards_on_clear("status"));
     }
 
     #[test]

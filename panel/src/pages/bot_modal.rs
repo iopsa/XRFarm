@@ -321,16 +321,30 @@ pub fn BotModal(name: String) -> impl IntoView {
             .and_then(|bot| bot.steam_id)
             .filter(|id| id != "0")
     });
-    // (lifecycle, paused, required_input, bgr_count)
-    let actions = Memo::new(move |_| {
-        app.bot(&name_store.get_value()).map(|bot| {
-            (
-                bot.lifecycle.clone(),
-                bot.paused,
-                bot.required_input,
-                bot.bgr_count,
-            )
-        })
+    // Per-field memos for the action rows: each button attribute
+    // subscribes to exactly the field it shows, and the row DOM
+    // below is static, so a poll (or a busy/pending flip) never
+    // remounts a focused button and drops focus to <body>.
+    let present = Memo::new(move |_| app.bot(&name_store.get_value()).is_some());
+    let lifecycle = Memo::new(move |_| {
+        app.bot(&name_store.get_value())
+            .map(|bot| bot.lifecycle)
+            .unwrap_or_default()
+    });
+    let paused = Memo::new(move |_| {
+        app.bot(&name_store.get_value())
+            .map(|bot| bot.paused)
+            .unwrap_or(false)
+    });
+    let required_input = Memo::new(move |_| {
+        app.bot(&name_store.get_value())
+            .map(|bot| bot.required_input)
+            .unwrap_or(0)
+    });
+    let bgr_count = Memo::new(move |_| {
+        app.bot(&name_store.get_value())
+            .map(|bot| bot.bgr_count)
+            .unwrap_or(0)
     });
     // (is_farming, games_to_farm, time_seconds, cards)
     let farming = Memo::new(move |_| {
@@ -342,6 +356,19 @@ pub fn BotModal(name: String) -> impl IntoView {
                 bot.cards_remaining(),
             )
         })
+    });
+    let transitional =
+        Memo::new(move |_| matches!(lifecycle.get().as_str(), "queued" | "starting" | "stopping"));
+    let running = Memo::new(move |_| lifecycle.get() == "running");
+    let stopped = Memo::new(move |_| lifecycle.get() == "stopped");
+    // Start/stop button is in its spinner ("Working") state.
+    let working = Memo::new(move |_| {
+        transitional.get()
+            || state.pending_target.get().is_some()
+            || (!running.get() && !stopped.get())
+    });
+    let pause_visible = Memo::new(move |_| {
+        running.get() && !transitional.get() && state.pending_target.get().is_none()
     });
     let games = Memo::new(move |_| {
         app.bot(&name_store.get_value())
@@ -398,129 +425,158 @@ pub fn BotModal(name: String) -> impl IntoView {
                     </div>
                 </div>
 
-                {move || {
-                    let Some((lifecycle, paused, _required, _bgr)) = actions.get() else {
-                        return if app.bots_stale.get() && !app.bots_loaded.get() {
-                            view! {
-                                <p class="field__error" role="alert">
-                                    "Could not load this bot — check the connection and reopen."
-                                </p>
-                            }.into_any()
-                        } else {
-                            view! {
-                                <div class="guard-wait">{ui::icon("spinner")}</div>
-                            }.into_any()
-                        };
-                    };
-                    let transitional = matches!(
-                        lifecycle.as_str(),
-                        "queued" | "starting" | "stopping"
-                    );
-                    let running = lifecycle == "running";
-                    let stopped = lifecycle == "stopped";
-                    let pending = state.pending_target.get().is_some();
-                    let busy = state.busy.get();
-                    let token_busy = state.token_busy.get();
-                    view! {
-                        <div class="bot-profile__actions">
-                            <button type="button" class="bot-action" title="Bot config"
-                                aria-label="Bot config"
-                                on:click=move |_| {
-                                    app.navigate(Route::BotConfig(name_store.get_value()))
-                                }>
-                                {ui::icon("wrench")}
-                            </button>
-                            <button type="button" class="bot-action" title="2FA token"
-                                aria-label="2FA token" disabled=token_busy
-                                on:click=move |_| state.fetch_token()>
-                                {ui::icon(if token_busy { "spinner" } else { "key" })}
-                            </button>
-                            {(running && !transitional && !pending).then(|| {
-                                if paused {
-                                    view! {
-                                        <button type="button" class="bot-action" title="Resume"
-                                            aria-label="Resume" disabled=busy
-                                            on:click=move |_| state.run_action("resume")>
-                                            {ui::icon("play")}
-                                        </button>
-                                    }.into_any()
-                                } else {
-                                    view! {
-                                        <button type="button" class="bot-action" title="Pause"
-                                            aria-label="Pause" disabled=busy
-                                            on:click=move |_| state.run_action("pause")>
-                                            {ui::icon("pause")}
-                                        </button>
-                                    }.into_any()
-                                }
-                            })}
-                            {if transitional || pending || (!running && !stopped) {
-                                view! {
-                                    <button type="button" class="bot-action" disabled=true
-                                        title="Working…" aria-label="Working">
-                                        {ui::icon("spinner")}
-                                    </button>
-                                }.into_any()
-                            } else if stopped {
-                                view! {
-                                    <button type="button" class="bot-action" title="Start"
-                                        aria-label="Start" disabled=busy
-                                        on:click=move |_| state.run_action("start")>
-                                        {ui::icon("rocket")}
-                                    </button>
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <button type="button" class="bot-action" title="Stop"
-                                        aria-label="Stop" disabled=busy
-                                        on:click=move |_| state.run_action("stop")>
-                                        {ui::icon("hand")}
-                                    </button>
-                                }.into_any()
-                            }}
-                            <button type="button" class="bot-action bot-profile__delete"
-                                title="Delete bot" aria-label="Delete bot"
-                                on:click=move |_| {
-                                    app.navigate(Route::BotDelete(name_store.get_value()))
-                                }>
-                                {ui::icon("trash")}
-                            </button>
-                        </div>
-                    }.into_any()
-                }}
+                {move || (!present.get()).then(|| {
+                    if app.bots_stale.get() && !app.bots_loaded.get() {
+                        view! {
+                            <p class="field__error" role="alert">
+                                "Could not load this bot — check the connection and reopen."
+                            </p>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <div class="guard-wait">{ui::icon("spinner")}</div>
+                        }.into_any()
+                    }
+                })}
 
-                {move || actions.get().map(|(_, _, required, bgr)| view! {
-                    <div class="bot-farming-info">
-                        <button type="button" class="button button--ghost button--small"
-                            on:click=move |_| {
-                                app.navigate(Route::BotCopy(name_store.get_value()))
-                            }>
-                            {ui::icon("copy")} "Copy bot"
-                        </button>
-                        <button type="button" class="button button--ghost button--small"
-                            on:click=move |_| {
-                                app.navigate(Route::BotBgr(name_store.get_value()))
-                            }>
-                            {ui::icon("key")}
-                            {if bgr > 0 {
+                // Static action row: buttons never remount. State
+                // changes only flip reactive attributes/icons, and
+                // busy/working use aria-disabled (not disabled) so
+                // a focused button keeps focus; click dispatch
+                // reads the current state and ignores clicks that
+                // are not valid right now.
+                <div class="bot-profile__actions"
+                    style=move || if present.get() { "" } else { "display:none" }>
+                    <button type="button" class="bot-action" title="Bot config"
+                        aria-label="Bot config"
+                        on:click=move |_| {
+                            app.navigate(Route::BotConfig(name_store.get_value()))
+                        }>
+                        {ui::icon("wrench")}
+                    </button>
+                    <button type="button" class="bot-action" title="2FA token"
+                        aria-label="2FA token"
+                        aria-disabled=move || state.token_busy.get().to_string()
+                        aria-busy=move || state.token_busy.get().to_string()
+                        on:click=move |_| state.fetch_token()>
+                        {move || ui::icon(if state.token_busy.get() {
+                            "spinner"
+                        } else {
+                            "key"
+                        })}
+                    </button>
+                    <button type="button" class="bot-action"
+                        style=move || if pause_visible.get() {
+                            ""
+                        } else {
+                            "display:none"
+                        }
+                        title=move || if paused.get() { "Resume" } else { "Pause" }
+                        aria-label=move || if paused.get() { "Resume" } else { "Pause" }
+                        aria-disabled=move || state.busy.get().to_string()
+                        aria-busy=move || state.busy.get().to_string()
+                        on:click=move |_| {
+                            if pause_visible.get_untracked() && !state.busy.get_untracked() {
+                                state.run_action(if paused.get_untracked() {
+                                    "resume"
+                                } else {
+                                    "pause"
+                                });
+                            }
+                        }>
+                        {move || ui::icon(if paused.get() { "play" } else { "pause" })}
+                    </button>
+                    <button type="button" class="bot-action"
+                        title=move || if working.get() {
+                            "Working…"
+                        } else if stopped.get() {
+                            "Start"
+                        } else {
+                            "Stop"
+                        }
+                        aria-label=move || if working.get() {
+                            "Working"
+                        } else if stopped.get() {
+                            "Start"
+                        } else {
+                            "Stop"
+                        }
+                        aria-disabled=move || {
+                            (working.get() || state.busy.get()).to_string()
+                        }
+                        aria-busy=move || {
+                            (working.get() || state.busy.get()).to_string()
+                        }
+                        on:click=move |_| {
+                            if state.busy.get_untracked() || working.get_untracked() {
+                                return;
+                            }
+                            if stopped.get_untracked() {
+                                state.run_action("start");
+                            } else if running.get_untracked() {
+                                state.run_action("stop");
+                            }
+                        }>
+                        {move || ui::icon(if working.get() {
+                            "spinner"
+                        } else if stopped.get() {
+                            "rocket"
+                        } else {
+                            "hand"
+                        })}
+                    </button>
+                    <button type="button" class="bot-action bot-profile__delete"
+                        title="Delete bot" aria-label="Delete bot"
+                        on:click=move |_| {
+                            app.navigate(Route::BotDelete(name_store.get_value()))
+                        }>
+                        {ui::icon("trash")}
+                    </button>
+                </div>
+
+                // Second row, static too: the required-input
+                // button hides via style instead of unmounting,
+                // and its dispatch reads the current kind.
+                <div class="bot-farming-info"
+                    style=move || if present.get() { "" } else { "display:none" }>
+                    <button type="button" class="button button--ghost button--small"
+                        on:click=move |_| {
+                            app.navigate(Route::BotCopy(name_store.get_value()))
+                        }>
+                        {ui::icon("copy")} "Copy bot"
+                    </button>
+                    <button type="button" class="button button--ghost button--small"
+                        on:click=move |_| {
+                            app.navigate(Route::BotBgr(name_store.get_value()))
+                        }>
+                        {ui::icon("key")}
+                        {move || {
+                            let bgr = bgr_count.get();
+                            if bgr > 0 {
                                 format!(" Background redeemer ({bgr})")
                             } else {
                                 " Background redeemer".to_string()
-                            }}
-                        </button>
-                        {(required != 0).then(|| view! {
-                            <button type="button" class="button button--small"
-                                on:click=move |_| {
-                                    app.navigate(Route::BotInput(
-                                        name_store.get_value(),
-                                        required,
-                                    ))
-                                }>
-                                {format!("Enter {}", input_label(required))}
-                            </button>
-                        })}
-                    </div>
-                })}
+                            }
+                        }}
+                    </button>
+                    <button type="button" class="button button--small"
+                        style=move || if required_input.get() != 0 {
+                            ""
+                        } else {
+                            "display:none"
+                        }
+                        on:click=move |_| {
+                            let required = required_input.get_untracked();
+                            if required != 0 {
+                                app.navigate(Route::BotInput(
+                                    name_store.get_value(),
+                                    required,
+                                ));
+                            }
+                        }>
+                        {move || format!("Enter {}", input_label(required_input.get()))}
+                    </button>
+                </div>
 
                 {move || state.token.get().map(|code| { let code_copy = code.clone(); view! {
                     <div class="bot-farming-info">

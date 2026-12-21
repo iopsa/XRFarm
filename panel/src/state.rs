@@ -233,6 +233,9 @@ pub struct AppState {
     pub unsaved: RwSignal<bool>,
     /// Route a guarded navigation is waiting to confirm.
     pub pending_route: RwSignal<Option<Route>>,
+    /// A logout request is in flight: the header button disables
+    /// itself and repeat clicks are ignored until it settles.
+    pub logging_out: RwSignal<bool>,
     poll: StoredValue<PollState>,
     /// Preference-post debounce/sequence state: a burst of accent
     /// changes posts once, and a post that lands while another is
@@ -335,27 +338,31 @@ pub fn accent_rgb(hex: &str) -> (u8, u8, u8) {
     (parse(1..3), parse(3..5), parse(5..7))
 }
 
-/// UI settings from localStorage `settings:*` (same keys as Vue),
-/// so pages reading app.settings see saved values before the
-/// server snapshot arrives.
+/// Settings-map key <-> localStorage key (same keys as Vue).
+/// Hydration reads them; applying a newer server snapshot writes
+/// them back per key so localStorage never stays stale.
+const SETTINGS_KEYS: &[(&str, &str)] = &[
+    ("defaultView", "settings:default-view"),
+    ("notificationPosition", "settings:notification-position"),
+    ("nicknames", "settings:nicknames"),
+    ("gameName", "settings:game-name"),
+    ("displayCategories", "settings:display-categories"),
+    ("selectedBots", "settings:selected-bots"),
+    ("timestamps", "settings:timestamps"),
+    ("tooltipDelay", "settings:tooltip-delay"),
+    ("orderDisabledBotsLast", "settings:orderDisabledBotsLast"),
+    ("previousAmount", "settings:previousAmount"),
+    ("logInformation", "settings:logInformation"),
+    ("logTimestamp", "settings:logTimestamp"),
+    ("orderBotsNumeric", "settings:orderBotsNumeric"),
+];
+
+/// UI settings from localStorage `settings:*`, so pages reading
+/// app.settings see saved values before the server snapshot
+/// arrives.
 fn hydrate_settings() -> Map<String, Value> {
-    const KEYS: &[(&str, &str)] = &[
-        ("defaultView", "settings:default-view"),
-        ("notificationPosition", "settings:notification-position"),
-        ("nicknames", "settings:nicknames"),
-        ("gameName", "settings:game-name"),
-        ("displayCategories", "settings:display-categories"),
-        ("selectedBots", "settings:selected-bots"),
-        ("timestamps", "settings:timestamps"),
-        ("tooltipDelay", "settings:tooltip-delay"),
-        ("orderDisabledBotsLast", "settings:orderDisabledBotsLast"),
-        ("previousAmount", "settings:previousAmount"),
-        ("logInformation", "settings:logInformation"),
-        ("logTimestamp", "settings:logTimestamp"),
-        ("orderBotsNumeric", "settings:orderBotsNumeric"),
-    ];
     let mut map = Map::new();
-    for (key, storage_key) in KEYS {
+    for (key, storage_key) in SETTINGS_KEYS {
         if let Some(value) = storage_get(storage_key) {
             map.insert(key.to_string(), value);
         }
@@ -485,6 +492,7 @@ impl AppState {
             now_ms: RwSignal::new(js_sys::Date::now()),
             unsaved: RwSignal::new(false),
             pending_route: RwSignal::new(None),
+            logging_out: RwSignal::new(false),
             poll: StoredValue::new(PollState::default()),
             pref_gen: StoredValue::new(0),
             pref_posting: StoredValue::new(false),
@@ -726,18 +734,40 @@ impl AppState {
         }
         self.pref_posting.set_value(true);
         self.pref_pending.set_value(false);
-        let snapshot = json!({
-            "darkMode": self.dark.get_untracked(),
-            "darkModeAt": storage_get("layout:dark-mode-at").unwrap_or(json!(0)),
-            "accent": self.accent.get_untracked(),
-            "accentAt": storage_get("layout:accent-at").unwrap_or(json!(0)),
-            "settings": Value::Object(self.settings.get_untracked()),
-            "settingsAt": storage_get("settings:updated-at").unwrap_or(json!(0)),
-        });
         let app = *self;
         leptos::task::spawn_local(async move {
-            let _ =
-                api::post_with_timeout("storage/xrfui-settings", snapshot, POLL_TIMEOUT_MS).await;
+            // The storage endpoint replaces the whole value for
+            // the key (no server-side merge), so a dark/accent
+            // toggle posting a snapshot built from a stale local
+            // settings map would overwrite newer settings another
+            // client saved. Refresh first and adopt any group
+            // (dark / accent / settings) whose server timestamp
+            // is newer; the snapshot below is then the merge of
+            // the newest of each. A missing entry means there is
+            // nothing to overwrite; any other read failure aborts
+            // the post rather than overwriting blind (the local
+            // copy already saved the choice, and the next change
+            // retries the sync).
+            let server = api::get_with_timeout("storage/xrfui-settings", POLL_TIMEOUT_MS).await;
+            let may_post = match server {
+                Ok(response) => {
+                    app.apply_server_preferences(&response);
+                    true
+                }
+                Err(err) => err.message.contains("Couldn't find a storage entry"),
+            };
+            if may_post && app.authenticated() {
+                let snapshot = json!({
+                    "darkMode": app.dark.get_untracked(),
+                    "darkModeAt": storage_get("layout:dark-mode-at").unwrap_or(json!(0)),
+                    "accent": app.accent.get_untracked(),
+                    "accentAt": storage_get("layout:accent-at").unwrap_or(json!(0)),
+                    "settings": Value::Object(app.settings.get_untracked()),
+                    "settingsAt": storage_get("settings:updated-at").unwrap_or(json!(0)),
+                });
+                let _ = api::post_with_timeout("storage/xrfui-settings", snapshot, POLL_TIMEOUT_MS)
+                    .await;
+            }
             app.pref_posting.set_value(false);
             if app.pref_pending.get_value() {
                 app.post_preferences_now();
@@ -754,6 +784,16 @@ impl AppState {
         else {
             return;
         };
+        self.apply_server_preferences(&response);
+    }
+
+    /// Apply a server preference snapshot group by group: a
+    /// group (dark / accent / settings) is adopted only when
+    /// its server timestamp beats the local one, and adoption
+    /// writes localStorage (per settings key, plus
+    /// `settings:updated-at`) so the local timestamps never
+    /// stay stale and re-win against the server later.
+    fn apply_server_preferences(&self, response: &Value) {
         let local_dark_at = storage_get("layout:dark-mode-at")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
@@ -790,6 +830,12 @@ impl AppState {
                 .unwrap_or(0.0);
             if server_at > local_at && !server_settings.is_empty() {
                 self.settings.set(server_settings.clone());
+                for (key, storage_key) in SETTINGS_KEYS {
+                    if let Some(value) = server_settings.get(*key) {
+                        storage_set(storage_key, value);
+                    }
+                }
+                storage_set("settings:updated-at", &json!(server_at));
             }
         }
     }
@@ -1061,16 +1107,33 @@ impl AppState {
             self.err("Mock mode — logout is disabled. Remove ?mock=1 to exit.");
             return;
         }
+        if self.logging_out.get_untracked() {
+            return; // double-click: one request already in flight
+        }
+        if self.unsaved.get_untracked() {
+            // Logging out would discard the edits silently; the
+            // unsaved guard owns that decision, so block here.
+            self.err("You have unsaved changes — save or discard them before logging out.");
+            return;
+        }
+        self.logging_out.set(true);
         // Revoke the persistent session first and await it: a
         // refresh right after logout must land on the login
         // page, not resurrect the cookie session. The local
-        // teardown runs after the server confirms (or times
-        // out), so the UI never claims logged-out while the
-        // cookie is still valid.
+        // teardown runs only after the server confirms the
+        // session is gone (401 counts: already gone), so the UI
+        // never claims logged-out while the cookie is valid;
+        // on failure the user stays logged in and can retry.
         let app = *self;
         leptos::task::spawn_local(async move {
-            api::delete_session().await;
-            app.finish_logout();
+            let gone = api::delete_session().await;
+            app.logging_out.set(false);
+            if gone {
+                app.finish_logout();
+                app.ok("Logged out.");
+            } else {
+                app.err("Logout failed — you are still logged in. Please try again.");
+            }
         });
     }
 
@@ -1095,6 +1158,7 @@ impl AppState {
         // re-login goes straight to the (refreshing) grid.
         self.unsaved.set(false);
         self.pending_route.set(None);
+        self.logging_out.set(false);
         self.navigate_replace(Route::Setup);
     }
 }

@@ -628,7 +628,12 @@ pub fn Header() -> impl IntoView {
                         <span class="switch-knob"></span>
                     </span>
                 </button>
-                <button type="button" class="header-logout" on:click=move |_| app.logout()>"Logout"</button>
+                <button type="button" class="header-logout"
+                    disabled=move || app.logging_out.get()
+                    aria-busy=move || app.logging_out.get().to_string()
+                    on:click=move |_| app.logout()>
+                    {move || if app.logging_out.get() { "Logging out…" } else { "Logout" }}
+                </button>
             </div>
         </header>
 
@@ -816,6 +821,12 @@ fn inert_outside(root: &web_sys::Element) -> Vec<(web_sys::HtmlElement, bool)> {
             if JsValue::from(child.clone()) == JsValue::from(node.clone()) {
                 continue;
             }
+            // Toasts stay live over a modal: their dismiss button
+            // must remain clickable/focusable and the live region
+            // must keep announcing while a dialog is open.
+            if child.class_list().contains("toasts") {
+                continue;
+            }
             if let Ok(element) = child.dyn_into::<web_sys::HtmlElement>() {
                 let was = element.inert();
                 if !was {
@@ -830,6 +841,13 @@ fn inert_outside(root: &web_sys::Element) -> Vec<(web_sys::HtmlElement, bool)> {
         node = parent;
     }
     changed
+}
+
+/// Toasts are exempt from the modal inert/focus trap (see
+/// `inert_outside`): focus landing on a toast dismiss button is
+/// legitimate and must not be pulled back into the dialog.
+fn in_toasts(element: &web_sys::Element) -> bool {
+    element.closest(".toasts").ok().flatten().is_some()
 }
 
 fn focus_dialog(root: &web_sys::Element) {
@@ -995,7 +1013,7 @@ pub fn Modal(
                 }
                 if let Some(target) = ev.target() {
                     if let Ok(element) = target.dyn_into::<web_sys::Element>() {
-                        if !root_focus.contains(Some(&element)) {
+                        if !root_focus.contains(Some(&element)) && !in_toasts(&element) {
                             focus_dialog(&root_focus);
                         }
                     }
@@ -1023,7 +1041,7 @@ pub fn Modal(
                         .and_then(|document| document.active_element());
                     let inside = active
                         .as_ref()
-                        .map(|element| root_watch.contains(Some(element)))
+                        .map(|element| root_watch.contains(Some(element)) || in_toasts(element))
                         .unwrap_or(false);
                     if !inside {
                         if let Ok(element) = root_watch.clone().dyn_into::<web_sys::HtmlElement>() {
