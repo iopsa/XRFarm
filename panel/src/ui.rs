@@ -477,6 +477,9 @@ pub fn Header() -> impl IntoView {
     let app = use_app();
     let (menu_open, set_menu_open) = signal(false);
     let (confirm, set_confirm) = signal::<Option<&'static str>>(None);
+    // Restart/shutdown in flight: menu items disable and repeat
+    // confirms are ignored until the request settles.
+    let (action_busy, set_action_busy) = signal(false);
     let brand_ref = NodeRef::<leptos::html::Button>::new();
     let brand_wrap_ref = NodeRef::<leptos::html::Div>::new();
 
@@ -489,6 +492,18 @@ pub fn Header() -> impl IntoView {
     ];
 
     let do_action = move |action: &'static str| {
+        if action_busy.get_untracked() {
+            return; // double-click: one request already in flight
+        }
+        if app.unsaved.get_untracked() {
+            // Restart/shutdown would discard the edits silently;
+            // same rule as logout.
+            set_confirm.set(None);
+            app.err(
+                "You have unsaved changes — save or discard them before restarting or shutting down.",
+            );
+            return;
+        }
         set_confirm.set(None);
         set_menu_open.set(false);
         if crate::api::mock_mode() {
@@ -497,14 +512,16 @@ pub fn Header() -> impl IntoView {
             app.err("Mock mode — no action was sent.");
             return;
         }
+        set_action_busy.set(true);
         leptos::task::spawn_local(async move {
-            match crate::api::post_with_timeout(
+            let outcome = crate::api::post_with_timeout(
                 &format!("xrf/{action}"),
                 serde_json::json!({}),
                 crate::api::ACTION_TIMEOUT_MS,
             )
-            .await
-            {
+            .await;
+            let _ = set_action_busy.try_set(false);
+            match outcome {
                 Ok(_) => app.ok(if action == "restart" {
                     "Restarting XRFarm…"
                 } else {
@@ -593,8 +610,28 @@ pub fn Header() -> impl IntoView {
                                 set_menu_open.set(false);
                                 app.navigate(Route::IpcHash);
                             }>"IPC Hash"</button>
-                        <button type="button" role="menuitem" on:click=move |_| { set_menu_open.set(false); set_confirm.set(Some("restart")); }>"Restart XRFarm"</button>
-                        <button type="button" role="menuitem" class="brand-menu__danger" on:click=move |_| { set_menu_open.set(false); set_confirm.set(Some("exit")); }>"Shutdown XRFarm"</button>
+                        <button type="button" role="menuitem"
+                            disabled=move || action_busy.get()
+                            on:click=move |_| {
+                                set_menu_open.set(false);
+                                if app.unsaved.get_untracked() {
+                                    app.err("You have unsaved changes — save or discard them before restarting or shutting down.");
+                                } else {
+                                    set_confirm.set(Some("restart"));
+                                }
+                            }>
+                            {move || if action_busy.get() { "Working…" } else { "Restart XRFarm" }}
+                        </button>
+                        <button type="button" role="menuitem" class="brand-menu__danger"
+                            disabled=move || action_busy.get()
+                            on:click=move |_| {
+                                set_menu_open.set(false);
+                                if app.unsaved.get_untracked() {
+                                    app.err("You have unsaved changes — save or discard them before restarting or shutting down.");
+                                } else {
+                                    set_confirm.set(Some("exit"));
+                                }
+                            }>"Shutdown XRFarm"</button>
                     </div>
                 })}
             </div>
@@ -610,7 +647,20 @@ pub fn Header() -> impl IntoView {
                             aria-current=move || {
                                 (app.route.get().nav() == name).then_some("page")
                             }
-                            on:click=move |ev| { ev.prevent_default(); app.navigate(route_click.clone()); }>
+                            on:click=move |ev: web_sys::MouseEvent| {
+                                // Keep Ctrl/Cmd/Shift/Alt/middle-click
+                                // "open in new tab/window" native.
+                                if ev.button() != 0
+                                    || ev.ctrl_key()
+                                    || ev.meta_key()
+                                    || ev.shift_key()
+                                    || ev.alt_key()
+                                {
+                                    return;
+                                }
+                                ev.prevent_default();
+                                app.navigate(route_click.clone());
+                            }>
                             {icon(icon_name)}
                         </a>
                     }
@@ -628,12 +678,14 @@ pub fn Header() -> impl IntoView {
                         <span class="switch-knob"></span>
                     </span>
                 </button>
-                <button type="button" class="header-logout"
-                    disabled=move || app.logging_out.get()
-                    aria-busy=move || app.logging_out.get().to_string()
-                    on:click=move |_| app.logout()>
-                    {move || if app.logging_out.get() { "Logging out…" } else { "Logout" }}
-                </button>
+                {move || (!app.ipc_password_known_absent() || crate::api::mock_mode()).then(|| view! {
+                    <button type="button" class="header-logout"
+                        disabled=move || app.logging_out.get()
+                        aria-busy=move || app.logging_out.get().to_string()
+                        on:click=move |_| app.logout()>
+                        {move || if app.logging_out.get() { "Logging out…" } else { "Logout" }}
+                    </button>
+                })}
             </div>
         </header>
 
@@ -656,6 +708,7 @@ pub fn Header() -> impl IntoView {
                             on:click=move |_| set_confirm.set(None)>"Cancel"</button>
                         <button type="button"
                             class=if action == "restart" { "button" } else { "button button--danger" }
+                            disabled=move || action_busy.get()
                             on:click=move |_| do_action(action)>"Yes"</button>
                     </div>
                 </div>

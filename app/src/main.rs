@@ -114,11 +114,16 @@ fn discovery_offset_secs(name: &str, window_minutes: u8) -> u64 {
 
 /// Periodic badge-discovery schedule for one bot loop. The first
 /// periodic discovery after the loop arms waits the current interval
-/// (FarmingDelay, or MinFarmingDelayAfterBlock when the logon-time
-/// discovery was rate-limited) PLUS the bot phase offset, so bots
-/// that started seconds apart do not stay phase-aligned; later
-/// cycles wait exactly the interval the last discovery outcome
-/// dictates, preserving the phase the offset established.
+/// (FarmingDelay, MinFarmingDelayAfterBlock when the logon-time
+/// discovery was rate-limited, or the sooner transient-failure
+/// retry) PLUS the bot phase offset, so bots that started seconds
+/// apart do not stay phase-aligned; later cycles wait exactly the
+/// interval the last discovery outcome dictates, preserving the
+/// phase the offset established. The offset contribution is taken
+/// modulo the interval: the offset is spread over the whole
+/// FarmingDelay window, and adding it whole to a shorter interval
+/// (the transient retry, a latch about to expire) would delay the
+/// retry past the cadence the outcome dictated.
 #[derive(Clone, Copy)]
 struct DiscoverySchedule {
     offset_secs: u64,
@@ -128,9 +133,10 @@ struct DiscoverySchedule {
 impl DiscoverySchedule {
     fn new(name: &str, window_minutes: u8, first_interval_minutes: u64) -> Self {
         let offset_secs = discovery_offset_secs(name, window_minutes);
+        let interval_secs = first_interval_minutes.max(1) * 60;
         Self {
             offset_secs,
-            next_in_secs: first_interval_minutes.max(1) * 60 + offset_secs,
+            next_in_secs: interval_secs + offset_secs % interval_secs,
         }
     }
 
@@ -148,7 +154,8 @@ impl DiscoverySchedule {
 
     /// Record a completed discovery: the next one waits
     /// `interval_minutes` (the block delay while rate-limited, the
-    /// normal cadence otherwise). Returns the interval for logging.
+    /// sooner retry after a transient ordinary failure, the normal
+    /// cadence otherwise). Returns the interval for logging.
     fn note_result(&mut self, interval_minutes: u64) -> u64 {
         let interval_minutes = interval_minutes.max(1);
         self.next_in_secs = interval_minutes * 60;
@@ -158,12 +165,14 @@ impl DiscoverySchedule {
     /// Restart the countdown from a fresh logon discovery: the
     /// logon just scraped, so the next periodic scrape waits the
     /// full interval the outcome dictates (the block delay after a
-    /// 429) plus the phase offset. Without this, a manual
+    /// 429, the sooner retry after a transient failure) plus the
+    /// phase offset within that interval. Without this, a manual
     /// Stop/Start left a nearly-due schedule in place and the
     /// periodic scrape fired minutes after the logon scrape,
     /// bypassing the block delay.
     fn reset(&mut self, interval_minutes: u64) {
-        self.next_in_secs = interval_minutes.max(1) * 60 + self.offset_secs;
+        let interval_secs = interval_minutes.max(1) * 60;
+        self.next_in_secs = interval_secs + self.offset_secs % interval_secs;
     }
 }
 
@@ -1750,7 +1759,8 @@ impl BotHandle {
     }
 
     /// Minutes until the next periodic badge discovery: the
-    /// MinFarmingDelayAfterBlock wait while rate-limited, the normal
+    /// MinFarmingDelayAfterBlock wait while rate-limited, the sooner
+    /// retry after a transient ordinary failure, the normal
     /// FarmingDelay cadence otherwise.
     fn next_discovery_delay_minutes(&self) -> u64 {
         match &self.inner {
@@ -9642,6 +9652,19 @@ mod tests {
         assert_eq!(schedule.note_result(15), 15);
         assert!(!schedule.tick(14 * 60));
         assert!(schedule.tick(60));
+        // A shorter interval than the FarmingDelay window (the
+        // transient-failure retry after a logon discovery) takes
+        // the phase offset modulo the interval, so the retry is
+        // not delayed by a whole-window offset.
+        let mut retry = DiscoverySchedule::new("Tuesday", 15, 5);
+        assert!(retry.next_in_secs >= 5 * 60);
+        assert!(retry.next_in_secs < 10 * 60);
+        retry.reset(5);
+        assert!(retry.next_in_secs >= 5 * 60);
+        assert!(retry.next_in_secs < 10 * 60);
+        // The normal interval keeps its full offset.
+        retry.reset(15);
+        assert_eq!(retry.next_in_secs, 15 * 60 + retry.offset_secs);
     }
 
     #[test]
@@ -9984,9 +10007,13 @@ mod tests {
             .lock_recover()
             .map(|schedule| schedule.next_in_secs)
             .unwrap();
+        // The fake logon discovery fails ordinarily, so the full
+        // interval the outcome dictates is the sooner transient
+        // retry (5 minutes plus the phase offset within it) — not
+        // the nearly-due 30 s leftover, and not a full FarmingDelay.
         assert!(
-            next >= 15 * 60,
-            "periodic discovery must wait the full interval after a restart, got {next}s"
+            (5 * 60..10 * 60).contains(&next),
+            "periodic discovery must wait the full outcome interval after a restart, got {next}s"
         );
         handle.stop_by_user().unwrap();
         handle.kill_loop();

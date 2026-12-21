@@ -1102,6 +1102,16 @@ impl AppState {
         }
     }
 
+    /// True only when the loaded global config proves no IPC
+    /// password is set (open/loopback mode: `IPCPassword` is the
+    /// empty string, not the masked placeholder). Unknown before
+    /// the first xrf load, so callers must not hide logout then.
+    pub fn ipc_password_known_absent(&self) -> bool {
+        self.xrf.with(|info| {
+            info.global_config.get("IPCPassword").and_then(Value::as_str) == Some("")
+        })
+    }
+
     pub fn logout(&self) {
         if api::mock_mode() {
             self.err("Mock mode — logout is disabled. Remove ?mock=1 to exit.");
@@ -1114,6 +1124,17 @@ impl AppState {
             // Logging out would discard the edits silently; the
             // unsaved guard owns that decision, so block here.
             self.err("You have unsaved changes — save or discard them before logging out.");
+            return;
+        }
+        if self.ipc_password_known_absent() {
+            // Open mode: the backend authenticates loopback
+            // callers with no password/session, so there is
+            // nothing to log out of — a "logout" would land on
+            // the login page and the next probe (or refresh)
+            // would walk straight back in. Say so instead.
+            self.err(
+                "No IPC password is set, so there is no login session to end.                  Set an IPC password in Config to require login.",
+            );
             return;
         }
         self.logging_out.set(true);
@@ -1139,6 +1160,9 @@ impl AppState {
 
     fn finish_logout(&self) {
         api::set_password(None);
+        // Typed-secret control buffers must not survive logout
+        // into the next login on this tab.
+        crate::pages::config_editor::clear_secret_buffers();
         // Invalidate in-flight polls so a late response cannot
         // repopulate the list (or flip auth) after logout.
         self.poll.update_value(|p| {

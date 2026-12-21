@@ -107,6 +107,28 @@ fn badge_429_wait_secs(retry_after_secs: Option<u64>, attempt: u32) -> u64 {
     SCHEDULE[idx]
 }
 
+/// Consecutive ordinary (non-429) badge-discovery failures
+/// required before the owned-games fallback engages. One ordinary
+/// failure is usually transient — Tuesday's badge scrape answered
+/// HTTP 503 right after a reconnect while every discovery before
+/// it had succeeded with zero card drops, and the single failure
+/// threw the bot into blind fallback farming of its whole owned
+/// library. Below this threshold the bot idles on
+/// `GamesPlayedWhileIdle` and retries discovery sooner (see
+/// `TRANSIENT_DISCOVERY_RETRY_MINUTES`); only a sustained run of
+/// failures — a persistently private profile, say, where badge
+/// data is genuinely unobtainable — takes the ASF-parity blind
+/// fallback. A successful discovery resets the count.
+pub const ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD: u32 = 3;
+
+/// Minutes until the next badge discovery while ordinary failures
+/// are still below the fallback threshold: sooner than the normal
+/// FarmingDelay cadence, so a transient failure (an HTTP 503
+/// after a reconnect) is re-read quickly instead of leaving the
+/// bot idling a full FarmingDelay — but never slower than a
+/// FarmingDelay configured below this.
+const TRANSIENT_DISCOVERY_RETRY_MINUTES: u64 = 5;
+
 /// Minutes until the next periodic badge discovery: the normal
 /// FarmingDelay cadence, except after a rate-limited (HTTP 429,
 /// retries exhausted) discovery, where ASF's
@@ -115,6 +137,8 @@ fn badge_429_wait_secs(retry_after_secs: Option<u64>, attempt: u32) -> u64 {
 /// the long block delay rather than re-hitting the limiter one
 /// FarmingDelay later. The block delay never makes discovery MORE
 /// frequent than the normal cadence, even if configured lower.
+/// A transient ordinary failure (below the fallback threshold)
+/// instead retries sooner than the normal cadence.
 /// Ceiling for the adaptive post-429 discovery wait: even a bot
 /// Steam keeps throttling (Tuesday's persistent 429s) retries a
 /// few times a day, so recovery is noticed the same day, while
@@ -124,12 +148,16 @@ pub const MAX_DISCOVERY_DELAY_AFTER_BLOCK_MINUTES: u64 = 360;
 
 pub fn discovery_delay_minutes(
     rate_limited: bool,
+    transient_ordinary_failure: bool,
     farming_delay_minutes: u8,
     min_delay_after_block_minutes: u8,
     consecutive_rate_limits: u32,
 ) -> u64 {
     let normal = u64::from(farming_delay_minutes.max(1));
     if !rate_limited {
+        if transient_ordinary_failure {
+            return normal.min(TRANSIENT_DISCOVERY_RETRY_MINUTES);
+        }
         return normal;
     }
     // MinFarmingDelayAfterBlock is the base wait for the first
@@ -487,12 +515,21 @@ pub struct DiscoveryJob {
     /// work and must not run under the bot mutex (audit-5).
     parental: ParentalHandle,
     /// Lock-free owned-fallback resolver, run by the scrape only
-    /// when discovery fails ordinarily (audit-5: the PICS owned
+    /// when discovery fails ordinarily AND that failure reaches
+    /// the sustained-failure threshold (audit-5: the PICS owned
     /// expansion used to run under the bot mutex in
     /// apply_play_selection). `None` when the client resolves
     /// cheaply in-process (fake): `fallback_snapshot` carries it.
     owned_fallback_source: Option<xrf_steam::OwnedFallbackSource>,
     fallback_snapshot: Option<Vec<u32>>,
+    /// This discovery's ordinary failure would engage the
+    /// owned-games fallback (the consecutive-failure count
+    /// reaches the threshold, no badge data governs, and the
+    /// fallback queue is not resolved yet): only then is the
+    /// owned set worth resolving lock-free. A transient failure
+    /// below the threshold idles and retries instead, so its
+    /// scrape must not spend the PICS expansion at all.
+    resolve_fallback: bool,
     min_delay_after_block_minutes: u8,
     cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -509,7 +546,8 @@ pub struct DiscoveryOutcome {
     pub generation: u64,
     result: BadgeScrapeResult,
     /// Owned-games fallback queue resolved lock-free by the
-    /// scrape when discovery failed ordinarily.
+    /// scrape when discovery failed ordinarily at the sustained-
+    /// failure threshold.
     fallback_ids: Option<Vec<u32>>,
     /// `Some(expiry)` when the scrape never ran because the
     /// account 429 latch was live (audit-6): no new 429 happened,
@@ -939,9 +977,11 @@ impl<C: SteamClient> Bot<C> {
 
     /// Minutes the app loop should wait before the next periodic
     /// badge discovery (see `discovery_delay_minutes`): the long
-    /// MinFarmingDelayAfterBlock wait while rate-limited, the normal
-    /// FarmingDelay cadence otherwise. A successful discovery
-    /// clears the rate-limited state, restoring normal cadence.
+    /// MinFarmingDelayAfterBlock wait while rate-limited, a sooner
+    /// retry while ordinary failures are still transient (below
+    /// the fallback threshold), the normal FarmingDelay cadence
+    /// otherwise. A successful discovery clears both failure
+    /// postures, restoring normal cadence.
     pub fn next_discovery_delay_minutes(&self) -> u64 {
         // Audit-6: a deferred discovery retries when the latch
         // expires. The old path also counted the deferral as a
@@ -956,6 +996,7 @@ impl<C: SteamClient> Bot<C> {
         }
         discovery_delay_minutes(
             self.farming.rate_limited(),
+            self.farming.transient_ordinary_failure(),
             self.farming_delay_minutes,
             self.min_farming_delay_after_block_minutes,
             self.farming.rate_limit_streak(),
@@ -964,10 +1005,17 @@ impl<C: SteamClient> Bot<C> {
 
     /// The current farming queue with real per-game data when badge
     /// discovery ran; otherwise the owned-games fallback (names from PICS,
-    /// zeroed card data — badge data is the only source of card counts).
+    /// zeroed card data — badge data is the only source of card counts),
+    /// but only while the fallback actually governs: a transient
+    /// failure below the threshold (or a rate limit) idles the bot,
+    /// and a fallback queue resolved by an earlier sustained episode
+    /// must not present as the queue then.
     pub fn farming_games(&self) -> Vec<FarmGame> {
         if self.farming.badge_data {
             return self.farming.games.clone();
+        }
+        if !self.farming.fallback_allowed() {
+            return Vec::new();
         }
         let names: std::collections::HashMap<u32, String> =
             self.client.owned_games_cached().into_iter().collect();
@@ -994,8 +1042,32 @@ impl<C: SteamClient> Bot<C> {
     /// (say, a rate limit after an ordinary failure) moves the bot
     /// immediately instead of at some later tick.
     fn note_badge_failure(&mut self, kind: BadgeFailureKind, reason: &str) {
-        xrf_steam::log_line!("badge discovery for {} failed: {reason}", self.name);
         self.farming.note_discovery_failure(kind);
+        // The posture this failure puts the bot in, in the same
+        // line: a transient ordinary failure idles and retries
+        // sooner, a sustained run engages the blind fallback, and
+        // with badge data in hand neither changes what is played.
+        // Without this the log showed the failure and then a
+        // Farming status with no reason connecting the two.
+        let streak = self.farming.ordinary_failure_streak();
+        let threshold = ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD;
+        match kind {
+            BadgeFailureKind::Other if !self.farming.badge_data && streak < threshold => {
+                xrf_steam::log_line!(
+                    "badge discovery for {} failed: {reason} (ordinary failure {streak}/{threshold}: idling on GamesPlayedWhileIdle and retrying badge discovery sooner; owned-games fallback only after {threshold} consecutive ordinary failures)",
+                    self.name
+                );
+            }
+            BadgeFailureKind::Other if !self.farming.badge_data => {
+                xrf_steam::log_line!(
+                    "badge discovery for {} failed: {reason} (ordinary failure {streak}/{threshold}: sustained failure, owned-games fallback engages)",
+                    self.name
+                );
+            }
+            _ => {
+                xrf_steam::log_line!("badge discovery for {} failed: {reason}", self.name);
+            }
+        }
         if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
             self.apply_play_selection();
         }
@@ -1086,8 +1158,9 @@ impl<C: SteamClient> Bot<C> {
     /// Returns false when no web session is available or the scrape
     /// failed — the caller then keeps the previous queue. Every
     /// failure is logged with its reason and recorded on the farmer
-    /// with its kind: an ordinary failure is what allows the
-    /// owned-games fallback to engage, while a rate-limited one
+    /// with its kind: a sustained run of ordinary failures is what
+    /// allows the owned-games fallback to engage (a transient one
+    /// idles and retries sooner), while a rate-limited one
     /// (HTTP 429, retries exhausted) puts the bot in the idle
     /// posture instead.
     pub fn refresh_farming(&mut self) -> bool {
@@ -1318,8 +1391,16 @@ impl<C: SteamClient> Bot<C> {
         // Audit-5: snapshot only. Token remint (network), parental
         // resolution (KDF) and owned-fallback expansion (PICS)
         // all run in the lock-free scrape via these sources.
+        // The owned set is resolved only when this discovery's
+        // ordinary failure would reach the sustained-failure
+        // threshold: a transient failure idles and retries, so
+        // resolving the whole library for it is wasted PICS work
+        // (and arming it is exactly the blind-farming fault).
+        let resolve_fallback = !self.farming.badge_data
+            && !self.farming.fallback_resolved()
+            && self.farming.next_ordinary_failure_engages_fallback();
         let owned_fallback_source = self.client.owned_fallback_source();
-        let fallback_snapshot = if owned_fallback_source.is_none() {
+        let fallback_snapshot = if resolve_fallback && owned_fallback_source.is_none() {
             // Cheap in-process client (fake): snapshot now. The
             // live client always offers the lock-free source.
             let owned = self.client.owned_app_ids();
@@ -1337,6 +1418,7 @@ impl<C: SteamClient> Bot<C> {
             parental: self.parental_handle(),
             owned_fallback_source,
             fallback_snapshot,
+            resolve_fallback,
             min_delay_after_block_minutes: self.min_farming_delay_after_block_minutes,
             cancel_flag: std::sync::Arc::clone(&self.cancel_flag),
         }
@@ -1398,7 +1480,9 @@ impl<C: SteamClient> Bot<C> {
         })();
         // Audit-5: latch/clear the shared account backoff from
         // this outcome, and resolve the owned fallback lock-free
-        // on an ordinary failure (never on 429: idle posture).
+        // on an ordinary failure that reaches the sustained-
+        // failure threshold (never on 429, and never for a
+        // transient failure: both idle instead).
         let mut fallback_ids = None;
         match &result {
             Ok(_) => {
@@ -1423,12 +1507,13 @@ impl<C: SteamClient> Bot<C> {
                     }
                 }
             }
-            Err((BadgeFailureKind::Other, _)) => {
+            Err((BadgeFailureKind::Other, _)) if job.resolve_fallback => {
                 fallback_ids = Some(match &job.owned_fallback_source {
                     Some(source) => source(),
                     None => job.fallback_snapshot.clone().unwrap_or_default(),
                 });
             }
+            Err((BadgeFailureKind::Other, _)) => {}
         }
         DiscoveryOutcome {
             generation: job.generation,
@@ -1464,8 +1549,17 @@ impl<C: SteamClient> Bot<C> {
             Err((kind, reason)) => {
                 // Fallback queue was resolved lock-free by the
                 // scrape (audit-5); arm it before the play
-                // selection runs inside note_badge_failure.
-                if kind == BadgeFailureKind::Other {
+                // selection runs inside note_badge_failure — but
+                // only when this failure reaches the sustained-
+                // failure threshold. A transient failure's ids
+                // (a scrape snapshot taken before the threshold
+                // existed, a hand-built outcome) are discarded:
+                // arming them is what threw Tuesday into blind
+                // farming after one HTTP 503.
+                if kind == BadgeFailureKind::Other
+                    && !self.farming.badge_data
+                    && self.farming.next_ordinary_failure_engages_fallback()
+                {
                     if let Some(ids) = &outcome.fallback_ids {
                         if !self.farming.fallback_resolved() {
                             self.farming.begin_fallback(ids);
@@ -1705,8 +1799,10 @@ impl<C: SteamClient> Bot<C> {
         // stayed true, so the bot farmed the old queue instead of
         // taking the fallback / rate-limit idle posture this
         // session's discovery outcome dictates. Clear queue +
-        // badge_data + failure posture; the 429 streak survives
-        // (a relogon must not reset the backoff).
+        // badge_data + failure posture; the 429 streak and the
+        // ordinary-failure count survive (a relogon must not reset
+        // the backoff, nor erase a sustained-failure run — only a
+        // successful discovery resets either).
         self.farming.reset_for_relogon();
         // Parental resolution is NOT run here (audit-5): the PIN
         // brute-force is KDF work and this runs under the bot
@@ -1716,14 +1812,16 @@ impl<C: SteamClient> Bot<C> {
         // Badge discovery first (real card data) — as a job for the
         // caller to scrape WITHOUT the bot mutex, like the periodic
         // path. finish_start_discovery applies the outcome and the
-        // play selection (owned-games fallback on failure).
+        // play selection (idle on a transient failure, the
+        // owned-games fallback only on a sustained run).
         Ok(Some(self.begin_discovery()))
     }
 
     /// Apply the initial discovery outcome after a split start:
     /// the play selection runs whatever the outcome (a failed
-    /// discovery falls back to the owned-games queue / idle, a
-    /// paused bot idles), unless the outcome is stale — a newer
+    /// discovery idles, or falls back to the owned-games queue
+    /// once failures are sustained; a paused bot idles), unless
+    /// the outcome is stale — a newer
     /// operation (stop, config save, another discovery) owns the
     /// bot then and its own selection stands.
     pub fn finish_start_discovery(&mut self, outcome: DiscoveryOutcome) -> bool {
@@ -1790,15 +1888,29 @@ impl<C: SteamClient> Bot<C> {
                             self.name
                         );
                     }
+                } else if !self.farming.fallback_allowed() {
+                    // Transient ordinary failure: fewer than the
+                    // threshold of consecutive failures since the
+                    // last successful discovery (Tuesday's single
+                    // HTTP 503 after a reconnect, following repeated
+                    // successful zero-drop readings). Card data is
+                    // not proven unobtainable, so the bot idles
+                    // below on GamesPlayedWhileIdle and discovery
+                    // retries sooner — it must not farm the owned
+                    // library blind, not even from a fallback queue
+                    // an earlier sustained episode already resolved.
+                    // The failure line in note_badge_failure
+                    // announces this posture; nothing logs here, so
+                    // repeated evaluations stay quiet.
                 } else if !self.farming.fallback_resolved() {
                     // The fallback exists for one situation only: badge
-                    // discovery genuinely failed this session, so card
-                    // data is unobtainable and the owned games are farmed
-                    // blind (ASF parity). The initial no-data state —
-                    // no discovery has completed yet — never reaches
-                    // this branch and idles below instead: a first
-                    // reading that is merely slow or unlucky must not
-                    // throw the bot into the fallback for the session.
+                    // discovery has failed ordinarily a sustained run
+                    // of times since the last success, so card data is
+                    // unobtainable and the owned games are farmed
+                    // blind (ASF parity for a persistently private
+                    // profile). The initial no-data state — no
+                    // discovery has completed yet — never reaches
+                    // this branch and idles below instead.
                     //
                     // Resolve the owned set once per session (ASF
                     // parity): re-running the full licenses-to-PICS
@@ -1829,7 +1941,7 @@ impl<C: SteamClient> Bot<C> {
                         );
                     }
                 }
-                if !self.farming.rate_limited() && self.farming.has_fallback() {
+                if self.farming.fallback_allowed() && self.farming.has_fallback() {
                     let apps = self.farming.current_apps();
                     self.play_games(apps);
                     self.state = BotState::Farming;
@@ -2038,8 +2150,13 @@ impl<C: SteamClient> Bot<C> {
     pub fn farming_queue(&self) -> Vec<u32> {
         if self.farming.badge_data {
             self.farming.games.iter().map(|g| g.app_id).collect()
-        } else {
+        } else if self.farming.fallback_allowed() {
             self.farming.fallback.clone()
+        } else {
+            // Idling (no discovery yet, a transient failure, or a
+            // rate limit): no queue governs, whatever an earlier
+            // sustained episode resolved.
+            Vec::new()
         }
     }
 
@@ -2095,10 +2212,14 @@ impl<C: SteamClient> Bot<C> {
         self.manual_games = None;
         // Audit-5 Tuesday: RESET must not reset the 429 streak —
         // a persistently throttled account would go straight back
-        // to base-cadence badge walks.
+        // to base-cadence badge walks. The ordinary-failure count
+        // survives for the same reason: only a successful
+        // discovery resets a sustained-failure run.
         let streak = self.farming.rate_limit_streak();
+        let ordinary_streak = self.farming.ordinary_failure_streak();
         self.farming = CardsFarmer::default();
         self.farming.rate_limit_streak = streak;
+        self.farming.ordinary_failure_streak = ordinary_streak;
         self.begin_discovery()
     }
 
@@ -2140,8 +2261,9 @@ impl<C: SteamClient> Bot<C> {
 }
 
 /// Why the latest completed badge discovery failed. The play
-/// selection treats the kinds differently: an ordinary failure arms
-/// the owned-games fallback, while a rate-limited one (Steam
+/// selection treats the kinds differently: a sustained run of
+/// ordinary failures arms the owned-games fallback (a transient
+/// one idles and retries sooner), while a rate-limited one (Steam
 /// throttling the badge scrape itself) puts the bot in the idle
 /// posture instead — farming blind would only pile more requests
 /// onto the limiter.
@@ -2159,24 +2281,42 @@ pub enum BadgeFailureKind {
 /// is played — solo for games past `HoursUntilCardDrops`, batch-boosting
 /// (up to 32 at once, ASF's MaxGamesPlayedConcurrently) for the rest.
 /// Without badge data it falls back to the owned-games queue — but only
-/// once a badge discovery has genuinely failed this session, and only
-/// with an ordinary failure: the initial no-data state (no discovery
-/// completed yet) idles instead, so a slow or unlucky first reading can
-/// never throw the bot into the fallback by accident, and a
-/// rate-limited discovery idles the bot until a later discovery
-/// succeeds.
+/// after a sustained run of ordinary discovery failures since the last
+/// success (see `ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD`): the
+/// initial no-data state (no discovery completed yet) and a transient
+/// failure idle instead, so a slow or unlucky reading — one HTTP 503
+/// after a reconnect — can never throw the bot into blind fallback
+/// farming, and a rate-limited discovery idles the bot until a later
+/// discovery succeeds.
 #[derive(Default)]
 pub struct CardsFarmer {
     games: Vec<FarmGame>,
     badge_data: bool,
     /// The latest completed badge discovery of this session failed,
     /// and why. This — not the mere absence of badge data — is what
-    /// governs the bot while there is no badge data: an ordinary
-    /// failure arms the owned-games fallback, a rate-limited one
-    /// idles the bot. Cleared when a session's farming state
-    /// resets; once a discovery succeeds, `badge_data` takes over
-    /// and this no longer matters.
+    /// governs the bot while there is no badge data: a sustained
+    /// run of ordinary failures arms the owned-games fallback, a
+    /// transient one or a rate-limited one idles the bot. Cleared
+    /// when a session's farming state resets; once a discovery
+    /// succeeds, `badge_data` takes over and this no longer
+    /// matters.
     last_failure: Option<BadgeFailureKind>,
+    /// Consecutive ordinary (non-429) discovery failures since
+    /// the last successful discovery. Below
+    /// `ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD` the failure
+    /// is treated as transient: idle on GamesPlayedWhileIdle and
+    /// retry discovery sooner. At the threshold the owned-games
+    /// fallback engages (ASF parity for card data that is
+    /// genuinely unobtainable). A successful discovery resets
+    /// the count, and so does a rate-limited discovery — the
+    /// threshold is a run of ordinary failures, and Steam
+    /// throttling the scrape is a different posture that idles.
+    /// Deliberately NOT cleared by `reset_fallback`: a relogon or
+    /// RESET must not erase a sustained run (a persistently
+    /// private profile behind a flaky connection would otherwise
+    /// never reach the threshold), exactly like the rate-limit
+    /// streak below.
+    ordinary_failure_streak: u32,
     /// The bot has taken the rate-limited idle posture (and logged
     /// it). Tracked so the posture is announced once per transition
     /// into it, not on every play evaluation.
@@ -2212,9 +2352,12 @@ impl CardsFarmer {
         self.rate_limit_idle = false;
         // A successful discovery ends any failure posture, including
         // the rate-limited one: normal FarmingDelay cadence resumes
-        // instead of the long post-block wait.
+        // instead of the long post-block wait, and the ordinary-
+        // failure count starts over — the next single failure is
+        // transient again, never an instant fallback.
         self.last_failure = None;
         self.rate_limit_streak = 0;
+        self.ordinary_failure_streak = 0;
     }
 
     /// Record a completed-but-failed badge discovery for this
@@ -2225,20 +2368,54 @@ impl CardsFarmer {
         self.last_failure = Some(kind);
         if kind == BadgeFailureKind::RateLimited {
             self.rate_limit_streak = self.rate_limit_streak.saturating_add(1).min(16);
+            // A 429 breaks the ordinary-failure run: the fallback
+            // threshold is consecutive ordinary failures, and the
+            // rate-limited posture idles rather than farming blind.
+            self.ordinary_failure_streak = 0;
         } else {
             self.rate_limit_idle = false;
+            self.ordinary_failure_streak = self.ordinary_failure_streak.saturating_add(1);
         }
     }
 
     /// A discovery deferred by the account latch: rate-limited
     /// posture without a streak step — only a real scrape 429
-    /// advances the doubling (audit-6).
+    /// advances the doubling (audit-6). The ordinary-failure
+    /// count likewise does not move: no scrape ran, so there is
+    /// no new evidence either way.
     fn note_discovery_deferred(&mut self) {
         self.last_failure = Some(BadgeFailureKind::RateLimited);
     }
 
     fn rate_limit_streak(&self) -> u32 {
         self.rate_limit_streak
+    }
+
+    fn ordinary_failure_streak(&self) -> u32 {
+        self.ordinary_failure_streak
+    }
+
+    /// The owned-games fallback may govern: the latest failure is
+    /// ordinary and the consecutive ordinary-failure run has
+    /// reached the sustained-failure threshold.
+    fn fallback_allowed(&self) -> bool {
+        self.last_failure == Some(BadgeFailureKind::Other)
+            && self.ordinary_failure_streak >= ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD
+    }
+
+    /// An ordinary failure is on record but still below the
+    /// fallback threshold: idle and retry discovery sooner.
+    fn transient_ordinary_failure(&self) -> bool {
+        self.last_failure == Some(BadgeFailureKind::Other)
+            && self.ordinary_failure_streak < ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD
+    }
+
+    /// One more ordinary failure would reach the threshold (or
+    /// the run is already past it): that failure engages the
+    /// fallback, so its scrape should resolve the owned set.
+    fn next_ordinary_failure_engages_fallback(&self) -> bool {
+        self.ordinary_failure_streak.saturating_add(1)
+            >= ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD
     }
 
     fn discovery_failed(&self) -> bool {
@@ -2274,7 +2451,7 @@ impl CardsFarmer {
     /// is farmed in turn. Returns true when the window moved and
     /// the play selection should be re-applied.
     fn advance_fallback(&mut self, elapsed: std::time::Duration) -> bool {
-        if self.badge_data || self.fallback.len() <= 32 {
+        if self.badge_data || !self.fallback_allowed() || self.fallback.len() <= 32 {
             return false;
         }
         self.fallback_elapsed += elapsed;
@@ -2299,7 +2476,9 @@ impl CardsFarmer {
 
     /// New session: the owned set is resolved again on first use,
     /// and no discovery has completed yet — the fallback starts
-    /// disarmed until this session's first discovery fails.
+    /// disarmed. The failure streaks deliberately survive (see
+    /// their field docs): only a successful discovery resets a
+    /// sustained-failure run or the 429 backoff.
     fn reset_fallback(&mut self) {
         self.fallback.clear();
         self.fallback_resolved = false;
@@ -2312,8 +2491,9 @@ impl CardsFarmer {
     /// New logon session (audit-8): drop the previous session's
     /// badge queue and badge_data flag as well as the fallback, so
     /// a failed first discovery of THIS session takes the
-    /// fallback / rate-limit posture instead of farming a stale
-    /// queue. The rate-limit streak deliberately survives.
+    /// transient-idle / sustained-fallback / rate-limit posture
+    /// its failure run dictates instead of farming a stale queue.
+    /// The failure streaks deliberately survive.
     fn reset_for_relogon(&mut self) {
         self.games.clear();
         self.badge_data = false;
@@ -2375,7 +2555,7 @@ impl CardsFarmer {
         if self.badge_data {
             self.games.is_empty()
         } else {
-            self.fallback.is_empty()
+            !self.fallback_allowed() || self.fallback.is_empty()
         }
     }
 }
@@ -2445,24 +2625,35 @@ mod tests {
     #[test]
     fn discovery_delay_uses_block_delay_only_while_rate_limited() {
         // Normal cadence when the last discovery was not throttled.
-        assert_eq!(discovery_delay_minutes(false, 15, 60, 0), 15);
-        // Rate-limited: MinFarmingDelayAfterBlock governs.
-        assert_eq!(discovery_delay_minutes(true, 15, 60, 1), 60);
+        assert_eq!(discovery_delay_minutes(false, false, 15, 60, 0), 15);
+        // A transient ordinary failure retries sooner than the
+        // normal cadence, but never slower than a FarmingDelay
+        // already configured below the retry interval.
+        assert_eq!(
+            discovery_delay_minutes(false, true, 15, 60, 0),
+            TRANSIENT_DISCOVERY_RETRY_MINUTES
+        );
+        assert_eq!(discovery_delay_minutes(false, true, 3, 60, 0), 3);
+        // Rate-limited: MinFarmingDelayAfterBlock governs, even if
+        // a transient flag were somehow also set — the 429 posture
+        // always wins over the sooner retry.
+        assert_eq!(discovery_delay_minutes(true, false, 15, 60, 1), 60);
+        assert_eq!(discovery_delay_minutes(true, true, 15, 60, 1), 60);
         // A block delay configured below the normal cadence never
         // makes discovery more frequent than normal.
-        assert_eq!(discovery_delay_minutes(true, 15, 5, 1), 15);
-        assert_eq!(discovery_delay_minutes(true, 15, 0, 1), 15);
+        assert_eq!(discovery_delay_minutes(true, false, 15, 5, 1), 15);
+        assert_eq!(discovery_delay_minutes(true, false, 15, 0, 1), 15);
         // Degenerate FarmingDelay still waits at least a minute.
-        assert_eq!(discovery_delay_minutes(false, 0, 60, 0), 1);
+        assert_eq!(discovery_delay_minutes(false, false, 0, 60, 0), 1);
         // Consecutive 429s double the block wait up to the cap:
         // a persistently throttled bot backs off instead of
         // scraping at a fixed hourly cadence forever.
-        assert_eq!(discovery_delay_minutes(true, 15, 60, 2), 120);
-        assert_eq!(discovery_delay_minutes(true, 15, 60, 3), 240);
-        assert_eq!(discovery_delay_minutes(true, 15, 60, 4), 360);
-        assert_eq!(discovery_delay_minutes(true, 15, 60, 16), 360);
+        assert_eq!(discovery_delay_minutes(true, false, 15, 60, 2), 120);
+        assert_eq!(discovery_delay_minutes(true, false, 15, 60, 3), 240);
+        assert_eq!(discovery_delay_minutes(true, false, 15, 60, 4), 360);
+        assert_eq!(discovery_delay_minutes(true, false, 15, 60, 16), 360);
         // A base above the cap is honored, never shortened.
-        assert_eq!(discovery_delay_minutes(true, 15, 255, 1), 255);
+        assert_eq!(discovery_delay_minutes(true, false, 15, 255, 1), 255);
     }
 
     #[test]
@@ -2593,6 +2784,11 @@ mod tests {
     #[test]
     fn fallback_window_rotates_through_the_owned_list() {
         let mut farmer = CardsFarmer::default();
+        // The fallback governs only after a sustained run of
+        // ordinary failures; rotation follows that posture.
+        for _ in 0..ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD {
+            farmer.note_discovery_failure(BadgeFailureKind::Other);
+        }
         let owned: Vec<u32> = (1..=70).collect();
         assert!(farmer.begin_fallback(&owned));
         assert_eq!(farmer.current_apps(), (1..=32).collect::<Vec<_>>());
@@ -2608,6 +2804,9 @@ mod tests {
         assert_eq!(farmer.current_apps().first(), Some(&1));
         // A queue that fits in one window never rotates.
         let mut small = CardsFarmer::default();
+        for _ in 0..ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD {
+            small.note_discovery_failure(BadgeFailureKind::Other);
+        }
         assert!(small.begin_fallback(&[10, 20]));
         assert!(!small.advance_fallback(FALLBACK_ROTATION * 2));
         assert_eq!(small.current_apps(), vec![10, 20]);
@@ -2651,14 +2850,25 @@ mod tests {
     }
 
     #[test]
-    fn enabled_bot_logs_on_and_farms() {
+    fn enabled_bot_logs_on_and_idles_after_one_failed_discovery() {
+        // The fake web session never materializes, so the logon
+        // discovery fails ordinarily — once. That is transient:
+        // the bot stays Online idling (no idle games configured
+        // here) with a sooner discovery retry, instead of farming
+        // its owned library blind.
         let mut cfg = BotConfig::default();
         cfg.enabled = true;
         cfg.steam_login = Some("example_bot".into());
         cfg.steam_password = Some("placeholder".into());
         let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
         bot.start().unwrap();
-        assert_eq!(bot.state, BotState::Farming);
+        assert_eq!(bot.state, BotState::Online);
+        assert!(bot.played_games().is_empty());
+        assert!(bot.farming_queue().is_empty());
+        assert_eq!(
+            bot.next_discovery_delay_minutes(),
+            TRANSIENT_DISCOVERY_RETRY_MINUTES
+        );
         bot.stop();
         assert_eq!(bot.state, BotState::Stopped);
     }
@@ -2743,9 +2953,11 @@ mod tests {
     #[test]
     fn audit8_relogon_drops_stale_badge_queue_before_failed_discovery() {
         // Previous session farmed 570 from badge data. A relogon
-        // whose first discovery fails ordinarily must take the
-        // fallback posture (730), never the stale badge queue;
-        // a 429 first discovery must idle, also never 570.
+        // whose first discovery fails ordinarily must idle on the
+        // idle games (one failure is transient) and, once failures
+        // are sustained, take the fallback posture (730) — never
+        // the stale badge queue either way; a 429 first discovery
+        // must idle, also never 570.
         let mut cfg = BotConfig::default();
         cfg.enabled = true;
         cfg.steam_login = Some("example_bot".into());
@@ -2763,6 +2975,17 @@ mod tests {
             badge_level: 1,
         }]);
         bot.start().unwrap();
+        // One ordinary failure after the relogon: transient idle,
+        // neither the stale 570 queue nor the blind fallback.
+        assert_eq!(bot.state, BotState::Online);
+        assert!(bot.farming_queue().is_empty());
+        assert_eq!(bot.played_games(), &vec![440]);
+        // Sustained ordinary failures engage the fallback.
+        bot.note_badge_failure(BadgeFailureKind::Other, "HTTP 503");
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        bot.note_badge_failure(BadgeFailureKind::Other, "HTTP 503");
+        assert_eq!(bot.state, BotState::Farming);
         assert_eq!(bot.farming_queue(), vec![730]);
         assert_eq!(bot.played_games(), &vec![730]);
         bot.stop();
@@ -2844,9 +3067,15 @@ mod tests {
         let mut bot = Bot::new("b", cfg, client);
         bot.start().unwrap();
         // The fake web session never materializes, so the start-time
-        // discovery failed genuinely and the fallback engaged — but
-        // 211 (an SDK) and 760 (a Steam-internal app) are owned
-        // without being games: only 730 may be fallback-farmed.
+        // discovery failed ordinarily — once, which is transient:
+        // no fallback yet. Two more consecutive failures make it
+        // sustained and the fallback engages — but 211 (an SDK) and
+        // 760 (a Steam-internal app) are owned without being games:
+        // only 730 may be fallback-farmed.
+        assert_eq!(bot.state, BotState::Online);
+        assert!(bot.farming_queue().is_empty());
+        bot.note_badge_failure(BadgeFailureKind::Other, "no web session");
+        bot.note_badge_failure(BadgeFailureKind::Other, "no web session");
         assert_eq!(bot.state, BotState::Farming);
         assert_eq!(bot.farming_queue(), vec![730]);
         assert_eq!(bot.played_games(), &vec![730]);
@@ -2878,9 +3107,10 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_discovery_failure_still_farms_the_fallback() {
-        // The counterpart posture, unchanged: a genuine non-429
-        // failure arms the games-only fallback exactly as before.
+    fn sustained_ordinary_discovery_failures_farm_the_fallback() {
+        // The ASF-parity posture, gated on persistence: ordinary
+        // failures below the threshold idle on the idle games;
+        // reaching it arms the games-only fallback.
         let mut cfg = BotConfig::default();
         cfg.enabled = true;
         cfg.games_played_while_idle = vec![440];
@@ -2889,11 +3119,99 @@ mod tests {
         };
         let mut bot = Bot::new("b", cfg, client);
         bot.state = BotState::Online;
-        bot.farming.note_discovery_failure(BadgeFailureKind::Other);
-        bot.apply_play_selection();
+        for _ in 1..ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD {
+            bot.note_badge_failure(BadgeFailureKind::Other, "HTTP 503");
+            assert_eq!(bot.state, BotState::Online);
+            assert_eq!(bot.played_games(), &vec![440]);
+            assert!(bot.farming_queue().is_empty());
+        }
+        bot.note_badge_failure(BadgeFailureKind::Other, "HTTP 503");
         assert_eq!(bot.state, BotState::Farming);
         assert_eq!(bot.played_games(), &vec![730]);
         assert_eq!(bot.farming_queue(), vec![730]);
+    }
+
+    #[test]
+    fn one_failure_after_successful_zero_drop_discovery_idles_not_farms() {
+        // Tuesday regression (2026-12-22): repeated badge
+        // discoveries succeeded with zero card drops, the
+        // connection dropped, and the first discovery after the
+        // relogon answered HTTP 503 — one ordinary failure threw
+        // the bot into blind fallback farming of 136 owned games.
+        // Now that failure idles on GamesPlayedWhileIdle with a
+        // sooner discovery retry; only a sustained run engages
+        // the fallback, and a success resets the count.
+        fn fail_discovery(bot: &mut Bot<MixedLibraryClient>, kind: BadgeFailureKind) {
+            let job = bot.begin_discovery();
+            let outcome = DiscoveryOutcome {
+                generation: job.generation,
+                result: Err((kind, "HTTP 503".into())),
+                // Even with the owned set already resolved, a
+                // sub-threshold failure must not arm it.
+                fallback_ids: Some(vec![730]),
+                deferred_until: None,
+            };
+            assert!(!bot.finish_discovery(outcome));
+        }
+
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.games_played_while_idle = vec![440];
+        let client = MixedLibraryClient {
+            inner: FakeSteamClient::default(),
+        };
+        let mut bot = Bot::new("b", cfg, client);
+        bot.set_farming_limits(10, 15, 60);
+        bot.state = BotState::Online;
+        // Successful discovery, zero games with card drops.
+        bot.farming.set_badge_games(Vec::new());
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        // Connection lost + relogon: badge data is dropped, then
+        // the first discovery fails ordinarily (HTTP 503).
+        bot.farming.reset_for_relogon();
+        fail_discovery(&mut bot, BadgeFailureKind::Other);
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+        assert!(!bot.farming.fallback_resolved());
+        assert_eq!(
+            bot.next_discovery_delay_minutes(),
+            TRANSIENT_DISCOVERY_RETRY_MINUTES
+        );
+        // A second consecutive failure is still transient.
+        fail_discovery(&mut bot, BadgeFailureKind::Other);
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+        // The third makes it sustained: the fallback engages and
+        // the cadence returns to the normal FarmingDelay.
+        fail_discovery(&mut bot, BadgeFailureKind::Other);
+        assert_eq!(bot.state, BotState::Farming);
+        assert_eq!(bot.played_games(), &vec![730]);
+        assert_eq!(bot.farming_queue(), vec![730]);
+        assert_eq!(bot.next_discovery_delay_minutes(), 15);
+        // A successful discovery resets the count: after another
+        // relogon, one ordinary failure is transient again.
+        bot.farming.set_badge_games(Vec::new());
+        assert_eq!(bot.farming.ordinary_failure_streak(), 0);
+        bot.apply_play_selection();
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        bot.farming.reset_for_relogon();
+        fail_discovery(&mut bot, BadgeFailureKind::Other);
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+        // A rate-limited discovery still idles under the long
+        // block delay, and breaks the ordinary-failure run.
+        fail_discovery(&mut bot, BadgeFailureKind::RateLimited);
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+        assert_eq!(bot.farming.ordinary_failure_streak(), 0);
+        assert_eq!(bot.next_discovery_delay_minutes(), 60);
     }
 
     #[test]
@@ -2930,9 +3248,11 @@ mod tests {
     #[test]
     fn failure_kind_switch_moves_the_bot_between_idle_and_fallback() {
         // The governing posture is always the latest completed
-        // discovery outcome: an ordinary failure after a rate limit
-        // engages the fallback, and a rate limit after an ordinary
-        // failure leaves the fallback and idles again.
+        // discovery outcome: sustained ordinary failures after a
+        // rate limit engage the fallback, and a rate limit after
+        // that leaves the fallback and idles again — breaking the
+        // ordinary run, so the next single ordinary failure idles
+        // instead of resuming the resolved fallback queue.
         let mut cfg = BotConfig::default();
         cfg.enabled = true;
         cfg.games_played_while_idle = vec![440];
@@ -2941,20 +3261,30 @@ mod tests {
         };
         let mut bot = Bot::new("b", cfg, client);
         bot.state = BotState::Online;
-        bot.farming
-            .note_discovery_failure(BadgeFailureKind::RateLimited);
-        bot.apply_play_selection();
+        bot.note_badge_failure(BadgeFailureKind::RateLimited, "HTTP 429");
         assert_eq!(bot.state, BotState::Online);
         assert_eq!(bot.played_games(), &vec![440]);
-        bot.farming.note_discovery_failure(BadgeFailureKind::Other);
-        bot.apply_play_selection();
+        // One ordinary failure after the rate limit: transient.
+        bot.note_badge_failure(BadgeFailureKind::Other, "HTTP 503");
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+        // Sustained ordinary failures engage the fallback.
+        bot.note_badge_failure(BadgeFailureKind::Other, "HTTP 503");
+        bot.note_badge_failure(BadgeFailureKind::Other, "HTTP 503");
         assert_eq!(bot.state, BotState::Farming);
         assert_eq!(bot.played_games(), &vec![730]);
-        bot.farming
-            .note_discovery_failure(BadgeFailureKind::RateLimited);
-        bot.apply_play_selection();
+        // A rate limit idles again and hides the fallback queue.
+        bot.note_badge_failure(BadgeFailureKind::RateLimited, "HTTP 429");
         assert_eq!(bot.state, BotState::Online);
         assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
+        // The 429 broke the run: one ordinary failure must not
+        // resume blind farming from the resolved queue.
+        bot.note_badge_failure(BadgeFailureKind::Other, "HTTP 503");
+        assert_eq!(bot.state, BotState::Online);
+        assert_eq!(bot.played_games(), &vec![440]);
+        assert!(bot.farming_queue().is_empty());
     }
 
     #[test]
@@ -3554,14 +3884,20 @@ mod tests {
     }
 
     #[test]
-    fn audit5_reset_preserves_rate_limit_streak() {
+    fn audit5_reset_preserves_discovery_failure_streaks() {
         let mut bot = Bot::new("b", BotConfig::default(), FakeSteamClient::default());
         bot.farming
             .note_discovery_failure(BadgeFailureKind::RateLimited);
         bot.farming
             .note_discovery_failure(BadgeFailureKind::RateLimited);
         assert_eq!(bot.farming.rate_limit_streak(), 2);
+        // An ordinary-failure run below the threshold likewise
+        // survives RESET: only a successful discovery resets it.
+        bot.farming.note_discovery_failure(BadgeFailureKind::Other);
+        bot.farming.note_discovery_failure(BadgeFailureKind::Other);
+        assert_eq!(bot.farming.ordinary_failure_streak(), 2);
         let _job = bot.begin_reset();
         assert_eq!(bot.farming.rate_limit_streak(), 2);
+        assert_eq!(bot.farming.ordinary_failure_streak(), 2);
     }
 }

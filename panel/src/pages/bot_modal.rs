@@ -287,9 +287,11 @@ pub fn BotModal(name: String) -> impl IntoView {
     let name_store = state.name;
 
     // A loaded list without this bot means it is gone: close.
+    // Replace, not push, or Back returns to the dead overlay and
+    // this redirect fires again (history trap).
     Effect::new(move |_| {
         if app.bots_loaded.get() && app.bot(&name_store.get_value()).is_none() {
-            app.navigate(Route::Bots);
+            app.navigate_replace(Route::Bots);
         }
     });
     // Clear the start/stop spinner when the target state lands.
@@ -593,7 +595,9 @@ pub fn BotModal(name: String) -> impl IntoView {
                                     / 1000.0)
                                     .ceil()
                                     .max(0.0) as i64;
-                                format!("Clears in {left}s — codes roll every 30s.")
+                                format!(
+                                    "Hidden again in {left}s so a stale code is not left on screen — Steam codes roll every 30s, fetch a fresh one if you need it."
+                                )
                             }}
                         </span>
                         <button type="button" class="button button--ghost button--small"

@@ -133,7 +133,6 @@ fn BotCard(name: String, index: usize) -> impl IntoView {
             )
             href=href
             style=style
-            title=name.clone()
             aria-label=move || {
                 let info = info.get();
                 match info {

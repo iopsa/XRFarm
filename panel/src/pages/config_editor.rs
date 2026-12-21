@@ -1531,6 +1531,13 @@ fn buffer_get(key: &str) -> Option<String> {
     BUFFER_CACHE.with(|cache| cache.borrow().get(key).cloned())
 }
 
+/// Drop every cached control buffer (typed secrets included).
+/// Called on logout: the cache is thread-local and would
+/// otherwise survive into the next login on this tab.
+pub fn clear_secret_buffers() {
+    BUFFER_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
 fn buffer_set(key: &str, value: &str) {
     BUFFER_CACHE.with(|cache| {
         if value.is_empty() {
@@ -2700,6 +2707,33 @@ fn parse_games_search(
     Ok(games)
 }
 
+/// Rebuild the picker model array from the chosen AppIDs while
+/// preserving entries that are not u64 AppIDs (legacy/hand-edited
+/// config: strings, negatives, floats) in place. Dropping them
+/// on the first pick/remove silently rewrote the saved list.
+fn merge_picker_items(raw: &[Value], ids: &[u64]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut emitted: Vec<u64> = Vec::new();
+    for item in raw {
+        match item.as_u64() {
+            Some(id) => {
+                if ids.contains(&id) && !emitted.contains(&id) {
+                    out.push(json!(id));
+                    emitted.push(id);
+                }
+            }
+            None => out.push(item.clone()),
+        }
+    }
+    for id in ids {
+        if !emitted.contains(id) {
+            out.push(json!(id));
+            emitted.push(*id);
+        }
+    }
+    out
+}
+
 #[component]
 fn GamesPicker(
     model: RwSignal<Value>,
@@ -2738,7 +2772,7 @@ fn GamesPicker(
         let _ = search_seq.try_update(|seq| *seq += 1);
     });
 
-    let selected = move || -> Vec<u64> {
+    let raw_items = move || -> Vec<Value> {
         // try_with: async/timer callers may run after the owning
         // page (and its model signal) was disposed.
         model
@@ -2746,16 +2780,25 @@ fn GamesPicker(
                 model
                     .get(&field.get_value().param_name)
                     .and_then(Value::as_array)
-                    .map(|items| items.iter().filter_map(Value::as_u64).collect())
+                    .cloned()
                     .unwrap_or_default()
             })
             .unwrap_or_default()
+    };
+    let selected = move || -> Vec<u64> { raw_items().iter().filter_map(Value::as_u64).collect() };
+    // Saved entries that are not AppIDs: shown, kept on edit,
+    // removable only by their own explicit button.
+    let invalid_items = move || -> Vec<Value> {
+        raw_items()
+            .into_iter()
+            .filter(|item| item.as_u64().is_none())
+            .collect()
     };
     let set_selected = move |ids: Vec<u64>| {
         set_model_value(
             model,
             &field.get_value(),
-            Value::Array(ids.into_iter().map(|id| json!(id)).collect()),
+            Value::Array(merge_picker_items(&raw_items(), &ids)),
             delete_defaults,
             on_change,
         );
@@ -2765,7 +2808,11 @@ fn GamesPicker(
     // then ONE sequential flight for the rest (single-flighted
     // globally), best effort — an unresolvable chip shows AppID.
     {
-        let initial: Vec<u64> = selected().into_iter().take(50).collect();
+        // All selected games, not just the first 50: the rest
+        // used to show bare AppIDs with no explanation. The
+        // flight below is sequential + cached, so this stays
+        // one request at a time.
+        let initial: Vec<u64> = selected();
         let mut missing = Vec::new();
         for app_id in &initial {
             let cached = GAME_NAME_CACHE
@@ -2848,7 +2895,7 @@ fn GamesPicker(
         let mut ids = selected();
         if !ids.contains(&app_id) {
             if let Some(max_items) = field.get_value().max_items {
-                if ids.len() >= max_items {
+                if ids.len() + invalid_items().len() >= max_items {
                     error.set(format!("More than {max_items} items!"));
                     return;
                 }
@@ -3011,7 +3058,51 @@ fn GamesPicker(
                     </span>
                 }
             }).collect_view()}
+            {move || invalid_items().into_iter().map(|item| {
+                let shown = match &item {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                let remove_item = item.clone();
+                view! {
+                    <span class="chip">
+                        {format!("Not an AppID: {shown}")}
+                        <button
+                            type="button"
+                            aria-label=format!("Remove invalid entry {shown}")
+                            on:click=move |_| {
+                                let mut removed = false;
+                                let kept: Vec<Value> = raw_items()
+                                    .into_iter()
+                                    .filter(|existing| {
+                                        if !removed && *existing == remove_item {
+                                            removed = true;
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    })
+                                    .collect();
+                                set_model_value(
+                                    model,
+                                    &field.get_value(),
+                                    Value::Array(kept),
+                                    delete_defaults,
+                                    on_change,
+                                );
+                            }
+                        >
+                            "✕"
+                        </button>
+                    </span>
+                }
+            }).collect_view()}
         </div>
+        {move || (!invalid_items().is_empty()).then(|| view! {
+            <p class="field__error" role="alert">
+                "Some saved entries above are not valid AppIDs. They are kept                  unchanged when you edit this list; remove one with its ✕ if                  it should not be there."
+            </p>
+        })}
         <div class="dropdown">
             <input
                 id=control_id.clone()
@@ -3412,6 +3503,20 @@ mod tests {
         assert!(!pending_text_dirty(&["", "  ", "\t\n"]));
         assert!(pending_text_dirty(&["", " 730 "]));
         assert!(pending_text_dirty(&["76561198000000000", ""]));
+    }
+
+    #[test]
+    fn picker_preserves_non_appid_entries() {
+        let raw = vec![json!(730), json!("legacy"), json!(-1), json!(570)];
+        // Removing 730 and adding 440 keeps the invalid entries.
+        assert_eq!(
+            merge_picker_items(&raw, &[570, 440]),
+            vec![json!("legacy"), json!(-1), json!(570), json!(440)]
+        );
+        assert_eq!(
+            merge_picker_items(&raw, &[]),
+            vec![json!("legacy"), json!(-1)]
+        );
     }
 
     #[test]

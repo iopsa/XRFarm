@@ -438,12 +438,19 @@ pub fn ConfigPage() -> impl IntoView {
         // Generation guard: a slower earlier refresh (or one
         // started before a removal) must never overwrite a newer
         // list or clear a newer error/loading state.
-        let generation = bans_generation.get_value() + 1;
-        bans_generation.set_value(generation);
+        // try_*: a removal finishing after the page unmounted
+        // calls this with disposed signals — that must be a
+        // no-op, not a panic.
+        let Some(generation) = bans_generation.try_update_value(|generation| {
+            *generation += 1;
+            *generation
+        }) else {
+            return;
+        };
         if api::mock_mode() {
-            bans.set(Vec::new());
-            bans_error.set(String::new());
-            bans_loading.set(false);
+            let _ = bans.try_set(Vec::new());
+            let _ = bans_error.try_set(String::new());
+            let _ = bans_loading.try_set(false);
             return;
         }
         if bans_loading.try_get_untracked().is_none() {
@@ -460,18 +467,18 @@ pub fn ConfigPage() -> impl IntoView {
             }
             match outcome {
                 Ok(list) => {
-                    bans.set(list);
-                    bans_error.set(String::new());
+                    let _ = bans.try_set(list);
+                    let _ = bans_error.try_set(String::new());
                 }
                 Err(message) => {
                     // Keep the last known list (labelled stale in
                     // the view); with no list yet this is a plain
                     // error state, distinct from "no banned IPs".
-                    bans_error.set(message.clone());
+                    let _ = bans_error.try_set(message.clone());
                     app.err(message);
                 }
             }
-            bans_loading.set(false);
+            let _ = bans_loading.try_set(false);
         });
     };
     refresh_bans();
@@ -492,12 +499,12 @@ pub fn ConfigPage() -> impl IntoView {
                         Some(ip) => format!("Removed banned IP: {ip}"),
                         None => "Removed all banned IPs".to_string(),
                     });
-                    bans_confirm_all.set(false);
+                    let _ = bans_confirm_all.try_set(false);
                     refresh_bans();
                 }
                 Err(err) => app.err(err.message),
             }
-            bans_removing.set(None);
+            let _ = bans_removing.try_set(None);
         });
     };
 
@@ -549,6 +556,21 @@ pub fn ConfigPage() -> impl IntoView {
 
     let on_save = move |_| {
         if saving.get_untracked() {
+            return;
+        }
+        if pending.any() {
+            // Un-added entry text is not in either model: saving
+            // would silently drop it behind a success toast.
+            app.err(
+                "You typed a list entry but did not add it. Press Add on that field, or clear the text, then Save.",
+            );
+            return;
+        }
+        if xrf_loading.get_untracked() {
+            // The XRF section has not loaded yet: saving now
+            // could only apply UI settings while claiming
+            // "Settings saved!" for the whole page.
+            app.err("XRF config is still loading — wait for it, then Save.");
             return;
         }
         // Validate everything before applying anything: a bad
@@ -1071,12 +1093,12 @@ pub fn ConfigPage() -> impl IntoView {
                 type="button"
                 class="button floating-save"
                 data-magnetic-base="translateX(-50%)"
-                disabled=move || saving.get()
+                disabled=move || saving.get() || xrf_loading.get()
                 on:pointermove=move |ev| magnetic(&ev)
                 on:pointerleave=move |ev| magnetic_reset(&ev)
                 on:click=on_save
             >
-                {move || if saving.get() {
+                {move || if saving.get() || xrf_loading.get() {
                     view! { <span>{icon("spinner")}</span> }.into_any()
                 } else {
                     view! { <span>"Save"</span> }.into_any()

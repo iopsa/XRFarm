@@ -220,6 +220,15 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
         if saving.get_untracked() || loading.get_untracked() || !loaded.get_untracked() {
             return;
         }
+        if pending.any() {
+            // Un-added entry text lives only in the control, not
+            // the model: saving now would silently drop it (and
+            // navigate away on success). Make the user Add/clear.
+            app.err(
+                "You typed a list entry but did not add it. Press Add on that field, or clear the text, then Save.",
+            );
+            return;
+        }
         let name = bot_name.get_value();
         let mut ours = model.get_untracked();
         let new_name = ours

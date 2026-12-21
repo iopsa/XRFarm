@@ -146,6 +146,9 @@ fn extract_config(response: &Value, name: &str) -> Option<Map<String, Value>> {
 #[derive(Clone, Copy, PartialEq)]
 enum GridState {
     Loading,
+    /// First bot load failed: an error with Retry, not
+    /// "Loading bots…" forever.
+    LoadFailed,
     Empty,
     Grid,
 }
@@ -989,6 +992,10 @@ pub fn MassPage() -> impl IntoView {
     let saved_signature = RwSignal::new(String::new());
     let loading_fields = RwSignal::new(false);
     let load_error = RwSignal::new(Option::<String>::None);
+    // Separate from load_error: schema and config load in
+    // parallel, and the config landing must not clear a schema
+    // failure (or vice versa).
+    let schema_error = RwSignal::new(Option::<String>::None);
     let epoch = StoredValue::new(0u64);
     let load_generation = StoredValue::new(0u64);
     // Last loaded bot config, so a schema arriving after the
@@ -1004,7 +1011,9 @@ pub fn MassPage() -> impl IntoView {
     // when their value actually changes.
     let has_selected = Memo::new(move |_| selected.with(|list| !list.is_empty()));
     let grid_state = Memo::new(move |_| {
-        if !app.bots_loaded.get() {
+        if !app.bots_loaded.get() && app.bots_stale.get() {
+            GridState::LoadFailed
+        } else if !app.bots_loaded.get() {
             GridState::Loading
         } else if app.bots.with(|bots| bots.is_empty()) {
             GridState::Empty
@@ -1092,6 +1101,7 @@ pub fn MassPage() -> impl IntoView {
             });
             loaded_for.set(None);
             load_error.set(None);
+            schema_error.set(None);
             loading_fields.set(false);
             return;
         };
@@ -1103,6 +1113,7 @@ pub fn MassPage() -> impl IntoView {
         retry_handled.set_value(retry);
         loading_fields.set(true);
         load_error.set(None);
+        schema_error.set(None);
         let generation = load_generation.get_value() + 1;
         load_generation.set_value(generation);
         let name = first.clone();
@@ -1113,8 +1124,19 @@ pub fn MassPage() -> impl IntoView {
         {
             let name = name.clone();
             leptos::task::spawn_local(async move {
-                let Ok(fields) = load_schema(SchemaKind::Bot).await else {
-                    return;
+                let fields = match load_schema(SchemaKind::Bot).await {
+                    Ok(fields) => fields,
+                    Err(message) => {
+                        // Schema-only properties would silently be
+                        // missing from the editor; surface it with
+                        // the same Retry as a config load failure.
+                        if load_generation.try_get_value() == Some(generation) {
+                            let _ = schema_error.try_set(Some(format!(
+                                "Could not load the config schema: {message}"
+                            )));
+                        }
+                        return;
+                    }
                 };
                 let _ = schema.try_set(fields.clone());
                 // Generation alone decides currency: loaded_for
@@ -1345,6 +1367,22 @@ pub fn MassPage() -> impl IntoView {
                                 }/>
                         </div>
                         {move || match grid_state.get() {
+                            GridState::LoadFailed => view! {
+                                    <div class="empty-note">
+                                        <p role="alert">
+                                            "Could not load the bot list. Check the connection, then retry."
+                                        </p>
+                                        <button type="button" class="button"
+                                            on:click=move |_| {
+                                                leptos::task::spawn_local(async move {
+                                                    app.refresh_bots().await;
+                                                });
+                                            }>
+                                            "Retry"
+                                        </button>
+                                    </div>
+                                }
+                                .into_any(),
                             GridState::Loading => view! {
                                     <p class="empty-note">
                                         {ui::icon("spinner")} " Loading bots…"
@@ -1493,7 +1531,7 @@ pub fn MassPage() -> impl IntoView {
                                     {ui::icon("spinner")} " Loading config fields…"
                                 </p>
                             })}
-                            {move || load_error.get().map(|message| view! {
+                            {move || load_error.get().or_else(|| schema_error.get()).map(|message| view! {
                                 <div class="card">
                                     <h3 class="card__title">"Could not load the Mass Editor"</h3>
                                     <p class="card__desc">{message}</p>
@@ -1502,6 +1540,7 @@ pub fn MassPage() -> impl IntoView {
                                             class="button button--small button--ghost"
                                             on:click=move |_| {
                                                 load_error.set(None);
+                                                schema_error.set(None);
                                                 loaded_for.set(None);
                                                 retry_counter.update(|count| *count += 1);
                                             }>

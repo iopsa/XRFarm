@@ -87,11 +87,13 @@ async fn sleep_ms(ms: i32) {
 }
 
 /// Close a bot modal back to Bots once a loaded list proves the bot
-/// does not exist (deep link / just deleted).
+/// does not exist (deep link / just deleted). Replace, not push:
+/// pushing left the dead overlay route in history, so Back
+/// returned to it and the redirect fired again (history trap).
 fn missing_bot_redirect(app: AppState, name: StoredValue<String>) {
     Effect::new(move |_| {
         if app.bots_loaded.get() && app.bot(&name.get_value()).is_none() {
-            app.navigate(Route::Bots);
+            app.navigate_replace(Route::Bots);
         }
     });
 }
@@ -1050,8 +1052,8 @@ pub fn CreateBot() -> impl IntoView {
                                     })
                                 });
                             if let Some(problem) = problem {
-                                error.set(Some(problem.clone()));
-                                app.err(problem);
+                                // Inline only: toast + inline said it twice.
+                                error.set(Some(problem));
                                 return;
                             }
                             error.set(None);
@@ -1159,7 +1161,7 @@ pub fn CopyBot(name: String) -> impl IntoView {
     view! {
         {move || match phase.get() {
             Phase::Creating { name: bot_name, config, connect } => view! {
-                <ConnectBot title="Create new bot" name=bot_name config=config
+                <ConnectBot title="Copy bot" name=bot_name config=config
                     connect=connect
                     close_route=Route::Bot(source.get_value())
                     expected_route=Route::BotCopy(source.get_value())
@@ -1168,7 +1170,7 @@ pub fn CopyBot(name: String) -> impl IntoView {
             Phase::Form => view! {
                 <ui::Modal wide=false label="Copy bot" on_close=close>
                     <div class="modal-form">
-                        <h3>"Create new bot"</h3>
+                        <h3>"Copy bot"</h3>
                         <p class="modal-form__sub">
                             {format!("Config based on bot: {}", source.get_value())}
                         </p>
@@ -1198,14 +1200,13 @@ pub fn CopyBot(name: String) -> impl IntoView {
                                 })
                             });
                             if let Some(problem) = problem {
-                                error.set(Some(problem.clone()));
-                                app.err(problem);
+                                error.set(Some(problem));
                                 return;
                             }
                             let Some(source_bot) = app.bot(&source.get_value()) else {
-                                let problem = "The source bot no longer exists".to_string();
-                                error.set(Some(problem.clone()));
-                                app.err(problem);
+                                error.set(Some(
+                                    "The source bot no longer exists".to_string(),
+                                ));
                                 return;
                             };
                             if let Some(other) = same_account.get_untracked() {
@@ -1312,7 +1313,7 @@ pub fn CopyBot(name: String) -> impl IntoView {
                                 <button type="submit" class="button"
                                     on:pointermove=move |ev| ui::magnetic(&ev)
                                     on:pointerleave=move |ev| ui::magnetic_reset(&ev)>
-                                    "Create"
+                                    "Copy bot"
                                 </button>
                             </div>
                         </form>
@@ -1490,17 +1491,14 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
                         return;
                     }
                     if !type_matches.get_untracked() {
-                        let problem =
-                            "This bot is no longer waiting for this input.".to_string();
-                        error.set(Some(problem.clone()));
-                        app.err(problem);
+                        error.set(Some(
+                            "This bot is no longer waiting for this input.".to_string(),
+                        ));
                         return;
                     }
                     let value = code.get_untracked();
                     if value.is_empty() {
-                        let problem = input_no_code(kind);
-                        error.set(Some(problem.clone()));
-                        app.err(problem);
+                        error.set(Some(input_no_code(kind)));
                         return;
                     }
                     submitting.set(true);
@@ -1514,7 +1512,10 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
                             30_000,
                         )
                         .await;
-                        code.set(String::new());
+                        // try_set: the modal may have closed (missing-bot
+                        // redirect / navigation) while awaiting; a plain
+                        // set on the disposed signal panics.
+                        let _ = code.try_set(String::new());
                         match result {
                             Ok(_) => {
                                 match api::bot_action(&bot_name, "start", Some(json!({})))
@@ -1522,7 +1523,7 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
                                 {
                                     Ok(message) => {
                                         app.refresh_bots().await;
-                                        submitting.set(false);
+                                        let _ = submitting.try_set(false);
                                         app.ok(if message.trim().is_empty() {
                                             "Input submitted".to_string()
                                         } else {
@@ -1536,16 +1537,14 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
                                     }
                                     Err(err) => {
                                         app.refresh_bots().await;
-                                        submitting.set(false);
-                                        error.set(Some(err.message.clone()));
-                                        app.err(err.message);
+                                        let _ = submitting.try_set(false);
+                                        let _ = error.try_set(Some(err.message));
                                     }
                                 }
                             }
                             Err(err) => {
-                                submitting.set(false);
-                                error.set(Some(err.message.clone()));
-                                app.err(err.message);
+                                let _ = submitting.try_set(false);
+                                let _ = error.try_set(Some(err.message));
                             }
                         }
                     });
@@ -1669,12 +1668,17 @@ fn trim_separators(text: &str) -> String {
         .to_string()
 }
 
+/// Pasted-key parse cap; the view warns when a paste exceeds it
+/// instead of silently dropping the tail.
+const MAX_PASTE_BYTES: usize = 200_000;
+
 /// Parse pasted keys, pairing each with a game name on the same or
 /// the neighbouring line; a bare key names itself. First wins on
 /// duplicates.
+
 fn parse_keys(input: &str) -> KeyEntries {
     // Bound pasted input so a huge paste cannot wedge parsing.
-    let mut cap = input.len().min(200_000);
+    let mut cap = input.len().min(MAX_PASTE_BYTES);
     while cap > 0 && !input.is_char_boundary(cap) {
         cap -= 1;
     }
@@ -1849,11 +1853,20 @@ impl BgrState {
         }
         // The POST replaces the whole queue server-side, so merge
         // with the currently queued keys instead of wiping them.
+        // Only keys not already queued count as added: reporting
+        // every pasted key overstated duplicates as new.
         let mut merged = self.unused.get_untracked();
+        let mut added_keys: KeyEntries = Vec::new();
         for (key, name) in &new_keys {
             if !merged.iter().any(|(existing, _)| existing == key) {
                 merged.push((key.clone(), name.clone()));
+                added_keys.push((key.clone(), name.clone()));
             }
+        }
+        if added_keys.is_empty() {
+            self.app
+                .ok("Those keys are already in the background redeemer queue");
+            return;
         }
         let mut map = Map::new();
         for (key, name) in &merged {
@@ -1879,7 +1892,7 @@ impl BgrState {
                     let entry = entry.get("Result").cloned().unwrap_or(entry);
                     let returned = entries_from_map(Some(&entry));
                     let _ = self.activated.try_set(if returned.is_empty() {
-                        new_keys.clone()
+                        added_keys.clone()
                     } else {
                         returned
                     });
@@ -1887,8 +1900,8 @@ impl BgrState {
                     let _ = self.confirm_clear.try_set(false);
                     self.app.ok(format!(
                         "{} {} added to the background redeemer",
-                        new_keys.len(),
-                        if new_keys.len() == 1 { "key" } else { "keys" }
+                        added_keys.len(),
+                        if added_keys.len() == 1 { "key" } else { "keys" }
                     ));
                     self.load();
                     self.app.refresh_bots().await;
@@ -1961,11 +1974,8 @@ pub fn BgrPage(name: String) -> impl IntoView {
                         bot.bgr_count
                     )
                 };
-                if bot.connected {
-                    format!("{text}..")
-                } else {
-                    text
-                }
+                // `text` already ends with a period.
+                text
             })
         })
     });
@@ -2051,6 +2061,12 @@ pub fn BgrPage(name: String) -> impl IntoView {
                             let count = parsed_count.get();
                             Some(view! {
                                 <p class="field__help">
+                                    {if text.len() > MAX_PASTE_BYTES {
+                                        "Paste is larger than 200 KB: only the first                                          200 KB will be read, so split it and add the                                          rest separately. "
+                                            .to_string()
+                                    } else {
+                                        String::new()
+                                    }}
                                     {if count == 0 {
                                         "No game keys detected".to_string()
                                     } else if count == 1 {
