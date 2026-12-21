@@ -193,14 +193,14 @@ pub fn SetupPage() -> impl IntoView {
                         view! { "LogIn" }.into_any()
                     }}
                 </button>
-                <p class="setup__subtitle" style="margin:1.2em 0 0">
-                    "XinuRustyFarm"
+                <p class="setup__version">
                     {move || {
                         let version = app.xrf.get().version;
+                        let version = version.trim().trim_start_matches('v');
                         if version.is_empty() {
                             String::new()
                         } else {
-                            format!(" · XRF {version}")
+                            format!("XRF v{version}")
                         }
                     }}
                 </p>
