@@ -381,7 +381,9 @@ pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
 /// Magnetic pull toward the cursor for primary buttons (desktop).
 /// No-op under reduced-motion.
 pub fn magnetic(ev: &web_sys::PointerEvent) {
-    if prefers_reduced_motion() {
+    // Mouse only, like the other hover effects: a touch drag
+    // would leave the transform stuck (no pointerleave follows).
+    if prefers_reduced_motion() || ev.pointer_type() != "mouse" {
         return;
     }
     let Some(target) = ev.current_target() else {

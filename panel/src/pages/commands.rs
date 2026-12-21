@@ -185,8 +185,9 @@ pub fn CommandsPage() -> impl IntoView {
 
     let next_id = StoredValue::new(1u64);
     let make_line = move |command: bool, text: String| {
-        let id = next_id.get_value();
-        next_id.set_value(id + 1);
+        // try_*: a queued command may run after unmount.
+        let id = next_id.try_get_value().unwrap_or(0);
+        let _ = next_id.try_set_value(id + 1);
         TermLine {
             id,
             command,

@@ -194,8 +194,9 @@ struct Ctx {
 
 impl Ctx {
     fn make_entry(&self, raw: String) -> LogEntry {
-        let id = self.next_id.get_value();
-        self.next_id.set_value(id + 1);
+        // try_*: a history fetch may land after unmount.
+        let id = self.next_id.try_get_value().unwrap_or(0);
+        let _ = self.next_id.try_set_value(id + 1);
         parse_entry(id, raw)
     }
 

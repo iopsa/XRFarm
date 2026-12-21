@@ -3,3 +3,7 @@
 # Trunk already emits modulepreload/preload for the JS/WASM.)
 [build]
 minify = "always"
+# SRI on the modulepreload breaks the inline module import
+# (different integrity metadata): console error on every load
+# and the preload is wasted. Same-origin bundle, no SRI.
+no_sri = true

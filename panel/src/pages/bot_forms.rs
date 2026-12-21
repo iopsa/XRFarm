@@ -800,7 +800,13 @@ pub fn CreateBot() -> impl IntoView {
     register_dirty(
         app,
         Memo::new(move |_| {
-            !name.get().is_empty() || !login.get().is_empty() || !password.get().is_empty()
+            // Only the form phase is unsaved work: during Creating,
+            // Cancel/Close must not trip the guard (the half-made
+            // bot is rolled back server-side instead).
+            phase.get() == Phase::Form
+                && (!name.get().is_empty()
+                    || !login.get().is_empty()
+                    || !password.get().is_empty())
         }),
     );
 
@@ -917,7 +923,10 @@ pub fn CopyBot(name: String) -> impl IntoView {
     register_dirty(
         app,
         Memo::new(move |_| {
-            !new_name.get().is_empty() || !login.get().is_empty() || !password.get().is_empty()
+            phase.get() == Phase::Form
+                && (!new_name.get().is_empty()
+                    || !login.get().is_empty()
+                    || !password.get().is_empty())
         }),
     );
 
@@ -1164,12 +1173,15 @@ pub fn DeleteBot(name: String) -> impl IntoView {
                                     bots.retain(|bot| bot.name != bot_name)
                                 });
                                 app.refresh_bots().await;
-                                deleting.set(false);
+                                // try_set: the missing-bot redirect
+                                // may have unmounted this page while
+                                // refreshing (disposed signal).
+                                let _ = deleting.try_set(false);
                                 app.ok(format!("Bot {bot_name} deleted"));
                                 app.navigate_replace(Route::Bots);
                             }
                             Err(err) => {
-                                deleting.set(false);
+                                let _ = deleting.try_set(false);
                                 app.err(err.message);
                             }
                         }
@@ -1655,7 +1667,7 @@ impl BgrState {
                 api::ACTION_TIMEOUT_MS,
             )
             .await;
-            self.busy.set(false);
+            let _ = self.busy.try_set(false);
             match result {
                 Ok(value) => {
                     // Activated keys come back as a map on some
@@ -1693,7 +1705,7 @@ impl BgrState {
             let name = self.name.get_value();
             let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
             let result = api::del_with_timeout(&path, api::ACTION_TIMEOUT_MS).await;
-            self.busy.set(false);
+            let _ = self.busy.try_set(false);
             self.confirm_clear.set(false);
             match result {
                 Ok(_) => {

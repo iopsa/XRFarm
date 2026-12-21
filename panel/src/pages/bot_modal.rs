@@ -63,7 +63,8 @@ impl ModalState {
             };
             let result = api::bot_action(&name, action, Some(body)).await;
             self.app.refresh_bots().await;
-            self.busy.set(false);
+            // try_set: modal may have closed during the request.
+            let _ = self.busy.try_set(false);
             match result {
                 Ok(message) => {
                     let text = if message.trim().is_empty() {
@@ -95,7 +96,7 @@ impl ModalState {
                     }
                 }
                 Err(err) => {
-                    self.pending_target.set(None);
+                    let _ = self.pending_target.try_set(None);
                     self.app.err(err.message);
                 }
             }

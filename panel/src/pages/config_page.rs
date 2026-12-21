@@ -352,7 +352,7 @@ pub fn ConfigPage() -> impl IntoView {
             } else {
                 api::get_with_timeout("xrf", 30_000).await
             };
-            if xrf_load_generation.get_value() != generation {
+            if xrf_load_generation.try_get_value() != Some(generation) {
                 return;
             }
             match (schema_result, config_result) {
@@ -537,12 +537,13 @@ pub fn ConfigPage() -> impl IntoView {
                 xrf_editor_key,
             )
             .await;
-            saving.set(false);
+            let _ = saving.try_set(false);
             match outcome {
                 GlobalOutcome::NoChanges => {
-                    // Rebase so the dirty marker clears: the
-                    // server already holds exactly these values.
-                    xrf_snapshot.set(xrf_model.get_untracked());
+                    // Rebase to the submitted model (ours), not
+                    // the live one: edits during save stay dirty.
+                    let _ = xrf_snapshot.try_set(ours.clone());
+                    let _ = xrf_conflict.try_set(false);
                     app.ok("Settings saved!");
                 }
                 GlobalOutcome::Conflict(fields) => {
@@ -550,13 +551,14 @@ pub fn ConfigPage() -> impl IntoView {
                         "XRF config was changed elsewhere ({}). Reload it to see the current values; your XRF edits will be discarded. UI settings were saved.",
                         fields.join(", ")
                     ));
-                    xrf_conflict.set(true);
+                    let _ = xrf_conflict.try_set(true);
                 }
                 GlobalOutcome::Saved {
                     password_changed,
                     password_cleared,
                 } => {
                     let _ = xrf_snapshot.try_set(ours.clone());
+                    let _ = xrf_conflict.try_set(false);
                     app.refresh_xrf().await;
                     app.ok(if password_cleared {
                         "Settings and XRF config saved! The IPC password was cleared — the panel now only answers local requests."

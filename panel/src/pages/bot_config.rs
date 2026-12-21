@@ -143,7 +143,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             } else {
                 api::get_with_timeout(&format!("bot/{}", api::encode(&name)), 30_000).await
             };
-            if load_generation.get_value() != generation {
+            if load_generation.try_get_value() != Some(generation) {
                 return;
             }
             match (schema_result, config_result) {
@@ -269,11 +269,11 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             let still_here = app.route.get_untracked() == Route::BotConfig(name.clone());
             match result {
                 SaveOutcome::NoChanges => {
-                    // Rebase: server already holds these values,
-                    // so the unsaved marker must clear.
-                    if let Some(current) = model.try_get_untracked() {
-                        let _ = snapshot.try_set(current);
-                    }
+                    // Rebase to the model as submitted (ours),
+                    // not the live model: edits made while saving
+                    // are still unsaved and must stay dirty.
+                    let _ = snapshot.try_set(ours.clone());
+                    let _ = pending_reload.try_set(false);
                     app.ok("You did not make any changes!");
                 }
                 SaveOutcome::Conflict(fields) => {
@@ -304,6 +304,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                         // Edited again while saving: stay open, the
                         // new edits are still unsaved.
                         let _ = snapshot.try_set(ours.clone());
+                        let _ = pending_reload.try_set(false);
                         app.ok("Bot config saved!");
                     }
                 }

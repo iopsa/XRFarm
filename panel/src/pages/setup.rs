@@ -74,7 +74,8 @@ pub fn SetupPage() -> impl IntoView {
                     api::set_password(Some(typed));
                     api::probe_status().await
                 };
-            busy.set(false);
+            // try_set: popstate may have disposed this page.
+            let _ = busy.try_set(false);
             match status {
                 AuthStatus::Authenticated => {
                     // Persist this login until manual logout. Only
@@ -105,7 +106,8 @@ pub fn SetupPage() -> impl IntoView {
                 }
                 AuthStatus::Unauthorized => {
                     api::set_password(None);
-                    password.set(String::new());
+                    let _ = password.try_set(String::new());
+                    let _ = show_password.try_set(false);
                     app.auth.set(Some(AuthStatus::Unauthorized));
                     error.set(Some(
                         "Invalid password! Repeated failures temporarily ban this address."

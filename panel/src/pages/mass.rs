@@ -2,8 +2,10 @@
 //! tick the config fields to apply, edit their values, and the
 //! checked fields are merged over each selected bot's own fresh
 //! config. Unchecked fields are never touched. The field list is
-//! schema-less: keys and value types come from the first selected
-//! bot's config, grouped by the same categories as the previous panel.
+//! the union of the first selected bot's config keys and the bot
+//! schema (a sparse config must not hide properties), grouped by
+//! the same categories as the previous panel. The schema loads in
+//! parallel and never blocks the fields from appearing.
 
 use crate::api;
 use crate::pages::bots::{chip_text, BotAvatar};
@@ -148,27 +150,57 @@ enum GridState {
     Grid,
 }
 
-fn build_drafts(config: &Map<String, Value>, epoch: u64, schema_order: &[String]) -> Vec<Draft> {
+/// Empty value for a schema field the bot config does not carry
+/// (sparse config): the editor must still offer the property,
+/// starting from the schema default / kind-empty value. Only a
+/// ticked Apply ever writes it, so showing it is safe.
+fn schema_empty(field: &FieldSchema) -> Value {
+    if let Some(default) = &field.default {
+        return default.clone();
+    }
+    match &field.kind {
+        FieldKind::Boolean => json!(false),
+        FieldKind::Number { .. } | FieldKind::Flag { .. } => json!(0),
+        FieldKind::Enum { values } => values
+            .first()
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| json!(0)),
+        FieldKind::List { .. } | FieldKind::HashSet { .. } => json!([]),
+        FieldKind::Dictionary { .. } => json!({}),
+        FieldKind::Text | FieldKind::UInt64 | FieldKind::Unknown => Value::Null,
+    }
+}
+
+fn build_drafts(config: &Map<String, Value>, epoch: u64, schema: &[FieldSchema]) -> Vec<Draft> {
+    // Field list = config keys ∪ schema fields. A sparse bot
+    // config (only explicitly-set keys) must not hide the rest
+    // of the properties — that left the editor nearly empty.
+    let known = |key: &str| {
+        config.contains_key(key) || schema.iter().any(|field| field.param == key)
+    };
     let mut ordered: Vec<String> = Vec::new();
     for (_, _, fields) in CATEGORIES {
         for field in *fields {
-            if config.contains_key(*field) && !ordered.iter().any(|key| key == field) {
+            if known(field) && !ordered.iter().any(|key| key == field) {
                 ordered.push(field.to_string());
             }
         }
     }
     let mut rest: Vec<String> = config
         .keys()
-        .filter(|key| !ordered.contains(key))
         .cloned()
+        .chain(schema.iter().map(|field| field.param.clone()))
+        .filter(|key| !ordered.contains(key))
         .collect();
+    rest.sort();
+    rest.dedup();
     // Schema order for the rest (the editor's field order), then
     // alphabetical for anything the schema does not know.
     rest.sort_by(|a, b| {
         let rank = |key: &String| {
-            schema_order
+            schema
                 .iter()
-                .position(|param| param == key)
+                .position(|field| &field.param == key)
                 .unwrap_or(usize::MAX)
         };
         rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
@@ -184,8 +216,12 @@ fn build_drafts(config: &Map<String, Value>, epoch: u64, schema_order: &[String]
             // write to the others.
             let value = if KEEP_UNCHANGED.contains(&key.as_str()) {
                 json!("")
+            } else if let Some(value) = config.get(&key) {
+                value.clone()
+            } else if let Some(field) = schema.iter().find(|field| field.param == key) {
+                schema_empty(field)
             } else {
-                config.get(&key).cloned().unwrap_or(Value::Null)
+                Value::Null
             };
             Draft {
                 original: value.clone(),
@@ -955,6 +991,9 @@ pub fn MassPage() -> impl IntoView {
     let load_error = RwSignal::new(Option::<String>::None);
     let epoch = StoredValue::new(0u64);
     let load_generation = StoredValue::new(0u64);
+    // Last loaded bot config, so a schema arriving after the
+    // fields can add schema-only properties without a refetch.
+    let last_config = StoredValue::new(Option::<Map<String, Value>>::None);
     let results = RwSignal::new(Vec::<(String, bool, String)>::new());
     // Memos gate every subtree below: refresh_bots sets
     // bots_loaded=true and replaces the bot list on each poll,
@@ -1067,8 +1106,35 @@ pub fn MassPage() -> impl IntoView {
         let generation = load_generation.get_value() + 1;
         load_generation.set_value(generation);
         let name = first.clone();
+        // Schema loads in parallel, never blocking the fields:
+        // the swagger fetch can take seconds (30s timeout), and
+        // awaiting it first left the properties blank meanwhile.
+        // When it lands, schema-only properties are merged in.
+        {
+            let name = name.clone();
+            leptos::task::spawn_local(async move {
+                let Ok(fields) = load_schema(SchemaKind::Bot).await else {
+                    return;
+                };
+                let _ = schema.try_set(fields.clone());
+                // Generation alone decides currency: loaded_for
+                // is set a beat after last_config, and requiring
+                // it here could skip the merge in that window.
+                let _ = &name;
+                if load_generation.try_get_value() != Some(generation) {
+                    return;
+                }
+                let Some(config) = last_config.try_get_value().flatten() else {
+                    return;
+                };
+                let next_epoch = epoch.try_get_value().unwrap_or(0) + 1;
+                let _ = epoch.try_set_value(next_epoch);
+                let fresh = build_drafts(&config, next_epoch, &fields);
+                let old = drafts.try_get_untracked().unwrap_or_default();
+                let _ = drafts.try_set(merge_drafts(old, fresh));
+            });
+        }
         leptos::task::spawn_local(async move {
-            let schema_result = load_schema(SchemaKind::Bot).await;
             let fetched =
                 api::get_with_timeout(&format!("bot/{}", api::encode(&name)), 30_000).await;
             if load_generation.try_get_value() != Some(generation)
@@ -1081,9 +1147,6 @@ pub fn MassPage() -> impl IntoView {
                 return; // stale: a newer first-selected bot owns the page
             }
             let _ = loading_fields.try_set(false);
-            if let Ok(fields) = schema_result {
-                let _ = schema.try_set(fields);
-            }
             let config = match &fetched {
                 Ok(response) => extract_config(response, &name),
                 Err(_) => None,
@@ -1094,15 +1157,11 @@ pub fn MassPage() -> impl IntoView {
             });
             match config {
                 Some(config) => {
+                    let _ = last_config.try_set_value(Some(config.clone()));
                     let next_epoch = epoch.try_get_value().unwrap_or(0) + 1;
                     let _ = epoch.try_set_value(next_epoch);
-                    let order: Vec<String> = schema
-                        .try_get_untracked()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|field| field.param.clone())
-                        .collect();
-                    let fresh = build_drafts(&config, next_epoch, &order);
+                    let fields = schema.try_get_untracked().unwrap_or_default();
+                    let fresh = build_drafts(&config, next_epoch, &fields);
                     let old = drafts.try_get_untracked().unwrap_or_default();
                     let merged = merge_drafts(old, fresh);
                     // Errors for fields that refreshed untouched
@@ -1837,6 +1896,34 @@ mod tests {
         assert!(hours.apply);
         let enabled = merged.iter().find(|draft| draft.key == "Enabled").unwrap();
         assert_eq!(enabled.value, json!(false));
+    }
+
+    #[test]
+    fn sparse_config_still_offers_schema_properties() {
+        // Regression: a bot config carrying only set keys left
+        // the Mass Editor with almost no properties to edit.
+        let config: Map<String, Value> =
+            serde_json::from_value(json!({"Enabled": true, "SteamLogin": "friday"})).unwrap();
+        let schema = vec![
+            FieldSchema::boolean("Enabled", "Enabled", "", false),
+            FieldSchema::boolean("AcceptGifts", "AcceptGifts", "", false),
+            FieldSchema::enumeration(
+                "OnlineStatus",
+                "OnlineStatus",
+                "",
+                vec![("Online".to_string(), json!(1))],
+                json!(1),
+            ),
+        ];
+        let drafts = build_drafts(&config, 1, &schema);
+        let keys: Vec<&str> = drafts.iter().map(|draft| draft.key.as_str()).collect();
+        assert!(keys.contains(&"Enabled"), "{keys:?}");
+        assert!(keys.contains(&"AcceptGifts"), "{keys:?}");
+        assert!(keys.contains(&"OnlineStatus"), "{keys:?}");
+        assert!(!keys.contains(&"SteamLogin"), "identity stays hidden");
+        let gifts = drafts.iter().find(|draft| draft.key == "AcceptGifts").unwrap();
+        assert_eq!(gifts.value, json!(false));
+        assert!(!gifts.apply, "schema-only fields start unticked");
     }
 
     #[test]
