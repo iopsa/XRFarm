@@ -6,6 +6,8 @@ members = [
     "crates/xrf-commands",
     "crates/xrf-ipc",
     "crates/xrf-steam",
+    "crates/protocol",
+    "crates/protocol-protos",
     "app/xrfarm",
 ]
 
@@ -18,7 +20,3 @@ version = "0.2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[patch.crates-io]
-# steamkit-rs 1.0.2 does not compile on Linux: its Windows/macOS machine-info
-# providers are not cfg-gated. Vendored copy gates them; nothing else changed.
-steamkit-rs = { path = "vendor/steamkit-rs" }

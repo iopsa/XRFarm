@@ -207,16 +207,21 @@ Run the backend tests with `cargo test --workspace`.
 
 ## License and credits
 
-Xinu Rusty Farm is licensed under the [MIT License](LICENSE) —
-Copyright (c) 2026 Viko.
+XRFarm stands on its own as a standalone project under the
+[MIT License](LICENSE) — Copyright (c) 2026 Viko.
 
 XRFarm is inspired by [ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm)
 (Apache-2.0) and its web interface
 [ASF-ui](https://github.com/JustArchiNET/ASF-ui), whose behaviour and design
 served as the specification for this rewrite; no ASF or ASF-ui code is copied.
-The entire repository — backend and panel — is MIT. The one exception is the
-vendored `vendor/steamkit-rs` crate, which keeps its own license
-(see `vendor/steamkit-rs/LICENSE`).
+There is no separate license exception in this repository: the backend, the
+panel, and the internal Steam protocol crates under `crates/protocol` and
+`crates/protocol-protos` are all distributed under MIT. Those protocol
+crates are based on [steamkit-rs](https://github.com/CottonIndustries/steamkit-rs)
+v1.1.1 (itself a Rust port of SteamKit2) and are redistributed under MIT
+with upstream permission; see `crates/protocol/LICENSE` and
+`crates/protocol-protos/LICENSE`. Third-party dependencies fetched from
+crates.io retain their own licenses.
 
 ## Disclaimer
 

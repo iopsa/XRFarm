@@ -1,0 +1,37 @@
+[package]
+name = "xrf-protocol-protos"
+description = "Steam protobuf message and enum types for XRFarm (based on steamkit-rs-protos)."
+version = "1.1.1"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+readme = "README.md"
+keywords = ["steam", "protobuf", "valve"]
+categories = ["api-bindings"]
+
+[lib]
+name = "steamkit_protos"
+
+# The `steam` and `gc` messages are always built. Each of the others is a
+# large generated module of its own; XRFarm needs none of them, so they
+# are opt-in only (building them all takes several GB of RAM).
+[features]
+default = []
+csgo = []
+dota2 = []
+tf2 = []
+deadlock = []
+webui = []
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+prost = "0.14"
+prost-types = "0.14"
+
+[build-dependencies]
+prost = "0.14"
+prost-build = "0.14"
+prost-types = "0.14"
+protoc-bin-vendored = "3"

@@ -3100,7 +3100,7 @@ fn client_os_type() -> u32 {
                 10 => EOSType::Linux310,
                 16 => EOSType::Linux316,
                 18 => EOSType::Linux318,
-                _ => EOSType::Linux3x,
+                _ => EOSType::Linux3Unknown,
             },
             4 => match minor {
                 1 => EOSType::Linux41,
@@ -3108,15 +3108,15 @@ fn client_os_type() -> u32 {
                 9 => EOSType::Linux49,
                 14 => EOSType::Linux414,
                 19 => EOSType::Linux419,
-                _ => EOSType::Linux4x,
+                _ => EOSType::Linux4Unknown,
             },
             5 => match minor {
                 4 => EOSType::Linux54,
                 10 => EOSType::Linux510,
-                _ => EOSType::Linux5x,
+                _ => EOSType::Linux5Unknown,
             },
-            6 => EOSType::Linux6x,
-            7 => EOSType::Linux7x,
+            6 => EOSType::Linux6Unknown,
+            7 => EOSType::Linux7Unknown,
             _ => EOSType::LinuxUnknown,
         }
     };

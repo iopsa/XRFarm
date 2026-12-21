@@ -14,8 +14,9 @@ crates/xrf-config/ config and database JSON (ASF-compatible shapes)
 crates/xrf-commands/ command parsing and dispatch
 crates/xrf-ipc/    HTTP API and static panel serving
 crates/xrf-steam/  Steam client abstraction and web calls
+crates/protocol/   Steam network protocol (based on steamkit-rs v1.1.1)
+crates/protocol-protos/ Steam protobuf types
 panel/             web panel (Leptos, compiled to WebAssembly)
-vendor/steamkit-rs vendored Steam protocol crate (own license)
 config/            example configuration
 ```
 
@@ -27,7 +28,7 @@ keep working. Config and `.db` files are ASF-shaped JSON, read and
 written field for field; unknown fields are preserved on save.
 
 All Steam access goes through the `xrf-steam` client trait. The
-production implementation uses the vendored `steamkit-rs`; tests
+production implementation uses the internal `crates/protocol`; tests
 use a fake implementation, so no live Steam account is needed to
 run the test suite.
 

@@ -2367,56 +2367,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "steamkit-rs"
-version = "1.0.2"
-dependencies = [
- "aes 0.9.4",
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "cbc 0.2.1",
- "chrono",
- "crc32fast",
- "dashmap",
- "ecb 0.2.1",
- "flate2",
- "futures",
- "hex",
- "hmac 0.13.0",
- "md-5",
- "parking_lot 0.13.0",
- "percent-encoding",
- "prost",
- "prost-types",
- "rand 0.10.4",
- "reqwest",
- "rsa",
- "serde",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.3",
- "steamkit-rs-protos",
- "thiserror",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "tracing",
- "zstd",
-]
-
-[[package]]
-name = "steamkit-rs-protos"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a963519b33f83d6f580990a494742898923eddbd7cbfeb9fb3dc88db709caa76"
-dependencies = [
- "prost",
- "prost-build",
- "prost-types",
- "protoc-bin-vendored",
-]
-
-[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3176,18 +3126,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrf-protocol"
+version = "1.1.1"
+dependencies = [
+ "aes 0.9.4",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "cbc 0.2.1",
+ "chrono",
+ "crc32fast",
+ "dashmap",
+ "ecb 0.2.1",
+ "flate2",
+ "futures",
+ "hex",
+ "hmac 0.13.0",
+ "md-5",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "prost",
+ "prost-types",
+ "rand 0.10.4",
+ "reqwest",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+ "xrf-protocol-protos",
+ "zstd",
+]
+
+[[package]]
+name = "xrf-protocol-protos"
+version = "1.1.1"
+dependencies = [
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protoc-bin-vendored",
+]
+
+[[package]]
 name = "xrf-steam"
 version = "0.2.3"
 dependencies = [
  "async-trait",
  "prost",
  "serde_json",
- "steamkit-rs",
- "steamkit-rs-protos",
  "tokio",
  "tokio-util",
  "ureq",
  "xrf-config",
+ "xrf-protocol",
+ "xrf-protocol-protos",
 ]
 
 [[package]]
