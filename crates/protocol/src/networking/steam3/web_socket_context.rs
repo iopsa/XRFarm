@@ -70,6 +70,18 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WEBSOCKET_FRAGMENTS: usize = 1024;
 
+/// Tungstenite config carrying the same cap, applied BEFORE the
+/// library reassembles a message: the run-loop check alone ran
+/// after tungstenite had already buffered up to its 64 MiB
+/// default. Frame size is capped at the message cap too (a
+/// single frame larger than a whole legal message is never
+/// needed), so neither allocation path exceeds the bound.
+fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+}
+
 /// A WebSocket socket.
 #[async_trait]
 pub trait WebSocketSocket: Send + Sync {
@@ -469,7 +481,10 @@ impl WebSocketFactory for TungsteniteWebSocketFactory {
                 let stream = super::proxy::connect_through(&proxy, &host, port).await?;
 
                 return tokio_tungstenite::client_async_tls_with_config(
-                    request, stream, None, None,
+                    request,
+                    stream,
+                    Some(websocket_config()),
+                    None,
                 )
                 .await
                 .map_err(|error| {
@@ -477,7 +492,11 @@ impl WebSocketFactory for TungsteniteWebSocketFactory {
                 });
             }
 
-            tokio_tungstenite::connect_async(request)
+            tokio_tungstenite::connect_async_with_config(
+                request,
+                Some(websocket_config()),
+                false,
+            )
                 .await
                 .map_err(|error| {
                     SteamError::Connection(format!("websocket handshake failed: {error}"))
@@ -563,7 +582,7 @@ impl WebSocketFactory for ReqwestWebSocketFactory {
         let socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
             upgraded,
             tokio_tungstenite::tungstenite::protocol::Role::Client,
-            None,
+            Some(websocket_config()),
         )
         .await;
 
@@ -593,4 +612,18 @@ fn websocket_accept_key(key: &str) -> String {
     hasher.update(GUID.as_bytes());
 
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tungstenite_config_caps_message_and_frame_before_reassembly() {
+        let config = websocket_config();
+        assert_eq!(config.max_message_size, Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+        assert_eq!(config.max_frame_size, Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+        // Strictly below tungstenite's 64 MiB default message cap.
+        assert!(MAX_WEBSOCKET_MESSAGE_BYTES < 64 * 1024 * 1024);
+    }
 }

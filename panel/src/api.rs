@@ -70,6 +70,8 @@ pub enum ApiErrorKind {
     Malformed,
     /// Mock mode: the request was never sent.
     Mock,
+    /// The caller aborted the request (superseded search etc.).
+    Aborted,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +158,16 @@ async fn transport(
     body: Option<Value>,
     timeout_ms: Option<i32>,
 ) -> ApiResult<Envelope> {
+    transport_signal(method, path, body, timeout_ms, None).await
+}
+
+async fn transport_signal(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    timeout_ms: Option<i32>,
+    external_signal: Option<web_sys::AbortSignal>,
+) -> ApiResult<Envelope> {
     if mock_mode() {
         return Err(ApiError::mock());
     }
@@ -180,23 +192,42 @@ async fn transport(
     // AbortController + timer for the timeout. The closure lives
     // until the request settles and the timer is cleared, so nothing
     // is forgotten/leaked per request.
-    let controller = match timeout_ms {
-        Some(_) => AbortController::new().ok(),
-        None => None,
+    let controller = match (timeout_ms, &external_signal) {
+        (Some(_), _) | (_, Some(_)) => AbortController::new().ok(),
+        _ => None,
     };
     let mut timer: Option<i32> = None;
     let mut abort_closure: Option<Closure<dyn FnMut()>> = None;
-    if let (Some(controller), Some(timeout_ms)) = (&controller, timeout_ms) {
+    let mut external_closure: Option<Closure<dyn FnMut()>> = None;
+    if let Some(controller) = &controller {
         init.set_signal(Some(&controller.signal()));
-        let controller = controller.clone();
-        let closure = Closure::wrap(Box::new(move || controller.abort()) as Box<dyn FnMut()>);
-        timer = window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(
-                closure.as_ref().unchecked_ref(),
-                timeout_ms.max(1),
-            )
-            .ok();
-        abort_closure = Some(closure);
+        if let Some(timeout_ms) = timeout_ms {
+            let controller = controller.clone();
+            let closure = Closure::wrap(Box::new(move || controller.abort()) as Box<dyn FnMut()>);
+            timer = window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(
+                    closure.as_ref().unchecked_ref(),
+                    timeout_ms.max(1),
+                )
+                .ok();
+            abort_closure = Some(closure);
+        }
+        if let Some(external) = &external_signal {
+            if external.aborted() {
+                controller.abort();
+            } else {
+                // Caller cancellation (e.g. a superseded game
+                // search) aborts the same controller the timeout
+                // uses, so the fetch really stops instead of
+                // merely being ignored when it lands.
+                let controller = controller.clone();
+                let closure =
+                    Closure::wrap(Box::new(move || controller.abort()) as Box<dyn FnMut()>);
+                let _ = external
+                    .add_event_listener_with_callback("abort", closure.as_ref().unchecked_ref());
+                external_closure = Some(closure);
+            }
+        }
     }
     let timed_out = |controller: &Option<AbortController>| {
         controller
@@ -204,37 +235,39 @@ async fn transport(
             .map(|c| c.signal().aborted())
             .unwrap_or(false)
     };
+    let externally_aborted = external_signal
+        .as_ref()
+        .map(|signal| signal.aborted())
+        .unwrap_or(false);
+    let abort_error = |controller: &Option<AbortController>| {
+        if externally_aborted
+            || external_signal
+                .as_ref()
+                .map(|signal| signal.aborted())
+                .unwrap_or(false)
+        {
+            ApiError::new("Request cancelled.", ApiErrorKind::Aborted)
+        } else if timed_out(controller) {
+            ApiError::new(
+                "Request timed out — it may still complete on the server. Check before retrying.",
+                ApiErrorKind::Timeout,
+            )
+        } else {
+            ApiError::new("Network Error", ApiErrorKind::Network)
+        }
+    };
 
     let outcome = async {
-        let request =
-            Request::new_with_str_and_init(&url, &init).map_err(js_err("request"))?;
+        let request = Request::new_with_str_and_init(&url, &init).map_err(js_err("request"))?;
         let response: Response = JsFuture::from(window.fetch_with_request(&request))
             .await
-            .map_err(|_| {
-                if timed_out(&controller) {
-                    ApiError::new(
-                        "Request timed out — it may still complete on the server. Check before retrying.",
-                        ApiErrorKind::Timeout,
-                    )
-                } else {
-                    ApiError::new("Network Error", ApiErrorKind::Network)
-                }
-            })?
+            .map_err(|_| abort_error(&controller))?
             .dyn_into()
             .map_err(js_err("response"))?;
         let status = response.status();
         let text = JsFuture::from(response.text().map_err(js_err("body"))?)
             .await
-            .map_err(|_| {
-                if timed_out(&controller) {
-                    ApiError::new(
-                        "Request timed out — it may still complete on the server. Check before retrying.",
-                        ApiErrorKind::Timeout,
-                    )
-                } else {
-                    ApiError::new("Network Error", ApiErrorKind::Network)
-                }
-            })?
+            .map_err(|_| abort_error(&controller))?
             .as_string()
             .unwrap_or_default();
         parse_envelope(status, &text)
@@ -245,6 +278,7 @@ async fn transport(
         window.clear_timeout_with_handle(timer);
     }
     drop(abort_closure);
+    drop(external_closure);
     outcome
 }
 
@@ -356,6 +390,20 @@ pub async fn get(path: &str) -> ApiResult<Value> {
 
 pub async fn get_with_timeout(path: &str, timeout_ms: i32) -> ApiResult<Value> {
     request_with_timeout("GET", path, None, timeout_ms).await
+}
+
+/// GET the caller can cancel via an `AbortSignal` (superseded
+/// searches): aborting stops the fetch, not just its handling.
+pub async fn get_with_signal(
+    path: &str,
+    timeout_ms: i32,
+    signal: web_sys::AbortSignal,
+) -> ApiResult<Value> {
+    Ok(
+        transport_signal("GET", path, None, Some(timeout_ms), Some(signal))
+            .await?
+            .result,
+    )
 }
 
 pub async fn post(path: &str, body: Value) -> ApiResult<Value> {

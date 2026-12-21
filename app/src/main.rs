@@ -182,7 +182,7 @@ enum CreationClaim {
 }
 
 /// See BotHandle::trade_security_snapshot (audit-8).
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone)]
 struct TradeSecuritySnapshot {
     bot_behaviour: u8,
     trading_preferences: u8,
@@ -192,6 +192,30 @@ struct TradeSecuritySnapshot {
     trading_blacklist: std::collections::BTreeSet<u64>,
     max_trade_hold_duration: u8,
     partner_access: u8,
+}
+
+/// Whether the policy an accepted trade was decided under
+/// still holds for its pending mobile confirmation. Compares
+/// only the inputs that bear on THIS partner: the full
+/// snapshot's bot-ID registry and blacklist churn for unrelated
+/// accounts must not strand a confirmation, but a partner
+/// blacklist/access change, a preference/behaviour edit, an
+/// owner change or a hold-limit change defers it (the offer
+/// stays pending for manual confirmation under the new rules).
+fn confirmation_policy_still_valid(
+    accepted: &TradeSecuritySnapshot,
+    current: &TradeSecuritySnapshot,
+    other_id: u64,
+) -> bool {
+    accepted.bot_behaviour == current.bot_behaviour
+        && accepted.trading_preferences == current.trading_preferences
+        && accepted.matchable_types == current.matchable_types
+        && accepted.owner == current.owner
+        && accepted.max_trade_hold_duration == current.max_trade_hold_duration
+        && accepted.partner_access == current.partner_access
+        && accepted.trading_blacklist.contains(&other_id)
+            == current.trading_blacklist.contains(&other_id)
+        && accepted.all_bots.contains(&other_id) == current.all_bots.contains(&other_id)
 }
 
 /// Audit-8 op lock with a bounded wait: start/stop serialization
@@ -335,7 +359,16 @@ struct BotHandle {
     /// Offers Steam accepted but whose mobile confirmation has
     /// not succeeded yet: later rounds retry ONLY the
     /// confirmation, never the accept.
-    pending_trade_confirmations: Mutex<std::collections::BTreeSet<u64>>,
+    /// Offer ID -> the trade-security snapshot the accept was
+    /// decided under. The confirmation retry rechecks it: a
+    /// blacklist/access/preference change after the accept must
+    /// not let the confirmation complete under revoked rules.
+    pending_trade_confirmations: Mutex<std::collections::BTreeMap<u64, TradeSecuritySnapshot>>,
+    /// Serializes mobile-confirmation handling for this bot:
+    /// the trade round, a loot/transfer confirm and a manual
+    /// 2FAOK could otherwise list and submit the same
+    /// confirmations concurrently.
+    confirmation_lock: Mutex<()>,
     /// ASF's `Trading.HandledTradeOfferIDs`: offers already decided
     /// in this process run (retryable outcomes remove themselves).
     handled_trades: Mutex<std::collections::BTreeMap<u64, std::time::Instant>>,
@@ -552,7 +585,8 @@ impl BotHandle {
             manual_code: None,
             last_known: Mutex::new((false, None, None, None, false)),
             last_details: Mutex::new(None),
-            pending_trade_confirmations: Mutex::new(std::collections::BTreeSet::new()),
+            pending_trade_confirmations: Mutex::new(std::collections::BTreeMap::new()),
+            confirmation_lock: Mutex::new(()),
             bgr_count_cache: Mutex::new(None),
             lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
             persisted_tokens: Mutex::new(None),
@@ -613,7 +647,8 @@ impl BotHandle {
             manual_code: Some(manual_code),
             last_known: Mutex::new((false, None, None, None, false)),
             last_details: Mutex::new(None),
-            pending_trade_confirmations: Mutex::new(std::collections::BTreeSet::new()),
+            pending_trade_confirmations: Mutex::new(std::collections::BTreeMap::new()),
+            confirmation_lock: Mutex::new(()),
             bgr_count_cache: Mutex::new(None),
             lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
             persisted_tokens: Mutex::new(None),
@@ -750,6 +785,10 @@ impl BotHandle {
 
     fn begin_lifecycle(&self, state: LifecycleState) -> u64 {
         self.set_lifecycle(state)
+    }
+
+    fn lifecycle_generation(&self) -> u64 {
+        self.lifecycle.lock_recover().1
     }
 
     fn finish_lifecycle(&self, generation: u64, state: LifecycleState) {
@@ -1430,7 +1469,7 @@ impl BotHandle {
             });
             self.pending_trade_confirmations
                 .lock_recover()
-                .retain(|id| active_ids.contains(id));
+                .retain(|id, _| active_ids.contains(id));
         }
         if active.is_empty() {
             return;
@@ -1450,14 +1489,31 @@ impl BotHandle {
                 ));
                 continue;
             }
-            if self
+            let pending_snapshot = self
                 .pending_trade_confirmations
                 .lock_recover()
-                .contains(&offer_data.id)
-            {
+                .get(&offer_data.id)
+                .cloned();
+            if let Some(accepted_snapshot) = pending_snapshot {
                 // Already accepted; only the mobile confirmation
                 // is outstanding. Retry that alone — re-accepting
-                // an accepted offer repeats the accept call.
+                // an accepted offer repeats the accept call. But
+                // recheck the policy first: blacklisting the
+                // partner, revoking access or changing trading
+                // preferences after the accept must not let the
+                // confirmation complete under the old rules.
+                let (current_snapshot, _) = self.trade_security_snapshot(offer_data.other_id);
+                if !crate::confirmation_policy_still_valid(
+                    &accepted_snapshot,
+                    &current_snapshot,
+                    offer_data.other_id,
+                ) {
+                    elog(&format!(
+                        "Bot {}: trade {} mobile confirmation deferred: trading security settings changed since the accept; confirm it manually if it should still complete.",
+                        self.name, offer_data.id
+                    ));
+                    continue;
+                }
                 match self.handle_confirmations(true, Some(vec![offer_data.id]), Some(2)) {
                     Ok(_) => {
                         self.pending_trade_confirmations
@@ -1590,20 +1646,40 @@ impl BotHandle {
                             // trade as done while its mobile
                             // confirmation failed — log it plainly;
                             // the offer stays active and a later
-                            // round retries.
-                            match self.handle_confirmations(true, Some(vec![view.id]), Some(2)) {
-                                Ok(_) => elog(&format!(
-                                    "Bot {}: trade {} accepted and mobile-confirmed.",
+                            // round retries. The policy recheck
+                            // runs again here: the accept itself
+                            // took time, and a settings change
+                            // during it defers the confirmation
+                            // to the pending path instead.
+                            let (current_snapshot, _) = self.trade_security_snapshot(view.other_id);
+                            if !crate::confirmation_policy_still_valid(
+                                &snapshot,
+                                &current_snapshot,
+                                view.other_id,
+                            ) {
+                                self.pending_trade_confirmations
+                                    .lock_recover()
+                                    .insert(view.id, snapshot.clone());
+                                elog(&format!(
+                                    "Bot {}: trade {} accepted but mobile confirmation deferred: trading security settings changed during the accept.",
                                     self.name, view.id
-                                )),
-                                Err(e) => {
-                                    self.pending_trade_confirmations
-                                        .lock_recover()
-                                        .insert(view.id);
-                                    elog(&format!(
-                                        "Bot {}: trade {} accepted but mobile confirmation FAILED ({e}); confirmation will be retried, the accept will not be repeated.",
+                                ));
+                            } else {
+                                match self.handle_confirmations(true, Some(vec![view.id]), Some(2))
+                                {
+                                    Ok(_) => elog(&format!(
+                                        "Bot {}: trade {} accepted and mobile-confirmed.",
                                         self.name, view.id
-                                    ));
+                                    )),
+                                    Err(e) => {
+                                        self.pending_trade_confirmations
+                                            .lock_recover()
+                                            .insert(view.id, snapshot.clone());
+                                        elog(&format!(
+                                            "Bot {}: trade {} accepted but mobile confirmation FAILED ({e}); confirmation will be retried, the accept will not be repeated.",
+                                            self.name, view.id
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -2772,6 +2848,13 @@ impl BotHandle {
         creator_ids: Option<Vec<u64>>,
         accepted_type: Option<i32>,
     ) -> Result<Vec<xrf_core::mobileconf::Confirmation>, String> {
+        // Serialize confirmation handling per bot (trade round,
+        // loot/transfer confirm, manual 2FAOK/2FANO): concurrent
+        // handlers listed and submitted the same confirmations.
+        let _confirmation_guard = self.confirmation_lock.lock_recover();
+        if self.is_retired() {
+            return Err(format!("Bot {} was replaced or deleted.", self.name));
+        }
         let (ma, session, identity) = self.confirmations_session()?;
         // Audit-5: with an explicit creator filter, "none of the
         // requested confirmations are listed" is not success.
@@ -2795,19 +2878,34 @@ impl BotHandle {
                         && accepted_type.map(|ty| ty == c.conf_type).unwrap_or(true)
                 })
                 .collect();
-            if !selected.is_empty() || creator_ids.is_none() {
+            // Wait for ALL requested creators, not just the
+            // first: a subset used to be submitted and reported
+            // as full success, stranding the rest.
+            let complete = creator_ids
+                .as_ref()
+                .map(|ids| xrf_core::mobileconf::missing_creator_ids(ids, &selected).is_empty())
+                .unwrap_or(true);
+            if complete {
                 break;
             }
         }
-        if selected.is_empty() {
-            if let Some(ids) = &creator_ids {
-                if !ids.is_empty() {
-                    return Err(format!(
-                        "No pending mobile confirmation for creator(s) {} — Steam has not listed it (or it was already handled).",
-                        ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
-                    ));
-                }
+        if let Some(ids) = &creator_ids {
+            let missing = xrf_core::mobileconf::missing_creator_ids(ids, &selected);
+            if !missing.is_empty() {
+                // All-or-nothing: submit none of the subset, so
+                // a retry after Steam lists the rest can still
+                // complete the whole request exactly once.
+                return Err(format!(
+                    "No pending mobile confirmation for creator(s) {} — Steam has not listed it (or it was already handled); no confirmations were handled.",
+                    missing
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
+        }
+        if selected.is_empty() {
             return Ok(selected);
         }
         let steam_id = session.steam_id();
@@ -3205,8 +3303,13 @@ impl BotHandle {
 
     fn start_inner_checked(&self, expected_epoch: Option<u64>) -> Result<String, String> {
         use std::sync::atomic::Ordering;
+        // Generation at entry: an abort settles the lifecycle
+        // only if no newer operation began meanwhile — the old
+        // unconditional set overwrote a newer Stopping/Starting
+        // and stranded that operation's finish.
+        let entry_generation = self.lifecycle_generation();
         if let Err(e) = self.wait_for_retired_peers(expected_epoch) {
-            self.set_lifecycle(LifecycleState::Stopped);
+            self.finish_lifecycle(entry_generation, LifecycleState::Stopped);
             self.op_stopped.store(true, Ordering::SeqCst);
             return Err(e);
         }
@@ -3215,7 +3318,7 @@ impl BotHandle {
         // validity condition below once it holds the lock.
         let _op_guard = self.op_lock.lock();
         let abort = |handle: &Self, reason: String| -> Result<String, String> {
-            handle.set_lifecycle(LifecycleState::Stopped);
+            handle.finish_lifecycle(entry_generation, LifecycleState::Stopped);
             handle.op_stopped.store(true, Ordering::SeqCst);
             Err(reason)
         };
@@ -3256,6 +3359,24 @@ impl BotHandle {
             );
         }
         let epoch_at_start = self.start_epoch.load(Ordering::SeqCst);
+        // Clear stale stop-cancellation HERE, under the op lock
+        // and after the validity checks above, then recheck:
+        // a Stop that signalled cancel while this start was
+        // queued bumped the epoch / set the marker, so the
+        // recheck aborts instead of erasing its signal and
+        // parking at a Guard wait. A Stop after the recheck
+        // sets the flags again and this attempt observes them
+        // (core/client no longer clear them at logon begin).
+        self.clear_cancel_flags();
+        if self.start_epoch.load(Ordering::SeqCst) != epoch_at_start
+            || self.is_stopped_by_user()
+            || self.is_retired()
+        {
+            return abort(
+                self,
+                format!("Bot {} start superseded by an explicit Stop.", self.name),
+            );
+        }
         let was_running = self.is_running();
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Starting);
         self.op_stopped.store(false, Ordering::SeqCst);
@@ -3465,6 +3586,17 @@ impl BotHandle {
         }
     }
 
+    /// Clear stale cancellation before a fresh start attempt.
+    /// Only called under the op lock with an epoch/marker
+    /// recheck immediately after (see start_inner_checked).
+    fn clear_cancel_flags(&self) {
+        self.core_cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(flag) = &self.client_cancel {
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn stop_inner(&self) -> Result<String, String> {
         self.request_cancel();
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
@@ -3490,6 +3622,13 @@ impl BotHandle {
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
         let _op_guard = self.op_lock.lock();
         if self.start_epoch.load(Ordering::SeqCst) != expected_epoch {
+            // Settle OUR Stopping generation: returning without
+            // finishing left the panel stuck on Stopping when
+            // the newer operation had not (yet) begun its own
+            // lifecycle. finish is generation-guarded, so a
+            // newer operation's state is never overwritten;
+            // lifecycle_state cross-checks Stopped vs online.
+            self.finish_lifecycle(lifecycle_generation, LifecycleState::Stopped);
             return Ok(format!(
                 "Bot {} stop superseded by a newer Start/Stop.",
                 self.name
@@ -3521,6 +3660,7 @@ impl BotHandle {
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
         let _op_guard = self.op_lock.lock_timeout(timeout)?;
         if expected_epoch.is_some_and(|epoch| epoch != self.start_epoch.load(Ordering::SeqCst)) {
+            self.finish_lifecycle(lifecycle_generation, LifecycleState::Stopped);
             return Some(Ok(format!(
                 "Bot {} stop superseded by a newer Start/Stop.",
                 self.name
@@ -3680,6 +3820,13 @@ impl BotHandle {
     }
 
     fn set_stopped_by_user(&self, stopped: bool) {
+        // A retired handle (deleted/replaced while a fan-out
+        // command snapshot still held it) must never recreate
+        // its database file by writing the marker.
+        if self.is_retired() {
+            *self.stopped_by_user_memory.lock_recover() = Some(stopped);
+            return;
+        }
         let _db_guard = self.db_guard();
         let mut db = self.load_db();
         let corrupt = self.db_corrupt.load(std::sync::atomic::Ordering::SeqCst);
@@ -3706,6 +3853,16 @@ impl BotHandle {
     /// Explicit user Start (IPC/the panel Start, or the START command):
     /// clears the marker, then starts like any other start.
     fn start_by_user(&self) -> Result<String, String> {
+        // Fan-out snapshot staleness: a bot deleted/replaced
+        // after the command resolved its targets must not be
+        // started (or have its files recreated) by the old
+        // handle when its turn in the fan-out arrives.
+        if self.is_retired() {
+            return Err(format!(
+                "Bot {} was replaced or deleted before the command reached it.",
+                self.name
+            ));
+        }
         // Audit-6: win the creation claim before touching any
         // file, or a creation rollback in flight could delete a
         // bot this Start just logged on.
@@ -3729,6 +3886,12 @@ impl BotHandle {
     /// stops the bot, then records the marker so the bot stays down
     /// across process restarts until it is started again.
     fn stop_by_user(&self) -> Result<String, String> {
+        if self.is_retired() {
+            return Err(format!(
+                "Bot {} was replaced or deleted before the command reached it.",
+                self.name
+            ));
+        }
         // A manual Stop is a takeover too (the watcher already
         // treated it as one; the gate path now agrees). When a
         // rollback already claimed the bot, still stop it, but
@@ -4653,10 +4816,32 @@ impl BotHandle {
         } else {
             None
         };
+        // Env/File PasswordFormat: INPUT SteamPassword carries
+        // a reference, validated to resolve; memory gets the
+        // resolved secret, the file keeps the reference.
+        let snapshot = self.config_snapshot();
+        let password_reference = if property.eq_ignore_ascii_case("steampassword")
+            && !value.is_empty()
+            && matches!(
+                snapshot.password_format,
+                xrf_config::e_crypto_method::ENVIRONMENT_VARIABLE
+                    | xrf_config::e_crypto_method::FILE
+            ) {
+            validate_password_reference(snapshot.password_format, value)?;
+            Some(value.to_owned())
+        } else {
+            None
+        };
+        let effective_value = match &password_reference {
+            Some(reference) => {
+                xrf_config::crypto::decrypt(snapshot.password_format, reference).unwrap_or_default()
+            }
+            None => value.to_owned(),
+        };
         let apply = |cfg: &mut xrf_config::BotConfig| -> Result<(), String> {
             match property.to_ascii_lowercase().as_str() {
                 "steampassword" => {
-                    cfg.steam_password.replace(value.to_owned());
+                    cfg.steam_password.replace(effective_value.clone());
                     Ok(())
                 }
                 "steamlogin" => {
@@ -4670,11 +4855,13 @@ impl BotHandle {
                 _ => Err(format!("Property {property} can not be set with INPUT.")),
             }
         };
-        let mut candidate = self.config_snapshot();
+        let mut candidate = snapshot;
         let old_plain = candidate.steam_password.clone();
         apply(&mut candidate)?;
         let mut file_cfg = candidate.clone();
-        if file_cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
+        if let Some(reference) = &password_reference {
+            file_cfg.steam_password = Some(reference.clone());
+        } else if file_cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             if let Some(plain) = file_cfg.steam_password.take() {
                 let unchanged = old_plain.as_deref() == Some(plain.as_str());
                 let preserved = if unchanged {
@@ -4879,6 +5066,12 @@ impl CmdBotApi for BotHandle {
         self.stop_by_user()
     }
     fn pause(&self, permanent: bool) -> Result<String, String> {
+        if self.is_retired() {
+            return Err(format!(
+                "Bot {} was replaced or deleted before the command reached it.",
+                self.name
+            ));
+        }
         *self.paused.lock_recover() = true;
         self.set_paused_bot(true);
         self.pause_gen
@@ -4890,6 +5083,12 @@ impl CmdBotApi for BotHandle {
         ))
     }
     fn resume(&self) -> Result<String, String> {
+        if self.is_retired() {
+            return Err(format!(
+                "Bot {} was replaced or deleted before the command reached it.",
+                self.name
+            ));
+        }
         *self.paused.lock_recover() = false;
         self.set_paused_bot(false);
         self.pause_gen
@@ -4925,6 +5124,12 @@ impl CmdBotApi for BotHandle {
         Ok(format!("Bot {} paused.", self.name))
     }
     fn two_factor_auth(&self) -> Result<String, String> {
+        if self.is_retired() {
+            return Err(format!(
+                "Bot {} was replaced or deleted before the command reached it.",
+                self.name
+            ));
+        }
         let secret = self
             .ma
             .lock_recover()
@@ -6007,8 +6212,14 @@ fn elog(message: &str) {
     } else {
         line
     };
-    let seq = LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    // Assign the sequence INSIDE the buffer lock: assigning
+    // before it let concurrent elog calls insert out of order,
+    // so `log_entries_since(seq)` could skip a line whose seq
+    // was taken earlier but inserted after a later seq was
+    // already served, and the page total (back seq) could go
+    // backwards.
     let mut buffer = LOG_BUFFER.lock_recover();
+    let seq = LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     buffer.push_back((seq, secs, line));
     while buffer.len() > 500 {
         buffer.pop_front();
@@ -6320,6 +6531,162 @@ fn stored_bot_config_by_login(config_dir: &Path, login: &str) -> Option<xrf_conf
         }
     }
     None
+}
+
+/// Whether the stored bot file carries a non-empty SteamPassword
+/// that cannot be decrypted under its stored PasswordFormat
+/// (missing env var/file, wrong cryptkey, DPAPI off Windows).
+/// A masked/absent save must error then, never silently clear
+/// the secret it could not read.
+fn stored_bot_password_undecryptable(config_dir: &Path, name: &str) -> bool {
+    let Some(raw) = xrf_config::BotConfig::load(&config_dir.join(format!("{name}.json")))
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    match raw.steam_password.as_deref().filter(|p| !p.is_empty()) {
+        Some(stored) => {
+            raw.password_format != xrf_config::e_crypto_method::PLAIN_TEXT
+                && xrf_config::crypto::decrypt(raw.password_format, stored)
+                    .map(|plain| plain.is_empty())
+                    .unwrap_or(true)
+        }
+        None => false,
+    }
+}
+
+/// Validate an EnvironmentVariable/File PasswordFormat value:
+/// the stored value is a REFERENCE (variable name / file path),
+/// not the password itself, and it must resolve to a non-empty
+/// secret right now. Without this, changing PasswordFormat to
+/// Env/File with a masked (real) password stored the password
+/// itself as the reference — the bot could never log on, and
+/// the plain password sat in the config as a "variable name".
+fn validate_password_reference(format: u8, value: &str) -> Result<(), String> {
+    use xrf_config::e_crypto_method as m;
+    match format {
+        m::ENVIRONMENT_VARIABLE => {
+            let valid_name = !value.is_empty()
+                && value
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic() || c == '_')
+                    .unwrap_or(false)
+                && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid_name {
+                return Err(
+                    "PasswordFormat is EnvironmentVariable: SteamPassword must be the name of an environment variable holding the password, not the password itself."
+                        .into(),
+                );
+            }
+        }
+        m::FILE => {
+            if value.trim().is_empty() || value.contains('\0') {
+                return Err(
+                    "PasswordFormat is File: SteamPassword must be the path of a file holding the password, not the password itself."
+                        .into(),
+                );
+            }
+        }
+        _ => return Ok(()),
+    }
+    match xrf_config::crypto::decrypt(format, value) {
+        Some(secret) if !secret.is_empty() => Ok(()),
+        _ if format == m::ENVIRONMENT_VARIABLE => Err(format!(
+            "Environment variable {value} is not set (or is empty) on this host; the bot could not log on. Config unchanged."
+        )),
+        _ => Err(
+            "The password file does not exist, cannot be read, or is empty; the bot could not log on. Config unchanged."
+                .into(),
+        ),
+    }
+}
+
+/// Real-secret validation for a bot config save's
+/// PasswordFormat, before anything is written:
+/// - Env/File formats need an explicitly posted reference that
+///   resolves (a masked/preserved real password is not one),
+///   unless format+password are unchanged and the stored
+///   reference is preserved byte-for-byte.
+/// - Plain/AES/DPAPI need an encrypt/decrypt round-trip, so an
+///   unsupported format on this host fails at save, not logon.
+/// - Changing the format while the secret is absent/masked
+///   with nothing real behind it is refused; an explicit empty
+///   string is the only clear.
+#[allow(clippy::too_many_arguments)]
+fn validate_bot_password_format(
+    config_dir: &Path,
+    name: &str,
+    cfg: &xrf_config::BotConfig,
+    password_was_masked_or_preserved: bool,
+    password_explicit_clear: bool,
+) -> Result<(), String> {
+    use xrf_config::e_crypto_method as m;
+    let stored = stored_bot_config(config_dir, name);
+    let stored_format = stored.as_ref().map(|c| c.password_format);
+    let format_changed = stored_format.is_some_and(|f| f != cfg.password_format);
+    let password = cfg.steam_password.as_deref().filter(|p| !p.is_empty());
+    match password {
+        Some(plain) => {
+            if matches!(cfg.password_format, m::ENVIRONMENT_VARIABLE | m::FILE) {
+                let preserved_reference = password_was_masked_or_preserved
+                    && stored_format == Some(cfg.password_format)
+                    && stored.as_ref().and_then(|c| c.steam_password.as_deref()) == Some(plain);
+                if password_was_masked_or_preserved && !preserved_reference {
+                    return Err(
+                        "Enter the environment variable name or password file path explicitly to use this PasswordFormat; a masked password cannot be converted into a reference. Config unchanged."
+                            .into(),
+                    );
+                }
+                if !preserved_reference {
+                    validate_password_reference(cfg.password_format, plain)?;
+                }
+                Ok(())
+            } else {
+                // Round-trip proof the format works on this host
+                // with the real secret (DPAPI off Windows fails
+                // here, at save time, with nothing written).
+                match xrf_config::crypto::encrypt(cfg.password_format, plain) {
+                    Some(stored_form)
+                        if xrf_config::crypto::decrypt(cfg.password_format, &stored_form)
+                            .as_deref()
+                            == Some(plain) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(
+                        "Couldn't encrypt the password with the configured PasswordFormat on this host; config unchanged."
+                            .into(),
+                    ),
+                }
+            }
+        }
+        None => {
+            if password_explicit_clear {
+                return Ok(());
+            }
+            if stored_bot_password_undecryptable(config_dir, name) {
+                return Err(
+                    "The stored SteamPassword cannot be decrypted under its PasswordFormat; enter the actual password to save. Config unchanged."
+                        .into(),
+                );
+            }
+            if format_changed
+                && stored
+                    .as_ref()
+                    .and_then(|c| c.steam_password.as_deref())
+                    .map(|p| !p.is_empty())
+                    .unwrap_or(false)
+            {
+                return Err(
+                    "Enter the actual Steam password to change PasswordFormat; a masked or absent password cannot be re-encrypted. Config unchanged."
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Background-redeemer queue bounds (audit-6): the panel save
@@ -6720,6 +7087,17 @@ impl IpcBotApi for IpcBots {
                 obj.insert("SteamMasterClanID".into(), serde_json::json!(0));
             }
         }
+        // Secret provenance for PasswordFormat validation:
+        // masked/absent/null secrets are preserved values, an
+        // explicit empty string is a clear, anything else is a
+        // real posted secret (or Env/File reference).
+        let password_was_masked = is_masked(config.get("SteamPassword"));
+        let password_explicit_clear = config
+            .get("SteamPassword")
+            .and_then(|v| v.as_str())
+            .map(|v| v.is_empty())
+            .unwrap_or(false);
+        let mut password_was_preserved = false;
         // Masked secrets (see MASKED_SECRET): a posted mask keeps
         // the existing secret. Source is this bot stored file, or
         // for a panel copy under a new name, the stored bot with
@@ -6796,18 +7174,56 @@ impl IpcBotApi for IpcBots {
                 }
             }
         }
-        // #12 null-password fix: posting SteamPassword: null for an
-        // existing bot preserves the stored password (like the
-        // mask); only an explicit empty string clears it.
-        if config
-            .get("SteamPassword")
-            .map(|v| v.is_null())
-            .unwrap_or(false)
+        // Clear semantics: an absent or null secret field
+        // PRESERVES this bot's stored secret (like the mask);
+        // only an explicit empty string clears it. The old
+        // absent-clears shape meant a partial/mass config save
+        // that simply did not mention secrets erased every
+        // bot's password/token. Empty strings normalize to
+        // null so a cleared password is never "encrypted".
         {
-            if let Some(stored) = stored_bot_config(&self.config_dir, name) {
-                if let Some(plain) = stored.steam_password {
-                    if let Some(obj) = config.as_object_mut() {
-                        obj.insert("SteamPassword".into(), serde_json::Value::String(plain));
+            let stored = stored_bot_config(&self.config_dir, name);
+            if let Some(obj) = config.as_object_mut() {
+                let stored_secrets: [(&str, Option<String>); 4] = [
+                    (
+                        "SteamPassword",
+                        stored.as_ref().and_then(|c| c.steam_password.clone()),
+                    ),
+                    (
+                        "SteamParentalCode",
+                        stored.as_ref().and_then(|c| c.steam_parental_code.clone()),
+                    ),
+                    (
+                        "SteamTradeToken",
+                        stored.as_ref().and_then(|c| c.steam_trade_token.clone()),
+                    ),
+                    (
+                        "WebProxyPassword",
+                        stored.as_ref().and_then(|c| c.web_proxy_password.clone()),
+                    ),
+                ];
+                for (field, stored_value) in stored_secrets {
+                    match obj.get(field) {
+                        None => {
+                            if let Some(value) = stored_value {
+                                if field == "SteamPassword" {
+                                    password_was_preserved = true;
+                                }
+                                obj.insert(field.to_owned(), serde_json::Value::String(value));
+                            }
+                        }
+                        Some(value) if value.is_null() => {
+                            if let Some(value) = stored_value {
+                                if field == "SteamPassword" {
+                                    password_was_preserved = true;
+                                }
+                                obj.insert(field.to_owned(), serde_json::Value::String(value));
+                            }
+                        }
+                        Some(value) if value.as_str().map(|v| v.is_empty()).unwrap_or(false) => {
+                            obj.insert(field.to_owned(), serde_json::Value::Null);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -6815,6 +7231,35 @@ impl IpcBotApi for IpcBots {
         let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         let cfg = xrf_config::BotConfig::from_json(&text)
             .map_err(|e| format!("Invalid bot config: {e}"))?;
+        // PasswordFormat changes need a real secret behind
+        // them (see validate_bot_password_format): reject
+        // before anything is written.
+        validate_bot_password_format(
+            &self.config_dir,
+            name,
+            &cfg,
+            password_was_masked || password_was_preserved,
+            password_explicit_clear,
+        )?;
+        // Env/File: the posted value is a reference. The file
+        // keeps the reference; the live handle gets the
+        // resolved plain secret (the make_handle contract) —
+        // it used to get the variable name/path as its
+        // "password" and could never log on after a save.
+        let mut cfg = cfg;
+        let explicit_password_reference = if matches!(
+            cfg.password_format,
+            xrf_config::e_crypto_method::ENVIRONMENT_VARIABLE | xrf_config::e_crypto_method::FILE
+        ) && !password_was_masked
+            && !password_was_preserved
+        {
+            cfg.steam_password.clone()
+        } else {
+            None
+        };
+        if let Some(reference) = &explicit_password_reference {
+            cfg.steam_password = xrf_config::crypto::decrypt(cfg.password_format, reference);
+        }
         // An invalid WebProxy is a visible save error, never a
         // silent direct connection at runtime (ASF falls back to
         // no proxy, leaking the real IP the proxy was meant to
@@ -6837,7 +7282,9 @@ impl IpcBotApi for IpcBots {
         // on-disk copy when the format asks for it.
         let save_text = if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             let mut save_cfg = cfg.clone();
-            if let Some(plain) = save_cfg.steam_password.take() {
+            if let Some(reference) = &explicit_password_reference {
+                save_cfg.steam_password = Some(reference.clone());
+            } else if let Some(plain) = save_cfg.steam_password.take() {
                 // #12: unchanged password + format preserves the
                 // stored encrypted value byte-for-byte; encryption
                 // failure is an honest error before any write, never
@@ -7417,6 +7864,22 @@ impl IpcBotApi for IpcBots {
             obj.retain(|key, _| !key.starts_with("__xrf"));
         }
         let ipc_password_was_masked = is_masked(config.get("IPCPassword"));
+        // Stored global config (cache, else file) for secret
+        // preservation and format-change validation below.
+        let stored_global = {
+            let cache = self.global_config.lock_recover();
+            if cache.is_object() {
+                Some(cache.clone())
+            } else {
+                None
+            }
+        }
+        .or_else(|| {
+            xrf_config::GlobalConfig::load(&self.config_dir.join("XRF.json"))
+                .ok()
+                .flatten()
+                .and_then(|g| serde_json::to_value(&g).ok())
+        });
         // Masked secrets keep the stored values (see MASKED_SECRET).
         if GLOBAL_SECRET_FIELDS
             .iter()
@@ -7427,21 +7890,7 @@ impl IpcBotApi for IpcBots {
                 .map(proxy_userinfo_masked)
                 .unwrap_or(false)
         {
-            let stored = {
-                let cache = self.global_config.lock_recover();
-                if cache.is_object() {
-                    Some(cache.clone())
-                } else {
-                    None
-                }
-            }
-            .or_else(|| {
-                xrf_config::GlobalConfig::load(&self.config_dir.join("XRF.json"))
-                    .ok()
-                    .flatten()
-                    .and_then(|g| serde_json::to_value(&g).ok())
-            });
-            let Some(stored) = stored else {
+            let Some(stored) = stored_global.clone() else {
                 return Err(
                     "Masked secret fields were posted but no stored global config holds the real values; enter the actual secrets."
                         .into(),
@@ -7451,14 +7900,16 @@ impl IpcBotApi for IpcBots {
             // is masked cannot work: the plain password is unknown
             // here, so it cannot be rehashed under the new format.
             if is_masked(config.get("IPCPassword")) {
-                let posted_format = config
-                    .get("IPCPasswordFormat")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
                 let stored_format = stored
                     .get("IPCPasswordFormat")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
+                // An absent format preserves the stored one; a
+                // present, different format needs the real secret.
+                let posted_format = config
+                    .get("IPCPasswordFormat")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(stored_format);
                 if posted_format != stored_format {
                     return Err(
                         "Enter the actual IPC password to change IPCPasswordFormat; a masked password cannot be rehashed."
@@ -7499,22 +7950,126 @@ impl IpcBotApi for IpcBots {
                 }
             }
         }
-        // The substituted IPCPassword (masked post) is already in
-        // stored (hashed) form: the hashing step below must not
-        // hash the hash. A local flag only — never in-band in the
-        // posted JSON (see the lockout guard above).
-        let ipc_password_stored_form = ipc_password_was_masked;
+        // Clear semantics, same as bot secrets: absent/null
+        // PRESERVES the stored secret, an explicit empty string
+        // CLEARS it, masked preserves, a real value replaces.
+        // Absent IPCPassword used to silently drop the panel
+        // password (open mode) on a partial save, and an empty
+        // string under a hashed format stored hash("") — a
+        // password no presented credential could ever match.
+        let mut ipc_password_stored_form = ipc_password_was_masked;
+        if let Some(obj) = config.as_object_mut() {
+            // WebProxyPassword absent/null preserves; empty clears.
+            match obj.get("WebProxyPassword") {
+                None => {
+                    if let Some(value) = stored_global
+                        .as_ref()
+                        .and_then(|stored| stored.get("WebProxyPassword"))
+                        .filter(|v| !v.is_null())
+                    {
+                        obj.insert("WebProxyPassword".into(), value.clone());
+                    }
+                }
+                Some(value) if value.is_null() => {
+                    if let Some(value) = stored_global
+                        .as_ref()
+                        .and_then(|stored| stored.get("WebProxyPassword"))
+                        .filter(|v| !v.is_null())
+                    {
+                        obj.insert("WebProxyPassword".into(), value.clone());
+                    }
+                }
+                Some(value) if value.as_str().map(|v| v.is_empty()).unwrap_or(false) => {
+                    obj.insert("WebProxyPassword".into(), serde_json::Value::Null);
+                }
+                _ => {}
+            }
+            let ipc_absent_or_null = match obj.get("IPCPassword") {
+                None => true,
+                Some(value) => value.is_null(),
+            };
+            let ipc_explicit_clear = obj
+                .get("IPCPassword")
+                .and_then(|v| v.as_str())
+                .map(|v| v.is_empty())
+                .unwrap_or(false);
+            if ipc_explicit_clear {
+                obj.insert("IPCPassword".into(), serde_json::Value::Null);
+            } else if ipc_absent_or_null {
+                if let Some(stored) = &stored_global {
+                    let stored_password = stored
+                        .get("IPCPassword")
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty());
+                    let stored_format = stored
+                        .get("IPCPasswordFormat")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if let Some(posted_format) =
+                        obj.get("IPCPasswordFormat").and_then(|v| v.as_u64())
+                    {
+                        if stored_password.is_some() && posted_format != stored_format {
+                            return Err(
+                                "Enter the actual IPC password to change IPCPasswordFormat; an absent or null password cannot be rehashed."
+                                    .into(),
+                            );
+                        }
+                    }
+                    if let Some(password) = stored_password {
+                        obj.insert(
+                            "IPCPassword".into(),
+                            serde_json::Value::String(password.to_owned()),
+                        );
+                        // The preserved value is already in
+                        // stored (hashed) form, under the stored
+                        // format — pin both, whatever the post
+                        // omitted.
+                        obj.insert("IPCPasswordFormat".into(), serde_json::json!(stored_format));
+                        ipc_password_stored_form = true;
+                    }
+                }
+            }
+            // Masked preserve with an absent format pins the
+            // stored format too (defaulting it to PlainText
+            // would strand the stored hash).
+            if ipc_password_was_masked && obj.get("IPCPasswordFormat").is_none() {
+                if let Some(stored_format) = stored_global
+                    .as_ref()
+                    .and_then(|stored| stored.get("IPCPasswordFormat"))
+                {
+                    obj.insert("IPCPasswordFormat".into(), stored_format.clone());
+                }
+            }
+        }
+        // The substituted IPCPassword (masked/preserved post) is
+        // already in stored (hashed) form: the hashing step
+        // below must not hash the hash. A local flag only —
+        // never in-band in the posted JSON (lockout guard).
         let text = serde_json::to_string(&config).map_err(|e| e.to_string())?;
         let mut parsed = xrf_config::GlobalConfig::from_json(&text)
             .map_err(|e| format!("Invalid global config: {e}"))?;
         // ASF stores IPCPassword hashed per IPCPasswordFormat; the API
         // receives the plain value and the stored form is the hash.
-        if !ipc_password_stored_form
-            && parsed.ipc_password_format != xrf_config::e_hashing_method::PLAIN_TEXT
-        {
+        if !ipc_password_stored_form {
             if let Some(plain) = parsed.ipc_password.take() {
-                parsed.ipc_password =
-                    Some(xrf_config::crypto::hash(parsed.ipc_password_format, &plain));
+                if plain.is_empty() {
+                    parsed.ipc_password = None;
+                } else if parsed.ipc_password_format == xrf_config::e_hashing_method::PLAIN_TEXT {
+                    parsed.ipc_password = Some(plain);
+                } else {
+                    let hashed = xrf_config::crypto::hash(parsed.ipc_password_format, &plain);
+                    // Real-secret proof before writing: the
+                    // stored form must verify against the posted
+                    // password under the posted format.
+                    if !xrf_config::crypto::verify_hash(parsed.ipc_password_format, &plain, &hashed)
+                    {
+                        return Err(
+                            "Couldn't hash the IPC password with the configured IPCPasswordFormat; config unchanged."
+                                .into(),
+                        );
+                    }
+                    parsed.ipc_password = Some(hashed);
+                }
             }
         }
         parsed
@@ -10321,6 +10876,266 @@ mod tests {
             crate::note_image_miss(&mut misses, id);
         }
         assert!(misses.len() <= 4096);
+    }
+
+    #[test]
+    fn confirmation_policy_recheck_defers_only_partner_relevant_changes() {
+        let accepted = crate::TradeSecuritySnapshot {
+            bot_behaviour: 0,
+            trading_preferences: 1,
+            matchable_types: std::collections::BTreeSet::from([1]),
+            owner: 111,
+            all_bots: std::collections::BTreeSet::from([222]),
+            trading_blacklist: std::collections::BTreeSet::new(),
+            max_trade_hold_duration: 0,
+            partner_access: 0,
+        };
+        assert!(crate::confirmation_policy_still_valid(
+            &accepted, &accepted, 333
+        ));
+        // Unrelated blacklist / bot-registry churn does not strand it.
+        let mut unrelated = accepted.clone();
+        unrelated.trading_blacklist.insert(999);
+        unrelated.all_bots.insert(888);
+        assert!(crate::confirmation_policy_still_valid(
+            &accepted, &unrelated, 333
+        ));
+        // Partner blacklisted after acceptance defers.
+        let mut blacklisted = accepted.clone();
+        blacklisted.trading_blacklist.insert(333);
+        assert!(!crate::confirmation_policy_still_valid(
+            &accepted,
+            &blacklisted,
+            333
+        ));
+        // Preference / access changes defer.
+        let mut prefs = accepted.clone();
+        prefs.trading_preferences = 0;
+        assert!(!crate::confirmation_policy_still_valid(
+            &accepted, &prefs, 333
+        ));
+        let mut access = accepted.clone();
+        access.partner_access = 2;
+        assert!(!crate::confirmation_policy_still_valid(
+            &accepted, &access, 333
+        ));
+    }
+
+    #[test]
+    fn retired_handle_refuses_fanout_commands_and_recreates_no_db() {
+        let (handle, dir) = temp_handle("RetiredFanout");
+        handle.retire();
+        assert!(handle.start_by_user().is_err());
+        assert!(handle.stop_by_user().is_err());
+        assert!(crate::CmdBotApi::pause(handle.as_ref(), false).is_err());
+        assert!(crate::CmdBotApi::resume(handle.as_ref()).is_err());
+        assert!(crate::CmdBotApi::two_factor_auth(handle.as_ref()).is_err());
+        assert!(handle.handle_confirmations(true, None, None).is_err());
+        assert!(
+            !dir.join("RetiredFanout.db").exists(),
+            "retired stop recreated the deleted bot db"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn superseded_stop_settles_stopping_lifecycle() {
+        let (handle, dir) = temp_handle("SupersededStop");
+        // Hold the op lock so the stop queues behind it, then
+        // supersede its epoch (a newer start/stop arrived) and
+        // release: the superseded stop must settle the
+        // Stopping lifecycle it began, not strand it.
+        let guard = handle.op_lock.lock();
+        let stopper = handle.clone();
+        let epoch = handle.start_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let thread = std::thread::spawn(move || stopper.stop_inner_epoch(epoch));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        handle
+            .start_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
+        thread.join().unwrap().unwrap();
+        assert_ne!(
+            handle.lifecycle_state(),
+            crate::LifecycleState::Stopping,
+            "superseded stop stranded the lifecycle in Stopping"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_password_absent_preserves_empty_clears_format_change_needs_secret() {
+        use xrf_ipc::BotApi as _;
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-ipc-clear-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipc = ipc_bots(dir.clone(), Vec::new());
+        ipc.update_global_config(serde_json::json!({
+            "IPCPassword": "panel-pw",
+            "IPCPasswordFormat": 2,
+            "WebProxyPassword": "proxy-pw"
+        }))
+        .unwrap();
+        let read = |dir: &PathBuf| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(dir.join("XRF.json")).unwrap()).unwrap()
+        };
+        let hash = read(&dir)["IPCPassword"].clone();
+        assert!(xrf_config::crypto::verify_hash(
+            2,
+            "panel-pw",
+            hash.as_str().unwrap()
+        ));
+        // Absent password + absent format preserves both.
+        ipc.update_global_config(serde_json::json!({})).unwrap();
+        assert_eq!(read(&dir)["IPCPassword"], hash);
+        assert_eq!(read(&dir)["IPCPasswordFormat"], 2);
+        assert_eq!(read(&dir)["WebProxyPassword"], "proxy-pw");
+        // Null password preserves; format change without the
+        // real secret is refused and writes nothing.
+        ipc.update_global_config(serde_json::json!({
+            "IPCPassword": null,
+            "IPCPasswordFormat": 2
+        }))
+        .unwrap();
+        assert_eq!(read(&dir)["IPCPassword"], hash);
+        assert!(ipc
+            .update_global_config(serde_json::json!({
+                "IPCPassword": null,
+                "IPCPasswordFormat": 1
+            }))
+            .is_err());
+        assert_eq!(read(&dir)["IPCPassword"], hash);
+        assert_eq!(read(&dir)["IPCPasswordFormat"], 2);
+        // Real secret + format change rehashes and verifies.
+        ipc.update_global_config(serde_json::json!({
+            "IPCPassword": "new-pw",
+            "IPCPasswordFormat": 1
+        }))
+        .unwrap();
+        let stored = read(&dir);
+        assert!(xrf_config::crypto::verify_hash(
+            1,
+            "new-pw",
+            stored["IPCPassword"].as_str().unwrap()
+        ));
+        // Explicit empty string clears (never hash("")).
+        ipc.update_global_config(serde_json::json!({
+            "IPCPassword": "",
+            "IPCPasswordFormat": 1,
+            "WebProxyPassword": ""
+        }))
+        .unwrap();
+        let stored = read(&dir);
+        assert!(stored["IPCPassword"].is_null(), "{stored}");
+        assert!(stored["WebProxyPassword"].is_null(), "{stored}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_password_format_change_validates_real_secret_and_clear_semantics() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("FormatBot");
+        let ipc = ipc_bots(dir.clone(), vec![handle]);
+        let save = |body: serde_json::Value| ipc.upsert_bot("FormatBot", body);
+        let read = |dir: &PathBuf| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(dir.join("FormatBot.json")).unwrap())
+                .unwrap()
+        };
+        save(serde_json::json!({
+            "Enabled": false,
+            "SteamLogin": "test",
+            "SteamPassword": "real-pw",
+            "SteamTradeToken": "token-1",
+            "PasswordFormat": 0
+        }))
+        .unwrap();
+        // Masked password cannot become an env reference.
+        assert!(save(serde_json::json!({
+            "Enabled": false,
+            "SteamLogin": "test",
+            "SteamPassword": crate::MASKED_SECRET,
+            "PasswordFormat": 3
+        }))
+        .is_err());
+        assert_eq!(read(&dir)["PasswordFormat"], 0);
+        // Explicit reference to a missing env var is refused.
+        assert!(save(serde_json::json!({
+            "Enabled": false,
+            "SteamLogin": "test",
+            "SteamPassword": "XRF_TEST_MISSING_ENV_VAR_9F3K",
+            "PasswordFormat": 3
+        }))
+        .is_err());
+        assert_eq!(read(&dir)["PasswordFormat"], 0);
+        // Explicit reference that resolves: file keeps the
+        // reference, never the secret.
+        std::env::set_var("XRF_TEST_BOT_PW_9F3K", "env-secret");
+        save(serde_json::json!({
+            "Enabled": false,
+            "SteamLogin": "test",
+            "SteamPassword": "XRF_TEST_BOT_PW_9F3K",
+            "PasswordFormat": 3
+        }))
+        .unwrap();
+        let stored = read(&dir);
+        assert_eq!(stored["SteamPassword"], "XRF_TEST_BOT_PW_9F3K");
+        assert_eq!(stored["PasswordFormat"], 3);
+        // Absent secrets preserve (trade token survives the
+        // format saves above, which never posted it).
+        assert_eq!(stored["SteamTradeToken"], "token-1");
+        // Masked + same format preserves the reference.
+        save(serde_json::json!({
+            "Enabled": false,
+            "SteamLogin": "test",
+            "SteamPassword": crate::MASKED_SECRET,
+            "PasswordFormat": 3
+        }))
+        .unwrap();
+        assert_eq!(read(&dir)["SteamPassword"], "XRF_TEST_BOT_PW_9F3K");
+        // Explicit empty clears password and token.
+        save(serde_json::json!({
+            "Enabled": false,
+            "SteamLogin": "test",
+            "SteamPassword": "",
+            "SteamTradeToken": "",
+            "PasswordFormat": 0
+        }))
+        .unwrap();
+        let stored = read(&dir);
+        assert!(stored["SteamPassword"].is_null(), "{stored}");
+        assert!(stored["SteamTradeToken"].is_null(), "{stored}");
+        std::env::remove_var("XRF_TEST_BOT_PW_9F3K");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_sequences_are_strictly_increasing_under_concurrency() {
+        let marker = format!("seq-race-marker-{}", std::process::id());
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let marker = marker.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        crate::elog(&format!("{marker} {t} {i}"));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let buffer = crate::LOG_BUFFER.lock_recover();
+        let seqs: Vec<u64> = buffer
+            .iter()
+            .filter(|e| e.2.contains(&marker))
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(seqs.len(), 400);
+        assert!(
+            seqs.windows(2).all(|w| w[0] < w[1]),
+            "log buffer sequences out of order"
+        );
     }
 
     #[test]

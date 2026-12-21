@@ -2174,7 +2174,11 @@ impl SteamClient for SteamKitClient {
         // A fresh attempt must not inherit a stale wait state or a code
         // submitted for a previous session.
         self.awaiting.store(0, Ordering::SeqCst);
-        self.cancel_flag.store(false, Ordering::SeqCst);
+        // NOTE: cancel_flag is NOT cleared here — the app layer
+        // clears a stale cancellation under its op lock before
+        // the start (with an epoch recheck), so a Stop signalled
+        // while this logon was queued still cancels it instead
+        // of being erased as the Guard wait begins.
         // A code submitted while the previous attempt was parked at a
         // step that could not consume it (an app-approval wait) is not
         // stale: it becomes this attempt's preset below, so the retry

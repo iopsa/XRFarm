@@ -207,10 +207,37 @@ fn merge_drafts(old: Vec<Draft>, mut fresh: Vec<Draft>) -> Vec<Draft> {
             if previous.apply || previous.value != previous.original {
                 draft.value = previous.value.clone();
                 draft.apply = previous.apply;
+                // Keep the row mounted (epoch is the <For> key):
+                // an edited row remounting loses focus and any
+                // invalid in-progress text the draft never held.
+                draft.epoch = previous.epoch;
             }
         }
     }
     fresh
+}
+
+/// Dirty-check signature. Secret values are normalised to a
+/// state token so plaintext never sits in the saved signature.
+fn draft_signature(list: &[Draft]) -> String {
+    list.iter()
+        .filter(|draft| draft.apply || draft.value != draft.original)
+        .map(|draft| {
+            if SECRET.contains(&draft.key.as_str()) {
+                let state = if draft.value.is_null() {
+                    "clear"
+                } else if draft.value.as_str() == Some("") {
+                    "keep"
+                } else {
+                    "set"
+                };
+                format!("{}={state}", draft.key)
+            } else {
+                format!("{}={}", draft.key, draft.value)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 fn parse_number(text: &str, original: &Value) -> Option<Value> {
@@ -398,9 +425,9 @@ fn field_row(
                                     disabled=move || locked.get()
                                     aria-pressed=move || selected().to_string()
                                     style=move || if selected_style() {
-                                        "background:var(--accent);color:#fff;border:0;cursor:pointer;font:inherit"
+                                        "background:var(--accent);color:#1c0d02;border:0;cursor:pointer;font:inherit"
                                     } else {
-                                        "border:0;cursor:pointer;font:inherit;opacity:.75"
+                                        "border:0;cursor:pointer;font:inherit"
                                     }
                                     on:click=move |_| {
                                         let value = current_click().as_i64().unwrap_or(0);
@@ -981,13 +1008,7 @@ pub fn MassPage() -> impl IntoView {
     // Unsaved guard: ticked/edited drafts that differ from the
     // last successful apply signature.
     let dirty = Memo::new(move |_| {
-        let signature = drafts.with(|list| {
-            list.iter()
-                .filter(|draft| draft.apply || draft.value != draft.original)
-                .map(|draft| format!("{}={}", draft.key, draft.value))
-                .collect::<Vec<_>>()
-                .join(";")
-        });
+        let signature = drafts.with(|list| draft_signature(list));
         !signature.is_empty() && signature != saved_signature.get()
     });
     Effect::new(move |_| app.set_unsaved(dirty.get()));
@@ -1014,16 +1035,33 @@ pub fn MassPage() -> impl IntoView {
     // a slow fetch for a previously-first bot can never commit
     // over the current selection; edited/ticked drafts survive
     // the switch (merge_drafts).
+    let retry_handled = StoredValue::new(0u64);
     Effect::new(move |_| {
         let first = selected.with(|list| list.first().cloned());
-        let _retry = retry_counter.get();
+        let retry = retry_counter.get();
         let Some(first) = first else {
             load_generation.update_value(|generation| *generation += 1);
+            // Deselecting everything must not leave a typed
+            // secret sitting in a draft for the next selection.
+            drafts.update(|list| {
+                for draft in list.iter_mut() {
+                    if SECRET.contains(&draft.key.as_str()) {
+                        draft.value = json!("");
+                        draft.apply = false;
+                    }
+                }
+            });
+            loaded_for.set(None);
+            load_error.set(None);
+            loading_fields.set(false);
             return;
         };
-        if loaded_for.get_untracked().as_deref() == Some(first.as_str()) && _retry == 0 {
+        if loaded_for.get_untracked().as_deref() == Some(first.as_str())
+            && retry == retry_handled.get_value()
+        {
             return;
         }
+        retry_handled.set_value(retry);
         loading_fields.set(true);
         load_error.set(None);
         let generation = load_generation.get_value() + 1;
@@ -1033,17 +1071,18 @@ pub fn MassPage() -> impl IntoView {
             let schema_result = load_schema(SchemaKind::Bot).await;
             let fetched =
                 api::get_with_timeout(&format!("bot/{}", api::encode(&name)), 30_000).await;
-            if load_generation.get_value() != generation
+            if load_generation.try_get_value() != Some(generation)
                 || selected
-                    .with_untracked(|list| list.first().cloned())
+                    .try_with_untracked(|list| list.first().cloned())
+                    .flatten()
                     .as_deref()
                     != Some(name.as_str())
             {
                 return; // stale: a newer first-selected bot owns the page
             }
-            loading_fields.set(false);
+            let _ = loading_fields.try_set(false);
             if let Ok(fields) = schema_result {
-                schema.set(fields);
+                let _ = schema.try_set(fields);
             }
             let config = match &fetched {
                 Ok(response) => extract_config(response, &name),
@@ -1055,25 +1094,41 @@ pub fn MassPage() -> impl IntoView {
             });
             match config {
                 Some(config) => {
-                    let next_epoch = epoch.get_value() + 1;
-                    epoch.set_value(next_epoch);
+                    let next_epoch = epoch.try_get_value().unwrap_or(0) + 1;
+                    let _ = epoch.try_set_value(next_epoch);
                     let order: Vec<String> = schema
-                        .get_untracked()
+                        .try_get_untracked()
+                        .unwrap_or_default()
                         .iter()
                         .map(|field| field.param.clone())
                         .collect();
                     let fresh = build_drafts(&config, next_epoch, &order);
-                    let old = drafts.get_untracked();
-                    drafts.set(merge_drafts(old, fresh));
-                    loaded_for.set(Some(name));
+                    let old = drafts.try_get_untracked().unwrap_or_default();
+                    let merged = merge_drafts(old, fresh);
+                    // Errors for fields that refreshed untouched
+                    // are stale; keep only edited-field errors.
+                    let edited: Vec<String> = merged
+                        .iter()
+                        .filter(|draft| draft.apply || draft.value != draft.original)
+                        .map(|draft| draft.key.clone())
+                        .collect();
+                    let _ = errors.try_update(|list| {
+                        list.retain(|(key, _)| edited.contains(key));
+                    });
+                    let _ = drafts.try_set(merged);
+                    let _ = loaded_for.try_set(Some(name));
+                    let _ = load_error.try_set(None);
                 }
                 None => {
                     let message = match fetched {
                         Err(err) => err.message,
                         Ok(_) => "The bot config could not be read.".to_string(),
                     };
-                    load_error.set(Some(message));
-                    loaded_for.set(Some(name));
+                    // loaded_for stays on the previous bot: the
+                    // drafts on screen are still that bot's, and
+                    // claiming otherwise mislabels them. Retry
+                    // (retry_counter) is the way back.
+                    let _ = load_error.try_set(Some(message));
                 }
             }
         });
@@ -1099,13 +1154,7 @@ pub fn MassPage() -> impl IntoView {
             return;
         }
         applying.set(true);
-        let signature = drafts.with_untracked(|list| {
-            list.iter()
-                .filter(|draft| draft.apply || draft.value != draft.original)
-                .map(|draft| format!("{}={}", draft.key, draft.value))
-                .collect::<Vec<_>>()
-                .join(";")
-        });
+        let signature = drafts.with_untracked(|list| draft_signature(list));
         results.set(Vec::new());
         progress.set((0, bots.len()));
         leptos::task::spawn_local(async move {
@@ -1113,28 +1162,48 @@ pub fn MassPage() -> impl IntoView {
             let mut unchanged = 0usize;
             let mut failures = 0usize;
             for (index, name) in bots.iter().enumerate() {
-                progress.set((index + 1, bots.len()));
+                let _ = progress.try_set((index + 1, bots.len()));
                 match save_for_bot(name, &changes).await {
                     Ok(true) => {
                         saved += 1;
-                        results.update(|list| list.push((name.clone(), true, "Saved".to_string())));
+                        let _ = results.try_update(|list| {
+                            list.push((name.clone(), true, "Saved".to_string()))
+                        });
                     }
                     Ok(false) => {
                         unchanged += 1;
-                        results.update(|list| {
+                        let _ = results.try_update(|list| {
                             list.push((name.clone(), true, "Already matches — skipped".to_string()))
                         });
                     }
                     Err(message) => {
                         failures += 1;
                         app.err(format!("{name}: {message}"));
-                        results.update(|list| list.push((name.clone(), false, message)));
+                        let _ =
+                            results.try_update(|list| list.push((name.clone(), false, message)));
                     }
                 }
             }
-            applying.set(false);
+            let _ = applying.try_set(false);
             if failures == 0 {
-                saved_signature.set(signature);
+                // Refresh originals so drafts are not stale, and
+                // clear typed secrets: they must not linger in
+                // the page (or be re-applied to a new selection).
+                let _ = drafts.try_update(|list| {
+                    for draft in list.iter_mut() {
+                        if SECRET.contains(&draft.key.as_str()) {
+                            draft.value = json!("");
+                            draft.original = json!("");
+                            draft.apply = false;
+                        } else if draft.apply {
+                            draft.original = draft.value.clone();
+                        }
+                    }
+                });
+                let current = drafts
+                    .try_with_untracked(|list| draft_signature(list))
+                    .unwrap_or(signature);
+                let _ = saved_signature.try_set(current);
             }
             if failures > 0 {
                 app.err(format!("Could not save {failures} of {} bots.", bots.len()));
@@ -1290,7 +1359,7 @@ pub fn MassPage() -> impl IntoView {
                                                             });
                                                         }>
                                                         {move || is_selected.get().then(|| view! {
-                                                            <span style="position:absolute;top:.45em;right:.45em;width:1.35em;height:1.35em;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;font-size:.75em">
+                                                            <span style="position:absolute;top:.45em;right:.45em;width:1.35em;height:1.35em;border-radius:50%;background:var(--accent);color:#1c0d02;display:grid;place-items:center;font-size:.75em">
                                                                 {ui::icon("check")}
                                                             </span>
                                                         })}
@@ -1432,7 +1501,18 @@ pub fn MassPage() -> impl IntoView {
                                                         .to_lowercase()
                                                         .contains(&query))
                                         })
-                                        .map(|draft| (draft.epoch, draft.key.clone()))
+                                        .map(|draft| {
+                                        (
+                                            draft.epoch,
+                                            draft.key.clone(),
+                                            schema
+                                                .with(|fields| {
+                                                    fields.iter().any(|field| {
+                                                        field.param == draft.key
+                                                    })
+                                                }),
+                                        )
+                                    })
                                         .collect::<Vec<_>>()
                                 })
                             });
@@ -1450,7 +1530,7 @@ pub fn MassPage() -> impl IntoView {
                                     <For
                                         each=move || visible_keys.get()
                                         key=|entry| entry.clone()
-                                        children=move |(_, key)| {
+                                        children=move |(_, key, _has_schema)| {
                                             let draft = drafts
                                                 .with_untracked(|list| {
                                                     list.iter()
@@ -1645,62 +1725,88 @@ pub fn MassPage() -> impl IntoView {
 /// Fetch-compare-post for one bot. Ok(true) saved, Ok(false)
 /// already matched and was skipped.
 async fn save_for_bot(name: &str, changes: &[(String, Value)]) -> Result<bool, String> {
-    let response = api::get_with_timeout(&format!("bot/{}", api::encode(name)), 30_000)
+    // Fetch-merge-post of the whole config is inherently racy:
+    // a change landing between fetch and post would be
+    // overwritten. Mitigate client-side by re-fetching just
+    // before posting and restarting the merge on the newest
+    // config when it moved (bounded attempts, then report a
+    // conflict instead of clobbering).
+    for attempt in 0..3 {
+        let response = api::get_with_timeout(&format!("bot/{}", api::encode(name)), 30_000)
+            .await
+            .map_err(|err| err.message)?;
+        let old_config = extract_config(&response, name)
+            .ok_or_else(|| "The bot config could not be read.".to_string())?;
+
+        let mut effective: Vec<(&String, &Value)> = Vec::new();
+        for (key, value) in changes {
+            // Last line of defence: identity fields never mass-write.
+            if key == "Name" || key == "SteamLogin" {
+                continue;
+            }
+            // Keep-unchanged secrets: empty never overwrites a bot's
+            // own secret. Null is the explicit clear sentinel and
+            // posts "" (the server's clear semantics).
+            if KEEP_UNCHANGED.contains(&key.as_str()) && value.as_str() == Some("") {
+                continue;
+            }
+            effective.push((key, value));
+        }
+        if effective.is_empty() {
+            return Ok(false);
+        }
+        if effective.iter().all(|(key, value)| {
+            if KEEP_UNCHANGED.contains(&key.as_str()) && value.is_null() {
+                // Clearing an already-empty secret is a no-op.
+                matches!(old_config.get(key.as_str()), None | Some(Value::Null))
+                    || old_config.get(key.as_str()).and_then(Value::as_str) == Some("")
+            } else {
+                old_config.get(key.as_str()) == Some(*value)
+            }
+        }) {
+            return Ok(false);
+        }
+
+        // Double-check: has the config moved since the fetch?
+        let recheck = api::get_with_timeout(&format!("bot/{}", api::encode(name)), 30_000)
+            .await
+            .map_err(|err| err.message)?;
+        let current = extract_config(&recheck, name)
+            .ok_or_else(|| "The bot config could not be read.".to_string())?;
+        if current != old_config {
+            if attempt == 2 {
+                return Err(
+                    "Config kept changing elsewhere; nothing was overwritten. Try again."
+                        .to_string(),
+                );
+            }
+            continue;
+        }
+
+        let mut merged = current;
+        for (key, value) in &effective {
+            let posted = if KEEP_UNCHANGED.contains(&key.as_str()) && value.is_null() {
+                json!("")
+            } else {
+                (*value).clone()
+            };
+            merged.insert((*key).clone(), posted);
+            // Keep exact string twins of 64-bit IDs in sync.
+            let twin = format!("s_{key}");
+            if merged.contains_key(&twin) {
+                merged.insert(twin, json!(value.to_string()));
+            }
+        }
+        api::post_with_timeout(
+            &format!("bot/{}", api::encode(name)),
+            json!({ "botConfig": Value::Object(merged) }),
+            api::ACTION_TIMEOUT_MS,
+        )
         .await
         .map_err(|err| err.message)?;
-    let old_config = extract_config(&response, name)
-        .ok_or_else(|| "The bot config could not be read.".to_string())?;
-
-    let mut effective: Vec<(&String, &Value)> = Vec::new();
-    for (key, value) in changes {
-        // Last line of defence: identity fields never mass-write.
-        if key == "Name" || key == "SteamLogin" {
-            continue;
-        }
-        // Keep-unchanged secrets: empty never overwrites a bot's
-        // own secret. Null is the explicit clear sentinel and
-        // posts "" (the server's clear semantics).
-        if KEEP_UNCHANGED.contains(&key.as_str()) && value.as_str() == Some("") {
-            continue;
-        }
-        effective.push((key, value));
+        return Ok(true);
     }
-    if effective.is_empty() {
-        return Ok(false);
-    }
-    if effective.iter().all(|(key, value)| {
-        if KEEP_UNCHANGED.contains(&key.as_str()) && value.is_null() {
-            // Clearing an already-empty secret is a no-op.
-            matches!(old_config.get(key.as_str()), None | Some(Value::Null))
-                || old_config.get(key.as_str()).and_then(Value::as_str) == Some("")
-        } else {
-            old_config.get(key.as_str()) == Some(*value)
-        }
-    }) {
-        return Ok(false);
-    }
-
-    let mut merged = old_config.clone();
-    for (key, value) in &effective {
-        let posted = if KEEP_UNCHANGED.contains(&key.as_str()) && value.is_null() {
-            json!("")
-        } else {
-            (*value).clone()
-        };
-        merged.insert((*key).clone(), posted);
-        // Keep the exact string twin of a 64-bit ID in sync.
-        if key.as_str() == "SteamMasterClanID" && merged.contains_key("s_SteamMasterClanID") {
-            merged.insert("s_SteamMasterClanID".to_string(), json!(value.to_string()));
-        }
-    }
-    api::post_with_timeout(
-        &format!("bot/{}", api::encode(name)),
-        json!({ "botConfig": Value::Object(merged) }),
-        api::ACTION_TIMEOUT_MS,
-    )
-    .await
-    .map_err(|err| err.message)?;
-    Ok(true)
+    Err("Config kept changing elsewhere; nothing was overwritten. Try again.".to_string())
 }
 
 #[cfg(test)]
@@ -1731,6 +1837,20 @@ mod tests {
         assert!(hours.apply);
         let enabled = merged.iter().find(|draft| draft.key == "Enabled").unwrap();
         assert_eq!(enabled.value, json!(false));
+    }
+
+    #[test]
+    fn signature_hides_secret_plaintext() {
+        let draft = Draft {
+            key: "SteamPassword".to_string(),
+            original: json!(""),
+            value: json!("hunter2"),
+            apply: true,
+            epoch: 1,
+        };
+        let signature = draft_signature(&[draft]);
+        assert!(!signature.contains("hunter2"));
+        assert!(signature.contains("SteamPassword=set"));
     }
 
     #[test]

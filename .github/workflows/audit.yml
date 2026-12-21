@@ -3,7 +3,15 @@ name: Dependency audit
 # cargo-audit against the RustSec advisory database, for both lockfiles
 # (backend workspace and the standalone panel crate). Runs weekly so new
 # advisories surface even without code changes, and whenever a lockfile
-# changes. A finding fails the job; triage in docs/operations.md.
+# changes (push or PR, so a vulnerable bump is caught before merge).
+# A finding fails the job; triage in docs/operations.md.
+# Actions/runners/tools are pinned; see ci.yml header. The advisory
+# database itself is fetched fresh by cargo-audit on every run --
+# that part must NOT be pinned, or new advisories would be missed.
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_AUDIT_VERSION: "0.23.0"
+
 on:
   schedule:
     - cron: "17 5 * * 1" # Mondays 05:17 UTC
@@ -13,19 +21,33 @@ on:
       - Cargo.lock
       - panel/Cargo.lock
       - .github/workflows/audit.yml
+  pull_request:
+    paths:
+      - Cargo.lock
+      - panel/Cargo.lock
+      - .github/workflows/audit.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   cargo-audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Install cargo-audit (pinned)
+        run: cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked
       - name: Audit backend workspace
         run: cargo audit
       - name: Audit panel crate

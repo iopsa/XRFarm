@@ -1,0 +1,14 @@
+# Propose updates to the SHA-pinned GitHub Actions in the workflows.
+# Pins stay exact; Dependabot opens a PR bumping the SHA + version
+# comment, a human reviews and merges. Cargo dependencies are NOT
+# auto-bumped here: lockfile changes are deliberate, reviewed commits
+# (the weekly cargo-audit workflow flags advisories).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: "ci"

@@ -14,7 +14,14 @@ set -euo pipefail
 DIST="${1:-panel/dist}"
 MAX_KB="${XRF_WASM_GZIP_MAX_KB:-1024}"
 die() { echo "ERROR: $*" >&2; exit 1; }
+case "$MAX_KB" in ''|*[!0-9]*) die "XRF_WASM_GZIP_MAX_KB must be a positive integer" ;; esac
+[ "$MAX_KB" -ge 1 ] || die "XRF_WASM_GZIP_MAX_KB must be >= 1"
 [ -f "$DIST/index.html" ] || die "no index.html in $DIST (build: cd panel && trunk build --release)"
+# A dist with no .wasm/.js is not a panel build, preload hints or not.
+find "$DIST" -name '*.wasm' -print -quit | grep -q . \
+  || die "no .wasm bundle in $DIST (build: cd panel && trunk build --release)"
+find "$DIST" -name '*.js' -print -quit | grep -q . \
+  || die "no .js bundle in $DIST (build: cd panel && trunk build --release)"
 
 gzip_size() { gzip -9 -c "$1" | wc -c | tr -d ' '; }
 brotli_size() {
@@ -25,7 +32,7 @@ brotli_size() {
 printf '%-44s %10s %10s %10s\n' "file" "raw" "gzip-9" "brotli-11"
 total_raw=0; total_gz=0
 fail=0
-while IFS= read -r f; do
+while IFS= read -r f; do # filenames are Trunk-hashed; no newlines
   raw="$(wc -c < "$f" | tr -d ' ')"
   gz="$(gzip_size "$f")"
   br="$(brotli_size "$f")"
@@ -38,9 +45,7 @@ while IFS= read -r f; do
         fail=1
       fi ;;
   esac
-done <<EOF
-$(find "$DIST" -type f ! -name '.xrfarm-manifest' | sort)
-EOF
+done < <(find "$DIST" -type f ! -name '.xrfarm-manifest' | sort)
 printf '%-44s %10s %10s %10s\n' "TOTAL" "$total_raw" "$total_gz" "-"
 
 # Trunk emits <link rel="modulepreload"> for the JS glue and

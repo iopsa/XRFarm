@@ -5,6 +5,11 @@
 # Check it actually ran (and did not fail closed) with:
 #   systemctl status xrfarm-backup.service
 #   journalctl -u xrfarm-backup.service
+#   systemctl list-timers xrfarm-backup.timer
+# A failed run must be noticed (OnFailure= in the service template),
+# and archives must be copied off-host; the timer alone is not a
+# backup strategy. After a reboot, confirm the timer is armed again
+# (docs/operations.md, "Reboots and scheduling").
 [Unit]
 Description=Daily XRFarm config backup
 

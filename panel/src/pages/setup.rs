@@ -58,6 +58,9 @@ pub fn SetupPage() -> impl IntoView {
         let typed = password.get_untracked();
         busy.set(true);
         error.set(None);
+        // Capture the element now: reading the NodeRef after the
+        // await could touch a disposed page (popstate away).
+        let input_element = input_ref.get();
         leptos::task::spawn_local(async move {
             // An empty field with a non-Unauthorized status means
             // "check again" (server was down / restarting): probe
@@ -99,8 +102,10 @@ pub fn SetupPage() -> impl IntoView {
                         "Invalid password! Repeated failures temporarily ban this address."
                             .to_string(),
                     ));
-                    if let Some(input) = input_ref.get() {
-                        let _ = input.focus();
+                    if let Some(input) = &input_element {
+                        if input.is_connected() {
+                            let _ = input.focus();
+                        }
                     }
                 }
                 other => {

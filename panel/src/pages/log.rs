@@ -33,6 +33,10 @@ struct LogEntry {
     time: Option<String>,
     process: Option<String>,
     level: String,
+    /// Precomputed once at parse: filtering/counting used to
+    /// lowercase every level and raw line on every append.
+    category: &'static str,
+    search_text: String,
     logger: Option<String>,
     text: String,
 }
@@ -93,9 +97,11 @@ fn parse_entry(id: u64, raw: String) -> LogEntry {
                 };
                 return LogEntry {
                     id,
+                    search_text: raw.to_lowercase(),
                     raw: raw.clone(),
                     time: Some(time.to_string()),
                     process: Some(process.to_string()),
+                    category: level_category(level),
                     level: level.to_string(),
                     logger: Some(logger.to_string()),
                     text: text.to_string(),
@@ -103,9 +109,12 @@ fn parse_entry(id: u64, raw: String) -> LogEntry {
             }
         }
     }
+    let level = detect_level(&raw).unwrap_or("Info");
     LogEntry {
         id,
-        level: detect_level(&raw).unwrap_or("Info").to_string(),
+        search_text: raw.to_lowercase(),
+        level: level.to_string(),
+        category: level_category(level),
         text: raw.clone(),
         raw,
         time: None,
@@ -181,6 +190,10 @@ struct Ctx {
     follow: RwSignal<bool>,
     new_count: RwSignal<u64>,
     next_id: StoredValue<u64>,
+    /// Live lines waiting for the coalesced flush: a burst used
+    /// to re-filter/re-render the whole list per line (O(n^2)).
+    pending: StoredValue<Vec<String>>,
+    flush_scheduled: StoredValue<bool>,
 }
 
 impl Ctx {
@@ -191,17 +204,50 @@ impl Ctx {
     }
 
     fn append(&self, raw: String) {
-        let entry = self.make_entry(raw);
-        self.lines.update(|list| {
-            list.push(entry);
-            if list.len() > MAX_LINES {
+        let scheduled = self
+            .pending
+            .try_update_value(|pending| {
+                pending.push(raw);
+                self.flush_scheduled.try_get_value().unwrap_or(false)
+            })
+            .unwrap_or(true);
+        if scheduled {
+            return;
+        }
+        let _ = self.flush_scheduled.try_set_value(true);
+        let ctx = *self;
+        set_timeout(
+            move || ctx.flush_pending(),
+            std::time::Duration::from_millis(50),
+        );
+    }
+
+    fn flush_pending(&self) {
+        let _ = self.flush_scheduled.try_set_value(false);
+        let Some(batch) = self.pending.try_update_value(std::mem::take) else {
+            return;
+        };
+        if batch.is_empty() {
+            return;
+        }
+        let count = batch.len() as u64;
+        let entries: Vec<LogEntry> = batch.into_iter().map(|raw| self.make_entry(raw)).collect();
+        let _ = self.lines.try_update(|list| {
+            list.extend(entries);
+            // Drain in chunks so the front-shift is amortised
+            // instead of O(n) on every line past the cap.
+            if list.len() > MAX_LINES + 500 {
                 let excess = list.len() - MAX_LINES;
                 list.drain(0..excess);
             }
         });
-        if !self.follow.get_untracked() {
-            self.new_count.update(|count| *count += 1);
+        if self.follow.try_get_untracked() == Some(false) {
+            let _ = self.new_count.try_update(|total| *total += count);
         }
+    }
+
+    fn clear_pending(&self) {
+        let _ = self.pending.try_update_value(|pending| pending.clear());
     }
 }
 
@@ -271,7 +317,7 @@ fn prove_auth(ctx: Ctx, shared: &Shared, generation: u64) {
     }
     inner.auth_proven = true;
     clear_timeout(&mut inner.handshake_handle);
-    ctx.conn.set(Conn::Connected);
+    let _ = ctx.conn.try_set(Conn::Connected);
     // Backoff resets only after the authenticated socket has
     // stayed up a while: resetting on open let a socket that dies
     // ~1s in reconnect at the minimum delay forever.
@@ -302,7 +348,7 @@ fn handle_close(ctx: Ctx, shared: &Shared, generation: u64, code: u16) {
             // Auth rejected (wrong/changed password or banned):
             // reconnecting would rack up failed-auth counts.
             // Re-check status so the router returns to Setup.
-            ctx.conn.set(Conn::AuthError);
+            let _ = ctx.conn.try_set(Conn::AuthError);
             let app = ctx.app;
             leptos::task::spawn_local(async move {
                 let status = api::probe_status().await;
@@ -312,7 +358,7 @@ fn handle_close(ctx: Ctx, shared: &Shared, generation: u64, code: u16) {
             });
             return;
         }
-        ctx.conn.set(Conn::Disconnected);
+        let _ = ctx.conn.try_set(Conn::Disconnected);
         inner.attempts += 1;
         if inner.attempts > MAX_RECONNECT_ATTEMPTS {
             return;
@@ -338,7 +384,7 @@ fn handle_close(ctx: Ctx, shared: &Shared, generation: u64, code: u16) {
 fn connect(ctx: Ctx, shared: &Shared) {
     // Mock mode is truly offline: no WebSocket is ever opened.
     if api::mock_mode() {
-        ctx.conn.set(Conn::Mock);
+        let _ = ctx.conn.try_set(Conn::Mock);
         return;
     }
     let generation = {
@@ -359,7 +405,7 @@ fn connect(ctx: Ctx, shared: &Shared) {
         inner.last_seen_ms = js_sys::Date::now();
         inner.generation
     };
-    ctx.conn.set(Conn::Connecting);
+    let _ = ctx.conn.try_set(Conn::Connecting);
 
     let Some(window) = window() else { return };
     let location = window.location();
@@ -473,9 +519,9 @@ fn connect(ctx: Ctx, shared: &Shared) {
             let inner = shared_error.borrow();
             if !inner.destroyed
                 && inner.generation == generation
-                && ctx.conn.get_untracked() == Conn::Connected
+                && ctx.conn.try_get_untracked() == Some(Conn::Connected)
             {
-                ctx.conn.set(Conn::Disconnected);
+                let _ = ctx.conn.try_set(Conn::Disconnected);
             }
         }) as Box<dyn FnMut(web_sys::Event)>);
         ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -586,6 +632,8 @@ pub fn LogPage() -> impl IntoView {
         follow: RwSignal::new(true),
         new_count: RwSignal::new(0),
         next_id: StoredValue::new(1),
+        pending: StoredValue::new(Vec::new()),
+        flush_scheduled: StoredValue::new(false),
     };
     let shared: Shared = Rc::new(RefCell::new(WsInner {
         ws: None,
@@ -614,7 +662,7 @@ pub fn LogPage() -> impl IntoView {
         ctx.lines.with(|list| {
             let mut counts = [0usize; 5];
             for entry in list {
-                let index = match level_category(&entry.level) {
+                let index = match entry.category {
                     "Info" => 0,
                     "Warn" => 1,
                     "Error" => 2,
@@ -626,17 +674,29 @@ pub fn LogPage() -> impl IntoView {
             counts
         })
     });
+    // (total matching, latest visible window): one pass, cloning
+    // only the rendered window instead of every matching entry
+    // on every append.
     let filtered = Memo::new(move |_| {
         let selected = levels.get();
         let query = search.get().to_lowercase();
+        let visible = visible_count.get();
         ctx.lines.with(|list| {
-            list.iter()
-                .filter(|entry| {
-                    selected.contains(&level_category(&entry.level))
-                        && (query.is_empty() || entry.raw.to_lowercase().contains(&query))
-                })
-                .cloned()
-                .collect::<Vec<_>>()
+            let mut total = 0usize;
+            let mut window: std::collections::VecDeque<LogEntry> =
+                std::collections::VecDeque::new();
+            for entry in list {
+                if selected.contains(&entry.category)
+                    && (query.is_empty() || entry.search_text.contains(&query))
+                {
+                    total += 1;
+                    window.push_back(entry.clone());
+                    if window.len() > visible {
+                        window.pop_front();
+                    }
+                }
+            }
+            (total, window.into_iter().collect::<Vec<_>>())
         })
     });
     let layout_format = Memo::new(move |_| {
@@ -680,36 +740,43 @@ pub fn LogPage() -> impl IntoView {
                 Some(at) => format!("nlog/file?count={count}&lastAt={at}"),
             };
             match api::get_with_timeout(&path, 30_000).await {
-                Ok(response) => {
-                    let content: Vec<String> = response
-                        .get("Content")
-                        .and_then(Value::as_array)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|item| item.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let total = response
-                        .get("TotalLines")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let fetched = content.len() as u64;
-                    match initialized {
-                        None => {
-                            last_at.set(Some(total.saturating_sub(fetched)));
-                        }
-                        Some(at) => {
-                            let next = at.saturating_sub(fetched);
-                            last_at.set(Some(if fetched < count { 0 } else { next }));
+                Ok(response) => match parse_page(&response, count) {
+                    Some((content, total)) => {
+                        let fetched = content.len() as u64;
+                        let cursor = match initialized {
+                            None if fetched <= total => Some(total - fetched),
+                            Some(at) if fetched <= at => Some(at - fetched),
+                            _ => None,
+                        };
+                        match cursor {
+                            Some(cursor) => {
+                                let _ = last_at.try_set(Some(cursor));
+                                prepend(ctx, content, initialized.is_none(), auto, log_ref);
+                            }
+                            None => {
+                                if !auto {
+                                    app.err(
+                                        "Log history response was inconsistent; \
+                                             cursor left unchanged."
+                                            .to_string(),
+                                    );
+                                }
+                            }
                         }
                     }
-                    prepend(ctx, content, initialized.is_none(), auto, log_ref);
-                }
+                    None => {
+                        if !auto {
+                            app.err(
+                                "Log history response was malformed; \
+                                     cursor left unchanged."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                },
                 Err(err) => {
                     if err.message.to_lowercase().contains("log is empty") {
-                        last_at.set(Some(0));
+                        let _ = last_at.try_set(Some(0));
                     } else if !auto {
                         // The automatic first load failing must not
                         // toast over a working live stream; the
@@ -718,12 +785,12 @@ pub fn LogPage() -> impl IntoView {
                     }
                 }
             }
-            loading.set(false);
+            let _ = loading.try_set(false);
         });
     });
 
     if api::mock_mode() {
-        ctx.conn.set(Conn::Mock);
+        let _ = ctx.conn.try_set(Conn::Mock);
         last_at.set(Some(0));
         for line in [
             "Mock mode: this log is fake and no connection was made.",
@@ -751,10 +818,13 @@ pub fn LogPage() -> impl IntoView {
         ctx.lines.with(|_| {});
         if ctx.follow.get() {
             ctx.new_count.set(0);
+            let element = log_ref.get();
             set_timeout(
                 move || {
-                    if let Some(element) = log_ref.get() {
-                        element.set_scroll_top(element.scroll_height());
+                    if let Some(element) = &element {
+                        if element.is_connected() {
+                            element.set_scroll_top(element.scroll_height());
+                        }
                     }
                 },
                 std::time::Duration::from_millis(0),
@@ -806,29 +876,25 @@ pub fn LogPage() -> impl IntoView {
                 };
                 match api::get_with_timeout(&path, 30_000).await {
                     Ok(response) => {
-                        let content: Vec<String> = response
-                            .get("Content")
-                            .and_then(Value::as_array)
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter_map(|item| item.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        total = response
-                            .get("TotalLines")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(total);
+                        let Some((content, page_total)) = parse_page(&response, 500) else {
+                            failure = Some("Log history response was malformed.".to_string());
+                            break;
+                        };
+                        total = page_total;
                         let fetched = content.len() as u64;
                         if fetched == 0 {
                             break;
                         }
-                        collected += content.len();
                         let cursor = match last_at {
-                            None => total.saturating_sub(fetched),
-                            Some(at) => at.saturating_sub(fetched),
+                            None if fetched <= total => total - fetched,
+                            Some(at) if fetched <= at => at - fetched,
+                            _ => {
+                                failure =
+                                    Some("Log history response was inconsistent.".to_string());
+                                break;
+                            }
                         };
+                        collected += content.len();
                         pages.push(content);
                         if cursor == 0 || fetched < 500 || collected >= MAX_DOWNLOAD_LINES {
                             break;
@@ -841,7 +907,7 @@ pub fn LogPage() -> impl IntoView {
                     }
                 }
             }
-            downloading.set(false);
+            let _ = downloading.try_set(false);
             if pages.is_empty() {
                 app.err(failure.unwrap_or_else(|| "Log is empty.".to_string()));
                 return;
@@ -922,6 +988,7 @@ pub fn LogPage() -> impl IntoView {
                             </button>
                             <button type="button" class="button button--small button--ghost"
                                 on:click=move |_| {
+                                    ctx.clear_pending();
                                     ctx.lines.set(Vec::new());
                                     ctx.new_count.set(0);
                                     visible_count.set(400);
@@ -951,7 +1018,7 @@ pub fn LogPage() -> impl IntoView {
                                     style=move || if levels.get().contains(&level) {
                                         "border:2px solid var(--accent);cursor:pointer;font:inherit"
                                     } else {
-                                        "border:2px solid transparent;opacity:.45;cursor:pointer;font:inherit"
+                                        "border:2px solid transparent;opacity:.65;cursor:pointer;font:inherit"
                                     }
                                     aria-pressed=move || levels.get().contains(&level).to_string()
                                     on:click=move |_| {
@@ -995,7 +1062,7 @@ pub fn LogPage() -> impl IntoView {
                                 }
                             }/>
                     </div>
-                    <div class="log-view" node_ref=log_ref role="log" aria-label="Log"
+                    <div class="log-view" node_ref=log_ref role="log" aria-live="off" aria-label="Log"
                         on:scroll=move |_| {
                             if let Some(element) = log_ref.get() {
                                 let near_bottom = element.scroll_top()
@@ -1010,7 +1077,7 @@ pub fn LogPage() -> impl IntoView {
                         {move || {
                             let hidden = filtered
                                 .get()
-                                .len()
+                                .0
                                 .saturating_sub(visible_count.get());
                             (hidden > 0).then(|| view! {
                                 <div style="margin-bottom:.6em">
@@ -1027,17 +1094,10 @@ pub fn LogPage() -> impl IntoView {
                             })
                         }}
                         <For
-                            each=move || {
-                                // Render window: only the latest
-                                // visible_count filtered lines get
-                                // DOM nodes, however long the log.
-                                let all = filtered.get();
-                                let start = all.len().saturating_sub(visible_count.get());
-                                all[start..].to_vec()
-                            }
+                            each=move || filtered.get().1
                             key=|entry| entry.id
                             children=move |entry| {
-                                let class = match level_category(&entry.level) {
+                                let class = match entry.category {
                                     "Warn" => "log-line--warn",
                                     "Error" => "log-line--error",
                                     "Debug" => "log-line--debug",
@@ -1084,13 +1144,66 @@ pub fn LogPage() -> impl IntoView {
                                 }
                             }/>
                         {move || ctx.lines.with(|list| list.is_empty()).then(|| view! {
-                            <div style="color:#8a8a8a">"No log lines yet."</div>
+                            <div style="color:var(--text-secondary)">"No log lines yet."</div>
                         })}
                     </div>
                 </div>
             </main>
         </div>
     }
+}
+
+/// Validate a history page: Content must be an array of
+/// strings no longer than requested and TotalLines must be
+/// present. Filtering non-strings (the old behaviour) silently
+/// undercounted fetched lines and corrupted the paging cursor.
+fn parse_page(response: &Value, count: u64) -> Option<(Vec<String>, u64)> {
+    let items = response.get("Content")?.as_array()?;
+    if items.len() as u64 > count {
+        return None;
+    }
+    let mut content = Vec::with_capacity(items.len());
+    for item in items {
+        content.push(item.as_str()?.to_string());
+    }
+    let total = response.get("TotalLines")?.as_u64()?;
+    Some((content, total))
+}
+
+/// Longest overlap between the suffix of `page` and the prefix
+/// of `live` (KMP automaton over whole lines): the naive
+/// try-every-size comparison is O(n^2) on repetitive logs.
+fn overlap_len(page: &[String], live: &[String]) -> usize {
+    if page.is_empty() || live.is_empty() {
+        return 0;
+    }
+    // Prefix function for the live prefix pattern.
+    let mut pi = vec![0usize; live.len()];
+    let mut k = 0usize;
+    for i in 1..live.len() {
+        while k > 0 && live[i] != live[k] {
+            k = pi[k - 1];
+        }
+        if live[i] == live[k] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let mut matched = 0usize;
+    for line in page {
+        while matched > 0 && *line != live[matched] {
+            matched = pi[matched - 1];
+        }
+        if *line == live[matched] {
+            matched += 1;
+        }
+        if matched == live.len() {
+            // Whole live buffer overlaps; more page lines would
+            // extend past it, which cannot dedupe further.
+            return live.len().min(page.len());
+        }
+    }
+    matched.min(page.len())
 }
 
 /// Prepend a history page, optionally deduping the overlap with
@@ -1106,20 +1219,14 @@ fn prepend(
     if dedupe_tail {
         let live: Vec<String> = ctx
             .lines
-            .with_untracked(|list| list.iter().map(|entry| entry.raw.clone()).collect());
+            .try_with_untracked(|list| list.iter().map(|entry| entry.raw.clone()).collect())
+            .unwrap_or_default();
         if !live.is_empty() {
             // Longest overlap between the end of the fetched page
             // and the start of the live lines, comparing whole
             // raw lines so identical texts at different times are
             // not deduped away.
-            let max_overlap = lines.len().min(live.len());
-            let mut overlap = 0;
-            for size in (1..=max_overlap).rev() {
-                if lines[lines.len() - size..] == live[..size] {
-                    overlap = size;
-                    break;
-                }
-            }
+            let overlap = overlap_len(&lines, &live);
             lines.truncate(lines.len() - overlap);
         }
     }
@@ -1131,7 +1238,7 @@ fn prepend(
         .map(|element| (element.scroll_height(), element.scroll_top()))
         .unwrap_or((0, 0));
     let entries: Vec<LogEntry> = lines.into_iter().map(|raw| ctx.make_entry(raw)).collect();
-    ctx.lines.update(|list| {
+    let _ = ctx.lines.try_update(|list| {
         let mut next = entries;
         next.extend(list.drain(..));
         // Load-previous keeps the loaded (older) window; the
@@ -1139,14 +1246,17 @@ fn prepend(
         next.truncate(MAX_LINES);
         *list = next;
     });
+    let element = log_ref.get();
     set_timeout(
         move || {
-            if let Some(element) = log_ref.get() {
-                if auto {
-                    element.set_scroll_top(element.scroll_height());
-                } else {
-                    let delta = element.scroll_height() - old_height;
-                    element.set_scroll_top(old_top + delta);
+            if let Some(element) = &element {
+                if element.is_connected() {
+                    if auto {
+                        element.set_scroll_top(element.scroll_height());
+                    } else {
+                        let delta = element.scroll_height() - old_height;
+                        element.set_scroll_top(old_top + delta);
+                    }
                 }
             }
         },
@@ -1174,4 +1284,40 @@ fn save_text_file(name: &str, text: &str) {
         }
     }
     let _ = web_sys::Url::revoke_object_url(&url);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn overlap_suffix_prefix() {
+        assert_eq!(
+            overlap_len(&lines(&["a", "b", "c"]), &lines(&["b", "c", "d"])),
+            2
+        );
+        assert_eq!(
+            overlap_len(&lines(&["a", "a", "a"]), &lines(&["a", "a"])),
+            2
+        );
+        assert_eq!(overlap_len(&lines(&["a", "b"]), &lines(&["c"])), 0);
+        assert_eq!(overlap_len(&lines(&[]), &lines(&["a"])), 0);
+    }
+
+    #[test]
+    fn page_validation() {
+        let ok = json!({"Content": ["a", "b"], "TotalLines": 10});
+        assert_eq!(
+            parse_page(&ok, 50).map(|(c, t)| (c.len(), t)),
+            Some((2, 10))
+        );
+        let bad = json!({"Content": ["a", 3], "TotalLines": 10});
+        assert!(parse_page(&bad, 50).is_none());
+        let long = json!({"Content": ["a", "b"], "TotalLines": 10});
+        assert!(parse_page(&long, 1).is_none());
+    }
 }

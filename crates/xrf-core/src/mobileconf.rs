@@ -63,7 +63,14 @@ pub fn multiajaxop_params(
         ("t".to_owned(), time.to_string()),
         ("m".to_owned(), "react".to_owned()),
         ("tag".to_owned(), "conf".to_owned()),
-        ("op".to_owned(), if accept { "allow".into() } else { "cancel".into() }),
+        (
+            "op".to_owned(),
+            if accept {
+                "allow".into()
+            } else {
+                "cancel".into()
+            },
+        ),
     ];
     for conf in confirmations {
         params.push(("cid[]".to_owned(), conf.id.to_string()));
@@ -73,6 +80,21 @@ pub fn multiajaxop_params(
 }
 
 pub const MULTIAJAXOP_URL: &str = "https://steamcommunity.com/mobileconf/multiajaxop";
+
+/// Requested creator IDs with no selected confirmation, deduped in
+/// request order. A non-empty result means handling only the
+/// selected subset would be a partial success: callers must not
+/// report the whole request handled (or submit the subset and
+/// strand the rest behind an error the retry cannot distinguish).
+pub fn missing_creator_ids(requested: &[u64], selected: &[Confirmation]) -> Vec<u64> {
+    let mut missing: Vec<u64> = Vec::new();
+    for id in requested {
+        if !selected.iter().any(|c| c.creator_id == *id) && !missing.contains(id) {
+            missing.push(*id);
+        }
+    }
+    missing
+}
 
 /// Parse a mobileconf getlist response into ASF confirmations.
 /// Steam answers `{"success": true, "conf": [...]}`; a failure body
@@ -219,9 +241,9 @@ mod tests {
         // Every one of these used to parse into a (possibly empty or
         // zero-filled) list the caller would then act on.
         for body in [
-            r#"{"success": true}"#,                                  // no conf
-            r#"{"success": true, "conf": {}}"#,                      // conf not a list
-            r#"{"success": true, "conf": [42]}"#,                    // entry not object
+            r#"{"success": true}"#,               // no conf
+            r#"{"success": true, "conf": {}}"#,   // conf not a list
+            r#"{"success": true, "conf": [42]}"#, // entry not object
             r#"{"success": true, "conf": [{"key": "2", "type": 2, "creator_id": "3"}]}"#, // no id
             r#"{"success": true, "conf": [{"id": "0", "key": "2", "type": 2, "creator_id": "3"}]}"#,
             r#"{"success": true, "conf": [{"id": "1", "key": "0", "type": 2, "creator_id": "3"}]}"#,
@@ -232,17 +254,40 @@ mod tests {
             r#"{"success": true, "conf": [
                 {"id": "1", "key": "2", "type": 2, "creator_id": "3"},
                 {"id": "1", "key": "4", "type": 2, "creator_id": "5"}]}"#, // duplicate id
-            r#"{"conf": []}"#,                                       // no success flag
+            r#"{"conf": []}"#,                                                    // no success flag
             r#"[]"#,
         ] {
             assert!(parse_getlist(body).is_err(), "{body}");
         }
         // A genuinely empty list is fine.
-        assert_eq!(parse_getlist(r#"{"success": true, "conf": []}"#).unwrap().len(), 0);
+        assert_eq!(
+            parse_getlist(r#"{"success": true, "conf": []}"#)
+                .unwrap()
+                .len(),
+            0
+        );
         // multiajaxop: only explicit true is success.
         assert!(parse_multiajaxop(r#"{"success": true}"#).is_ok());
         assert!(parse_multiajaxop(r#"{"success": "true"}"#).is_err());
         assert!(parse_multiajaxop(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn missing_creator_ids_detects_partial_selection() {
+        let conf = |creator_id| Confirmation {
+            id: creator_id + 100,
+            nonce: 1,
+            creator_id,
+            conf_type: 2,
+            type_name: None,
+        };
+        // All requested creators present (duplicates in the
+        // request do not need duplicate confirmations).
+        assert!(missing_creator_ids(&[3, 3, 4], &[conf(4), conf(3)]).is_empty());
+        // A subset is partial, never full success.
+        assert_eq!(missing_creator_ids(&[3, 4, 4, 5], &[conf(4)]), vec![3, 5]);
+        assert_eq!(missing_creator_ids(&[3], &[]), vec![3]);
+        assert!(missing_creator_ids(&[], &[conf(3)]).is_empty());
     }
 
     #[test]

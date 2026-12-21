@@ -12,12 +12,10 @@
 //! rejected: it only reports coarse .NET type names and defaults, with
 //! no enum/flag/dictionary detail.
 //!
-//! The swagger document is fetched bare (no `Authentication` header):
-//! the IPC password is private to `api.rs`, and the backend guard is
-//! explicitly designed for the panel's bare bootstrap fetch (allowed
-//! when a password is set unless the IP is banned; loopback-only in
-//! open mode). If a future backend requires auth here, `api.rs` needs
-//! a raw-request helper that attaches the password.
+//! The swagger fetch attaches the in-memory IPC password when one
+//! is set (the backend also allows the bare bootstrap fetch), is
+//! single-flight, and its cache expires after five minutes so a
+//! restarted/upgraded backend's schema is picked up.
 //!
 //! Model contract: the editor edits a whole config object in an
 //! `RwSignal<Value>` in place. Fields the schema hides, and unknown
@@ -324,7 +322,27 @@ pub fn scroll_to_id(id: &str) {
         .and_then(|w| w.document())
         .and_then(|d| d.get_element_by_id(id))
     {
-        element.scroll_into_view_with_bool(true);
+        // Respect reduced motion, and move focus to the section
+        // heading so keyboard/screen-reader users land where the
+        // tab click scrolled to (tabindex=-1: focusable, not in
+        // the tab order).
+        let options = web_sys::ScrollIntoViewOptions::new();
+        options.set_behavior(if crate::ui::prefers_reduced_motion() {
+            web_sys::ScrollBehavior::Auto
+        } else {
+            web_sys::ScrollBehavior::Smooth
+        });
+        options.set_block(web_sys::ScrollLogicalPosition::Start);
+        element.scroll_into_view_with_scroll_into_view_options(&options);
+        let heading = element
+            .query_selector("h2, h3")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| element.clone());
+        let _ = heading.set_attribute("tabindex", "-1");
+        if let Ok(heading) = heading.dyn_into::<web_sys::HtmlElement>() {
+            let _ = heading.focus();
+        }
     }
 }
 
@@ -382,7 +400,20 @@ fn parameter_help(param: &str) -> Option<&'static str> {
 // ---------------------------------------------------------------------
 
 thread_local! {
-    static SWAGGER_CACHE: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static SWAGGER_CACHE: RefCell<Option<(f64, Value)>> = const { RefCell::new(None) };
+    static SWAGGER_INFLIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const SWAGGER_CACHE_TTL_MS: f64 = 300_000.0;
+
+fn swagger_cached() -> Option<Value> {
+    SWAGGER_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|(fetched_at, _)| js_sys::Date::now() - fetched_at < SWAGGER_CACHE_TTL_MS)
+            .map(|(_, document)| document.clone())
+    })
 }
 
 /// Config fields kept only so ASF config files keep loading; the
@@ -423,16 +454,40 @@ fn hidden_fields(kind: SchemaKind) -> &'static [&'static str] {
 }
 
 async fn fetch_swagger() -> Result<Value, String> {
-    // Mock mode is fully offline: the schema document is a real
-    // backend request, so it is refused here like every api call.
+    // Mock mode is fully offline: load_schema serves a built-in
+    // representative schema instead of fetching.
     if api::mock_mode() {
         return Err("Mock mode — the config schema was not fetched.".to_string());
     }
-    if let Some(cached) = SWAGGER_CACHE.with(|cache| cache.borrow().clone()) {
-        return Ok(cached);
+    // Single-flight: parallel editor mounts share one fetch;
+    // waiters re-check the cache, and one becomes the fetcher if
+    // the first attempt failed.
+    loop {
+        if let Some(cached) = swagger_cached() {
+            return Ok(cached);
+        }
+        if !SWAGGER_INFLIGHT.with(|inflight| inflight.get()) {
+            break;
+        }
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            if let Some(window) = web_sys::window() {
+                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 50);
+            }
+        });
+        let _ = JsFuture::from(promise).await;
     }
+    SWAGGER_INFLIGHT.with(|inflight| inflight.set(true));
+    let outcome = fetch_swagger_once().await;
+    SWAGGER_INFLIGHT.with(|inflight| inflight.set(false));
+    outcome
+}
+
+async fn fetch_swagger_once() -> Result<Value, String> {
     let headers = Headers::new().map_err(|_| "headers".to_string())?;
     let _ = headers.set("Accept", "application/json");
+    if let Some(password) = api::password() {
+        let _ = headers.set("Authentication", &password);
+    }
     let init = RequestInit::new();
     init.set_method("GET");
     init.set_headers(&headers);
@@ -481,7 +536,7 @@ async fn fetch_swagger() -> Result<Value, String> {
         window.clear_timeout_with_handle(timer);
     }
     let document = outcome?;
-    SWAGGER_CACHE.with(|cache| *cache.borrow_mut() = Some(document.clone()));
+    SWAGGER_CACHE.with(|cache| *cache.borrow_mut() = Some((js_sys::Date::now(), document.clone())));
     Ok(document)
 }
 
@@ -639,7 +694,94 @@ fn resolve_field(document: &Value, param: &str, raw_schema: &Value) -> FieldSche
 }
 
 /// Load the editor schema for a bot or the global config.
+/// Representative built-in schema for mock mode, so config pages
+/// render offline instead of erroring. Saves still refuse.
+fn mock_schema(kind: SchemaKind) -> Vec<FieldSchema> {
+    let text = |param: &str| {
+        let mut field = FieldSchema::blank(param, FieldKind::Text);
+        field.help = parameter_help(param).map(str::to_string);
+        field
+    };
+    let number = |param: &str, default: i64| {
+        let mut field = FieldSchema::blank(param, FieldKind::Number { max: 4_294_967_295 });
+        field.help = parameter_help(param).map(str::to_string);
+        field.default = Some(json!(default));
+        field
+    };
+    match kind {
+        SchemaKind::Global => vec![
+            text("IPCPassword"),
+            FieldSchema::enumeration(
+                "IPCPasswordFormat",
+                "IPCPasswordFormat",
+                parameter_help("IPCPasswordFormat").unwrap_or_default(),
+                vec![
+                    ("PlainText".to_string(), json!(0)),
+                    ("SCrypt".to_string(), json!(1)),
+                    ("Pbkdf2".to_string(), json!(2)),
+                ],
+                json!(0),
+            ),
+            number("FarmingDelay", 15),
+            number("MaxFarmingTime", 10),
+            {
+                let mut field = FieldSchema::blank(
+                    "Blacklist",
+                    FieldKind::HashSet {
+                        element: Box::new(FieldSchema::blank(
+                            "",
+                            FieldKind::Number { max: 4_294_967_295 },
+                        )),
+                    },
+                );
+                field.help = parameter_help("Blacklist").map(str::to_string);
+                field.default = Some(json!([]));
+                field
+            },
+        ],
+        SchemaKind::Bot => vec![
+            text("SteamLogin"),
+            text("SteamPassword"),
+            FieldSchema::boolean(
+                "Enabled",
+                "Enabled",
+                parameter_help("Enabled").unwrap_or_default(),
+                false,
+            ),
+            FieldSchema::enumeration(
+                "OnlineStatus",
+                "OnlineStatus",
+                parameter_help("OnlineStatus").unwrap_or_default(),
+                vec![
+                    ("Online".to_string(), json!(1)),
+                    ("Busy".to_string(), json!(2)),
+                    ("Away".to_string(), json!(3)),
+                ],
+                json!(1),
+            ),
+            number("HoursUntilCardDrops", 3),
+            {
+                let mut field = FieldSchema::blank(
+                    "GamesPlayedWhileIdle",
+                    FieldKind::HashSet {
+                        element: Box::new(FieldSchema::blank(
+                            "",
+                            FieldKind::Number { max: 4_294_967_295 },
+                        )),
+                    },
+                );
+                field.help = parameter_help("GamesPlayedWhileIdle").map(str::to_string);
+                field.default = Some(json!([]));
+                field
+            },
+        ],
+    }
+}
+
 pub async fn load_schema(kind: SchemaKind) -> Result<Vec<FieldSchema>, String> {
+    if api::mock_mode() {
+        return Ok(mock_schema(kind));
+    }
     let document = fetch_swagger().await?;
     let (path, property) = match kind {
         SchemaKind::Bot => ("/Api/Bot/{botNames}", "BotConfig"),
@@ -1034,10 +1176,12 @@ pub fn Toggle(
     }
 }
 
-/// Custom pill dropdown: chevron rotates open, the selected item is
-/// bold with a ✔. `options`/`value`/`placeholder`/`disabled` are
-/// signals so callers can derive them from a model; e.g.
-/// `value=Signal::derive(move || current())`.
+/// Custom pill dropdown (menu pattern): chevron rotates open,
+/// the selected item is bold with a ✔ and `aria-checked`.
+/// Keyboard: Arrow keys open/roam, Home/End jump, Escape closes
+/// and refocuses the button, Tab/focus-out closes. Selecting
+/// refocuses the button so focus never drops to <body> when the
+/// menu unmounts.
 #[component]
 pub fn EnumDropdown(
     options: Signal<Vec<(String, Value)>>,
@@ -1050,6 +1194,8 @@ pub fn EnumDropdown(
     #[prop(optional, into)] describedby: String,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
+    let root_ref = NodeRef::<leptos::html::Div>::new();
+    let button_ref = NodeRef::<leptos::html::Button>::new();
     let selected_name = move || {
         let current = value.get();
         options
@@ -1059,63 +1205,56 @@ pub fn EnumDropdown(
             .map(|(name, _)| name)
             .unwrap_or_else(|| placeholder.get())
     };
+    let close_and_refocus = move || {
+        open.set(false);
+        if let Some(button) = button_ref.get() {
+            let _ = button.focus();
+        }
+    };
     view! {
         <div
             class=move || if open.get() { "dropdown dropdown--open" } else { "dropdown" }
+            node_ref=root_ref
+            on:focusout=move |ev: web_sys::FocusEvent| {
+                let inside = match (root_ref.get(), ev.related_target()) {
+                    (Some(root), Some(target)) => target
+                        .dyn_into::<web_sys::Element>()
+                        .map(|element| {
+                            let root: &web_sys::Element = root.as_ref();
+                            root.contains(Some(&element))
+                        })
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if !inside {
+                    open.set(false);
+                }
+            }
             on:keydown=move |ev: web_sys::KeyboardEvent| {
                 match ev.key().as_str() {
                     "Escape" if open.get_untracked() => {
                         ev.prevent_default();
                         ev.stop_propagation();
+                        close_and_refocus();
+                    }
+                    "Tab" if open.get_untracked() => {
                         open.set(false);
                     }
                     "ArrowDown" | "ArrowUp" | "Home" | "End" => {
-                        ev.prevent_default();
-                        if !open.get_untracked() {
-                            open.set(true);
+                        if disabled.get_untracked() {
                             return;
                         }
-                        // Roving focus among the option buttons.
-                        if let Some(target) = ev.current_target() {
-                            if let Ok(root) =
-                                target.dyn_into::<web_sys::HtmlElement>()
-                            {
-                                if let Ok(list) = root
-                                    .query_selector_all(".dropdown__item")
-                                {
-                                    let count = list.length();
-                                    if count == 0 {
-                                        return;
-                                    }
-                                    let active = web_sys::window()
-                                        .and_then(|w| w.document())
-                                        .and_then(|d| d.active_element());
-                                    let current = (0..count).find(|index| {
-                                        list.item(*index).map(|node| {
-                                            JsValue::from(node)
-                                                == JsValue::from(active.clone())
-                                        }) == Some(true)
-                                    });
-                                    let next = match (ev.key().as_str(), current) {
-                                        ("Home", _) => 0,
-                                        ("End", _) => count - 1,
-                                        ("ArrowDown", Some(i)) => {
-                                            (i + 1).min(count - 1)
-                                        }
-                                        ("ArrowDown", None) => 0,
-                                        ("ArrowUp", Some(i)) => {
-                                            i.saturating_sub(1)
-                                        }
-                                        _ => count - 1,
-                                    };
-                                    if let Some(node) = list.item(next) {
-                                        if let Ok(element) = node
-                                            .dyn_into::<web_sys::HtmlElement>()
-                                        {
-                                            let _ = element.focus();
-                                        }
-                                    }
-                                }
+                        if let Some(root) = root_ref.get() {
+                            let root: &web_sys::Element = root.as_ref();
+                            if !open.get_untracked() {
+                                ev.prevent_default();
+                                open.set(true);
+                                crate::ui::focus_first_later(
+                                    root.clone(),
+                                    ".dropdown__item[aria-checked=\"true\"], .dropdown__item",
+                                );
+                            } else {
+                                crate::ui::roving_keydown(&ev, root, ".dropdown__item");
                             }
                         }
                     }
@@ -1126,14 +1265,19 @@ pub fn EnumDropdown(
             <button
                 type="button"
                 class="dropdown__button"
+                node_ref=button_ref
                 id=id
                 aria-describedby=if describedby.is_empty() {
                     None
                 } else {
                     Some(describedby)
                 }
-                aria-label=label
-                aria-haspopup="listbox"
+                aria-label=if label.is_empty() {
+                    None
+                } else {
+                    Some(label.clone())
+                }
+                aria-haspopup="menu"
                 aria-expanded=move || if open.get() { "true" } else { "false" }
                 disabled=move || disabled.get()
                 on:click=move |_| {
@@ -1147,10 +1291,10 @@ pub fn EnumDropdown(
             </button>
             {move || open.get().then(|| view! {
                 <div
-                    style="position:fixed;inset:0;z-index:59"
+                    style="position:fixed;inset:0;z-index:59" aria-hidden="true"
                     on:click=move |_| open.set(false)
                 ></div>
-                <div class="dropdown__menu" role="listbox">
+                <div class="dropdown__menu" role="menu" aria-label=label.clone()>
                     {options.get().into_iter().map(|(name, option)| {
                         let option_click = option.clone();
                         let option_class = option.clone();
@@ -1158,8 +1302,8 @@ pub fn EnumDropdown(
                         view! {
                             <button
                                 type="button"
-                                role="option"
-                                aria-selected=move || if value.get() == option_check { "true" } else { "false" }
+                                role="menuitemradio"
+                                aria-checked=move || if value.get() == option_check { "true" } else { "false" }
                                 class=move || if value.get() == option_class {
                                     "dropdown__item dropdown__item--selected"
                                 } else {
@@ -1167,11 +1311,11 @@ pub fn EnumDropdown(
                                 }
                                 on:click=move |_| {
                                     on_select.run(option_click.clone());
-                                    open.set(false);
+                                    close_and_refocus();
                                 }
                             >
                                 <span>{name}</span>
-                                {move || (value.get() == option).then(|| view! { <span>"✔"</span> })}
+                                {move || (value.get() == option).then(|| view! { <span aria-hidden="true">"✔"</span> })}
                             </button>
                         }
                     }).collect_view()}
@@ -1246,6 +1390,35 @@ fn array_items(model: RwSignal<Value>, field: &FieldSchema) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_default()
+}
+
+thread_local! {
+    /// Local control buffers (secret typed/cleared, tag entry)
+    /// surviving an editor remount — e.g. toggling
+    /// displayCategories regroups the cards and remounts every
+    /// FieldControl, which used to lose a typed secret's buffer
+    /// (model held it, input showed "<keep unchanged>") and the
+    /// explicit-clear state. Entries are keyed by bot + control
+    /// and only restored when they still match the model, so a
+    /// buffer can never leak into another bot's editor.
+    static BUFFER_CACHE: RefCell<HashMap<String, String>> =
+        RefCell::new(HashMap::new());
+}
+
+fn buffer_get(key: &str) -> Option<String> {
+    BUFFER_CACHE.with(|cache| cache.borrow().get(key).cloned())
+}
+
+fn buffer_set(key: &str, value: &str) {
+    BUFFER_CACHE.with(|cache| {
+        if value.is_empty() {
+            cache.borrow_mut().remove(key);
+        } else {
+            cache
+                .borrow_mut()
+                .insert(key.to_string(), value.to_string());
+        }
+    });
 }
 
 #[component]
@@ -1325,9 +1498,9 @@ fn FieldControl(
                                 class="chip"
                                 aria-pressed=move || if selected() { "true" } else { "false" }
                                 style=move || if selected() {
-                                    "background:var(--accent);color:#fff;border:0;cursor:pointer;font:inherit"
+                                    "background:var(--accent);color:#1c0d02;border:0;cursor:pointer;font:inherit"
                                 } else {
-                                    "border:0;cursor:pointer;font:inherit;opacity:.75"
+                                    "border:0;cursor:pointer;font:inherit"
                                 }
                                 on:click=move |_| {
                                     let current = current();
@@ -1354,21 +1527,66 @@ fn FieldControl(
             // loaded value in the model until a new one is typed.
             // Emptying the field restores the loaded value instead of
             // clearing the secret.
-            let initial = StoredValue::new(
-                model.with_untracked(|m| m.get(&field.get_value().param_name).cloned()),
-            );
+            let model_value =
+                model.with_untracked(|m| m.get(&field.get_value().param_name).cloned());
+            // Restore the typed/cleared buffer across an editor
+            // remount (displayCategories regroup) when it still
+            // matches the model; otherwise it is stale/another
+            // bot's and is dropped.
+            let buffer_key = format!("{}:{}", bot_name.clone().unwrap_or_default(), control_id);
+            let restored = buffer_get(&buffer_key).and_then(|raw| {
+                let parsed: Value = serde_json::from_str(&raw).ok()?;
+                let typed = parsed.get("typed")?.as_str()?.to_string();
+                let cleared = parsed.get("cleared")?.as_bool()?;
+                let initial = parsed.get("initial").cloned().unwrap_or(Value::Null);
+                let model_text = model_value
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if (!typed.is_empty() && model_text == typed) || (cleared && model_text.is_empty())
+                {
+                    Some((typed, cleared, initial))
+                } else {
+                    None
+                }
+            });
+            if restored.is_none() {
+                buffer_set(&buffer_key, "");
+            }
+            let (restored_typed, restored_cleared, restored_initial) = restored.unwrap_or_default();
+            let initial = StoredValue::new(if restored_initial.is_null() {
+                model_value.clone()
+            } else {
+                Some(restored_initial)
+            });
             let has_stored = initial
                 .get_value()
                 .as_ref()
                 .and_then(Value::as_str)
                 .map(|text| !text.is_empty())
                 .unwrap_or(false);
-            let typed = RwSignal::new(String::new());
+            let typed = RwSignal::new(restored_typed);
             let visible = RwSignal::new(false);
             // Explicit clear: emptying the input alone restores
             // the stored mask (keep), so clearing needs its own
             // deliberate action posting "".
-            let cleared = RwSignal::new(false);
+            let cleared = RwSignal::new(restored_cleared);
+            let buffer_key_store = buffer_key.clone();
+            let store_buffer = move |typed_text: &str, cleared_now: bool| {
+                if typed_text.is_empty() && !cleared_now {
+                    buffer_set(&buffer_key_store, "");
+                } else {
+                    buffer_set(
+                        &buffer_key_store,
+                        &json!({
+                            "typed": typed_text,
+                            "cleared": cleared_now,
+                            "initial": initial.get_value(),
+                        })
+                        .to_string(),
+                    );
+                }
+            };
             let placeholder = if has_stored {
                 "<keep unchanged>".to_string()
             } else {
@@ -1389,10 +1607,13 @@ fn FieldControl(
                             placeholder.clone()
                         }
                         prop:value=move || typed.get()
-                        on:input=move |ev| {
+                        on:input={
+                            let store_buffer = store_buffer.clone();
+                            move |ev| {
                             let text = event_target_value(&ev);
                             typed.set(text.clone());
                             cleared.set(false);
+                            store_buffer(&text, false);
                             if text.is_empty() {
                                 match initial.get_value() {
                                     Some(value) => set_value(value),
@@ -1407,6 +1628,7 @@ fn FieldControl(
                                 }
                             } else {
                                 set_value(Value::String(text));
+                            }
                             }
                         }
                     />
@@ -1427,11 +1649,15 @@ fn FieldControl(
                                     "The stored value will be cleared when you save. "
                                 </span>
                                 <button type="button" class="button button--ghost button--small"
-                                    on:click=move |_| {
+                                    on:click={
+                                        let store_buffer = store_buffer.clone();
+                                        move |_| {
                                         cleared.set(false);
+                                        store_buffer("", false);
                                         match initial.get_value() {
                                             Some(value) => set_value(value),
                                             None => set_value(Value::Null),
+                                        }
                                         }
                                     }>
                                     "Keep stored value"
@@ -1440,10 +1666,14 @@ fn FieldControl(
                         } else {
                             view! {
                                 <button type="button" class="button button--ghost button--small"
-                                    on:click=move |_| {
-                                        cleared.set(true);
-                                        typed.set(String::new());
-                                        set_value(Value::String(String::new()));
+                                    on:click={
+                                        let store_buffer = store_buffer.clone();
+                                        move |_| {
+                                            cleared.set(true);
+                                            typed.set(String::new());
+                                            store_buffer("", true);
+                                            set_value(Value::String(String::new()));
+                                        }
                                     }>
                                     "Clear stored value"
                                 </button>
@@ -2077,6 +2307,17 @@ fn dictionary_control(
 /// then at most 10 results from `GET bot/{name}/GamesSearch`
 /// (owned matches plus any other playable app; ownership is not
 /// required). Selected games are chips with resolved names.
+thread_local! {
+    /// Resolved game names per (bot, AppID), shared across picker
+    /// remounts; INFLIGHT single-flights name resolution so two
+    /// pickers (or a remount) never resolve the same game twice
+    /// in parallel — the old code fired up to 50 requests at once.
+    static GAME_NAME_CACHE: RefCell<HashMap<(String, u64), String>> =
+        RefCell::new(HashMap::new());
+    static GAME_NAME_INFLIGHT: RefCell<HashSet<(String, u64)>> =
+        RefCell::new(HashSet::new());
+}
+
 #[component]
 fn GamesPicker(
     model: RwSignal<Value>,
@@ -2088,7 +2329,7 @@ fn GamesPicker(
     on_change: Option<Callback<String>>,
 ) -> impl IntoView {
     let field = StoredValue::new(schema);
-    let bot = StoredValue::new(bot_name);
+    let bot = StoredValue::new(bot_name.clone());
     let names = RwSignal::new(HashMap::<u64, String>::new());
     let query = RwSignal::new(String::new());
     let results = RwSignal::new(Vec::<(u64, String)>::new());
@@ -2096,12 +2337,32 @@ fn GamesPicker(
     let unavailable = RwSignal::new(false);
     let error = RwSignal::new(String::new());
     let search_seq = RwSignal::new(0u64);
+    let active_index = RwSignal::new(None::<usize>);
+    let input_ref = NodeRef::<leptos::html::Input>::new();
+    let abort = StoredValue::new_local(None::<web_sys::AbortController>);
+    let listbox_id = format!("{control_id}-listbox");
+
+    on_cleanup(move || {
+        // A search landing after unmount must not touch signals
+        // or keep a request running for a dead picker.
+        if let Some(Some(controller)) = abort.try_update_value(|slot| slot.take()) {
+            controller.abort();
+        }
+        let _ = search_seq.try_update(|seq| *seq += 1);
+    });
 
     let selected = move || -> Vec<u64> {
-        array_items(model, &field.get_value())
-            .iter()
-            .filter_map(Value::as_u64)
-            .collect()
+        // try_with: async/timer callers may run after the owning
+        // page (and its model signal) was disposed.
+        model
+            .try_with(|model| {
+                model
+                    .get(&field.get_value().param_name)
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
     };
     let set_selected = move |ids: Vec<u64>| {
         set_model_value(
@@ -2113,55 +2374,139 @@ fn GamesPicker(
         );
     };
 
-    // Resolve names for already-selected games (best effort; an
-    // unresolvable chip shows its AppID).
+    // Resolve names for already-selected games: cache first,
+    // then ONE sequential flight for the rest (single-flighted
+    // globally), best effort — an unresolvable chip shows AppID.
     {
         let initial: Vec<u64> = selected().into_iter().take(50).collect();
-        if !initial.is_empty() {
-            let bot_name = bot.get_value();
-            for app_id in initial {
-                let bot_name = bot_name.clone();
-                leptos::task::spawn_local(async move {
-                    let path = format!("bot/{}/GamesSearch?q={}", api::encode(&bot_name), app_id);
-                    if let Ok(response) = api::get_with_timeout(&path, 10_000).await {
-                        if let Some(list) = response.get(&bot_name).and_then(Value::as_array) {
-                            if let Some(hit) = list.iter().find(|game| {
-                                game.get("AppID").and_then(Value::as_u64) == Some(app_id)
-                            }) {
-                                if let Some(name) = hit.get("Name").and_then(Value::as_str) {
-                                    let name = clean_game_name(name);
-                                    names.update(|names| {
-                                        names.insert(app_id, name);
-                                    });
-                                }
-                            }
-                        }
-                    }
-                });
+        let mut missing = Vec::new();
+        for app_id in &initial {
+            let cached = GAME_NAME_CACHE
+                .with(|cache| cache.borrow().get(&(bot_name.clone(), *app_id)).cloned());
+            match cached {
+                Some(name) => {
+                    names.update(|names| {
+                        names.insert(*app_id, name);
+                    });
+                }
+                None => missing.push(*app_id),
             }
         }
+        if !missing.is_empty() && !api::mock_mode() {
+            leptos::task::spawn_local(async move {
+                for app_id in missing {
+                    let key = (bot_name.clone(), app_id);
+                    // Another picker is resolving it: wait for
+                    // the cache instead of duplicating the fetch.
+                    let mut waits = 0;
+                    loop {
+                        if let Some(name) =
+                            GAME_NAME_CACHE.with(|cache| cache.borrow().get(&key).cloned())
+                        {
+                            let _ = names.try_update(|names| {
+                                names.insert(app_id, name);
+                            });
+                            break;
+                        }
+                        let inflight = GAME_NAME_INFLIGHT.with(|set| set.borrow().contains(&key));
+                        if !inflight {
+                            GAME_NAME_INFLIGHT.with(|set| set.borrow_mut().insert(key.clone()));
+                            let path =
+                                format!("bot/{}/GamesSearch?q={}", api::encode(&bot_name), app_id);
+                            if let Ok(response) = api::get_with_timeout(&path, 10_000).await {
+                                if let Some(list) =
+                                    response.get(&bot_name).and_then(Value::as_array)
+                                {
+                                    if let Some(hit) = list.iter().find(|game| {
+                                        game.get("AppID").and_then(Value::as_u64) == Some(app_id)
+                                    }) {
+                                        if let Some(name) = hit.get("Name").and_then(Value::as_str)
+                                        {
+                                            let name = clean_game_name(name);
+                                            GAME_NAME_CACHE.with(|cache| {
+                                                cache
+                                                    .borrow_mut()
+                                                    .insert(key.clone(), name.clone());
+                                            });
+                                            let _ = names.try_update(|names| {
+                                                names.insert(app_id, name);
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            GAME_NAME_INFLIGHT.with(|set| set.borrow_mut().remove(&key));
+                            break;
+                        }
+                        waits += 1;
+                        if waits > 40 {
+                            break;
+                        }
+                        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                            if let Some(window) = web_sys::window() {
+                                let _ = window
+                                    .set_timeout_with_callback_and_timeout_and_arguments_0(
+                                        &resolve, 250,
+                                    );
+                            }
+                        });
+                        let _ = JsFuture::from(promise).await;
+                    }
+                }
+            });
+        }
     }
+
+    let pick = Callback::new(move |app_id: u64| {
+        let mut ids = selected();
+        if !ids.contains(&app_id) {
+            if let Some(max_items) = field.get_value().max_items {
+                if ids.len() >= max_items {
+                    error.set(format!("More than {max_items} items!"));
+                    return;
+                }
+            }
+            ids.push(app_id);
+            set_selected(ids);
+        }
+        if let Some(Some(controller)) = abort.try_update_value(|slot| slot.take()) {
+            controller.abort();
+        }
+        query.set(String::new());
+        results.set(Vec::new());
+        active_index.set(None);
+        let _ = search_seq.try_update(|seq| *seq += 1);
+        loading.set(false);
+        if let Some(input) = input_ref.get() {
+            let _ = input.focus();
+        }
+    });
+    let pick_key = pick;
+    let pick_click = pick;
 
     let on_search_input = move |ev: web_sys::Event| {
         let text = event_target_value(&ev);
         query.set(text.clone());
         error.set(String::new());
-        let seq = search_seq.get_untracked() + 1;
-        search_seq.set(seq);
+        active_index.set(None);
+        let seq = search_seq.try_get_untracked().unwrap_or(0) + 1;
+        let _ = search_seq.try_set(seq);
+        // Superseded searches are aborted, not just ignored.
+        if let Some(Some(controller)) = abort.try_update_value(|slot| slot.take()) {
+            controller.abort();
+        }
         if text.trim().is_empty() {
             results.set(Vec::new());
             loading.set(false);
             unavailable.set(false);
             return;
         }
-        // Loading from the first keystroke; previous results are
-        // dropped so stale games are never offered.
         loading.set(true);
         results.set(Vec::new());
         let bot_name = bot.get_value();
         set_timeout(
             move || {
-                if search_seq.get_untracked() != seq {
+                if search_seq.try_get_untracked() != Some(seq) {
                     return;
                 }
                 let query_text = text.trim().to_string();
@@ -2170,6 +2515,9 @@ fn GamesPicker(
                     .map(|id| id.to_string())
                     .collect::<Vec<_>>()
                     .join(",");
+                let controller = web_sys::AbortController::new().ok();
+                let signal = controller.as_ref().map(|c| c.signal());
+                abort.set_value(controller);
                 leptos::task::spawn_local(async move {
                     let path = format!(
                         "bot/{}/GamesSearch?q={}&exclude={}",
@@ -2177,11 +2525,15 @@ fn GamesPicker(
                         api::encode(&query_text),
                         api::encode(&exclude)
                     );
-                    match api::get_with_timeout(&path, 15_000).await {
+                    let outcome = match signal {
+                        Some(signal) => api::get_with_signal(&path, 15_000, signal).await,
+                        None => api::get_with_timeout(&path, 15_000).await,
+                    };
+                    if search_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match outcome {
                         Ok(response) => {
-                            if search_seq.get_untracked() != seq {
-                                return;
-                            }
                             let list = response
                                 .get(&bot_name)
                                 .and_then(Value::as_array)
@@ -2199,28 +2551,35 @@ fn GamesPicker(
                                 .filter(|(app_id, _)| !selected().contains(app_id))
                                 .take(10)
                                 .collect();
-                            names.update(|names| {
+                            for (app_id, name) in &games {
+                                GAME_NAME_CACHE.with(|cache| {
+                                    cache
+                                        .borrow_mut()
+                                        .insert((bot_name.clone(), *app_id), name.clone());
+                                });
+                            }
+                            let _ = names.try_update(|names| {
                                 for (app_id, name) in &games {
                                     names.insert(*app_id, name.clone());
                                 }
                             });
-                            results.set(games);
-                            unavailable.set(false);
+                            let _ = results.try_set(games);
+                            let _ = unavailable.try_set(false);
                         }
-                        Err(_) => {
-                            if search_seq.get_untracked() != seq {
+                        Err(err) => {
+                            if err.kind == api::ApiErrorKind::Aborted {
                                 return;
                             }
-                            // Bot is most likely offline.
-                            results.set(Vec::new());
-                            unavailable.set(true);
+                            let _ = results.try_set(Vec::new());
+                            let _ = unavailable.try_set(true);
                             if api::mock_mode() {
-                                error.set("Mock mode — game search was not sent.".to_string());
+                                let _ = error
+                                    .try_set("Mock mode — game search was not sent.".to_string());
                             }
                         }
                     }
-                    if search_seq.get_untracked() == seq {
-                        loading.set(false);
+                    if search_seq.try_get_untracked() == Some(seq) {
+                        let _ = loading.try_set(false);
                     }
                 });
             },
@@ -2228,6 +2587,9 @@ fn GamesPicker(
         );
     };
 
+    let expanded = Memo::new(move |_| !query.get().trim().is_empty());
+    let option_prefix = StoredValue::new(control_id.clone());
+    let listbox_id_menu = StoredValue::new(listbox_id.clone());
     view! {
         <div class="chips" style="margin-bottom:.6em">
             {move || selected().into_iter().map(|app_id| {
@@ -2257,25 +2619,83 @@ fn GamesPicker(
         </div>
         <div class="dropdown">
             <input
-                id=control_id
+                id=control_id.clone()
                 class="input"
                 type="text"
+                node_ref=input_ref
+                role="combobox"
+                aria-expanded=move || expanded.get().to_string()
+                aria-controls=listbox_id.clone()
+                aria-activedescendant=move || {
+                    active_index.get().map(|index| format!("{control_id}-option-{index}"))
+                }
+                aria-autocomplete="list"
+                autocomplete="off"
                 placeholder="Search by name or AppID"
                 aria-describedby=describedby
                 prop:value=move || query.get()
                 on:input=on_search_input
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    let count = results.get_untracked().len();
+                    match ev.key().as_str() {
+                        "ArrowDown" if count > 0 => {
+                            ev.prevent_default();
+                            let next = match active_index.get_untracked() {
+                                Some(index) => (index + 1) % count,
+                                None => 0,
+                            };
+                            active_index.set(Some(next));
+                        }
+                        "ArrowUp" if count > 0 => {
+                            ev.prevent_default();
+                            let next = match active_index.get_untracked() {
+                                Some(index) => (index + count - 1) % count,
+                                None => count - 1,
+                            };
+                            active_index.set(Some(next));
+                        }
+                        "Enter" => {
+                            if let Some(index) = active_index.get_untracked() {
+                                if let Some((app_id, _)) =
+                                    results.get_untracked().get(index).cloned()
+                                {
+                                    ev.prevent_default();
+                                    pick_key.run(app_id);
+                                }
+                            }
+                        }
+                        "Escape" if expanded.get_untracked() => {
+                            ev.prevent_default();
+                            ev.stop_propagation();
+                            if let Some(Some(controller)) =
+                                abort.try_update_value(|slot| slot.take())
+                            {
+                                controller.abort();
+                            }
+                            let _ = search_seq.try_update(|seq| *seq += 1);
+                            query.set(String::new());
+                            results.set(Vec::new());
+                            active_index.set(None);
+                            loading.set(false);
+                        }
+                        _ => {}
+                    }
+                }
             />
-            {move || (!query.get().trim().is_empty()).then(|| view! {
-                <div class="dropdown__menu" role="listbox">
+            {move || expanded.get().then(|| view! {
+                <div class="dropdown__menu" role="listbox" id=listbox_id_menu.get_value()
+                    aria-label="Game search results">
                     {move || if loading.get() {
                         view! {
-                            <p class="empty-note" style="padding:.6em 1em;text-align:left">
+                            <p class="empty-note" style="padding:.6em 1em;text-align:left"
+                                role="status">
                                 "Searching…"
                             </p>
                         }.into_any()
                     } else if results.get().is_empty() {
                         view! {
-                            <p class="empty-note" style="padding:.6em 1em;text-align:left">
+                            <p class="empty-note" style="padding:.6em 1em;text-align:left"
+                                role="status">
                                 {if unavailable.get() {
                                     "Could not load the games of this bot, which requires it to be online."
                                 } else {
@@ -2284,7 +2704,7 @@ fn GamesPicker(
                             </p>
                         }.into_any()
                     } else {
-                        results.get().into_iter().map(|(app_id, name)| {
+                        results.get().into_iter().enumerate().map(|(index, (app_id, name))| {
                             let label = if name.is_empty() {
                                 app_id.to_string()
                             } else {
@@ -2294,25 +2714,16 @@ fn GamesPicker(
                                 <button
                                     type="button"
                                     role="option"
-                                    class="dropdown__item"
-                                    on:click=move |_| {
-                                        let mut ids = selected();
-                                        if !ids.contains(&app_id) {
-                                            if let Some(max_items) = field.get_value().max_items {
-                                                if ids.len() >= max_items {
-                                                    error.set(format!(
-                                                        "More than {max_items} items!"
-                                                    ));
-                                                    return;
-                                                }
-                                            }
-                                            ids.push(app_id);
-                                            set_selected(ids);
-                                        }
-                                        query.set(String::new());
-                                        results.set(Vec::new());
-                                        search_seq.update(|seq| *seq += 1);
+                                    id=format!("{}-option-{index}", option_prefix.get_value())
+                                    aria-selected=move || {
+                                        (active_index.get() == Some(index)).to_string()
                                     }
+                                    class=move || if active_index.get() == Some(index) {
+                                        "dropdown__item dropdown__item--selected"
+                                    } else {
+                                        "dropdown__item"
+                                    }
+                                    on:click=move |_| pick_click.run(app_id)
                                 >
                                     <span>{label}</span>
                                 </button>
@@ -2323,7 +2734,7 @@ fn GamesPicker(
             })}
         </div>
         {move || (!error.get().is_empty()).then(|| view! {
-            <p class="field__error">{move || error.get()}</p>
+            <p class="field__error" role="alert">{move || error.get()}</p>
         })}
     }
 }

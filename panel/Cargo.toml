@@ -26,10 +26,12 @@ web-sys = { version = "0.3", features = [
     "Request", "RequestInit", "RequestMode", "Response", "Headers",
     "AbortController", "AbortSignal", "WebSocket", "MessageEvent",
     "CloseEvent", "Blob", "Url", "HtmlAnchorElement", "Navigator",
-    "MediaQueryList", "DomRect", "NodeList", "DomTokenList", "Clipboard", "DomRectList", "ScrollBehavior", "ScrollIntoViewOptions",
+    "MediaQueryList", "DomRect", "NodeList", "DomTokenList", "Clipboard", "DomRectList", "ScrollBehavior", "ScrollIntoViewOptions", "ScrollLogicalPosition",
+    "MutationObserver", "MutationObserverInit", "Selection", "FocusEvent", "HtmlCollection",
 ] }
 
 [profile.release]
+strip = "symbols"
 opt-level = "z"
 lto = true
 codegen-units = 1

@@ -73,7 +73,7 @@ pub(crate) fn BotAvatar(name: String, class: &'static str) -> impl IntoView {
                     }.into_any()
                 }
                 _ => view! {
-                    <span style="align-items:center;background:linear-gradient(135deg,var(--accent),var(--accent-text));border-radius:50%;display:flex;height:100%;justify-content:center;width:100%">
+                    <span style="align-items:center;background:linear-gradient(135deg,var(--accent),#f4a261);color:#1c0d02;border-radius:50%;display:flex;height:100%;justify-content:center;width:100%">
                         {move || label.get()
                             .chars()
                             .next()
@@ -114,7 +114,7 @@ fn BotCard(name: String, index: usize) -> impl IntoView {
             )
         })
     });
-    let href = Route::Bot(name.clone()).path();
+    let href = crate::state::with_preserved_query(&Route::Bot(name.clone()).path());
     // The entrance animation lives on `.bot` in style.css, so a
     // repeat mount opts out inline and only first mounts carry
     // the `bot--enter` class.
@@ -134,6 +134,15 @@ fn BotCard(name: String, index: usize) -> impl IntoView {
             href=href
             style=style
             title=name.clone()
+            aria-label=move || {
+                let info = info.get();
+                match info {
+                    Some((display, status, chip, _)) => {
+                        format!("{display}, {status}, {chip}")
+                    }
+                    None => name_store.get_value(),
+                }
+            }
             on:click=move |ev: web_sys::MouseEvent| {
                 // Keep middle-click / ctrl-click "open in new tab".
                 if ev.button() != 0
@@ -334,7 +343,9 @@ pub fn BotsPage() -> impl IntoView {
     // the false -> true edge.
     let waited = RwSignal::new(false);
     set_timeout(
-        move || waited.set(true),
+        move || {
+            let _ = waited.try_set(true);
+        },
         std::time::Duration::from_millis(2500),
     );
     let ready = Memo::new(move |_| app.bots_loaded.get() || waited.get());

@@ -128,8 +128,19 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                     .unwrap_or(true)
             });
             let schema_result = load_schema(SchemaKind::Bot).await;
-            let config_result =
-                api::get_with_timeout(&format!("bot/{}", api::encode(&name)), 30_000).await;
+            let config_result = if api::mock_mode() {
+                match app.bot(&name) {
+                    Some(bot) => Ok(json!({ name.clone(): { "BotConfig": bot.config } })),
+                    None => Err(crate::api::ApiError {
+                        message: not_found(&name),
+                        status: Some(404),
+                        result: None,
+                        kind: crate::api::ApiErrorKind::Http,
+                    }),
+                }
+            } else {
+                api::get_with_timeout(&format!("bot/{}", api::encode(&name)), 30_000).await
+            };
             if load_generation.get_value() != generation {
                 return;
             }
@@ -238,13 +249,27 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             }
         }
 
+        if api::mock_mode() {
+            app.err("Mock mode — nothing was sent to XRFarm.");
+            return;
+        }
         saving.set(true);
+        let snapshot_value = snapshot.get_untracked();
+        let schema_value = schema.get_untracked();
         leptos::task::spawn_local(async move {
             let result = save_bot(
-                app, &name, &new_name, &mut ours, model, snapshot, schema, editor_key,
+                app,
+                &name,
+                &new_name,
+                &mut ours,
+                model,
+                snapshot,
+                snapshot_value,
+                schema_value,
+                editor_key,
             )
             .await;
-            saving.set(false);
+            let _ = saving.try_set(false);
             // The user may have navigated away (browser back /
             // header nav bypass the unsaved guard) while saving:
             // report the outcome, but only navigate if this
@@ -254,7 +279,9 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                 SaveOutcome::NoChanges => {
                     // Rebase: server already holds these values,
                     // so the unsaved marker must clear.
-                    snapshot.set(model.get_untracked());
+                    if let Some(current) = model.try_get_untracked() {
+                        let _ = snapshot.try_set(current);
+                    }
                     app.ok("You did not make any changes!");
                 }
                 SaveOutcome::Conflict(fields) => {
@@ -263,13 +290,13 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                         fields.join(", ")
                     ));
                     if still_here {
-                        pending_leave.set(Some("reload"));
+                        let _ = pending_leave.try_set(Some("reload"));
                     }
                 }
                 SaveOutcome::Saved { renamed } => {
                     app.refresh_bots().await;
-                    if model.get_untracked() == ours {
-                        snapshot.set(ours.clone());
+                    if model.try_get_untracked().as_ref() == Some(&ours) {
+                        let _ = snapshot.try_set(ours.clone());
                         app.ok(if renamed {
                             format!("Bot renamed to {new_name} and config saved!")
                         } else {
@@ -284,7 +311,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                     } else {
                         // Edited again while saving: stay open, the
                         // new edits are still unsaved.
-                        snapshot.set(ours.clone());
+                        let _ = snapshot.try_set(ours.clone());
                         app.ok("Bot config saved!");
                     }
                 }
@@ -507,7 +534,8 @@ async fn save_bot(
     ours: &mut Value,
     model: RwSignal<Value>,
     snapshot: RwSignal<Value>,
-    schema: RwSignal<Vec<FieldSchema>>,
+    snapshot_value: Value,
+    schema: Vec<FieldSchema>,
     editor_key: RwSignal<u64>,
 ) -> SaveOutcome {
     let renaming = new_name != name;
@@ -519,7 +547,7 @@ async fn save_bot(
     let Some(mut current) = exact_config(&current_response, name) else {
         return SaveOutcome::Failed(not_found(name));
     };
-    normalize_model(&mut current, &schema.get_untracked());
+    normalize_model(&mut current, &schema);
     if let Some(object) = current.as_object_mut() {
         object.insert("Name".to_string(), json!(name));
     }
@@ -528,15 +556,15 @@ async fn save_bot(
         return SaveOutcome::NoChanges;
     }
 
-    let base = snapshot.get_untracked();
+    let base = snapshot_value;
     if base != current {
         let (merged, conflicts) = merge_config_changes(&base, ours, &current);
         if !conflicts.is_empty() {
             return SaveOutcome::Conflict(conflicts);
         }
         *ours = merged;
-        model.set(ours.clone());
-        editor_key.update(|key| *key += 1);
+        let _ = model.try_set(ours.clone());
+        let _ = editor_key.try_update(|key| *key += 1);
         app.ok("Config changed elsewhere; your edits were merged in.");
         if *ours == current {
             return SaveOutcome::NoChanges;
@@ -580,7 +608,7 @@ async fn save_bot(
             if let Some(object) = rebased.as_object_mut() {
                 object.insert("Name".to_string(), json!(name));
             }
-            snapshot.set(rebased);
+            let _ = snapshot.try_set(rebased);
             return SaveOutcome::Failed(format!(
                 "Config saved, but renaming failed: {}",
                 err.message

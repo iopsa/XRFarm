@@ -206,12 +206,13 @@ impl CreationState {
 
     fn current_bot(self) -> Option<Bot> {
         self.pending
-            .get_untracked()
+            .try_get_untracked()
+            .flatten()
             .or_else(|| self.app.bot(&self.name.get_value()))
     }
 
     fn start(self) {
-        let run = self.run_generation.get_untracked() + 1;
+        let run = self.run_generation.try_get_untracked().unwrap_or(0) + 1;
         self.run_generation.set(run);
         self.creating.set(true);
         self.error.set(None);
@@ -232,23 +233,26 @@ impl CreationState {
         self.seen_pending.set(false);
 
         // Creation POST (can block while the logon waits for Guard).
+        // Capture name/config now: StoredValues may be disposed
+        // by the time this long request settles.
+        let name = self.name.get_value();
+        let config = self.config.get_value();
         leptos::task::spawn_local(async move {
-            let name = self.name.get_value();
-            let body = json!({ "botConfig": self.config.get_value() });
+            let body = json!({ "botConfig": config });
             let result = api::post_long(
                 &format!("bot/{}", api::encode(&name)),
                 body,
                 api::CREATION_TIMEOUT_MS,
             )
             .await;
-            if self.run_generation.get_untracked() != run {
+            if self.run_generation.try_get_untracked().unwrap_or(0) != run {
                 return;
             }
             match result {
                 Ok(_) => {
                     self.post_resolved_at.set(Some(js_sys::Date::now()));
-                    if self.cancelled.get_untracked() {
-                        if self.cancelling.get_untracked() {
+                    if self.cancelled.try_get_untracked().unwrap_or(true) {
+                        if self.cancelling.try_get_untracked().unwrap_or(false) {
                             // Cancel's delete is in flight; let it
                             // delete again after it lands.
                             self.cancel_post_resolved.set(true);
@@ -274,7 +278,7 @@ impl CreationState {
     }
 
     fn spawn_poll(self) {
-        let poll = self.poll_generation.get_untracked() + 1;
+        let poll = self.poll_generation.try_get_untracked().unwrap_or(0) + 1;
         self.poll_generation.set(poll);
         leptos::task::spawn_local(async move {
             self.poll_loop(poll).await;
@@ -283,7 +287,9 @@ impl CreationState {
 
     /// Fetch the pending bot. Returns (bot, definitively_absent).
     async fn fetch_pending(self) -> (Option<Bot>, bool) {
-        let name = self.name.get_value();
+        let Some(name) = self.name.try_get_value() else {
+            return (None, false);
+        };
         match api::get_with_timeout(&format!("bot/{}", api::encode(&name)), 15_000).await {
             Ok(value) => match value.get(&name) {
                 Some(entry) => match Bot::from_value(entry) {
@@ -303,10 +309,16 @@ impl CreationState {
     }
 
     async fn poll_loop(self, poll: u64) {
+        let Some(name) = self.name.try_get_value() else {
+            return;
+        };
+        let Some(expected_route) = self.expected_route.try_get_value() else {
+            return;
+        };
         loop {
-            if self.poll_generation.get_untracked() != poll
-                || self.finished.get_untracked()
-                || self.cancelled.get_untracked()
+            if self.poll_generation.try_get_untracked().unwrap_or(0) != poll
+                || self.finished.try_get_untracked().unwrap_or(true)
+                || self.cancelled.try_get_untracked().unwrap_or(true)
             {
                 return;
             }
@@ -314,22 +326,33 @@ impl CreationState {
             // creating: abandon server-side instead of leaving a
             // Guard-waiting bot behind or hijacking the route when
             // it eventually connects.
-            if self.app.route.get_untracked() != self.expected_route.get_value() {
+            if self.app.route.get_untracked() != expected_route {
                 if !Self::complete(self.current_bot().as_ref()) {
-                    self.cancelled.set(true);
-                    let name = self.name.get_value();
+                    let _ = self.cancelled.try_set(true);
                     let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
                 }
                 return;
             }
+            // Hidden tab: poll slowly instead of every 2s; the
+            // creation POST and overall timeout still run.
+            let hidden = web_sys::window()
+                .and_then(|window| window.document())
+                .map(|document| document.hidden())
+                .unwrap_or(false);
+            if hidden {
+                sleep_ms(5_000).await;
+                continue;
+            }
 
             let (pending_bot, absent) = self.fetch_pending().await;
-            if self.poll_generation.get_untracked() != poll || self.cancelled.get_untracked() {
+            if self.poll_generation.try_get_untracked().unwrap_or(0) != poll
+                || self.cancelled.try_get_untracked().unwrap_or(true)
+            {
                 return;
             }
             if pending_bot.is_some() {
                 self.seen_pending.set(true);
-                let changed = match (self.pending.get_untracked(), &pending_bot) {
+                let changed = match (self.pending.try_get_untracked().flatten(), &pending_bot) {
                     (Some(old), Some(new)) => !old.exact_eq(new),
                     _ => true,
                 };
@@ -347,9 +370,9 @@ impl CreationState {
             }
 
             // A submitted code Steam rejected: the counter advanced.
-            if self.code_sent.get_untracked() {
+            if self.code_sent.try_get_untracked().unwrap_or(false) {
                 if let (Some(baseline), Some(bot)) =
-                    (self.rejections_at_submit.get_untracked(), bot)
+                    (self.rejections_at_submit.try_get_untracked().flatten(), bot)
                 {
                     if bot.guard_code_rejected > baseline {
                         self.code_sent.set(false);
@@ -359,7 +382,7 @@ impl CreationState {
                 }
             }
 
-            if let Some(message) = self.post_error.get_untracked() {
+            if let Some(message) = self.post_error.try_get_untracked().flatten() {
                 self.fail(message);
                 return;
             }
@@ -367,10 +390,14 @@ impl CreationState {
             // Appeared, then vanished without connecting: the
             // server rolled the creation back (wrong password,
             // Guard failure).
-            if self.seen_pending.get_untracked()
+            if self.seen_pending.try_get_untracked().unwrap_or(false)
                 && bot.is_none()
                 && absent
-                && self.post_resolved_at.get_untracked().is_some()
+                && self
+                    .post_resolved_at
+                    .try_get_untracked()
+                    .flatten()
+                    .is_some()
             {
                 self.fail(
                     "The bot could not connect (wrong password or Steam Guard \
@@ -383,10 +410,9 @@ impl CreationState {
 
             // POST succeeded but the bot never appeared.
             if bot.is_none() && absent {
-                if let Some(resolved_at) = self.post_resolved_at.get_untracked() {
+                if let Some(resolved_at) = self.post_resolved_at.try_get_untracked().flatten() {
                     if js_sys::Date::now() - resolved_at > APPEAR_TIMEOUT_MS {
-                        self.cancelled.set(true);
-                        let name = self.name.get_value();
+                        let _ = self.cancelled.try_set(true);
                         let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
                         self.fail(
                             "The bot did not appear after creation. Check the \
@@ -400,9 +426,14 @@ impl CreationState {
 
             // Overall bound: a Guard wait nobody completes must not
             // spin forever; cancel server-side.
-            if js_sys::Date::now() - self.started_at.get_untracked() > CREATION_TIMEOUT_MS {
-                self.cancelled.set(true);
-                let name = self.name.get_value();
+            if js_sys::Date::now()
+                - self
+                    .started_at
+                    .try_get_untracked()
+                    .unwrap_or_else(js_sys::Date::now)
+                > CREATION_TIMEOUT_MS
+            {
+                let _ = self.cancelled.try_set(true);
                 let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
                 self.fail(
                     "The bot did not appear after creation. Check the log, \
@@ -417,20 +448,22 @@ impl CreationState {
     }
 
     async fn finish(self) {
-        if self.finished.get_untracked() {
+        if self.finished.try_get_untracked().unwrap_or(true) {
             return;
         }
-        self.finished.set(true);
-        self.creating.set(false);
+        let Some(name) = self.name.try_get_value() else {
+            return;
+        };
+        let _ = self.finished.try_set(true);
+        let _ = self.creating.try_set(false);
         self.app.refresh_bots().await;
-        let name = self.name.get_value();
         self.app.ok(format!("Bot {name} created"));
         self.app.navigate_replace(Route::Bot(name));
     }
 
     fn fail(self, message: String) {
-        self.creating.set(false);
-        self.error.set(Some(message));
+        let _ = self.creating.try_set(false);
+        let _ = self.error.try_set(Some(message));
     }
 
     fn submit_code(self) {
@@ -469,7 +502,7 @@ impl CreationState {
     }
 
     fn cancel(self) {
-        if self.cancelling.get_untracked() {
+        if self.cancelling.try_get_untracked().unwrap_or(false) {
             return;
         }
         if Self::complete(self.current_bot().as_ref()) {
@@ -481,10 +514,16 @@ impl CreationState {
         self.cancelling.set(true);
         self.cancel_error.set(None);
         self.cancelled.set(true);
+        let name = self.name.get_value();
+        let close_route = self.close_route.get_value();
         leptos::task::spawn_local(async move {
-            let name = self.name.get_value();
             let mut result = api::del(&format!("bot/{}", api::encode(&name))).await;
-            if result.is_ok() && self.cancel_post_resolved.get_untracked() {
+            if result.is_ok()
+                && self
+                    .cancel_post_resolved
+                    .try_get_untracked()
+                    .unwrap_or(false)
+            {
                 self.cancel_post_resolved.set(false);
                 result = api::del(&format!("bot/{}", api::encode(&name))).await;
             }
@@ -492,7 +531,7 @@ impl CreationState {
                 Ok(_) => {
                     self.cancelling.set(false);
                     self.app.refresh_bots().await;
-                    self.app.navigate(self.close_route.get_value());
+                    self.app.navigate(close_route);
                 }
                 Err(err) => {
                     // Still connecting on the server: stay, say so,
@@ -506,7 +545,7 @@ impl CreationState {
                          connecting. Try Cancel again. ({})",
                         err.message
                     )));
-                    if self.creating.get_untracked() {
+                    if self.creating.try_get_untracked().unwrap_or(false) {
                         self.spawn_poll();
                     }
                 }
@@ -630,7 +669,8 @@ fn ConnectBot(
                                         </label>
                                         <input id="guard-code" class="input" type="text"
                                             autocomplete="one-time-code" autofocus=true
-                                            inputmode="numeric"
+                                            inputmode="text" autocapitalize="characters"
+                                            spellcheck="false"
                                             prop:value=move || state.guard_code.get()
                                             on:input=move |ev| {
                                                 state.guard_code.set(event_target_value(&ev))
@@ -1283,7 +1323,11 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
                                         } else {
                                             message
                                         });
-                                        app.navigate(Route::Bot(bot_name));
+                                        if app.route.get_untracked()
+                                            == Route::BotInput(bot_name.clone(), kind)
+                                        {
+                                            app.navigate(Route::Bot(bot_name));
+                                        }
                                     }
                                     Err(err) => {
                                         app.refresh_bots().await;
@@ -1311,6 +1355,13 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
                                 } else {
                                     "off"
                                 }
+                                inputmode=if kind == 4 { "numeric" } else { "text" }
+                                autocapitalize=if kind == 3 || kind == 5 {
+                                    "characters"
+                                } else {
+                                    "off"
+                                }
+                                spellcheck="false"
                                 autofocus=true
                                 prop:value=move || code.get()
                                 on:input=move |ev| code.set(event_target_value(&ev))/>
@@ -1534,21 +1585,32 @@ struct BgrState {
 impl BgrState {
     fn load(self) {
         if api::mock_mode() {
-            self.unused.set(Vec::new());
-            self.used.set(Vec::new());
+            // Representative fake keys so the lists render.
+            self.unused.set(vec![
+                ("AAAAA-BBBBB-CCCC0".to_string(), "Turbo Pug".to_string()),
+                ("AAAAA-BBBBB-CCCC1".to_string(), String::new()),
+            ]);
+            self.used.set(vec![(
+                "AAAAA-BBBBB-CCCC2".to_string(),
+                "Bad Rats".to_string(),
+            )]);
             self.loaded.set(true);
             self.loading.set(false);
             return;
         }
-        let generation = self.load_generation.get_value() + 1;
-        self.load_generation.set_value(generation);
+        let Some(generation) = self.load_generation.try_update_value(|generation| {
+            *generation += 1;
+            *generation
+        }) else {
+            return;
+        };
         self.loading.set(true);
         self.load_error.set(None);
+        let name = self.name.get_value();
         leptos::task::spawn_local(async move {
-            let name = self.name.get_value();
             let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
             let outcome = api::get_with_timeout(&path, 30_000).await;
-            if self.load_generation.get_value() != generation {
+            if self.load_generation.try_get_value() != Some(generation) {
                 return; // a newer load superseded this one
             }
             match outcome {
@@ -1701,6 +1763,8 @@ pub fn BgrPage(name: String) -> impl IntoView {
         })
     });
 
+    // Parse once per input change, not per view closure.
+    let parsed_count = Memo::new(move |_| parse_keys(&state.input.get()).len());
     let close = Callback::new(move |_| {
         if !state.input.get_untracked().trim().is_empty()
             && !confirm_dialog("Discard the keys you pasted?")
@@ -1777,7 +1841,7 @@ pub fn BgrPage(name: String) -> impl IntoView {
                         if text.trim().is_empty() {
                             None
                         } else {
-                            let count = parse_keys(&text).len();
+                            let count = parsed_count.get();
                             Some(view! {
                                 <p class="field__help">
                                     {if count == 0 {
@@ -1839,7 +1903,7 @@ pub fn BgrPage(name: String) -> impl IntoView {
                             state.busy.get()
                                 || state.loading.get()
                                 || !state.loaded.get()
-                                || parse_keys(&state.input.get()).is_empty()
+                                || parsed_count.get() == 0
                         }
                         on:click=move |_| state.add()>
                         {move || if state.busy.get() {

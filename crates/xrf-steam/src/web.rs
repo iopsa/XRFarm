@@ -597,6 +597,55 @@ fn is_steam_host(host: &str) -> bool {
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
+/// Validate the FIRST request URL of a credentialed web call.
+/// Redirect hops were already host-checked, but the initial URL
+/// was trusted: any caller (or a URL built from Steam-supplied
+/// data) could point `get`/`post_form` at an arbitrary host and
+/// the session cookie + access-token-bearing form went with it.
+/// Only `https` on a Steam host at the default port, with no
+/// userinfo and no control/backslash tricks, may carry the
+/// credential. The error never echoes the URL (it can carry a
+/// token in its query).
+fn validate_initial_url(url: &str) -> Result<(), String> {
+    let refuse =
+        || Err("Refusing to send the Steam web session credential to a non-Steam URL.".to_owned());
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
+        return refuse();
+    }
+    let Some((scheme, authority, _)) = split_url(url) else {
+        return refuse();
+    };
+    // Unit tests drive the redirect/proxy machinery against a
+    // loopback fixture server; shipped builds have no such
+    // allowance.
+    #[cfg(test)]
+    if scheme.eq_ignore_ascii_case("http")
+        && (authority.starts_with("127.0.0.1:") || authority == "127.0.0.1")
+    {
+        return Ok(());
+    }
+    if !scheme.eq_ignore_ascii_case("https") || authority.contains('@') {
+        return refuse();
+    }
+    let host = authority_host(authority);
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        || !is_steam_host(host)
+    {
+        return refuse();
+    }
+    // Default https port only: `steamcommunity.com:8443` is a
+    // different service that must not receive the credential.
+    if let Some((_, port)) = authority.rsplit_once(':') {
+        if port != "443" {
+            return refuse();
+        }
+    }
+    Ok(())
+}
+
 /// Resolve a `Location` header against `current`, or `None` when
 /// the hop must not be followed with the session cookie attached:
 /// non-Steam hosts, scheme downgrades, userinfo authorities and
@@ -1358,6 +1407,7 @@ impl WebSession {
     }
 
     fn get_with_retry_after_final_capped(&self, url: &str, cap: u64) -> Result<WebGet, String> {
+        validate_initial_url(url)?;
         // Manual redirect loop, reapplying the session cookies on
         // every hop (ASF's cookie container does this; ureq strips
         // the Cookie header on redirect — see `build_agent`).
@@ -1449,6 +1499,7 @@ impl WebSession {
         params: &[(String, String)],
         referer: Option<&str>,
     ) -> Result<(u16, String), String> {
+        validate_initial_url(url)?;
         let encode = |s: &str| -> String {
             let mut out = String::new();
             for b in s.bytes() {
@@ -2376,6 +2427,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn initial_url_must_be_https_steam_before_credential_is_sent() {
+        for ok in [
+            "https://steamcommunity.com/my/badges/",
+            "https://api.steampowered.com/IEconService/GetTradeOffers/v1?access_token=x",
+            "https://store.steampowered.com:443/account/",
+            "HTTPS://STEAMCOMMUNITY.COM/my/",
+        ] {
+            assert!(validate_initial_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://evil.example/",
+            "https://steamcommunity.com.evil.example/",
+            "https://evilsteamcommunity.com/",
+            "http://steamcommunity.com/",
+            "https://user@steamcommunity.com/",
+            "https://steamcommunity.com:8443/",
+            "https://steamcommunity.com./",
+            "//steamcommunity.com/",
+            "steamcommunity.com/my/",
+            "https://steamcommunity.com\\@evil.example/",
+            "https://steamcommunity.com%2eevil.example/",
+        ] {
+            assert!(validate_initial_url(bad).is_err(), "{bad}");
+        }
+        // The public entry points refuse before any network I/O.
+        let session = WebSession::new(76561198000000000, "token-value");
+        assert!(session.get("https://evil.example/").is_err());
+        assert!(session
+            .post_form("http://steamcommunity.com/", &[])
+            .is_err());
+    }
+
     /// Regression fixture for the Banishers false-empty: Steam
     /// answers `/my/badges/` with a 302 to the canonical profile
     /// URL, and ureq strips the Cookie header on redirect, so the
@@ -2682,13 +2766,13 @@ mod tests {
         )
         .expect("valid proxy");
         let (status, body) = session
-            .get("http://example.invalid/thing")
+            .get("http://127.0.0.1:9/thing")
             .expect("proxied GET");
         assert_eq!(status, 200);
         assert_eq!(body, "hello");
         let first_line = server.join().unwrap();
         assert!(
-            first_line.contains("example.invalid"),
+            first_line.contains("127.0.0.1:9"),
             "proxy saw unexpected request: {first_line}"
         );
         // Silence the unused-import warning path for Read in some cfgs.

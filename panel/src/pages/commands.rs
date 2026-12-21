@@ -226,13 +226,28 @@ pub fn CommandsPage() -> impl IntoView {
         }
     });
 
-    // Keep the tail in view as lines arrive.
+    // Keep the tail in view as lines arrive — unless the user
+    // scrolled up to read, in which case do not yank them down.
     Effect::new(move |_| {
         lines.with(|_| {});
+        let near_bottom = output_ref
+            .get()
+            .map(|element| {
+                element.scroll_top() + element.client_height() >= element.scroll_height() - 40
+            })
+            .unwrap_or(true);
+        if !near_bottom {
+            return;
+        }
+        // Capture the element: the NodeRef may be disposed by
+        // the time the timer fires (navigated away).
+        let element = output_ref.get();
         set_timeout(
             move || {
-                if let Some(element) = output_ref.get() {
-                    element.set_scroll_top(element.scroll_height());
+                if let Some(element) = &element {
+                    if element.is_connected() {
+                        element.set_scroll_top(element.scroll_height());
+                    }
                 }
             },
             std::time::Duration::from_millis(0),
@@ -242,7 +257,7 @@ pub fn CommandsPage() -> impl IntoView {
     let push_line = move |command: bool, text: String| -> u64 {
         let line = make_line(command, text);
         let id = line.id;
-        lines.update(|list| {
+        let _ = lines.try_update(|list| {
             list.push(line);
             if list.len() > 500 {
                 let excess = list.len() - 500;
@@ -261,7 +276,7 @@ pub fn CommandsPage() -> impl IntoView {
         // order typed, so responses never interleave or land
         // out of order, and busy state is visible.
         queue.borrow_mut().push_back(command);
-        busy_count.update(|count| *count += 1);
+        let _ = busy_count.try_update(|count| *count += 1);
         if queue_running.get() {
             return;
         }
@@ -275,9 +290,9 @@ pub fn CommandsPage() -> impl IntoView {
                 };
                 // History/echo at run time, so terminal order
                 // matches execution order.
-                history_index.set(-1);
+                let _ = history_index.try_set(-1);
                 if !is_sensitive(&command) {
-                    history.update(|list| {
+                    let _ = history.try_update(|list| {
                         if list.first() != Some(&command) {
                             list.insert(0, command.clone());
                             list.truncate(20);
@@ -287,7 +302,7 @@ pub fn CommandsPage() -> impl IntoView {
                 push_line(true, mask_command(&command));
                 let response_id = push_line(false, "…".to_string());
                 let finish = move |text: String| {
-                    lines.update(|list| {
+                    let _ = lines.try_update(|list| {
                         if let Some(line) = list.iter_mut().find(|line| line.id == response_id) {
                             line.text = text.trim().to_string();
                             line.time = now_time();
@@ -351,10 +366,10 @@ pub fn CommandsPage() -> impl IntoView {
                         ),
                     },
                     "clear" => {
-                        lines.set(Vec::new());
+                        let _ = lines.try_set(Vec::new());
                     }
                     "clearhistory" => {
-                        history.set(Vec::new());
+                        let _ = history.try_set(Vec::new());
                         finish("Terminal history has been cleared.".to_string());
                     }
                     _ => match api::command(&command).await {
@@ -367,7 +382,7 @@ pub fn CommandsPage() -> impl IntoView {
                         Err(err) => finish(format!("Error: {}", err.message)),
                     },
                 }
-                busy_count.update(|count| *count = count.saturating_sub(1));
+                let _ = busy_count.try_update(|count| *count = count.saturating_sub(1));
             }
             queue_running.set(false);
         });
@@ -562,8 +577,14 @@ pub fn CommandsPage() -> impl IntoView {
                          Ctrl+L clears. Click a command below to fill it in."
                     </p>
                     <div class="terminal" on:click=move |_| {
-                        if let Some(element) = input_ref.get() {
-                            let _ = element.focus();
+                        let selecting = web_sys::window()
+                            .and_then(|window| window.get_selection().ok().flatten())
+                            .map(|selection| !selection.is_collapsed())
+                            .unwrap_or(false);
+                        if !selecting {
+                            if let Some(element) = input_ref.get() {
+                                let _ = element.focus();
+                            }
                         }
                     }>
                         <div class="terminal__output" node_ref=output_ref role="log"
@@ -591,12 +612,13 @@ pub fn CommandsPage() -> impl IntoView {
                                     {format!("Running… ({} queued)", busy_count.get())}
                                 </span>
                             })}
-                            <span title="Click here to send your command"
-                                style="cursor:pointer"
+                            <button type="button" title="Send command"
+                                aria-label="Send command"
+                                style="background:none;border:0;color:inherit;cursor:pointer;font:inherit;padding:.2em .4em"
                                 on:click=move |ev| {
                                     ev.stop_propagation();
                                     submit_click();
-                                }>{">"}</span>
+                                }>{">"}</button>
                             <input node_ref=input_ref type="text" spellcheck="false"
                                 enterkeyhint="enter" aria-label="Console"
                                 autocomplete="off"

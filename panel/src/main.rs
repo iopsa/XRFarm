@@ -106,22 +106,41 @@ fn seed_mock(app: AppState) {
         build_variant: "Generic".into(),
         memory_kb: 62 * 1024,
         start_ms: js_sys::Date::now() - 3.0 * 86400_000.0,
-        global_config: serde_json::json!({}),
+        global_config: serde_json::json!({
+            "IPCPassword": "", "IPCPasswordFormat": 0,
+            "SteamOwnerID": 0, "FarmingDelay": 15,
+            "MaxFarmingTime": 10, "Blacklist": []
+        }),
     });
+    // Representative defaults, independent of the user's real
+    // stored preferences (mock storage is isolated in state).
+    app.settings.set(
+        serde_json::json!({
+            "defaultView": "bots", "notificationPosition": "rightBottom",
+            "nicknames": false, "gameName": false, "displayCategories": true,
+            "selectedBots": [], "timestamps": false, "tooltipDelay": 800,
+            "orderDisabledBotsLast": false, "previousAmount": 50,
+            "logInformation": 13, "logTimestamp": "timeOnlyEu",
+            "orderBotsNumeric": false
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default(),
+    );
     app.auth.set(Some(AuthStatus::Authenticated));
 }
 
 #[component]
 fn App() -> impl IntoView {
+    // Strict ?mock=1 only (see mock_requested). Mock mode is armed
+    // at the api transport layer before AppState reads storage or
+    // rewrites the root URL, so mock never touches real storage
+    // and the ?mock=1 query survives the initial replace.
+    let mock = mock_requested();
+    api::set_mock_mode(mock);
     let app = AppState::new();
     provide_context(app);
     ui::use_dot_tracking();
-
-    // Strict ?mock=1 only (see mock_requested). Mock mode is armed
-    // at the api transport layer before seeding, so every action
-    // from any page is a no-op that never reaches a backend.
-    let mock = mock_requested();
-    api::set_mock_mode(mock);
     if let Some(theme) = query_param("theme") {
         app.dark.set(theme != "light");
     }
@@ -135,10 +154,18 @@ fn App() -> impl IntoView {
         // panel).
         leptos::task::spawn_local(async move {
             let status = api::probe_status().await;
-            app.auth.set(Some(status));
+            let _ = app.auth.try_set(Some(status));
             if status == AuthStatus::Authenticated {
-                app.fetch_preferences().await;
-                app.refresh_xrf().await;
+                // Preferences/xrf must not delay the bot grid
+                // (deep links render over it): fetch in parallel.
+                let prefs_app = app;
+                leptos::task::spawn_local(async move {
+                    prefs_app.fetch_preferences().await;
+                });
+                let xrf_app = app;
+                leptos::task::spawn_local(async move {
+                    xrf_app.refresh_xrf().await;
+                });
                 app.refresh_bots().await;
             }
         });
@@ -213,6 +240,13 @@ fn App() -> impl IntoView {
                             if app.authenticated() {
                                 delay = app.poll_xrf().await;
                             }
+                            let hidden = web_sys::window()
+                                .and_then(|w| w.document())
+                                .map(|d| d.hidden())
+                                .unwrap_or(false);
+                            if hidden {
+                                delay = delay.max(300_000);
+                            }
                             schedule_xrf(app, delay);
                         });
                     },
@@ -245,6 +279,68 @@ fn App() -> impl IntoView {
             let _ = window
                 .add_event_listener_with_callback("popstate", on_pop.as_ref().unchecked_ref());
             on_pop.forget();
+        });
+    }
+
+    // Returning to the tab / regaining connectivity refreshes
+    // immediately instead of waiting out a hidden-tab backoff
+    // (and re-probes auth when the startup probe failed offline,
+    // so the panel recovers without a manual Refresh click).
+    if !mock {
+        let started = StoredValue::new(false);
+        let last_kick_ms = StoredValue::new(0.0f64);
+        Effect::new(move |_| {
+            if started.get_value() {
+                return;
+            }
+            started.set_value(true);
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let kick = move || {
+                let now = js_sys::Date::now();
+                if now - last_kick_ms.get_value() < 2_000.0 {
+                    return;
+                }
+                last_kick_ms.set_value(now);
+                leptos::task::spawn_local(async move {
+                    if app.authenticated() {
+                        app.refresh_bots().await;
+                        app.refresh_xrf().await;
+                    } else if app.auth.get_untracked() != Some(AuthStatus::Unauthorized) {
+                        let status = api::probe_status().await;
+                        let _ = app.auth.try_set(Some(status));
+                        if status == AuthStatus::Authenticated {
+                            app.refresh_bots().await;
+                            app.refresh_xrf().await;
+                        }
+                    }
+                });
+            };
+            let kick_online = kick;
+            let on_online = Closure::wrap(Box::new(move |_: web_sys::Event| {
+                kick_online();
+            }) as Box<dyn FnMut(web_sys::Event)>);
+            let _ = window
+                .add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref());
+            on_online.forget();
+            if let Some(document) = window.document() {
+                let on_visible = Closure::wrap(Box::new(move |_: web_sys::Event| {
+                    let visible = web_sys::window()
+                        .and_then(|w| w.document())
+                        .map(|d| !d.hidden())
+                        .unwrap_or(false);
+                    if visible {
+                        kick();
+                    }
+                })
+                    as Box<dyn FnMut(web_sys::Event)>);
+                let _ = document.add_event_listener_with_callback(
+                    "visibilitychange",
+                    on_visible.as_ref().unchecked_ref(),
+                );
+                on_visible.forget();
+            }
         });
     }
 

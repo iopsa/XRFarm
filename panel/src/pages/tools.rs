@@ -12,18 +12,43 @@ use crate::state::use_app;
 use crate::ui;
 use leptos::prelude::*;
 use serde_json::{json, Value};
+use wasm_bindgen::JsCast;
 
 fn copy_text(app: crate::state::AppState, text: String) {
     let Some(window) = web_sys::window() else {
         return;
     };
+    // navigator.clipboard is undefined outside secure contexts;
+    // calling write_text on it would throw. Fall back to
+    // selecting the result so Ctrl+C works.
     let clipboard = window.navigator().clipboard();
+    if wasm_bindgen::JsValue::from(clipboard.clone()).is_undefined() {
+        select_result(app);
+        return;
+    }
     leptos::task::spawn_local(async move {
         match wasm_bindgen_futures::JsFuture::from(clipboard.write_text(&text)).await {
             Ok(_) => app.ok("Copied to clipboard."),
-            Err(_) => app.err("Copy failed — select the result and copy it manually."),
+            Err(_) => select_result(app),
         }
     });
+}
+
+fn select_result(app: crate::state::AppState) {
+    let selected = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id("crypto-result"))
+        .and_then(|element| element.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+        .map(|textarea| {
+            let _ = textarea.focus();
+            textarea.select();
+        })
+        .is_some();
+    if selected {
+        app.err("Copy was blocked — the result is selected, press Ctrl+C.");
+    } else {
+        app.err("Copy failed — select the result and copy it manually.");
+    }
 }
 
 #[component]
@@ -46,12 +71,24 @@ fn CryptoTool(
     let result = RwSignal::new(Option::<String>::None);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
-    let generation = StoredValue::new(0u64);
+    // Arc atomics: on_cleanup closures must be Send, and these
+    // counters are read after awaits/unmount.
+    let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let inflight = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let input_ref = NodeRef::<leptos::html::Input>::new();
+    Effect::new(move |_| {
+        if let Some(input) = input_ref.get() {
+            let _ = input.focus();
+        }
+    });
 
-    // Secrets do not outlive the page.
+    // Secrets do not outlive the page; bumping the generation
+    // also drops any in-flight result landing after unmount.
+    let generation_cleanup = generation.clone();
     on_cleanup(move || {
-        input.set(String::new());
-        result.set(None);
+        generation_cleanup.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = input.try_set(String::new());
+        let _ = result.try_set(None);
     });
 
     let options: Vec<(String, Value)> = methods
@@ -59,6 +96,8 @@ fn CryptoTool(
         .map(|(name, value)| (name.to_string(), json!(value)))
         .collect();
 
+    let generation_submit = generation.clone();
+    let inflight_submit = inflight.clone();
     let submit = move || {
         if busy.get_untracked() {
             return;
@@ -75,19 +114,27 @@ fn CryptoTool(
         busy.set(true);
         error.set(None);
         result.set(None);
-        let run = generation.get_value() + 1;
-        generation.set_value(run);
+        let run = generation_submit.load(std::sync::atomic::Ordering::SeqCst) + 1;
+        generation_submit.store(run, std::sync::atomic::Ordering::SeqCst);
+        inflight_submit.store(run, std::sync::atomic::Ordering::SeqCst);
         let body = json!({
             method_field: method.get_untracked(),
             text_field: text,
         });
+        let generation_async = generation_submit.clone();
+        let inflight_async = inflight_submit.clone();
         leptos::task::spawn_local(async move {
             // Hashing (SCrypt/PBKDF2) is deliberately expensive.
             let outcome = api::post_with_timeout(endpoint, body, api::ACTION_TIMEOUT_MS).await;
-            if generation.get_value() != run {
+            // This flight owns busy until it settles, even when
+            // Clear/input invalidated its result meanwhile.
+            if inflight_async.load(std::sync::atomic::Ordering::SeqCst) == run {
+                inflight_async.store(0, std::sync::atomic::Ordering::SeqCst);
+                let _ = busy.try_set(false);
+            }
+            if generation_async.load(std::sync::atomic::Ordering::SeqCst) != run {
                 return;
             }
-            busy.set(false);
             match outcome {
                 Ok(Value::String(text)) if !text.is_empty() => result.set(Some(text)),
                 Ok(_) => error.set(Some(
@@ -118,23 +165,35 @@ fn CryptoTool(
                                     label="Method".to_string()
                                     placeholder=Signal::derive(|| "Select method".to_string())
                                     disabled=Signal::derive(move || busy.get())
-                                    on_select=Callback::new(move |value: Value| {
-                                        method.set(value);
-                                        result.set(None);
+                                    on_select=Callback::new({
+                                        let generation = generation.clone();
+                                        move |value: Value| {
+                                            // A result for the old method
+                                            // must never land as current.
+                                            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                            method.set(value);
+                                            result.set(None);
+                                            error.set(None);
+                                        }
                                     })
                                 />
                             </div>
                             <div class="field">
                                 <label class="field__label" for="crypto-input">{input_label}</label>
                                 <div class="input-wrap">
-                                    <input id="crypto-input" class="input"
+                                    <input id="crypto-input" class="input" node_ref=input_ref
                                         aria-describedby="crypto-help"
                                         type=move || if show_input.get() { "text" } else { "password" }
-                                        autocomplete="off" autofocus=true
+                                        autocomplete="off"
                                         prop:value=move || input.get()
-                                        on:input=move |ev| {
-                                            input.set(event_target_value(&ev));
-                                            result.set(None);
+                                        on:input={
+                                            let generation = generation.clone();
+                                            move |ev| {
+                                                generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                                input.set(event_target_value(&ev));
+                                                result.set(None);
+                                                error.set(None);
+                                            }
                                         }/>
                                     <button type="button" class="input-eye"
                                         aria-label=move || if show_input.get() {
@@ -159,12 +218,17 @@ fn CryptoTool(
                             })}
                             <div class="modal-form__actions">
                                 <button type="button" class="button button--ghost"
-                                    on:click=move |_| {
-                                        generation.update_value(|run| *run += 1);
-                                        input.set(String::new());
-                                        result.set(None);
-                                        error.set(None);
-                                        busy.set(false);
+                                    on:click={
+                                        let generation = generation.clone();
+                                        move |_| {
+                                            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                            input.set(String::new());
+                                            result.set(None);
+                                            error.set(None);
+                                            // busy stays until the in-flight
+                                            // request settles: Clear must not
+                                            // enable a parallel hash.
+                                        }
                                     }>
                                     "Clear"
                                 </button>
@@ -181,7 +245,7 @@ fn CryptoTool(
                         {move || result.get().map(|text| {
                             let copy = text.clone();
                             view! {
-                                <div class="field" style="margin-top:1.4em">
+                                <div class="field" style="margin-top:1.4em" role="status">
                                     <label class="field__label" for="crypto-result">
                                         {result_label}
                                     </label>

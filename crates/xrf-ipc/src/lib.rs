@@ -381,6 +381,11 @@ pub struct AppState {
     /// Where the storage map persists across restarts (panel
     /// settings). `None` keeps it process-local (tests).
     pub storage_path: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    /// Serializes storage snapshot+write: concurrent persists
+    /// used to snapshot under the map lock but write outside
+    /// it, so an older snapshot could rename over a newer one
+    /// and silently lose the later update on restart.
+    pub storage_persist_lock: std::sync::Arc<std::sync::Mutex<()>>,
     /// Failed-authentication counters per client IP (ASF's
     /// ApiAuthenticationMiddleware: 5 failures = banned, counters
     /// cleared hourly).
@@ -395,7 +400,10 @@ pub struct AppState {
     /// #9 hashed-password verification memo: keyed digest -> expiry.
     pub auth_memo:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], std::time::Instant>>>,
-    pub auth_memo_key: std::sync::Arc<[u8; 32]>,
+    /// Per-process memo key; `None` when the OS RNG failed, in
+    /// which case the memo is disabled entirely — the old
+    /// all-zero fallback key made digests predictable.
+    pub auth_memo_key: Option<std::sync::Arc<[u8; 32]>>,
     /// Pending first-message WS auth connections (cap 32).
     pub pending_ws_auth: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Established + pending log WS streams (audit-5 cap): pending
@@ -447,6 +455,18 @@ fn normalize_ip(ip: std::net::IpAddr) -> String {
     }
 }
 
+/// Memo key from OS randomness: only a full-length, non-zero
+/// draw counts. Anything else disables the memo (`None`)
+/// instead of keying digests with a predictable fallback.
+fn auth_memo_key_from_rng(bytes: Option<Vec<u8>>) -> Option<std::sync::Arc<[u8; 32]>> {
+    let bytes = bytes?;
+    let key: [u8; 32] = bytes.try_into().ok()?;
+    if key.iter().all(|b| *b == 0) {
+        return None;
+    }
+    Some(std::sync::Arc::new(key))
+}
+
 impl AppState {
     pub fn new(handler: Arc<dyn BotApi>) -> Self {
         let bot_names = handler.bot_names();
@@ -457,19 +477,13 @@ impl AppState {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             storage: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             storage_path: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            storage_persist_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             failed_auth: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
             global_config_update_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             auth_memo: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            auth_memo_key: std::sync::Arc::new({
-                let bytes = xrf_config::crypto::os_random_bytes(32).unwrap_or_default();
-                let mut key = [0u8; 32];
-                for (idx, b) in bytes.iter().take(32).enumerate() {
-                    key[idx] = *b;
-                }
-                key
-            }),
+            auth_memo_key: auth_memo_key_from_rng(xrf_config::crypto::os_random_bytes(32)),
             pending_ws_auth: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             active_ws_streams: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             // Two concurrent KDF verifications: enough for the
@@ -505,6 +519,9 @@ impl AppState {
     }
 
     fn persist_storage(&self) {
+        // Hold across snapshot AND write (see the field doc):
+        // the last persist to run snapshots the newest map.
+        let _persist_guard = self.storage_persist_lock.lock_recover();
         let Some(path) = self.storage_path.lock_recover().clone() else {
             return;
         };
@@ -842,6 +859,65 @@ async fn bot_stop(State(state): State<AppState>, Path(bot_names): Path<String>) 
     bot_action_blocking(&state, &bot_names, |handler, name| handler.stop_bot(name)).await
 }
 
+/// Mask placeholder the panel round-trips for "keep this bot's
+/// own secret" (mirrors the app layer's MASKED_SECRET).
+const MASKED_SECRET_PLACEHOLDER: &str = "__XRF_MASKED_SECRET__";
+
+/// The first field of a multi-bot config body that must never be
+/// stamped onto several bots at once, if any. One body applied
+/// to many bots carrying a real secret (or an empty/null clear)
+/// would overwrite every bot's own credential with the same
+/// value — or erase them all — and the duplicate-login guard
+/// only ever covered SteamLogin. Masked secrets are safe (each
+/// bot restores its own), a null SteamPassword preserves each
+/// bot's own, and a WebProxy without userinfo (or with masked
+/// userinfo) is a legitimate mass edit.
+fn multi_bot_config_forbidden_field(config: &serde_json::Value) -> Option<&'static str> {
+    let obj = config.as_object()?;
+    let get = |field: &str| {
+        obj.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(field))
+            .map(|(_, v)| v)
+    };
+    // SteamLogin: any non-null value (empty clears every login).
+    if let Some(login) = get("SteamLogin") {
+        if !login.is_null() {
+            return Some("SteamLogin");
+        }
+    }
+    for field in [
+        "SteamPassword",
+        "SteamParentalCode",
+        "SteamTradeToken",
+        "WebProxyPassword",
+        "WebProxyUsername",
+    ] {
+        if let Some(value) = get(field) {
+            let masked = value.as_str() == Some(MASKED_SECRET_PLACEHOLDER);
+            // A null SteamPassword preserves each bot's own
+            // (app-layer semantics); every other present secret
+            // field — real, empty or null — would stamp or
+            // clear the same value on all of them.
+            let preserves = field == "SteamPassword" && value.is_null();
+            if !masked && !preserves {
+                return Some(field);
+            }
+        }
+    }
+    // WebProxy with real embedded credentials stamps them too.
+    if let Some(proxy) = get("WebProxy").and_then(|v| v.as_str()) {
+        if let Some(authority) = proxy.split("://").nth(1) {
+            let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
+            if let Some((userinfo, _)) = authority.rsplit_once('@') {
+                if !userinfo.is_empty() && userinfo != MASKED_SECRET_PLACEHOLDER {
+                    return Some("WebProxy");
+                }
+            }
+        }
+    }
+    None
+}
+
 /// POST /Api/Bot/{botNames}: with a `{ botConfig }` body this is ASF's
 /// create/update-bot call (the panel's create & config dialogs); with no
 /// config body it starts the bot(s), as ASF does. A MALFORMED body —
@@ -905,25 +981,20 @@ async fn bot_post(
                         expanded.push(name.to_owned());
                     }
                 }
-                // Audit-5 XRF login guard: one config body applied
-                // to several bots (the XRF aggregate above all)
-                // must never carry a SteamLogin — it would stamp
-                // one account onto every bot, and the duplicate-
-                // login guard would only stop it midway, after the
-                // first bot's login had already been overwritten.
+                // Audit-5 XRF login guard, extended to every
+                // secret: one config body applied to several
+                // bots (the XRF aggregate above all) must never
+                // carry a SteamLogin or a real/clearing secret —
+                // it would stamp one account/credential onto
+                // every bot (or erase them all), and per-bot
+                // guards would only stop it midway, after the
+                // first bots had already been overwritten.
                 // Refuse before anything is applied.
                 if expanded.len() > 1 {
-                    let login = config
-                        .get("SteamLogin")
-                        .or_else(|| config.get("steamLogin"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty());
-                    if login.is_some() {
-                        return fail(
-                            "SteamLogin cannot be applied to multiple bots at once; save each bot separately."
-                                .to_owned(),
-                        );
+                    if let Some(field) = multi_bot_config_forbidden_field(&config) {
+                        return fail(format!(
+                            "{field} cannot be applied to multiple bots at once; save each bot separately."
+                        ));
                     }
                 }
                 let mut errors: Vec<String> = Vec::new();
@@ -1248,6 +1319,7 @@ async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
                 fragment = strip_wiki_parameter(&fragment, "SteamMasterClanID");
                 fragment = strip_wiki_parameter(&fragment, "UserInterfaceMode");
             }
+            let fragment = sanitize_wiki_html(&fragment);
             {
                 let mut c = cache.lock_recover();
                 wiki_cache_insert(&mut c, page, fragment.clone(), std::time::Instant::now());
@@ -1256,6 +1328,291 @@ async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
         }
         _ => fail("Couldn't fetch the wiki page."),
     }
+}
+
+/// Backend sanitizer for proxied wiki HTML. The fragment is
+/// third-party markup (GitHub's rendering of a wiki anyone with
+/// repo access can edit) that the panel inserts into its own DOM
+/// in the panel origin, where the IPC password lives in page
+/// state: a `<script>`, an `onerror=` handler or a
+/// `javascript:` link in the fragment would run with panel
+/// privileges. GitHub sanitizes its own rendering today, but
+/// the backend must not depend on that (the history view's
+/// `<main>` region is page chrome, not sanitized markdown at
+/// all). Allowlist tags/attributes, drop dangerous containers
+/// with their content, and scheme-check every URL attribute.
+fn sanitize_wiki_html(html: &str) -> String {
+    const ALLOWED_TAGS: &[&str] = &[
+        "a",
+        "abbr",
+        "b",
+        "blockquote",
+        "br",
+        "caption",
+        "cite",
+        "code",
+        "dd",
+        "del",
+        "details",
+        "dfn",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "hr",
+        "i",
+        "img",
+        "ins",
+        "kbd",
+        "li",
+        "mark",
+        "ol",
+        "p",
+        "pre",
+        "q",
+        "s",
+        "samp",
+        "small",
+        "span",
+        "strong",
+        "sub",
+        "summary",
+        "sup",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "u",
+        "ul",
+        "var",
+    ];
+    // Containers whose CONTENT is active or non-textual: drop the
+    // whole subtree, not just the tag.
+    const DROP_CONTENT_TAGS: &[&str] = &[
+        "applet", "audio", "button", "canvas", "embed", "form", "frame", "frameset", "iframe",
+        "math", "noscript", "object", "script", "select", "style", "svg", "template", "textarea",
+        "title", "video",
+    ];
+    const ALLOWED_ATTRS: &[&str] = &[
+        "align",
+        "alt",
+        "aria-hidden",
+        "aria-label",
+        "checked",
+        "class",
+        "colspan",
+        "dir",
+        "disabled",
+        "height",
+        "href",
+        "id",
+        "lang",
+        "open",
+        "rel",
+        "rowspan",
+        "src",
+        "start",
+        "title",
+        "type",
+        "width",
+    ];
+    fn url_is_safe(value: &str) -> bool {
+        // Decode numeric character references and strip ASCII
+        // whitespace/control before the scheme check, so
+        // `java&#x09;script:` cannot slip past.
+        let mut decoded = String::with_capacity(value.len());
+        let mut rest = value;
+        while let Some(at) = rest.find("&#") {
+            decoded.push_str(&rest[..at]);
+            let tail = &rest[at + 2..];
+            let (digits, radix, consumed) = if let Some(hex) = tail.strip_prefix(['x', 'X']) {
+                let n = hex.chars().take_while(|c| c.is_ascii_hexdigit()).count();
+                (&hex[..n], 16, 1 + n)
+            } else {
+                let n = tail.chars().take_while(|c| c.is_ascii_digit()).count();
+                (&tail[..n], 10, n)
+            };
+            match u32::from_str_radix(digits, radix)
+                .ok()
+                .and_then(char::from_u32)
+            {
+                Some(c) => decoded.push(c),
+                None => decoded.push_str("&#"),
+            }
+            rest = &tail[consumed..];
+            rest = rest.strip_prefix(';').unwrap_or(rest);
+        }
+        decoded.push_str(rest);
+        let compact: String = decoded
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+            .collect();
+        let lower = compact.to_ascii_lowercase();
+        // Relative references (path, fragment, query) carry no scheme.
+        let Some(colon) = lower.find(':') else {
+            return true;
+        };
+        let scheme = &lower[..colon];
+        if scheme.contains(['/', '?', '#']) {
+            return true; // colon sits in the path/query, not a scheme
+        }
+        matches!(scheme, "http" | "https" | "mailto")
+    }
+    fn escape_attr(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    // Name of a drop-content container we are inside, with depth.
+    let mut dropping: Option<(&str, usize)> = None;
+    while let Some(at) = rest.find('<') {
+        if dropping.is_none() {
+            out.push_str(&rest[..at]);
+        }
+        let tail = &rest[at..];
+        // Comments and declarations never survive.
+        if let Some(end) = tail.strip_prefix("<!--").and_then(|t| t.find("-->")) {
+            rest = &tail[4 + end + 3..];
+            continue;
+        }
+        // Find the tag end, respecting quoted attribute values.
+        let mut quote: Option<u8> = None;
+        let mut tag_end = None;
+        for (i, b) in tail.bytes().enumerate().skip(1) {
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    tag_end = Some(i);
+                    break;
+                }
+                None => {}
+            }
+        }
+        let Some(tag_end) = tag_end else {
+            if dropping.is_none() {
+                out.push_str("&lt;");
+                out.push_str(&tail[1..]);
+            }
+            break;
+        };
+        let inner = &tail[1..tag_end];
+        rest = &tail[tag_end + 1..];
+        let inner = inner.trim();
+        if inner.starts_with('!') || inner.starts_with('?') {
+            continue;
+        }
+        let (closing, inner) = match inner.strip_prefix('/') {
+            Some(stripped) => (true, stripped.trim_start()),
+            None => (false, inner),
+        };
+        let name_end = inner
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(inner.len());
+        let name = inner[..name_end].to_ascii_lowercase();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            if dropping.is_none() {
+                out.push_str("&lt;");
+                out.push_str(&tail[1..=tag_end]);
+            }
+            continue;
+        }
+        if let Some((drop_name, depth)) = dropping {
+            if name == drop_name {
+                if closing {
+                    dropping = if depth <= 1 {
+                        None
+                    } else {
+                        Some((drop_name, depth - 1))
+                    };
+                } else if !inner.ends_with('/') {
+                    dropping = Some((drop_name, depth + 1));
+                }
+            }
+            continue;
+        }
+        if DROP_CONTENT_TAGS.contains(&name.as_str()) {
+            if !closing && !inner.ends_with('/') {
+                // Leak the name to a 'static slice from the table.
+                let static_name = DROP_CONTENT_TAGS
+                    .iter()
+                    .find(|t| **t == name)
+                    .copied()
+                    .unwrap_or("script");
+                dropping = Some((static_name, 1));
+            }
+            continue;
+        }
+        if !ALLOWED_TAGS.contains(&name.as_str()) {
+            continue; // strip the tag, keep its text content
+        }
+        if closing {
+            out.push_str(&format!("</{name}>"));
+            continue;
+        }
+        // Parse and filter attributes.
+        let mut attrs = String::new();
+        let mut attr_rest = inner[name_end..].trim();
+        if let Some(stripped) = attr_rest.strip_suffix('/') {
+            attr_rest = stripped.trim_end();
+        }
+        while !attr_rest.is_empty() {
+            let attr_end = attr_rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '=')
+                .unwrap_or(attr_rest.len());
+            let attr_name = attr_rest[..attr_end].to_ascii_lowercase();
+            let mut remainder = attr_rest[attr_end..].trim_start();
+            let mut value: Option<String> = None;
+            if let Some(after_eq) = remainder.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                if let Some(quoted) = after_eq.strip_prefix(['"', '\'']) {
+                    let quote_char = after_eq.chars().next().unwrap_or('"');
+                    let end = quoted.find(quote_char).unwrap_or(quoted.len());
+                    value = Some(quoted[..end].to_owned());
+                    remainder = quoted[end..].strip_prefix(quote_char).unwrap_or("");
+                } else {
+                    let end = after_eq
+                        .find(|c: char| c.is_ascii_whitespace())
+                        .unwrap_or(after_eq.len());
+                    value = Some(after_eq[..end].to_owned());
+                    remainder = &after_eq[end..];
+                }
+            }
+            attr_rest = remainder.trim_start();
+            if !ALLOWED_ATTRS.contains(&attr_name.as_str()) {
+                continue;
+            }
+            match value {
+                Some(value) => {
+                    if (attr_name == "href" || attr_name == "src") && !url_is_safe(&value) {
+                        continue;
+                    }
+                    attrs.push_str(&format!(" {attr_name}=\"{}\"", escape_attr(&value)));
+                }
+                None => attrs.push_str(&format!(" {attr_name}")),
+            }
+        }
+        out.push_str(&format!("<{name}{attrs}>"));
+    }
+    if dropping.is_none() {
+        out.push_str(rest);
+    }
+    out
 }
 
 /// Remove the `RemoteCommunication` parameter from a rendered wiki
@@ -2346,7 +2703,7 @@ async fn github_wiki_history_get(Path(page): Path<String>) -> Envelope {
             // never serve the whole GitHub document.
             let fragment = extract_markdown_body(&html).or_else(|| extract_main_content(&html));
             match fragment {
-                Some(fragment) => ok(fragment),
+                Some(fragment) => ok(sanitize_wiki_html(&fragment)),
                 None => fail("Couldn't fetch the wiki history page."),
             }
         }
@@ -3123,12 +3480,16 @@ async fn verify_ipc_password(
         };
     }
     let domain = format!("ipc-auth:{}:{}", stored.format, password);
-    let digest = xrf_config::crypto::keyed_digest(&*state.auth_memo_key, &domain, candidate);
-    {
+    // No RNG key = no memo: every verification runs the KDF.
+    let digest = state
+        .auth_memo_key
+        .as_ref()
+        .map(|key| xrf_config::crypto::keyed_digest(&**key, &domain, candidate));
+    if let Some(digest) = &digest {
         let mut memo = state.auth_memo.lock_recover();
         let now = std::time::Instant::now();
         memo.retain(|_, expiry| *expiry > now);
-        if memo.contains_key(&digest) {
+        if memo.contains_key(digest) {
             return AuthOutcome::Valid;
         }
     }
@@ -3153,10 +3514,10 @@ async fn verify_ipc_password(
     }
     // A twin attempt may have verified (and memoized) this exact
     // candidate while we queued.
-    {
+    if let Some(digest) = &digest {
         let memo = state.auth_memo.lock_recover();
         if memo
-            .get(&digest)
+            .get(digest)
             .is_some_and(|expiry| *expiry > std::time::Instant::now())
         {
             return AuthOutcome::Valid;
@@ -3171,17 +3532,19 @@ async fn verify_ipc_password(
     .await
     .unwrap_or(false);
     if valid {
-        let mut memo = state.auth_memo.lock_recover();
-        let now = std::time::Instant::now();
-        memo.retain(|_, expiry| *expiry > now);
-        while memo.len() >= 64 {
-            if let Some(oldest) = memo.iter().min_by_key(|(_, e)| **e).map(|(k, _)| *k) {
-                memo.remove(&oldest);
-            } else {
-                break;
+        if let Some(digest) = digest {
+            let mut memo = state.auth_memo.lock_recover();
+            let now = std::time::Instant::now();
+            memo.retain(|_, expiry| *expiry > now);
+            while memo.len() >= 64 {
+                if let Some(oldest) = memo.iter().min_by_key(|(_, e)| **e).map(|(k, _)| *k) {
+                    memo.remove(&oldest);
+                } else {
+                    break;
+                }
             }
+            memo.insert(digest, now + std::time::Duration::from_secs(15 * 60));
         }
-        memo.insert(digest, now + std::time::Duration::from_secs(15 * 60));
         AuthOutcome::Valid
     } else {
         AuthOutcome::Invalid
@@ -4799,6 +5162,90 @@ mod tests {
     }
 
     #[test]
+    fn wiki_html_is_sanitized_on_the_backend() {
+        let dirty = concat!(
+            "<h2 id=\"x\">Title</h2>",
+            "<script>alert(1)</script>",
+            "<p onclick=\"alert(1)\" style=\"color:red\">Text ",
+            "<a href=\"javascript:alert(1)\">bad</a> ",
+            "<a href=\"java&#x09;script:alert(1)\">bad2</a> ",
+            "<a href=\"https://github.com/x\" title=\"ok\">good</a> ",
+            "<a href=\"/wiki/Commands\">relative</a></p>",
+            "<img src=\"x\" onerror=\"alert(1)\">",
+            "<iframe src=\"https://evil.example\"></iframe>",
+            "<form action=\"https://evil.example\"><input value=\"v\"></form>",
+            "<svg><a xlink:href=\"javascript:alert(1)\"><text>x</text></a></svg>",
+            "<!-- comment --><code>SteamLogin</code><hr>"
+        );
+        let clean = sanitize_wiki_html(dirty);
+        for banned in [
+            "<script",
+            "alert(1)",
+            "onclick",
+            "onerror",
+            "javascript:",
+            "<iframe",
+            "<form",
+            "<input",
+            "<svg",
+            "style=",
+            "<!--",
+        ] {
+            assert!(!clean.contains(banned), "{banned} survived: {clean}");
+        }
+        // Ordinary wiki markup survives intact.
+        assert!(clean.contains("<h2 id=\"x\">Title</h2>"), "{clean}");
+        assert!(clean.contains("href=\"https://github.com/x\""), "{clean}");
+        assert!(clean.contains("href=\"/wiki/Commands\""), "{clean}");
+        assert!(clean.contains("<code>SteamLogin</code><hr>"), "{clean}");
+        assert!(clean.contains("<img src=\"x\">"), "{clean}");
+    }
+
+    #[test]
+    fn auth_memo_key_requires_real_rng_output() {
+        // RNG failure / short / all-zero draws disable the memo
+        // instead of keying it with a predictable fallback.
+        assert!(auth_memo_key_from_rng(None).is_none());
+        assert!(auth_memo_key_from_rng(Some(vec![1u8; 16])).is_none());
+        assert!(auth_memo_key_from_rng(Some(vec![0u8; 32])).is_none());
+        let key = auth_memo_key_from_rng(Some(vec![7u8; 32])).unwrap();
+        assert_eq!(*key, [7u8; 32]);
+    }
+
+    #[test]
+    fn concurrent_storage_persists_do_not_lose_updates() {
+        let dir =
+            std::env::temp_dir().join(format!("xrf-ipc-storage-race-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("storage.json");
+        let state = test_state().with_storage_path(path.clone());
+        let mut threads = Vec::new();
+        for i in 0..16 {
+            let state = state.clone();
+            threads.push(std::thread::spawn(move || {
+                state
+                    .storage
+                    .lock_recover()
+                    .insert(format!("key{i}"), serde_json::json!(i));
+                state.persist_storage();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        // One final persist after all mutations: the file must
+        // carry every key, never an older snapshot.
+        state.persist_storage();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for i in 0..16 {
+            assert_eq!(saved[format!("key{i}")], serde_json::json!(i));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn audit6_release_version_cannot_traverse_the_github_api() {
         for good in ["7.0.0.11", "v7.0.0.11", "0.2.3", "1.0.0-beta.1", "latest"] {
             assert!(valid_release_version(good), "{good}");
@@ -5977,6 +6424,58 @@ mod tests {
         let (_, json) = call(app, request).await;
         assert_eq!(json["Success"], false);
         assert!(json["Message"].as_str().unwrap().contains("multiple bots"));
+    }
+
+    #[test]
+    fn multi_bot_config_guard_covers_secrets_beyond_steam_login() {
+        // Real, empty and null secret values would stamp or
+        // clear the same credential on every bot.
+        for (config, field) in [
+            (serde_json::json!({"SteamPassword": "pw"}), "SteamPassword"),
+            (serde_json::json!({"SteamPassword": ""}), "SteamPassword"),
+            (
+                serde_json::json!({"SteamParentalCode": "1234"}),
+                "SteamParentalCode",
+            ),
+            (
+                serde_json::json!({"SteamTradeToken": null}),
+                "SteamTradeToken",
+            ),
+            (
+                serde_json::json!({"WebProxyPassword": "pw"}),
+                "WebProxyPassword",
+            ),
+            (
+                serde_json::json!({"WebProxyUsername": "user"}),
+                "WebProxyUsername",
+            ),
+            (
+                serde_json::json!({"WebProxy": "http://user:pass@proxy.example:8080"}),
+                "WebProxy",
+            ),
+            (serde_json::json!({"SteamLogin": ""}), "SteamLogin"),
+            (serde_json::json!({"steamlogin": "victim"}), "SteamLogin"),
+        ] {
+            assert_eq!(
+                multi_bot_config_forbidden_field(&config),
+                Some(field),
+                "{config}"
+            );
+        }
+        // Masked secrets, a preserving null password, a bare or
+        // masked-userinfo proxy and ordinary fields mass-edit fine.
+        for config in [
+            serde_json::json!({"SteamPassword": MASKED_SECRET_PLACEHOLDER}),
+            serde_json::json!({"SteamPassword": null, "SteamLogin": null}),
+            serde_json::json!({"SteamTradeToken": MASKED_SECRET_PLACEHOLDER}),
+            serde_json::json!({"WebProxy": "http://proxy.example:8080"}),
+            serde_json::json!({
+                "WebProxy": format!("http://{MASKED_SECRET_PLACEHOLDER}@proxy.example:8080")
+            }),
+            serde_json::json!({"Enabled": true, "GamesPlayedWhileIdle": [730]}),
+        ] {
+            assert_eq!(multi_bot_config_forbidden_field(&config), None, "{config}");
+        }
     }
 
     #[tokio::test]

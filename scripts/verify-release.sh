@@ -33,11 +33,35 @@ else
       || die "artifact sidecar checksum mismatch: $TARGET.sha256"
   fi
   WORK="$(mktemp -d)"
+  # Validate entry names/types BEFORE extracting: a hostile artifact
+  # must not write outside the temp dir (absolute/.. paths) or plant
+  # symlinks/hardlinks for later entries to write through. Genuine
+  # artifacts contain only regular files and directories.
   case "$TARGET" in
-    *.tar.gz|*.tgz) tar -xzf "$TARGET" -C "$WORK" ;;
+    *.tar.gz|*.tgz)
+      tar -tzf "$TARGET" > "$WORK/.listing" || die "not a readable gzip tar: $TARGET"
+      if grep -Eq '(^/|(^|/)\.\.(/|$))' "$WORK/.listing"; then
+        die "artifact contains absolute or .. paths"
+      fi
+      if tar -tvzf "$TARGET" | grep -Eq '^[lh]'; then
+        die "artifact contains symlink/hardlink entries"
+      fi
+      rm -f "$WORK/.listing"
+      tar -xzf "$TARGET" -C "$WORK" ;;
     *.zip)
       PY="$(command -v python3 || command -v python || true)"
       [ -n "$PY" ] || die "python3 needed to verify .zip"
+      "$PY" - "$TARGET" <<'PYEOF' || die "artifact zip contains unsafe entries"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for info in z.infolist():
+        name = info.filename
+        if name.startswith(("/", "\\")) or ".." in name.split("/"):
+            sys.exit(1)
+        # Unix symlink entries carry file type 0o120000 in external_attr.
+        if (info.external_attr >> 16) & 0o170000 == 0o120000:
+            sys.exit(1)
+PYEOF
       "$PY" -m zipfile -e "$TARGET" "$WORK" ;;
     *) die "unsupported artifact type: $TARGET" ;;
   esac
@@ -62,8 +86,20 @@ case "$MODE" in
     [ "$ALLOW_DEV" = 1 ] || die "artifact is $MODE; refusing (pass --allow-dev only for local testing)" ;;
   *) die "unknown mode: $MODE" ;;
 esac
-[ "$(field git_head "$DIR/MANIFEST")" = "$(field git_head "$DIR/www/.xrfarm-manifest")" ] \
-  || die "git_head mismatch between MANIFEST and www manifest"
+for f in git_head version dirty built_utc; do
+  [ "$(field "$f" "$DIR/MANIFEST")" = "$(field "$f" "$DIR/www/.xrfarm-manifest")" ] \
+    || die "$f mismatch between MANIFEST and www manifest"
+done
+# www file count in MANIFEST must match the tree that actually shipped
+# (catches a file added/removed after packaging, checksums aside).
+declared_www="$(field www_files "$DIR/MANIFEST")"
+actual_www="$(find "$DIR/www" -type f | wc -l | tr -d ' ')"
+if [ -n "$declared_www" ] && [ "$declared_www" != "$actual_www" ]; then
+  die "www_files mismatch: MANIFEST=$declared_www actual=$actual_www"
+fi
+if find "$DIR/www" -type l -print -quit | grep -q .; then
+  die "www contains symlinks"
+fi
 INDEX_SHA="$(sha256sum "$DIR/www/index.html" | awk '{print $1}')"
 [ "$INDEX_SHA" = "$(field www_index_sha256 "$DIR/MANIFEST")" ] \
   || die "www/index.html hash does not match MANIFEST"
@@ -75,6 +111,11 @@ if [ "$BIN_NAME" != "none-panel-only" ]; then
   [ -f "$DIR/$BIN_NAME" ] || die "binary listed in MANIFEST is missing: $BIN_NAME"
   [ "$(sha256sum "$DIR/$BIN_NAME" | awk '{print $1}')" = "$(field binary_sha256 "$DIR/MANIFEST")" ] \
     || die "binary hash does not match MANIFEST"
+  declared_size="$(field binary_size "$DIR/MANIFEST")"
+  actual_size="$(wc -c < "$DIR/$BIN_NAME" | tr -d ' ')"
+  if [ -n "$declared_size" ] && [ "$declared_size" != "$actual_size" ]; then
+    die "binary_size mismatch: MANIFEST=$declared_size actual=$actual_size"
+  fi
 fi
 
 # Hygiene: a release artifact must never carry live config or build junk.

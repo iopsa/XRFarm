@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
     --keep) KEEP="${2:?}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --allow-dev) ALLOW_DEV=1; shift ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -43,7 +43,17 @@ done
 [ -n "$DEST" ] || die "--dest is required"
 case "$KEEP" in ''|*[!0-9]*) die "--keep must be a positive integer" ;; esac
 [ "$KEEP" -ge 1 ] || die "--keep must be >= 1"
-case "$DEST" in /|/usr|/etc|/bin|/sbin) die "refusing to install into $DEST" ;; esac
+case "$DEST" in /|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/boot|/proc|/sys|/dev)
+  die "refusing to install into $DEST" ;; esac
+# Resolve a symlinked destination before judging it: --dest must not
+# be a symlink into a system directory.
+if [ -d "$DEST" ]; then
+  dest_canon="$(cd "$DEST" && pwd -P)"
+  case "$dest_canon" in
+    /|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/boot|/proc|/sys|/dev)
+      die "refusing to install into $DEST (resolves to $dest_canon)" ;;
+  esac
+fi
 
 VERIFY_ARGS=()
 [ "$ALLOW_DEV" = 1 ] && VERIFY_ARGS+=(--allow-dev)
@@ -68,6 +78,8 @@ fi
 mkdir -p "$DEST" "$DEST/.previous"
 STAMP="$(date -u +%Y%m%d-%H%M%S)"
 PREV="$DEST/.previous/$STAMP"
+n=1
+while [ -e "$PREV" ]; do n=$((n + 1)); PREV="$DEST/.previous/$STAMP-$n"; done
 mkdir -p "$PREV"
 
 # Stage new www inside the destination filesystem so the swap is a rename.
@@ -80,6 +92,10 @@ cp -R "$WORK/www" "$STAGED_WWW"
 if [ "$BIN_NAME" != "none-panel-only" ] && [ -f "$DEST/$BIN_NAME" ]; then
   cp -a "$DEST/$BIN_NAME" "$PREV/$BIN_NAME"
 fi
+# Rollback needs the OLD manifest/checksums (what was running), not
+# the new artifact's. Keep both, clearly named.
+[ -f "$DEST/MANIFEST" ] && cp "$DEST/MANIFEST" "$PREV/previous-MANIFEST"
+[ -f "$DEST/SHA256SUMS" ] && cp "$DEST/SHA256SUMS" "$PREV/previous-SHA256SUMS"
 cp "$WORK/MANIFEST" "$PREV/installed-MANIFEST"
 
 # Swap www (rename old aside, rename new in, drop old).
@@ -95,6 +111,17 @@ if [ "$BIN_NAME" != "none-panel-only" ]; then
 fi
 cp "$WORK/MANIFEST" "$DEST/MANIFEST"
 cp "$WORK/SHA256SUMS" "$DEST/SHA256SUMS"
+# Docs + operator scripts from the artifact, so the install dir is
+# self-describing and scripts/backup-config.sh exists where the
+# systemd templates expect it. config/ remains untouched.
+for extra in LICENSE README.md NOTICE.md; do
+  [ -f "$WORK/$extra" ] && cp "$WORK/$extra" "$DEST/$extra"
+done
+if [ -d "$WORK/scripts" ]; then
+  mkdir -p "$DEST/scripts"
+  cp "$WORK"/scripts/*.sh "$DEST/scripts/"
+  chmod +x "$DEST"/scripts/*.sh 2>/dev/null || true
+fi
 
 # Prune rollback copies: only our own stamped dirs under .previous/.
 # shellcheck disable=SC2012 # mtime order is the point; names are ours

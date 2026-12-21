@@ -4,11 +4,20 @@
 # See docs/operations.md ("Daemon user: non-root migration plan") before
 # switching an existing root-run install over.
 #
-# Layout assumed:
-#   /opt/xrfarm/xrfarm        binary
-#   /opt/xrfarm/www/          web panel (from the release artifact)
-#   /opt/xrfarm/config/       bot configs + .db tokens (writable, secret)
+# Layout and ownership assumed (verify with
+# scripts/check-nonroot-layout.sh --install-dir /opt/xrfarm
+#   --backup-dir /var/backups/xrfarm
+#   --recipient-file /etc/xrfarm/age-recipients.txt
+#   --unit /etc/systemd/system/xrfarm.service):
+#   /opt/xrfarm/xrfarm        binary   root-owned, NOT daemon-writable
+#   /opt/xrfarm/www/          panel    root-owned, NOT daemon-writable
+#   /opt/xrfarm/scripts/      scripts  root-owned, NOT daemon-writable
+#   /opt/xrfarm/config/       configs  xrfarm-owned 0700/0600 (secret)
+#   /opt/xrfarm/.previous/    rollback deploy/root-owned, not daemon
 #   user/group: xrfarm (system account, no login shell)
+# Do NOT chown -R the whole tree to xrfarm: a compromised daemon
+# must not be able to replace its own binary, panel, or scripts.
+# This template does not perform a cutover; see the migration plan.
 [Unit]
 Description=XRFarm Steam card farming bot
 After=network-online.target
@@ -32,6 +41,8 @@ RestartSec=5
 # once the panel is bound.
 WatchdogSec=120
 TimeoutStopSec=60
+# Many bots = many Steam sockets; the default soft limit can bite.
+LimitNOFILE=8192
 
 # Hardening. config/ must stay writable (bot .db tokens, config saves);
 # everything else is read-only to the daemon.
@@ -47,6 +58,18 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=true
 MemoryDenyWriteExecute=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelLogs=true
+PrivateDevices=true
+RemoveIPC=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+# Note: no ProcSubset=/ProtectProc= -- XRFarm reads /proc/self/statm
+# (panel memory figure) and /proc/sys/kernel/osrelease (Steam EOSType).
 # If your install needs paths outside /opt/xrfarm (e.g. a maFile store),
 # add them to ReadWritePaths explicitly instead of loosening the above.
 

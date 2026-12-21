@@ -595,6 +595,19 @@ impl<C: SteamClient> Bot<C> {
         std::sync::Arc::clone(&self.cancel_flag)
     }
 
+    /// Clear a stale stop cancellation before a fresh start.
+    /// The APP layer calls this under its op lock after
+    /// rechecking the start epoch/marker, so a Stop that lands
+    /// after the clear still cancels this attempt. Clearing
+    /// unconditionally inside `begin_start` raced that Stop:
+    /// the stop signalled cancel, then the queued start began
+    /// and erased the signal, parking at a Guard wait the user
+    /// had already cancelled.
+    pub fn clear_cancel(&self) {
+        self.cancel_flag
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Whether a stop cancellation is in flight for this bot.
     pub fn cancel_requested(&self) -> bool {
         self.cancel_flag.load(std::sync::atomic::Ordering::SeqCst)
@@ -1563,6 +1576,11 @@ impl<C: SteamClient> Bot<C> {
     /// stall the panel behind the mutex (audit-4), exactly like
     /// the periodic discovery already does.
     pub fn start(&mut self) -> Result<(), BotError> {
+        // Standalone start: no app-layer epoch to recheck, so a
+        // stale cancellation from an earlier stop is cleared
+        // here. The split app path clears under its op lock
+        // instead (see clear_cancel).
+        self.clear_cancel();
         if let Some(job) = self.begin_start()? {
             let outcome = Self::scrape_discovery_guarded(&job);
             self.finish_start_discovery(outcome);
@@ -1610,11 +1628,11 @@ impl<C: SteamClient> Bot<C> {
         self.playing_blocked = false;
         self.playing_blocked_app_id = 0;
         self.playing_resume_at = None;
-        // A fresh logon attempt is not cancelled by an earlier
-        // Stop (audit-8); the app layer re-sets the flag if this
-        // attempt itself is stopped.
-        self.cancel_flag
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // NOTE: the cancel flag is NOT cleared here. The caller
+        // clears a stale cancellation before the attempt (app:
+        // under the op lock with an epoch recheck; standalone
+        // start(): above), so a Stop signalled while this start
+        // was queued survives into the attempt it cancels.
         self.state = BotState::Connecting;
         // Persona + logon presentation come from the config (ASF applies
         // them on every logon): OnlineStatus/OnlineFlags (A1),
@@ -2785,6 +2803,33 @@ mod tests {
         assert!(!bot.finish_start_discovery(outcome));
         assert!(bot.farming_queue().is_empty());
         assert!(!bot.farming.discovery_failed());
+    }
+
+    #[test]
+    fn begin_start_does_not_erase_a_queued_stop_cancellation() {
+        // A Stop signalled while the start was queued must
+        // survive into the attempt: begin_start no longer
+        // clears the flag (the caller clears stale cancels
+        // before the attempt, under its own synchronization).
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        cfg.steam_password = Some("placeholder".into());
+        let mut bot = Bot::new("b", cfg, FakeSteamClient::default());
+        bot.cancel_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let job = bot.begin_start().unwrap();
+        assert!(bot.cancel_requested(), "queued Stop was erased");
+        if let Some(job) = job {
+            let outcome = Bot::<FakeSteamClient>::scrape_discovery_guarded(&job);
+            assert!(!bot.finish_start_discovery(outcome));
+        }
+        // The explicit clear is the caller's fresh-start signal.
+        bot.stop();
+        bot.clear_cancel();
+        assert!(!bot.cancel_requested());
+        bot.start().unwrap();
+        bot.stop();
     }
 
     #[test]

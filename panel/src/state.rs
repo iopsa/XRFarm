@@ -244,6 +244,12 @@ pub struct AppState {
 }
 
 pub fn storage_get(key: &str) -> Option<Value> {
+    // Mock mode is isolated: it neither reads the user's real
+    // preferences (a saved status filter could hide mock bots)
+    // nor writes/removes anything in their storage.
+    if api::mock_mode() {
+        return None;
+    }
     let storage = web_sys::window()?.local_storage().ok()??;
     let raw = storage
         .get_item(&format!("xrf:{key}"))
@@ -254,15 +260,48 @@ pub fn storage_get(key: &str) -> Option<Value> {
 }
 
 pub fn storage_set(key: &str, value: &Value) {
+    if api::mock_mode() {
+        return;
+    }
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let _ = storage.set_item(&format!("xrf:{key}"), &value.to_string());
     }
 }
 
 pub fn storage_remove(key: &str) {
+    if api::mock_mode() {
+        return;
+    }
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let _ = storage.remove_item(&format!("xrf:{key}"));
         let _ = storage.remove_item(&format!("xrf-ui:{key}"));
+    }
+}
+
+/// History URLs keep the mock/theme query: navigating inside
+/// `?mock=1` must not drop it, or a reload/deep link silently
+/// leaves mock mode (and a copied link stops being a mock link).
+/// Other query pairs are not carried across routes.
+pub fn with_preserved_query(path: &str) -> String {
+    let Some(search) = web_sys::window().and_then(|w| w.location().search().ok()) else {
+        return path.to_string();
+    };
+    let kept: Vec<&str> = search
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|pair| {
+            *pair == "mock=1"
+                || pair.starts_with("theme=")
+                    && pair.len() > "theme=".len()
+                    && pair["theme=".len()..]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
     }
 }
 
@@ -424,7 +463,7 @@ impl AppState {
                     let _ = history.replace_state_with_url(
                         &JsValue::NULL,
                         "",
-                        Some(&initial_route.path()),
+                        Some(&with_preserved_query(&initial_route.path())),
                     );
                 }
             }
@@ -513,9 +552,17 @@ impl AppState {
         if let Some(window) = web_sys::window() {
             if let Ok(history) = window.history() {
                 if replace {
-                    let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&route.path()));
+                    let _ = history.replace_state_with_url(
+                        &JsValue::NULL,
+                        "",
+                        Some(&with_preserved_query(&route.path())),
+                    );
                 } else {
-                    let _ = history.push_state_with_url(&JsValue::NULL, "", Some(&route.path()));
+                    let _ = history.push_state_with_url(
+                        &JsValue::NULL,
+                        "",
+                        Some(&with_preserved_query(&route.path())),
+                    );
                 }
             }
         }
@@ -547,7 +594,11 @@ impl AppState {
         if self.unsaved.get_untracked() {
             if let Some(window) = web_sys::window() {
                 if let Ok(history) = window.history() {
-                    let _ = history.push_state_with_url(&JsValue::NULL, "", Some(&current.path()));
+                    let _ = history.push_state_with_url(
+                        &JsValue::NULL,
+                        "",
+                        Some(&with_preserved_query(&current.path())),
+                    );
                 }
             }
             self.pending_route.set(Some(target));
@@ -566,20 +617,27 @@ impl AppState {
     }
 
     pub fn toast(&self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        // Identical repeats (a poll error every cycle, a double
+        // click) collapse into the toast already on screen.
+        if self
+            .toasts
+            .with_untracked(|list| list.iter().any(|t| t.text == text && t.error == error))
+        {
+            return;
+        }
         let id = (js_sys::Date::now() * 1000.0) as u64 + (js_sys::Math::random() * 1000.0) as u64;
         self.toasts.update(|list| {
-            list.push(Toast {
-                id,
-                text: text.into(),
-                error,
-            });
+            list.push(Toast { id, text, error });
             if list.len() > 5 {
                 list.remove(0);
             }
         });
         let toasts = self.toasts;
         set_timeout(
-            move || toasts.update(|list| list.retain(|t| t.id != id)),
+            move || {
+                let _ = toasts.try_update(|list| list.retain(|t| t.id != id));
+            },
             std::time::Duration::from_millis(if error { 7000 } else { 4000 }),
         );
     }

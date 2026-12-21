@@ -47,8 +47,8 @@ impl ModalState {
             let pending = self.pending_target;
             set_timeout(
                 move || {
-                    if pending.get_untracked() == Some(target) {
-                        pending.set(None);
+                    if pending.try_get_untracked() == Some(Some(target)) {
+                        let _ = pending.try_set(None);
                     }
                 },
                 std::time::Duration::from_millis(120_000),
@@ -86,8 +86,8 @@ impl ModalState {
                         let pending = self.pending_target;
                         set_timeout(
                             move || {
-                                if pending.get_untracked() == Some(target) {
-                                    pending.set(None);
+                                if pending.try_get_untracked() == Some(Some(target)) {
+                                    let _ = pending.try_set(None);
                                 }
                             },
                             std::time::Duration::from_millis(4000),
@@ -114,7 +114,10 @@ impl ModalState {
         leptos::task::spawn_local(async move {
             let path = format!("bot/{}/twoFactorAuthentication/token", api::encode(&name));
             let result = api::get_with_timeout(&path, 15_000).await;
-            self.token_busy.set(false);
+            if self.token_busy.try_get_untracked().is_none() {
+                return; // modal closed meanwhile: no stale toast/code
+            }
+            let _ = self.token_busy.try_set(false);
             match result {
                 Ok(value) => {
                     // Nested per-bot envelope:
@@ -153,8 +156,8 @@ impl ModalState {
                             let expires_signal = self.token_expires_ms;
                             set_timeout(
                                 move || {
-                                    if expires_signal.get_untracked() == expires {
-                                        token.set(None);
+                                    if expires_signal.try_get_untracked() == Some(expires) {
+                                        let _ = token.try_set(None);
                                     }
                                 },
                                 std::time::Duration::from_millis(25_000),
@@ -396,9 +399,17 @@ pub fn BotModal(name: String) -> impl IntoView {
 
                 {move || {
                     let Some((lifecycle, paused, _required, _bgr)) = actions.get() else {
-                        return view! {
-                            <div class="guard-wait">{ui::icon("spinner")}</div>
-                        }.into_any();
+                        return if app.bots_stale.get() && !app.bots_loaded.get() {
+                            view! {
+                                <p class="field__error" role="alert">
+                                    "Could not load this bot — check the connection and reopen."
+                                </p>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <div class="guard-wait">{ui::icon("spinner")}</div>
+                            }.into_any()
+                        };
                     };
                     let transitional = matches!(
                         lifecycle.as_str(),
@@ -510,9 +521,9 @@ pub fn BotModal(name: String) -> impl IntoView {
                     </div>
                 })}
 
-                {move || state.token.get().map(|code| view! {
+                {move || state.token.get().map(|code| { let code_copy = code.clone(); view! {
                     <div class="bot-farming-info">
-                        <span class="chip">
+                        <span class="chip" role="status" aria-label="Steam Guard code">
                             "2FA code: "
                             <b style="font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:.12em">
                                 {code}
@@ -529,11 +540,42 @@ pub fn BotModal(name: String) -> impl IntoView {
                             }}
                         </span>
                         <button type="button" class="button button--ghost button--small"
+                            on:click={
+                                let code = code_copy.clone();
+                                move |_| {
+                                    let Some(window) = web_sys::window() else {
+                                        return;
+                                    };
+                                    let clipboard = window.navigator().clipboard();
+                                    if wasm_bindgen::JsValue::from(clipboard.clone())
+                                        .is_undefined()
+                                    {
+                                        app.err("Copy was blocked — type the code manually.");
+                                        return;
+                                    }
+                                    let code = code.clone();
+                                    leptos::task::spawn_local(async move {
+                                        match wasm_bindgen_futures::JsFuture::from(
+                                            clipboard.write_text(&code),
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => app.ok("2FA code copied."),
+                                            Err(_) => app.err(
+                                                "Copy was blocked — type the code manually.",
+                                            ),
+                                        }
+                                    });
+                                }
+                            }>
+                            "Copy"
+                        </button>
+                        <button type="button" class="button button--ghost button--small"
                             on:click=move |_| state.token.set(None)>
                             "Hide"
                         </button>
                     </div>
-                })}
+                } })}
 
                 {move || farming.get().map(|(is_farming, games_count, seconds, cards)| {
                     let (games_text, time_text, time_compact, cards_text) = if is_farming {

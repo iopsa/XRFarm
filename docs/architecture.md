@@ -18,7 +18,8 @@ crates/protocol/   Steam network protocol (based on steamkit-rs v1.1.1)
 crates/protocol-protos/ Steam protobuf types (steam/gc only; per-game sets trimmed)
 panel/             web panel (Leptos, compiled to WebAssembly)
 config/            example configuration
-scripts/           release packaging/verify, install, backup, bundle report
+scripts/           release packaging/verify, install, backup, bundle
+                   report, clutter cleanup, non-root preflight
 .github/workflows/ CI, cargo-audit, tag-driven release
 docs/operations.md operations runbook (deploy/backup/CSP/HSTS/non-root)
 ```
@@ -62,10 +63,11 @@ files are public by design; the panel prompts for the IPC password when the
 API answers 401. For design work, `?mock=1` seeds fake data (polling
 disabled) and `?theme=light`/`?theme=dark` forces a theme.
 
-Known panel gaps: the password-encrypt and IPC-password-hash detour pages
-are not implemented yet; Mass Editor enum fields render as numeric inputs
-without schema option labels and apply runs sequentially; the panel is
-English-only and has no automated UI tests yet.
+The Password Encrypt and IPC Hash tool pages are implemented
+(`panel/src/pages/tools.rs`). Known panel gaps: Mass Editor enum
+fields render as numeric inputs without schema option labels and
+apply runs sequentially; the panel is English-only and has no
+automated UI tests yet.
 
 Serving notes: `.wasm` must be served as `application/wasm`, and the CSP
 `script-src` includes `'wasm-unsafe-eval'` (WASM compilation only, not

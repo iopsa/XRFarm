@@ -323,12 +323,16 @@ pub fn ConfigPage() -> impl IntoView {
     let dirty = move || dirty_memo.get();
     Effect::new(move |_| app.set_unsaved(dirty_memo.get()));
     on_cleanup(move || app.set_unsaved(false));
+    // Saved setting, not the UI draft: toggling the draft must
+    // not regroup/remount both editors (losing field buffers and
+    // focus) before Save is even pressed. It applies on save.
     let display_categories_memo = Memo::new(move |_| {
-        ui_model
-            .get()
-            .get("displayCategories")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
+        app.settings.with(|settings| {
+            settings
+                .get("displayCategories")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        })
     });
 
     let xrf_load_generation = StoredValue::new(0u64);
@@ -340,9 +344,14 @@ pub fn ConfigPage() -> impl IntoView {
         xrf_loaded.set(false);
         xrf_error.set(String::new());
         xrf_conflict.set(false);
+        let categorized_at_load = display_categories_memo.get_untracked();
         leptos::task::spawn_local(async move {
             let schema_result = load_schema(SchemaKind::Global).await;
-            let config_result = api::get_with_timeout("xrf", 30_000).await;
+            let config_result = if api::mock_mode() {
+                Ok(json!({ "GlobalConfig": app.xrf.get_untracked().global_config }))
+            } else {
+                api::get_with_timeout("xrf", 30_000).await
+            };
             if xrf_load_generation.get_value() != generation {
                 return;
             }
@@ -362,7 +371,7 @@ pub fn ConfigPage() -> impl IntoView {
                         return;
                     };
                     normalize_model(&mut config, &fields);
-                    if display_categories_memo.get_untracked() {
+                    if categorized_at_load {
                         xrf_categories.set(global_categories());
                     } else {
                         fields.sort_by(|a, b| a.param_name.cmp(&b.param_name));
@@ -388,6 +397,14 @@ pub fn ConfigPage() -> impl IntoView {
     });
 
     let refresh_bans = move || {
+        if api::mock_mode() {
+            bans.set(Vec::new());
+            bans_loading.set(false);
+            return;
+        }
+        if bans_loading.try_get_untracked().is_none() {
+            return;
+        }
         bans_loading.set(true);
         leptos::task::spawn_local(async move {
             match api::get_with_timeout("ipc/bans", 30_000).await {
@@ -492,6 +509,10 @@ pub fn ConfigPage() -> impl IntoView {
             }
         }
         apply_ui_settings();
+        if api::mock_mode() {
+            app.ok("Mock mode — UI settings applied locally, nothing was sent.");
+            return;
+        }
 
         if !xrf_loaded.get_untracked() {
             app.ok("Settings saved!");
@@ -511,8 +532,8 @@ pub fn ConfigPage() -> impl IntoView {
                 app,
                 &mut ours,
                 xrf_model,
-                xrf_snapshot,
-                xrf_schema,
+                xrf_snapshot.get_untracked(),
+                xrf_schema.get_untracked(),
                 xrf_editor_key,
             )
             .await;
@@ -531,10 +552,15 @@ pub fn ConfigPage() -> impl IntoView {
                     ));
                     xrf_conflict.set(true);
                 }
-                GlobalOutcome::Saved { password_changed } => {
-                    xrf_snapshot.set(ours.clone());
+                GlobalOutcome::Saved {
+                    password_changed,
+                    password_cleared,
+                } => {
+                    let _ = xrf_snapshot.try_set(ours.clone());
                     app.refresh_xrf().await;
-                    app.ok(if password_changed {
+                    app.ok(if password_cleared {
+                        "Settings and XRF config saved! The IPC password was cleared — the panel now only answers local requests."
+                    } else if password_changed {
                         "Settings and XRF config saved! The new IPC password is active now. Some other changes may need a restart to apply."
                     } else {
                         "Settings and XRF config saved! Some changes may need a restart to apply."
@@ -917,7 +943,10 @@ pub fn ConfigPage() -> impl IntoView {
 enum GlobalOutcome {
     NoChanges,
     Conflict(Vec<String>),
-    Saved { password_changed: bool },
+    Saved {
+        password_changed: bool,
+        password_cleared: bool,
+    },
     Failed(String),
 }
 
@@ -929,8 +958,8 @@ async fn save_global(
     app: crate::state::AppState,
     ours: &mut Value,
     model: RwSignal<Value>,
-    snapshot: RwSignal<Value>,
-    schema: RwSignal<Vec<FieldSchema>>,
+    snapshot: Value,
+    schema: Vec<FieldSchema>,
     editor_key: RwSignal<u64>,
 ) -> GlobalOutcome {
     let current_response = match api::get_with_timeout("xrf", 30_000).await {
@@ -946,20 +975,20 @@ async fn save_global(
             "The XRF config response was malformed; nothing was saved.".to_string(),
         );
     };
-    normalize_model(&mut current, &schema.get_untracked());
+    normalize_model(&mut current, &schema);
 
     if *ours == current {
         return GlobalOutcome::NoChanges;
     }
-    let base = snapshot.get_untracked();
+    let base = snapshot;
     if base != current {
         let (merged, conflicts) = merge_config_changes(&base, ours, &current);
         if !conflicts.is_empty() {
             return GlobalOutcome::Conflict(conflicts);
         }
         *ours = merged;
-        model.set(ours.clone());
-        editor_key.update(|key| *key += 1);
+        let _ = model.try_set(ours.clone());
+        let _ = editor_key.try_update(|key| *key += 1);
         app.ok("XRF config changed elsewhere; your edits were merged in.");
         if *ours == current {
             return GlobalOutcome::NoChanges;
@@ -1007,9 +1036,21 @@ async fn save_global(
     {
         return GlobalOutcome::Failed(err.message);
     }
-    let password_changed = new_password.is_some();
-    if let Some(password) = new_password {
+    // Clearing the IPC password must clear the client header
+    // too, or every later request 401s with the old password.
+    let password_cleared = ours.get("IPCPassword").and_then(Value::as_str) == Some("")
+        && base
+            .get("IPCPassword")
+            .and_then(Value::as_str)
+            .is_some_and(|password| !password.is_empty());
+    let password_changed = new_password.is_some() || password_cleared;
+    if password_cleared {
+        api::set_password(None);
+    } else if let Some(password) = new_password {
         api::set_password(Some(password));
     }
-    GlobalOutcome::Saved { password_changed }
+    GlobalOutcome::Saved {
+        password_changed,
+        password_cleared,
+    }
 }

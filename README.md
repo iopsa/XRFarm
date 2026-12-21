@@ -57,7 +57,11 @@ familiar — but it is a single small program with no runtime to install.
 You need: a computer or server that stays on, and a Steam account.
 
 1. **Download** the package for your system from the
-   [latest release](https://github.com/iopsa/XRFarm/releases/latest):
+   [latest release](https://github.com/iopsa/XRFarm/releases/latest).
+   Note that the latest release can lag behind the source code:
+   fixes merged after a release (including security fixes) are only
+   in the next release, so check the release notes/date if you are
+   looking for a specific fix.
    - Linux PC/server: `XRFarm-…-linux-x64.tar.gz`
    - Raspberry Pi / ARM server: `XRFarm-…-linux-arm64.tar.gz`
    - Windows: `XRFarm-…-windows-x64.zip`
@@ -145,8 +149,10 @@ You need: a computer or server that stays on, and a Steam account.
   what is available. Commands can target one bot, several bots, or all of
   them at once.
 - **Updating:** download the new package, verify it
-  (`scripts/verify-release.sh <package>` from the repo, or check it
-  against the release `SHA256SUMS`), replace the `xrfarm` program and the
+  (`scripts/verify-release.sh <package>` — the script ships inside
+  the package under `scripts/`, along with the backup and install
+  scripts — or check it against the release `SHA256SUMS` and the
+  per-package `.sha256` sidecar), replace the `xrfarm` program and the
   `www` folder, keep your `config` folder, and start it again. Your bots and
   settings are untouched. Operators: see
   [docs/operations.md](docs/operations.md) for the full deploy, backup,
@@ -163,9 +169,11 @@ You need: a computer or server that stays on, and a Steam account.
   `InventoryLimiterDelay`, `LoginLimiterDelay`, `OptimizationMode`,
   `PluginsUpdateList`, `PluginsUpdateMode`, `ShutdownIfPossible`,
   `SteamMessagePrefix`, `SteamProtocols`, `UpdateChannel`,
-  `UpdatePeriod`, `UserInterfaceMode` and `WebLimiterDelay` (global
-  config), plus `IPC` (the panel is always on) and the bot-level
-  `SteamMasterClanID` (bots never join a Steam group). Self-update and
+  `UpdatePeriod`, `UserInterfaceMode`, `WebLimiterDelay`, `Headless`
+  and `LicenseID` (global config), plus `IPC` (the panel is always
+  on) and the bot-level `SteamMasterClanID` (bots never join a Steam
+  group), `UseLoginKeys` and `RemoteCommunication` (forced off:
+  group joining/public listing are not implemented). Self-update and
   plugins are not implemented; update by replacing the program as above.
   New configs should omit these fields — see
   `config/example-global.json.example` and the obsolete-fields section
@@ -177,8 +185,12 @@ This repository is a monorepo: the backend lives at the repository root
 and the web panel lives in the `panel/` subfolder. The whole project is
 written in Rust (the panel compiles to WebAssembly) — no Node.js anywhere.
 
-You need a recent [Rust toolchain](https://rustup.rs), the
-`wasm32-unknown-unknown` target, and [Trunk](https://trunkrs.dev). Then:
+You need a [Rust toolchain](https://rustup.rs), the
+`wasm32-unknown-unknown` target, and [Trunk](https://trunkrs.dev).
+CI/release builds pin exact versions (see `RUST_VERSION` /
+`TRUNK_VERSION` in `.github/workflows/`); building with those exact
+versions is the supported path, other recent versions usually work
+but are not what releases are made with. Then:
 
 ```sh
 git clone <this-repo>

@@ -2,12 +2,33 @@
 # Fail-closed: without a public age recipient file this unit FAILS
 # instead of writing a plaintext archive of Steam passwords/tokens.
 # Provision the recipient first (docs/operations.md, "Backups (age)"):
-#   /etc/xrfarm/age-recipients.txt   public recipient line(s) only,
-#                                    mode 0600, owned by the backup user.
-# The age PRIVATE key never goes on this host.
+#   /etc/xrfarm/age-recipients.txt   public recipient line(s) only.
+#                                    Preferred: root-owned, mode 0640,
+#                                    group xrfarm (the daemon/backup
+#                                    user can read it but cannot
+#                                    redirect future backups).
+#                                    0600 owned by xrfarm also works.
+# The age PRIVATE key never goes on this host. Copy each encrypted
+# archive + .sha256 sidecar off-host (separate job/host); a backup
+# that only exists on this host does not survive this host.
+#
+# One-time setup (as root, adjust paths/user):
+#   install -d -o root   -g xrfarm -m 0750 /etc/xrfarm
+#   install -o root -g xrfarm -m 0640 age-recipients.txt \
+#       /etc/xrfarm/age-recipients.txt   # public recipient only!
+#   install -d -o xrfarm -g xrfarm -m 0700 /var/backups/xrfarm
+#   scripts/check-nonroot-layout.sh --install-dir /opt/xrfarm \
+#       --backup-dir /var/backups/xrfarm \
+#       --recipient-file /etc/xrfarm/age-recipients.txt
+# scripts/backup-config.sh ships inside the release artifact and is
+# installed to /opt/xrfarm/scripts/ by scripts/install-release.sh.
 [Unit]
 Description=XRFarm config backup (age-encrypted, fail-closed)
 After=network.target
+# Alert on failure -- a silently failing backup is the failure mode
+# fail-closed exists to surface. Point OnFailure= at your own alert
+# unit (mail/webhook); example:
+#OnFailure=xrfarm-backup-alert.service
 
 [Service]
 Type=oneshot
@@ -19,10 +40,29 @@ ExecStart=/opt/xrfarm/scripts/backup-config.sh \
   --backup-dir /var/backups/xrfarm \
   --recipient-file /etc/xrfarm/age-recipients.txt \
   --keep 14
-# /var/backups/xrfarm must exist and be owned by xrfarm (mode 0700);
-# the script also enforces 0700/0600 on what it writes.
+# /var/backups/xrfarm must exist and be owned by xrfarm (mode 0700)
+# before the unit runs: with ProtectSystem=strict the namespace
+# setup fails if a ReadWritePaths= directory does not exist. The
+# script also enforces 0700/0600 on what it writes.
 ProtectSystem=strict
 ReadWritePaths=/var/backups/xrfarm
 ReadOnlyPaths=/opt/xrfarm/config /etc/xrfarm
 PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
 NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+# No network: encryption is local. Off-host copying is a separate
+# job with its own credentials, so this unit needs no AF_INET.
+RestrictAddressFamilies=AF_UNIX

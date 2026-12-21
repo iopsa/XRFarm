@@ -14,15 +14,17 @@
 <link rel="preload" as="image" href="logo.png"/>
 <link data-trunk rel="css" href="style.css"/>
 <link data-trunk rel="copy-file" href="logo.png"/>
-<link data-trunk rel="rust" data-wasm-opt="z"/>
+<link data-trunk rel="rust" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int"/>
 <script>
   // Match the saved theme before first paint (no flash). The app
   // itself owns the real state; this only seeds the body class.
   try {
-    var dark = JSON.parse(localStorage.getItem('xrf:layout:dark-mode') || localStorage.getItem('xrf-ui:layout:dark-mode'));
+    // Mock mode is storage-isolated: never read real preferences.
+    var mock = /(?:^|[?&])mock=1(?:&|$)/.test(location.search);
+    var dark = mock ? null : JSON.parse(localStorage.getItem('xrf:layout:dark-mode') || localStorage.getItem('xrf-ui:layout:dark-mode'));
     if (dark === null && window.matchMedia('(prefers-color-scheme: dark)').matches) dark = true;
     if (dark) document.documentElement.classList.add('boot-dark');
-    var accent = JSON.parse(localStorage.getItem('xrf:layout:accent') || localStorage.getItem('xrf-ui:layout:accent'));
+    var accent = mock ? null : JSON.parse(localStorage.getItem('xrf:layout:accent') || localStorage.getItem('xrf-ui:layout:accent'));
     if (typeof accent === 'string' && /^#[0-9a-f]{6}$/i.test(accent)) {
       document.documentElement.style.setProperty('--boot-accent', accent);
     }

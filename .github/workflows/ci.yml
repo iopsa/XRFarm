@@ -1,5 +1,16 @@
 name: CI
 
+# Pinning policy (docs/operations.md, "CI and tool pinning"): every
+# action is pinned to a full commit SHA (version in the comment),
+# runners are named images (never *-latest), and Rust/Trunk versions
+# are exact. Bump deliberately in a reviewed commit; Dependabot
+# (.github/dependabot.yml) proposes action updates.
+# Keep RUST_VERSION/TRUNK_VERSION in sync across all workflows --
+# scripts/test-scripts.sh enforces a single RUST_VERSION.
+env:
+  RUST_VERSION: "1.100.1"
+  TRUNK_VERSION: "0.22.2"
+
 on:
   push:
     branches: [main]
@@ -16,11 +27,16 @@ concurrency:
 jobs:
   backend:
     name: Backend tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # --locked: CI must test exactly the committed Cargo.lock.
       - run: cargo test --workspace --locked
       # The production feature set (real Steam protocol) must also pass;
@@ -28,30 +44,47 @@ jobs:
       - run: cargo test -p xrfarm --features steamkit --locked
 
   panel:
-    name: Panel (WASM) check
-    runs-on: ubuntu-latest
+    name: Panel (WASM) build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: panel
-      # Compile-check only; the release workflow builds panel/dist with
-      # Trunk. The panel is a standalone crate (not a workspace member).
+      # Compile-check, then a real Trunk build: cargo check alone
+      # cannot catch a broken Trunk.toml/index.html/bundle budget,
+      # which would otherwise first fail in the release workflow.
+      # The panel is a standalone crate (not a workspace member).
       - run: cargo check --locked --target wasm32-unknown-unknown
         working-directory: panel
+      - name: Install Trunk (pinned)
+        run: cargo install trunk --version "$TRUNK_VERSION" --locked
+      - name: Build panel
+        run: trunk build --release
+        working-directory: panel
+      - name: Bundle report (sizes + preload hints)
+        run: scripts/panel-bundle-report.sh panel/dist
 
   scripts:
     name: Shell scripts
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - name: shellcheck
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: shellcheck (pinned apt version for ubuntu-24.04)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq shellcheck
+          sudo apt-get install -y -qq shellcheck=0.9.0-1
+          shellcheck --version
           shellcheck scripts/*.sh
       - name: script tests (dummy dirs, no network)
         run: scripts/test-scripts.sh

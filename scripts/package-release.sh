@@ -11,7 +11,9 @@
 #   <stage>/MANIFEST            version, git head, binary sha256/size,
 #                               www file count + index hash
 #   <stage>/SHA256SUMS          sha256 of every staged file
-#   <stage>/LICENSE, README.md, docs/NOTICE.md (when present)
+#   <stage>/LICENSE, README.md, NOTICE.md, scripts/{backup,verify,
+#           install}-*.sh (operator scripts; the systemd templates
+#           in docs/systemd/ expect scripts/backup-config.sh here)
 #
 # A dirty git tree is refused unless --allow-dirty is given, in which case
 # the artifact is stamped DEV-DIRTY. Never ship a DEV-DIRTY artifact as a
@@ -49,7 +51,7 @@ while [ $# -gt 0 ]; do
     --panel-only) PANEL_ONLY=1; shift ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     --skip-binary-marker-check) SKIP_MARKER=1; shift ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -72,6 +74,15 @@ for junk in target node_modules; do
 done
 www_files="$(find "$PANEL_DIST" -type f | wc -l | tr -d ' ')"
 [ "$www_files" -ge 3 ] || die "panel dist file count too low: $www_files"
+# No symlinks or stray hidden files in www: a symlink could point the
+# static server outside www/, and hidden files are never Trunk output
+# (a stale .xrfarm-manifest from a previous package is re-stamped).
+if find "$PANEL_DIST" -type l -print -quit | grep -q .; then
+  die "panel dist contains symlinks; refusing to package"
+fi
+if find "$PANEL_DIST" -name '.*' ! -name '.' ! -name '.xrfarm-manifest' -print -quit | grep -q .; then
+  die "panel dist contains hidden files; refusing to package"
+fi
 
 BIN_NAME=""
 BIN_SIZE=0
@@ -133,9 +144,26 @@ fi
 for extra in LICENSE README.md docs/NOTICE.md; do
   [ -f "$ROOT/$extra" ] && cp "$ROOT/$extra" "$STAGE/$(basename "$extra")"
 done
+# Operator scripts ship in the artifact so a release install can back
+# up / verify / install without a repo checkout (the systemd backup
+# template calls /opt/xrfarm/scripts/backup-config.sh).
+mkdir -p "$STAGE/scripts"
+for op in backup-config.sh verify-release.sh install-release.sh; do
+  [ -f "$ROOT/scripts/$op" ] && cp "$ROOT/scripts/$op" "$STAGE/scripts/$op"
+done
+chmod +x "$STAGE"/scripts/*.sh 2>/dev/null || true
 
 INDEX_SHA="$(sha256sum "$STAGE/www/index.html" | awk '{print $1}')"
 BUILT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# Toolchain provenance: CI passes the pinned versions it installed;
+# locally, fall back to whatever is on PATH. "unknown" is honest --
+# never guess. Lockfile hashes pin the exact dependency graph.
+RUSTC_VERSION="${XRF_RUSTC_VERSION:-$(rustc --version 2>/dev/null || echo unknown)}"
+TRUNK_VERSION="${XRF_TRUNK_VERSION:-$(trunk --version 2>/dev/null || echo unknown)}"
+lock_sha() { if [ -f "$1" ]; then sha256sum "$1" | awk '{print $1}'; else echo missing; fi; }
+CARGO_LOCK_SHA="$(lock_sha "$ROOT/Cargo.lock")"
+PANEL_LOCK_SHA="$(lock_sha "$ROOT/panel/Cargo.lock")"
+BUILDER="$(uname -s)-$(uname -m)"
 # Stamp provenance INTO www so the deployed panel identifies itself even
 # when separated from the rest of the artifact.
 {
@@ -145,6 +173,7 @@ BUILT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "dirty=$DIRTY"
   echo "built_utc=$BUILT_UTC"
   echo "www_index_sha256=$INDEX_SHA"
+  echo "trunk_version=$TRUNK_VERSION"
 } > "$STAGE/www/.xrfarm-manifest"
 {
   echo "name=$NAME"
@@ -157,8 +186,13 @@ BUILT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "binary_name=${BIN_NAME:-none-panel-only}"
   echo "binary_size=$BIN_SIZE"
   echo "binary_sha256=$BIN_SHA"
-  echo "www_files=$((www_files + 1))"
+  echo "www_files=$(find "$STAGE/www" -type f | wc -l | tr -d ' ')"
   echo "www_index_sha256=$INDEX_SHA"
+  echo "rustc_version=$RUSTC_VERSION"
+  echo "trunk_version=$TRUNK_VERSION"
+  echo "builder=$BUILDER"
+  echo "cargo_lock_sha256=$CARGO_LOCK_SHA"
+  echo "panel_cargo_lock_sha256=$PANEL_LOCK_SHA"
 } > "$STAGE/MANIFEST"
 (cd "$STAGE" && find . -type f ! -name SHA256SUMS -print0 \
   | sort -z | xargs -0 sha256sum | sed 's|  \./|  |') > "$STAGE/SHA256SUMS"

@@ -183,6 +183,23 @@ pub fn use_dot_tracking() {
         let _ = window
             .add_event_listener_with_callback("pointermove", on_move.as_ref().unchecked_ref());
         on_move.forget();
+        // The halo must not stay lit at the last position after
+        // the pointer leaves the window or the tab loses focus.
+        let hide = Closure::wrap(Box::new(move |_: web_sys::Event| {
+            if let Some(root) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.document_element())
+            {
+                let style = root.unchecked_ref::<web_sys::HtmlElement>().style();
+                let _ = style.set_property("--dot-alpha", "0");
+            }
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        if let Some(document) = window.document() {
+            let _ = document
+                .add_event_listener_with_callback("pointerleave", hide.as_ref().unchecked_ref());
+        }
+        let _ = window.add_event_listener_with_callback("blur", hide.as_ref().unchecked_ref());
+        hide.forget();
     });
 }
 
@@ -234,7 +251,7 @@ pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
         }
         let start = js_sys::Date::now();
         let tick = move || {
-            if generation.get_value() != gen {
+            if generation.try_get_value() != Some(gen) {
                 return; // superseded or unmounted; interval cleared
             }
             let p = ((js_sys::Date::now() - start) / 1100.0).min(1.0);
@@ -243,18 +260,19 @@ pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
                 .try_set(start_value + (goal - start_value) * eased)
                 .is_some()
             {
-                // Disposed mid-animation: stop ticking.
-                if let Some(interval) = handle.get_value() {
+                // try_set returns Some(value) only when disposed:
+                // stop ticking instead of leaking the interval.
+                if let Some(Some(interval)) = handle.try_get_value() {
                     interval.clear();
                 }
-                handle.set_value(None);
+                let _ = handle.try_set_value(None);
                 return;
             }
             if p >= 1.0 {
-                if let Some(interval) = handle.get_value() {
+                if let Some(Some(interval)) = handle.try_get_value() {
                     interval.clear();
                 }
-                handle.set_value(None);
+                let _ = handle.try_set_value(None);
             }
         };
         if let Ok(interval) = set_interval_with_handle(tick, std::time::Duration::from_millis(16)) {
@@ -301,11 +319,70 @@ pub fn magnetic_reset(ev: &web_sys::PointerEvent) {
     }
 }
 
+/// Roving focus for menu/dropdown item lists: Arrow keys move,
+/// Home/End jump. Returns true when the key was handled.
+pub fn roving_keydown(
+    ev: &web_sys::KeyboardEvent,
+    root: &web_sys::Element,
+    selector: &str,
+) -> bool {
+    if !matches!(ev.key().as_str(), "ArrowDown" | "ArrowUp" | "Home" | "End") {
+        return false;
+    }
+    let Ok(list) = root.query_selector_all(selector) else {
+        return false;
+    };
+    let count = list.length();
+    if count == 0 {
+        return false;
+    }
+    ev.prevent_default();
+    let active = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element());
+    let current = (0..count).find(|index| {
+        list.item(*index)
+            .map(|node| JsValue::from(node) == JsValue::from(active.clone()))
+            == Some(true)
+    });
+    let next = match (ev.key().as_str(), current) {
+        ("Home", _) => 0,
+        ("End", _) => count - 1,
+        ("ArrowDown", Some(i)) => (i + 1) % count,
+        ("ArrowDown", None) => 0,
+        ("ArrowUp", Some(i)) => (i + count - 1) % count,
+        _ => count - 1,
+    };
+    if let Some(node) = list.item(next) {
+        if let Ok(element) = node.dyn_into::<web_sys::HtmlElement>() {
+            let _ = element.focus();
+        }
+    }
+    true
+}
+
+/// Focus the first element matching `selector` under `root`
+/// after the current render settles (menu just opened).
+pub fn focus_first_later(root: web_sys::Element, selector: &'static str) {
+    set_timeout(
+        move || {
+            if let Ok(Some(element)) = root.query_selector(selector) {
+                if let Ok(element) = element.dyn_into::<web_sys::HtmlElement>() {
+                    let _ = element.focus();
+                }
+            }
+        },
+        std::time::Duration::from_millis(0),
+    );
+}
+
 #[component]
 pub fn Header() -> impl IntoView {
     let app = use_app();
     let (menu_open, set_menu_open) = signal(false);
     let (confirm, set_confirm) = signal::<Option<&'static str>>(None);
+    let brand_ref = NodeRef::<leptos::html::Button>::new();
+    let brand_wrap_ref = NodeRef::<leptos::html::Div>::new();
 
     let nav_items: [(&str, &str, Route); 5] = [
         ("Console", "console", Route::Commands),
@@ -344,21 +421,70 @@ pub fn Header() -> impl IntoView {
 
     view! {
         <header class="upper-navigation">
-            <div class="brand-wrap">
-                <button type="button" class="brand" aria-haspopup="menu"
-                    aria-expanded=move || menu_open.get().to_string()
-                    on:keydown=move |ev: web_sys::KeyboardEvent| {
-                        if ev.key() == "Escape" {
+            <div class="brand-wrap" node_ref=brand_wrap_ref
+                on:focusout=move |ev: web_sys::FocusEvent| {
+                    // Tabbing/clicking away closes the menu.
+                    let inside = match (brand_wrap_ref.get(), ev.related_target()) {
+                        (Some(wrap), Some(target)) => target
+                            .dyn_into::<web_sys::Element>()
+                            .map(|element| {
+                                let wrap: &web_sys::Element = wrap.as_ref();
+                                wrap.contains(Some(&element))
+                            })
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    if !inside {
+                        set_menu_open.set(false);
+                    }
+                }
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    match ev.key().as_str() {
+                        "Escape" if menu_open.get_untracked() => {
+                            ev.prevent_default();
+                            ev.stop_propagation();
+                            set_menu_open.set(false);
+                            if let Some(button) = brand_ref.get() {
+                                let _ = button.focus();
+                            }
+                        }
+                        "Tab" if menu_open.get_untracked() => {
                             set_menu_open.set(false);
                         }
+                        "ArrowDown" | "ArrowUp" => {
+                            if let Some(wrap) = brand_wrap_ref.get() {
+                                let wrap: &web_sys::Element = wrap.as_ref();
+                                if !menu_open.get_untracked() {
+                                    ev.prevent_default();
+                                    set_menu_open.set(true);
+                                    focus_first_later(
+                                        wrap.clone(),
+                                        "[role=\"menuitem\"]",
+                                    );
+                                } else {
+                                    roving_keydown(&ev, wrap, "[role=\"menuitem\"]");
+                                }
+                            }
+                        }
+                        "Home" | "End" if menu_open.get_untracked() => {
+                            if let Some(wrap) = brand_wrap_ref.get() {
+                                let wrap: &web_sys::Element = wrap.as_ref();
+                                roving_keydown(&ev, wrap, "[role=\"menuitem\"]");
+                            }
+                        }
+                        _ => {}
                     }
+                }>
+                <button type="button" class="brand" aria-haspopup="menu"
+                    node_ref=brand_ref
+                    aria-expanded=move || menu_open.get().to_string()
                     on:click=move |_| set_menu_open.update(|o| *o = !*o)>
                     <img class="brand__logo" src="/logo.png" alt="XRF logo"/>
                     <span class="brand__name"><b>"Xinu"</b>"RustyFarm"</span>
                     <span class="brand__icon">{icon("angle-down")}</span>
                 </button>
                 {move || menu_open.get().then(|| view! {
-                    <div style="position:fixed;inset:0;z-index:1002"
+                    <div style="position:fixed;inset:0;z-index:1002" aria-hidden="true"
                         on:click=move |_| set_menu_open.set(false)></div>
                     <div class="brand-menu" role="menu" aria-label="XRFarm actions">
                         <button type="button" role="menuitem"
@@ -371,8 +497,8 @@ pub fn Header() -> impl IntoView {
                                 set_menu_open.set(false);
                                 app.navigate(Route::IpcHash);
                             }>"IPC Hash"</button>
-                        <button type="button" role="menuitem" on:click=move |_| set_confirm.set(Some("restart"))>"Restart XRFarm"</button>
-                        <button type="button" role="menuitem" class="brand-menu__danger" on:click=move |_| set_confirm.set(Some("exit"))>"Shutdown XRFarm"</button>
+                        <button type="button" role="menuitem" on:click=move |_| { set_menu_open.set(false); set_confirm.set(Some("restart")); }>"Restart XRFarm"</button>
+                        <button type="button" role="menuitem" class="brand-menu__danger" on:click=move |_| { set_menu_open.set(false); set_confirm.set(Some("exit")); }>"Shutdown XRFarm"</button>
                     </div>
                 })}
             </div>
@@ -384,7 +510,7 @@ pub fn Header() -> impl IntoView {
                         <a class=move || if app.route.get().nav() == name {
                                 "header-nav__link router-link-active"
                             } else { "header-nav__link" }
-                            href=route.path() data-name=name aria-label=name
+                            href=crate::state::with_preserved_query(&route.path()) data-name=name aria-label=name
                             aria-current=move || {
                                 (app.route.get().nav() == name).then_some("page")
                             }
@@ -498,8 +624,7 @@ pub fn Toasts() -> impl IntoView {
             <For each=move || app.toasts.get() key=|toast| toast.id children=move |toast| {
                 let id = toast.id;
                 view! {
-                    <div class=if toast.error { "toast toast--error" } else { "toast" }
-                        role=if toast.error { "alert" } else { "status" }>
+                    <div class=if toast.error { "toast toast--error" } else { "toast" }>
                         <span>{toast.text}</span>
                         <button type="button" class="toast__dismiss"
                             aria-label="Dismiss notification"
@@ -562,10 +687,78 @@ fn focusable_elements(root: &web_sys::Element) -> Vec<web_sys::HtmlElement> {
     out
 }
 
+thread_local! {
+    /// Open modals, innermost last. Only the topmost traps Tab,
+    /// answers Escape and pulls focus back; an outer modal must
+    /// not steal focus from a confirm dialog opened over it.
+    static MODAL_STACK: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT_MODAL_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+fn modal_is_top(id: u64) -> bool {
+    MODAL_STACK.with(|stack| stack.borrow().last() == Some(&id))
+}
+
+/// Make everything outside `root` inert (not focusable, not
+/// clickable, hidden from assistive tech) and return the
+/// elements changed with their previous inert state, so cleanup
+/// restores exactly what this modal changed — nested modals
+/// compose because an already-inert sibling is recorded as such.
+fn inert_outside(root: &web_sys::Element) -> Vec<(web_sys::HtmlElement, bool)> {
+    let mut changed = Vec::new();
+    let mut node: web_sys::Element = root.clone();
+    loop {
+        let Some(parent) = node.parent_element() else {
+            break;
+        };
+        let children = parent.children();
+        for index in 0..children.length() {
+            let Some(child) = children.item(index) else {
+                continue;
+            };
+            if JsValue::from(child.clone()) == JsValue::from(node.clone()) {
+                continue;
+            }
+            if let Ok(element) = child.dyn_into::<web_sys::HtmlElement>() {
+                let was = element.inert();
+                if !was {
+                    element.set_inert(true);
+                }
+                changed.push((element, was));
+            }
+        }
+        if parent.tag_name() == "BODY" {
+            break;
+        }
+        node = parent;
+    }
+    changed
+}
+
+fn focus_dialog(root: &web_sys::Element) {
+    let initial = root
+        .query_selector("[autofocus]")
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok());
+    match initial {
+        Some(element) => {
+            let _ = element.focus();
+        }
+        None => {
+            if let Ok(element) = root.clone().dyn_into::<web_sys::HtmlElement>() {
+                let _ = element.focus();
+            }
+        }
+    }
+}
+
 /// Modal shell: backdrop click + close button + Escape, initial
-/// focus (autofocus element, else first focusable, else the
-/// dialog), Tab focus trap, focus restored to the opener on
-/// close, and a labelled `role="dialog"`.
+/// focus (autofocus element, else the dialog), Tab focus trap,
+/// background inert, focus pulled back if a subtree remount
+/// drops it to <body>, focus restored to the opener on close,
+/// and a labelled `role="dialog"`.
 #[component]
 pub fn Modal(
     #[prop(into)] wide: Signal<bool>,
@@ -579,6 +772,12 @@ pub fn Modal(
     } else {
         label
     };
+    let modal_id = NEXT_MODAL_ID.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    });
+    MODAL_STACK.with(|stack| stack.borrow_mut().push(modal_id));
     // Remember the opener so focus returns there on close.
     let opener = StoredValue::new_local(
         web_sys::window()
@@ -586,8 +785,40 @@ pub fn Modal(
             .and_then(|document| document.active_element())
             .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok()),
     );
+    let inerted = StoredValue::new_local(Vec::<(web_sys::HtmlElement, bool)>::new());
+    let observer = StoredValue::new_local(None::<web_sys::MutationObserver>);
+    let observer_closure = StoredValue::new_local(
+        None::<Closure<dyn FnMut(js_sys::Array, web_sys::MutationObserver)>>,
+    );
+    let key_closure = StoredValue::new_local(None::<Closure<dyn FnMut(web_sys::KeyboardEvent)>>);
+    let focus_closure = StoredValue::new_local(None::<Closure<dyn FnMut(web_sys::Event)>>);
+
     on_cleanup(move || {
-        opener.with_value(|opener| {
+        MODAL_STACK.with(|stack| stack.borrow_mut().retain(|id| *id != modal_id));
+        if let Some(Some(observer)) = observer.try_update_value(|slot| slot.take()) {
+            observer.disconnect();
+        }
+        let _ = observer_closure.try_update_value(|slot| slot.take());
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(Some(closure)) = key_closure.try_update_value(|slot| slot.take()) {
+                let _ = document.remove_event_listener_with_callback(
+                    "keydown",
+                    closure.as_ref().unchecked_ref(),
+                );
+            }
+            if let Some(Some(closure)) = focus_closure.try_update_value(|slot| slot.take()) {
+                let _ = document.remove_event_listener_with_callback(
+                    "focusin",
+                    closure.as_ref().unchecked_ref(),
+                );
+            }
+        }
+        if let Some(changed) = inerted.try_update_value(|list| std::mem::take(list)) {
+            for (element, was_inert) in changed {
+                element.set_inert(was_inert);
+            }
+        }
+        let _ = opener.try_with_value(|opener| {
             if let Some(element) = opener {
                 if element.is_connected() {
                     let _ = element.focus();
@@ -595,84 +826,142 @@ pub fn Modal(
             }
         });
     });
+
     Effect::new(move |_| {
-        if let Some(root) = root_ref.get() {
-            set_timeout(
-                move || {
-                    let root: &web_sys::Element = root.as_ref();
-                    // Autofocus element if the form declares one,
-                    // else the dialog itself (announces its label;
-                    // Tab then enters the trap at the first control).
-                    let initial = root
-                        .query_selector("[autofocus]")
-                        .ok()
-                        .flatten()
-                        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok());
-                    match initial {
-                        Some(element) => {
-                            let _ = element.focus();
+        let Some(root) = root_ref.get() else {
+            return;
+        };
+        let root_element: web_sys::Element = root.clone().into();
+        inerted.set_value(inert_outside(&root_element));
+
+        // Document-level keys: Escape/Tab must work even if a
+        // remount dropped focus outside the dialog.
+        if key_closure.with_value(|slot| slot.is_none()) {
+            let root_key = root_element.clone();
+            let closure = Closure::wrap(Box::new(move |ev: web_sys::KeyboardEvent| {
+                if !modal_is_top(modal_id) {
+                    return;
+                }
+                match ev.key().as_str() {
+                    "Escape" => {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        on_close.run(());
+                    }
+                    "Tab" => {
+                        let focusable = focusable_elements(&root_key);
+                        if focusable.is_empty() {
+                            ev.prevent_default();
+                            focus_dialog(&root_key);
+                            return;
                         }
-                        None => {
-                            if let Ok(element) = root.clone().dyn_into::<web_sys::HtmlElement>() {
-                                let _ = element.focus();
-                            }
+                        let active = web_sys::window()
+                            .and_then(|window| window.document())
+                            .and_then(|document| document.active_element());
+                        let index = active.as_ref().and_then(|active| {
+                            focusable.iter().position(|element| {
+                                JsValue::from(element.clone()) == JsValue::from(active.clone())
+                            })
+                        });
+                        let next = match (index, ev.shift_key()) {
+                            (Some(0), true) | (None, true) => focusable.len() - 1,
+                            (Some(i), true) => i - 1,
+                            (Some(i), false) if i + 1 < focusable.len() => i + 1,
+                            _ => 0,
+                        };
+                        let at_edge = match index {
+                            None => true,
+                            Some(0) => ev.shift_key(),
+                            Some(i) => !ev.shift_key() && i + 1 == focusable.len(),
+                        };
+                        if at_edge {
+                            ev.prevent_default();
+                            let _ = focusable[next].focus();
+                        }
+                    }
+                    _ => {}
+                }
+            }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
+            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+                let _ = document
+                    .add_event_listener_with_callback("keydown", closure.as_ref().unchecked_ref());
+            }
+            key_closure.set_value(Some(closure));
+        }
+
+        // Focus landing outside the topmost modal (inert should
+        // prevent it; a remount can still drop it) returns here.
+        if focus_closure.with_value(|slot| slot.is_none()) {
+            let root_focus = root_element.clone();
+            let closure = Closure::wrap(Box::new(move |ev: web_sys::Event| {
+                if !modal_is_top(modal_id) {
+                    return;
+                }
+                if let Some(target) = ev.target() {
+                    if let Ok(element) = target.dyn_into::<web_sys::Element>() {
+                        if !root_focus.contains(Some(&element)) {
+                            focus_dialog(&root_focus);
+                        }
+                    }
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>);
+            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+                let _ = document
+                    .add_event_listener_with_callback("focusin", closure.as_ref().unchecked_ref());
+            }
+            focus_closure.set_value(Some(closure));
+        }
+
+        // Subtree remounts (poll-driven actions, phase swaps)
+        // remove the focused control and focus falls to <body>
+        // without a focusin event: watch for that and recover.
+        if observer.with_value(|slot| slot.is_none()) {
+            let root_watch = root_element.clone();
+            let closure = Closure::wrap(Box::new(
+                move |_: js_sys::Array, _: web_sys::MutationObserver| {
+                    if !modal_is_top(modal_id) || !root_watch.is_connected() {
+                        return;
+                    }
+                    let active = web_sys::window()
+                        .and_then(|window| window.document())
+                        .and_then(|document| document.active_element());
+                    let inside = active
+                        .as_ref()
+                        .map(|element| root_watch.contains(Some(element)))
+                        .unwrap_or(false);
+                    if !inside {
+                        if let Ok(element) = root_watch.clone().dyn_into::<web_sys::HtmlElement>() {
+                            let _ = element.focus();
                         }
                     }
                 },
-                std::time::Duration::from_millis(0),
-            );
+            )
+                as Box<dyn FnMut(js_sys::Array, web_sys::MutationObserver)>);
+            if let Ok(watcher) = web_sys::MutationObserver::new(closure.as_ref().unchecked_ref()) {
+                let init = web_sys::MutationObserverInit::new();
+                init.set_child_list(true);
+                init.set_subtree(true);
+                let _ = watcher.observe_with_options(&root_element, &init);
+                observer.set_value(Some(watcher));
+                observer_closure.set_value(Some(closure));
+            }
         }
+
+        let root_focus = root_element.clone();
+        set_timeout(
+            move || {
+                if modal_is_top(modal_id) && root_focus.is_connected() {
+                    focus_dialog(&root_focus);
+                }
+            },
+            std::time::Duration::from_millis(0),
+        );
     });
-    let close_key = on_close;
-    let key_handler = move |ev: web_sys::KeyboardEvent| {
-        match ev.key().as_str() {
-            "Escape" => {
-                ev.prevent_default();
-                ev.stop_propagation();
-                close_key.run(());
-            }
-            "Tab" => {
-                let Some(root) = root_ref.get() else { return };
-                let focusable = focusable_elements(root.as_ref());
-                if focusable.is_empty() {
-                    ev.prevent_default();
-                    return;
-                }
-                let active = web_sys::window()
-                    .and_then(|window| window.document())
-                    .and_then(|document| document.active_element());
-                let index = active.as_ref().and_then(|active| {
-                    focusable.iter().position(|element| {
-                        JsValue::from(element.clone()) == JsValue::from(active.clone())
-                    })
-                });
-                let next = match (index, ev.shift_key()) {
-                    (Some(0), true) | (None, true) => focusable.len() - 1,
-                    (Some(i), true) => i - 1,
-                    (Some(i), false) if i + 1 < focusable.len() => i + 1,
-                    _ => 0,
-                };
-                // Only intercept at the edges (or when focus is
-                // outside the dialog); natural Tab order inside
-                // stays untouched.
-                let at_edge = match index {
-                    None => true,
-                    Some(0) => ev.shift_key(),
-                    Some(i) => !ev.shift_key() && i + 1 == focusable.len(),
-                };
-                if at_edge {
-                    ev.prevent_default();
-                    let _ = focusable[next].focus();
-                }
-            }
-            _ => {}
-        }
-    };
     view! {
         <div class="modal" role="dialog" aria-modal="true" aria-label=label tabindex="-1"
-            node_ref=root_ref
-            on:keydown=key_handler>
-            <div class="modal__background" on:click=move |_| on_close.run(())></div>
+            node_ref=root_ref>
+            <div class="modal__background" aria-hidden="true"
+                on:click=move |_| on_close.run(())></div>
             <div class="modal__body">
                 <button type="button" class="modal__close" aria-label="Close"
                     on:click=move |_| on_close.run(())>{icon("times")}</button>
