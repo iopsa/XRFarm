@@ -1,0 +1,222 @@
+@import '~vue-multiselect/dist/vue-multiselect.min.css';
+
+.multiselect {
+  border: 1px solid rgba(var(--color-text-dark), 0.1);
+  border-radius: 999px;
+
+  @media screen and (max-height: 835px), screen and (max-width: 1366px) {
+    min-height: 20px;
+  }
+
+	@media screen and (max-height: 720px), screen and (max-width: 1000px) {
+    min-height: 20px;
+  }
+}
+
+.multiselect__select {
+  @media screen and (max-height: 835px), screen and (max-width: 1366px) {
+    height: 33px;
+  }
+
+  @media screen and (max-height: 720px), screen and (max-width: 1000px) {
+    height: 28px;
+  }
+}
+
+.multiselect,
+.multiselect__input,
+.multiselect__single {
+  font-size: inherit;
+  background: var(--color-input);
+}
+
+.multiselect__single {
+  top: 2px;
+  font-size: 14px;
+
+  @media screen and (max-height: 835px), screen and (max-width: 1366px) {
+    vertical-align: sub;
+    font-size: 0.9375em;
+  }
+
+  @media screen and (max-height: 720px), screen and (max-width: 1000px) {
+    vertical-align: top;
+  }
+}
+
+.multiselect,
+.multiselect__input::placeholder,
+.multiselect__placeholder,
+.multiselect__option--selected.multiselect__option--highlight {
+  color: var(--color-text-dark);
+}
+
+.multiselect__tags,
+.multiselect__spinner {
+  background: var(--color-input);
+  border-color: var(--color-border);
+}
+
+.multiselect__content-wrapper {
+  top: 35px;
+  background: var(--color-input);
+  border-color: var(--color-border);
+  color: var(--color-text-dark);
+}
+
+.multiselect__tags {
+  border: none;
+
+  @media screen and (max-height: 720px), screen and (max-width: 1000px) {
+    min-height: 20px;
+    height: 33px;
+    padding: 5px 40px 0 8px;
+  }
+
+  @media screen and (max-height: 835px), screen and (max-width: 1366px) {
+    min-height: 20px;
+    height: 30px;
+    padding: 5px 40px 0 8px;
+  }
+
+  > input {
+    color: var(--color-text-dark);
+    margin-left: -5px;
+    margin-top: 0.7px;
+  }
+}
+
+.multiselect__tag,
+.multiselect__tag-icon:focus,
+.multiselect__tag-icon:hover {
+  background: var(--color-theme);
+}
+
+.multiselect__tag-icon:after {
+  color: var(--color-button-cancel);
+  font-size: 22px;
+}
+
+.multiselect__spinner:after,
+.multiselect__spinner:before {
+  border-top-color: var(--color-theme);
+}
+
+.multiselect__option--highlight:after {
+  color: var(--color-theme);
+  background: var(--color-background-light);
+}
+
+.multiselect__option--highlight {
+  background: var(--color-background-light);
+  color: var(--color-theme);
+}
+
+.multiselect__option--selected {
+  color: var(--color-theme);
+  background: var(--color-input);
+}
+
+.multiselect__option--selected.multiselect__option--highlight:hover {
+  color: var(--color-button-cancel);;
+  font-weight: 700;
+}
+
+.multiselect__option--selected.multiselect__option--highlight,
+.multiselect__option--selected.multiselect__option--highlight:after {
+  color: var(--color-theme);
+  background: var(--color-background-light);
+  font-weight: normal;
+}
+
+.multiselect__option--selected.multiselect__option--highlight:after {
+  color: #f44336;
+}
+
+/* Match the custom enum dropdown design (user analysis 2026-12-11):
+   same pill field, floating rounded menu, pill options. Also stop the
+   multiselect from widening its card/modal when opened. */
+.multiselect {
+  min-width: 0;
+  width: 100%;
+}
+
+.multiselect__tags {
+  align-items: center;
+  border-radius: 999px;
+  display: flex;
+  min-height: 2.66667em;
+  padding: 0.35em 2.6em 0.35em 1.2em;
+}
+
+.multiselect__single,
+.multiselect__input,
+.multiselect__placeholder {
+  background: transparent;
+  font-size: 0.9375em;
+  margin: 0;
+  padding: 0;
+  top: 0;
+}
+
+.multiselect__content-wrapper {
+  background: var(--color-background-light);
+  border: 0;
+  border-radius: 16px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+  max-width: 100%;
+  padding: 0.4rem;
+  top: calc(100% + 0.5rem);
+}
+
+.multiselect__content {
+  display: block !important;
+  width: 100%;
+}
+
+.multiselect__option {
+  border-radius: 999px;
+  font-size: 0.9375em;
+  min-height: 0;
+  padding: 0.6rem 1rem;
+  white-space: normal;
+}
+
+.multiselect__option--highlight,
+.multiselect__option--highlight:after {
+  background: var(--color-input);
+  color: var(--color-text-dark);
+}
+
+.multiselect__option--selected {
+  background: transparent;
+  color: var(--color-text-dark);
+  font-weight: 600;
+}
+
+.multiselect__option--selected.multiselect__option--highlight,
+.multiselect__option--selected.multiselect__option--highlight:after {
+  background: var(--color-input);
+  color: var(--color-text-dark);
+  font-weight: 600;
+}
+
+.multiselect__tag {
+  background: var(--color-text-dark);
+  border-radius: 999px;
+  color: var(--color-background-light);
+  margin: 0.15em 0.35em 0.15em 0;
+  padding: 0.35em 2em 0.35em 0.9em;
+}
+
+/* Flip above the field near the viewport bottom: vue-multiselect
+   adds .multiselect--above itself (same behaviour as
+   EnumDropdown), but the top offset above would win over the
+   library bottom offset, so reset it and restore the floating
+   rounded menu the library square-corner rules would undo. */
+.multiselect--above .multiselect__content-wrapper {
+  border: 0;
+  border-radius: 16px;
+  bottom: calc(100% + 0.5rem);
+  top: auto;
+}
