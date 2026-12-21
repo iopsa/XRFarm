@@ -1732,7 +1732,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xrfarm-panel"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
