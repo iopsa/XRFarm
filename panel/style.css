@@ -176,9 +176,27 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .first-mount .bot,.bot.bot-card-in,.bot.bot--enter{animation:bot-card-in .55s cubic-bezier(.22,1,.36,1) backwards;
   animation-delay:min(calc(var(--i,0)*70ms),840ms)}
 @keyframes bot-card-in{from{opacity:0;transform:translateY(18px) scale(.97)}to{opacity:1;transform:none}}
-/* No card hover highlight by user decision 2026-12-21: the dot-glow
-   belongs to the empty background only; hovering any card shows no
-   animation or light on the card itself. */
+/* Card edge glow, user preview choice B 2026-12-21: clean orange
+   1px border following the cursor on every card, surface stays
+   clean, no hover-lift, desktop only. Mask order matters: the
+   -webkit pair first, standard mask + mask-composite:exclude LAST,
+   or the CSS minifier drops exclude and the gradient fills the
+   whole card in non-WebKit browsers (bug d888e40). */
+@media (min-width:701px){
+.info-cards,.card,.command-card,.mass-bot,.setup__card,.tabs button{position:relative}
+.bot::after,.info-cards::after,.card::after,.command-card::after,.mass-bot::after,
+.setup__card::after,.modal__main::after,.tabs button::after{
+  background:radial-gradient(circle 160px at var(--dot-x,50%) var(--dot-y,50%),rgba(var(--accent-rgb),.5),transparent 75%);
+  background-attachment:fixed;border-radius:inherit;content:'';inset:0;opacity:0;
+  padding:1px;pointer-events:none;position:absolute;transition:opacity .35s;
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  -webkit-mask-composite:xor;
+  mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  mask-composite:exclude}
+.bot:hover::after,.info-cards:hover::after,.card:hover::after,.command-card:hover::after,
+.mass-bot:hover::after,.setup__card:hover::after,.modal__main:hover::after,
+.tabs button:hover::after{opacity:1}
+}
 .bot__avatar{border-radius:50%;display:flex;align-items:center;justify-content:center;color:#fff;
   font-weight:700;height:2.4em;width:2.4em}
 .bot__status{display:flex;flex-direction:column;min-width:0;overflow:hidden}
