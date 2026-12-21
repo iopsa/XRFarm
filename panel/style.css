@@ -46,9 +46,11 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .app--dark-mode .status--online{--color-status:#178a42}
 .status--farming{--color-status:var(--accent)}
 
-/* Spotlight dot grid: always lit on every viewport/pointer and
-   under prefers-reduced-motion (user order 2026-12-21). */
+/* Spotlight dot grid: always lit above 700px on every pointer and
+   under prefers-reduced-motion (user order 2026-12-21); off in the
+   mobile responsive layout at 700px and below. */
 .dot-glow,.dot-halo{inset:0;opacity:var(--dot-alpha,1);pointer-events:none;position:fixed;transition:opacity .4s;z-index:1}
+@media (max-width:700px){.dot-glow,.dot-halo{display:none}}
   .dot-glow{background-image:radial-gradient(circle,rgba(var(--accent-rgb),.30) 1.6px,transparent 2.2px);background-size:22px 22px;
     mask-image:radial-gradient(circle 140px at var(--dot-x,50%) var(--dot-y,40%),black 0%,rgba(0,0,0,.55) 45%,transparent 72%);
     -webkit-mask-image:radial-gradient(circle 140px at var(--dot-x,50%) var(--dot-y,40%),black 0%,rgba(0,0,0,.55) 45%,transparent 72%)}
