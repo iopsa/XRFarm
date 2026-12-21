@@ -3121,7 +3121,7 @@ fn client_os_type() -> u32 {
         }
     };
     #[cfg(not(target_os = "linux"))]
-    let os = EOSType::Unknown;
+    let os = EOSType::OSUnknown;
     os as i32 as u32
 }
 
