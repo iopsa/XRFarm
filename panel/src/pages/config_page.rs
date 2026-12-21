@@ -1046,8 +1046,14 @@ async fn save_global(
     let password_changed = new_password.is_some() || password_cleared;
     if password_cleared {
         api::set_password(None);
+        api::delete_session().await;
     } else if let Some(password) = new_password {
         api::set_password(Some(password));
+        // The password change revoked every persistent session
+        // (including this browser's); mint a fresh one under the
+        // new password so the owner is not logged out by their
+        // own rotation.
+        api::create_session().await;
     }
     GlobalOutcome::Saved {
         password_changed,

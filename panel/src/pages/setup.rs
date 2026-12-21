@@ -1,6 +1,7 @@
 //! Setup (login) and Welcome pages. The IPC password lives in
-//! memory only, so a reload always lands back here; that is by
-//! design and matches the previous panel.
+//! memory only; a successful login also mints a persistent
+//! backend session cookie, so reloads stay logged in until
+//! logout (user decision 2026-12-22).
 
 use crate::api::{self, AuthStatus};
 use crate::state::{storage_get, storage_set, use_app, Route};
@@ -56,6 +57,7 @@ pub fn SetupPage() -> impl IntoView {
             return;
         }
         let typed = password.get_untracked();
+        let typed_nonempty = !typed.is_empty();
         busy.set(true);
         error.set(None);
         // Capture the element now: reading the NodeRef after the
@@ -75,6 +77,13 @@ pub fn SetupPage() -> impl IntoView {
             busy.set(false);
             match status {
                 AuthStatus::Authenticated => {
+                    // Persist this login until manual logout. Only
+                    // when a password was actually typed: an empty
+                    // "check again" probe that succeeds via an
+                    // existing session must not mint another one.
+                    if typed_nonempty {
+                        api::create_session().await;
+                    }
                     app.auth.set(Some(AuthStatus::Authenticated));
                     app.fetch_preferences().await;
                     app.refresh_xrf().await;

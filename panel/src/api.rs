@@ -1,6 +1,7 @@
 //! IPC client. Mirrors the previous panel's contract (panel/src/plugins/http.js):
 //! base `/api`, password in the `Authentication` header (memory only,
-//! never persisted), envelope `{ Success, Message, Result }`, errors
+//! never persisted; persistence is a backend session cookie the
+//! panel cannot read), envelope `{ Success, Message, Result }`, errors
 //! carry the server message + HTTP status.
 //!
 //! Mock mode (`?mock=1`, set once at startup via [`set_mock_mode`])
@@ -501,6 +502,29 @@ pub enum AuthStatus {
     GatewayTimeout,
     NetworkError,
     NotConnected,
+}
+
+/// Ask the backend to mint a persistent session cookie
+/// ("stay logged in until logout"). The cookie is HttpOnly, so
+/// the panel never sees or stores the token; the browser sends
+/// it on later loads and the auth probe succeeds without the
+/// password. Best effort: failure only means this login lasts
+/// until refresh, as before.
+pub async fn create_session() {
+    if mock_mode() {
+        return;
+    }
+    let _ = post_with_timeout("session", serde_json::json!({}), 8_000).await;
+}
+
+/// Revoke the persistent session server-side and clear the
+/// cookie. Awaited by logout so a refresh right after cannot
+/// resurrect the session.
+pub async fn delete_session() {
+    if mock_mode() {
+        return;
+    }
+    let _ = del_with_timeout("session", 8_000).await;
 }
 
 pub async fn probe_status() -> AuthStatus {

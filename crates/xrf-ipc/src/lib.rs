@@ -425,6 +425,14 @@ pub struct AppState {
     /// authenticated with the old one instead of letting them
     /// read the log forever.
     pub auth_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Persistent panel sessions ("stay logged in until logout"):
+    /// keyed digest of the random session token -> (auth epoch,
+    /// creation order). The raw token only ever lives in the
+    /// browser's HttpOnly cookie; the server stores no usable
+    /// credential. Sessions die on logout, on IPC password
+    /// change (epoch bump + clear), and on process restart.
+    pub sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], (u64, u64)>>>,
+    pub session_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Failed-auth counters kept at most (see note_failed_auth).
@@ -492,6 +500,8 @@ impl AppState {
             // the host. Excess attempts queue briefly, then shed.
             auth_verify_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             auth_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            sessions: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            session_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -575,6 +585,9 @@ impl AppState {
         }
         self.clear_bans();
         self.auth_memo.lock_recover().clear();
+        // Persistent sessions authenticated under the old password
+        // must not survive rotation.
+        self.sessions.lock_recover().clear();
         // Evict log streams authenticated under the old password
         // (they poll this epoch and close themselves).
         self.auth_epoch
@@ -3608,6 +3621,144 @@ fn uri_authority_ok(uri: &axum::http::Uri, headers: &HeaderMap, has_password: bo
     }
 }
 
+/// Persistent panel session cookie ("stay logged in until
+/// logout"). The token is 32 OS-random bytes, hex encoded; only
+/// its keyed digest is stored server-side, bound to the auth
+/// epoch so a password change revokes every session at once.
+const SESSION_COOKIE: &str = "xrf_session";
+const MAX_SESSIONS: usize = 64;
+
+fn session_digest(token: &str) -> [u8; 32] {
+    xrf_config::crypto::keyed_digest(b"xrf-session-v1", "panel-session", token)
+}
+
+fn session_cookie_value(headers: &HeaderMap) -> Option<String> {
+    let cookie = header_str(headers, "cookie")?;
+    for part in cookie.split(';') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix(&format!("{SESSION_COOKIE}=")) {
+            let value = value.trim();
+            if !value.is_empty() && value.len() <= 128 {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn session_valid(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(token) = session_cookie_value(headers) else {
+        return false;
+    };
+    let digest = session_digest(&token);
+    let sessions = state.sessions.lock_recover();
+    sessions
+        .get(&digest)
+        .is_some_and(|(epoch, _)| *epoch == state.auth_epoch())
+}
+
+fn session_cookie_header(
+    value: &str,
+    headers: &HeaderMap,
+    remote: Option<std::net::SocketAddr>,
+) -> String {
+    // Secure only when the request actually arrived over HTTPS
+    // (trusted loopback proxy reporting the public scheme); a
+    // Secure cookie on a plain-HTTP LAN/tunnel address would be
+    // dropped by the browser and login would never persist.
+    let from_proxy = remote.map(|a| a.ip().is_loopback()).unwrap_or(false);
+    let https = from_proxy
+        && header_str(headers, "x-forwarded-proto")
+            .and_then(|v| v.rsplit(',').next())
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+    let secure = if https { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE}={value}; Path=/; Max-Age=315360000; HttpOnly; SameSite=Strict{secure}"
+    )
+}
+
+/// POST /api/session: mint a persistent session. The auth
+/// middleware has already verified the presented password (or an
+/// existing session), so reaching here means authenticated.
+async fn session_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    let remote = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let stored = state.ipc_password_snapshot();
+    if stored
+        .password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .is_none()
+    {
+        // Open mode: nothing to persist, loopback already gates.
+        return ok(serde_json::json!({ "persistent": false })).into_response();
+    }
+    let Some(bytes) = xrf_config::crypto::os_random_bytes(32) else {
+        return fail("Could not create a session; try again.").into_response();
+    };
+    if bytes.len() != 32 || bytes.iter().all(|b| *b == 0) {
+        return fail("Could not create a session; try again.").into_response();
+    }
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    {
+        let mut sessions = state.sessions.lock_recover();
+        while sessions.len() >= MAX_SESSIONS {
+            let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, (_, seq))| *seq)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            sessions.remove(&oldest);
+        }
+        let seq = state
+            .session_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sessions.insert(session_digest(&token), (state.auth_epoch(), seq));
+    }
+    let cookie = session_cookie_header(&token, &headers, remote);
+    let mut response = ok(serde_json::json!({ "persistent": true })).into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert("set-cookie", value);
+    }
+    response
+}
+
+/// DELETE /api/session: logout. Revokes the presented session
+/// server-side and clears the cookie, so a refresh afterwards
+/// lands on the login page.
+async fn session_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    let remote = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    if let Some(token) = session_cookie_value(&headers) {
+        state
+            .sessions
+            .lock_recover()
+            .remove(&session_digest(&token));
+    }
+    let mut cookie = session_cookie_header("", &headers, remote);
+    cookie = cookie.replace("Max-Age=315360000", "Max-Age=0");
+    let mut response = ok(serde_json::json!({ "persistent": false })).into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert("set-cookie", value);
+    }
+    response
+}
+
 async fn require_authentication(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3681,9 +3832,17 @@ async fn require_authentication(
             .get("Authentication")
             .and_then(|v| v.to_str().ok())
             .filter(|candidate| !candidate.is_empty());
-        let outcome = match provided {
-            Some(candidate) => verify_ipc_password(&state, &stored, candidate, &ip).await,
-            None => AuthOutcome::Missing,
+        // A valid persistent session cookie authenticates on its
+        // own (refresh / browser restart). Checked first so a
+        // stale in-memory password header can neither shadow it
+        // nor accrue failed-auth bans against the owner.
+        let outcome = if session_valid(&state, &headers) {
+            AuthOutcome::Valid
+        } else {
+            match provided {
+                Some(candidate) => verify_ipc_password(&state, &stored, candidate, &ip).await,
+                None => AuthOutcome::Missing,
+            }
         };
         if outcome != AuthOutcome::Valid {
             // Log WS: defer unauthenticated upgrades to first-message
@@ -3826,6 +3985,8 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/Api/XRF", get(xrf_get).post(xrf_post))
         .route("/api/xrf", get(xrf_get).post(xrf_post))
+        .route("/Api/Session", post(session_create).delete(session_delete))
+        .route("/api/session", post(session_create).delete(session_delete))
         .route("/Api/XRF/Encrypt", post(xrf_encrypt))
         .route("/api/xrf/encrypt", post(xrf_encrypt))
         .route("/Api/XRF/Hash", post(xrf_hash))
@@ -5034,6 +5195,125 @@ mod tests {
         state.note_failed_auth("192.0.2.2");
         assert!(state.is_banned("192.0.2.2"));
         assert_eq!(state.banned_ips(), vec!["192.0.2.2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn persistent_session_survives_refresh_until_logout_or_rotation() {
+        use tower::ServiceExt;
+        let state = test_state().with_ipc_password(Some("s3cret".into()));
+        let app = router(state.clone());
+        let send = |app: Router, request: Request<Body>| async move {
+            let mut request = request;
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:5000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            app.oneshot(request).await.unwrap()
+        };
+        // Login mints the cookie.
+        let response = send(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/session")
+                .header("host", "panel.example")
+                .header("Authentication", "s3cret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .expect("session cookie")
+            .to_owned();
+        assert!(cookie.contains("HttpOnly"), "{cookie}");
+        assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+        let pair = cookie.split(';').next().unwrap().to_owned();
+        // Refresh shape: cookie only, no password header.
+        let response = send(
+            app.clone(),
+            Request::builder()
+                .method("GET")
+                .uri("/Api/XRF")
+                .header("host", "panel.example")
+                .header("cookie", &pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // A forged cookie does not authenticate and does not ban.
+        let response = send(
+            app.clone(),
+            Request::builder()
+                .method("GET")
+                .uri("/Api/XRF")
+                .header("host", "panel.example")
+                .header("cookie", "xrf_session=deadbeef")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // Logout revokes server-side; the same cookie is dead.
+        let response = send(
+            app.clone(),
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/session")
+                .header("host", "panel.example")
+                .header("cookie", &pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = send(
+            app.clone(),
+            Request::builder()
+                .method("GET")
+                .uri("/Api/XRF")
+                .header("host", "panel.example")
+                .header("cookie", &pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // Password rotation revokes sessions minted under the old one.
+        let response = send(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/session")
+                .header("host", "panel.example")
+                .header("Authentication", "s3cret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        let pair = cookie.split(';').next().unwrap().to_owned();
+        state.set_ipc_password(Some("rotated".into()), 0);
+        let response = send(
+            app,
+            Request::builder()
+                .method("GET")
+                .uri("/Api/XRF")
+                .header("host", "panel.example")
+                .header("cookie", &pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

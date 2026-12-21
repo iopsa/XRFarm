@@ -1061,6 +1061,20 @@ impl AppState {
             self.err("Mock mode — logout is disabled. Remove ?mock=1 to exit.");
             return;
         }
+        // Revoke the persistent session first and await it: a
+        // refresh right after logout must land on the login
+        // page, not resurrect the cookie session. The local
+        // teardown runs after the server confirms (or times
+        // out), so the UI never claims logged-out while the
+        // cookie is still valid.
+        let app = *self;
+        leptos::task::spawn_local(async move {
+            api::delete_session().await;
+            app.finish_logout();
+        });
+    }
+
+    fn finish_logout(&self) {
         api::set_password(None);
         // Invalidate in-flight polls so a late response cannot
         // repopulate the list (or flip auth) after logout.
