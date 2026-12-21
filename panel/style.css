@@ -174,35 +174,28 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .bot:active{box-shadow:0 6px 16px rgba(60,48,28,.10);top:0}
 @keyframes bot-card-in{from{opacity:0;transform:translateY(18px) scale(.97)}to{opacity:1;transform:none}}
 /* Card spotlight: the dot-glow background is covered while hovering a
-   card, so every content card carries the same cursor highlight inside
-   itself (soft accent surface + lit edge, following --dot-x/--dot-y).
+   card, so every card — bot cards included — carries only a dimmer
+   lit edge following --dot-x/--dot-y, with a clean surface (user's
+   choice C from the A/B/C/D preview, applied to all cards).
    Desktop widths only, like the dot-glow; the light effect ignores
    reduced-motion by the user's decision. Pseudo layers never take
    pointer events, so clicks/focus/inputs are untouched; dropdown
    menus (z-index 60) and modal close (z-index 22) stay above. */
 @media(min-width:701px){
   .info-cards,.card,.command-card,.mass-bot,.setup__card,.tabs button{position:relative}
-  .bot::before,.bot::after,.info-cards::before,.info-cards::after,
-  .card::before,.card::after,.command-card::before,.command-card::after,
-  .mass-bot::before,.mass-bot::after,.setup__card::before,.setup__card::after,
-  .modal__main::before,.modal__main::after,.tabs button::before,.tabs button::after{
-    border-radius:inherit;content:'';inset:0;opacity:0;pointer-events:none;
-    position:absolute;transition:opacity .35s}
-  .bot::before,.info-cards::before,.card::before,.command-card::before,
-  .mass-bot::before,.setup__card::before,.modal__main::before,.tabs button::before{
-    background:radial-gradient(circle 180px at var(--dot-x,50%) var(--dot-y,50%),rgba(var(--accent-rgb),.14),transparent 70%);
-    background-attachment:fixed}
   .bot::after,.info-cards::after,.card::after,.command-card::after,
-  .mass-bot::after,.setup__card::after,.modal__main::after,.tabs button::after{
-    background:radial-gradient(circle 150px at var(--dot-x,50%) var(--dot-y,50%),rgba(var(--accent-rgb),.85),rgba(var(--accent-rgb),.08) 60%,transparent 75%);
+  .mass-bot::after,.setup__card::after,.modal__main::after,
+  .tabs button::after{
+    border-radius:inherit;content:'';inset:0;opacity:0;pointer-events:none;
+    position:absolute;transition:opacity .35s;
+    background:radial-gradient(circle 160px at var(--dot-x,50%) var(--dot-y,50%),rgba(var(--accent-rgb),.45),transparent 75%);
     background-attachment:fixed;
     mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude;padding:1.5px;
     -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor}
-  .bot:hover::before,.bot:hover::after,.info-cards:hover::before,.info-cards:hover::after,
-  .card:hover::before,.card:hover::after,.command-card:hover::before,.command-card:hover::after,
-  .mass-bot:hover::before,.mass-bot:hover::after,.setup__card:hover::before,.setup__card:hover::after,
-  .modal__main:hover::before,.modal__main:hover::after,
-  .tabs button:hover::before,.tabs button:hover::after{opacity:1}
+  .bot:hover::after,.info-cards:hover::after,.card:hover::after,
+  .command-card:hover::after,.mass-bot:hover::after,
+  .setup__card:hover::after,.modal__main:hover::after,
+  .tabs button:hover::after{opacity:1}
 }
 .bot__avatar{border-radius:50%;display:flex;align-items:center;justify-content:center;color:#fff;
   font-weight:700;height:2.4em;width:2.4em}
