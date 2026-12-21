@@ -167,7 +167,7 @@ You need: a computer or server that stays on, and a Steam account.
 ## Build from source
 
 This repository is a monorepo: the Rust backend lives at the repository root
-and the web panel (XRF-ui) lives in the `XRF-ui/` subfolder.
+and the web panel (XRF-ui) lives in the `panel/` subfolder.
 
 You need a recent [Rust toolchain](https://rustup.rs) and
 [Node.js](https://nodejs.org) with npm. Then:
@@ -180,21 +180,21 @@ cd XRFarm
 cargo build --release -p xrfarm --features steamkit
 
 # Web panel
-cd XRF-ui
+cd panel
 npm ci
 npm run build
 cd ..
 ```
 
 The binary lands in `target/release/xrfarm` and the panel build in
-`XRF-ui/dist`. To run your build, put the binary in a folder with the panel
+`panel/dist`. To run your build, put the binary in a folder with the panel
 build copied next to it as `www`, plus a `config` folder, as in the quick
 start above:
 
 ```sh
 mkdir -p xrfarm-app/config
 cp target/release/xrfarm xrfarm-app/
-cp -r XRF-ui/dist xrfarm-app/www
+cp -r panel/dist xrfarm-app/www
 ```
 
 The `--features steamkit` flag is required — without it you get a test build
@@ -216,9 +216,9 @@ Copyright (c) 2026 Viko.
 XRFarm is inspired by [ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm)
 (Apache-2.0), whose behaviour served as the specification for this rewrite; no
 ASF code is copied. The web panel, XRF-ui, is a fork of
-[ASF-ui](https://github.com/JustArchiNET/ASF-ui) and lives in the `XRF-ui/`
+[ASF-ui](https://github.com/JustArchiNET/ASF-ui) and lives in the `panel/`
 subfolder of this repository under its own
-[Apache-2.0 license](XRF-ui/LICENSE). Attributions for ASF-derived material
+[Apache-2.0 license](panel/LICENSE). Attributions for ASF-derived material
 are kept in the source where they appear.
 
 ## Disclaimer

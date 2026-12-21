@@ -1,5 +1,5 @@
 {
-  "name": "xrf-ui",
+  "name": "xrfarm-panel",
   "version": "0.0.0",
   "description": "XRF-ui, the web panel for XRFarm (fork of ASF-ui)",
   "scripts": {
