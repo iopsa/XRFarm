@@ -32,6 +32,8 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
   background-image:radial-gradient(circle,rgba(60,48,28,.09) 1px,transparent 1.4px);
   background-size:22px 22px;
   color:var(--color-text-dark);width:100%;min-height:100vh;min-height:100svh;min-height:100dvh;
+  /* Stacking root for the dot-glow layering below. */
+  position:relative;isolation:isolate;
 }
 .app--dark-mode{
   background-image:radial-gradient(circle,rgba(255,255,255,.07) 1px,transparent 1.4px);
@@ -48,8 +50,11 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 
 /* Spotlight dot grid: always lit above 700px on every pointer and
    under prefers-reduced-motion (user order 2026-12-21); off in the
-   mobile responsive layout at 700px and below. */
-.dot-glow,.dot-halo{inset:0;opacity:var(--dot-alpha,1);pointer-events:none;position:fixed;transition:opacity .4s;z-index:1}
+   mobile responsive layout at 700px and below. Layering: z-index 0
+   inside .app's isolated stacking context, with .content/.setup at
+   z-index 1, so the lit dots only show on empty background and are
+   fully covered by every card (user order 2026-12-21). */
+.dot-glow,.dot-halo{inset:0;opacity:var(--dot-alpha,1);pointer-events:none;position:fixed;transition:opacity .4s;z-index:0}
 @media (max-width:700px){.dot-glow,.dot-halo{display:none}}
   .dot-glow{background-image:radial-gradient(circle,rgba(var(--accent-rgb),.30) 1.6px,transparent 2.2px);background-size:22px 22px;
     mask-image:radial-gradient(circle 140px at var(--dot-x,50%) var(--dot-y,40%),black 0%,rgba(0,0,0,.55) 45%,transparent 72%);
@@ -117,7 +122,7 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 
 /* Content */
 .content{box-sizing:border-box;display:grid;grid-template-rows:minmax(0,1fr) auto;grid-template-areas:'main' 'footer';
-  height:100vh;height:100svh;height:100dvh;padding-top:calc(4.5rem + var(--safe-top));position:relative;
+  height:100vh;height:100svh;height:100dvh;padding-top:calc(4.5rem + var(--safe-top));position:relative;z-index:1;
   /* Page transition: fade + rise on menu switch. Each page mounts
      its own .content, while bot modals overlay without remounting
      Bots, so opening a modal never replays this. .content is
@@ -407,7 +412,7 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .log-view{background:#141414;border-radius:20px;color:#d8d8d8;font-family:var(--font-mono);
   font-size:.82em;height:min(66vh,680px);height:min(66svh,680px);height:min(66dvh,680px);line-height:1.55;overflow:auto;padding:1.2em 1.4em;white-space:pre-wrap;word-break:break-word}
 .log-line--warn{color:#fbbf24}.log-line--error{color:#f87171}.log-line--debug{color:#8a8a8a}
-.setup{align-items:center;display:flex;justify-content:center;min-height:100vh;min-height:100svh;min-height:100dvh;padding:calc(1.2rem + var(--safe-top)) calc(1.2rem + var(--safe-right)) calc(1.2rem + var(--safe-bottom)) calc(1.2rem + var(--safe-left))}
+.setup{align-items:center;display:flex;justify-content:center;min-height:100vh;min-height:100svh;min-height:100dvh;position:relative;z-index:1;padding:calc(1.2rem + var(--safe-top)) calc(1.2rem + var(--safe-right)) calc(1.2rem + var(--safe-bottom)) calc(1.2rem + var(--safe-left))}
 .setup__card{background:var(--color-background-light);border-radius:24px;box-shadow:0 24px 60px rgba(0,0,0,.16);
   max-width:440px;padding:2.4em 2.2em;text-align:center;width:100%}
 .setup__logo{border-radius:24%;height:84px;margin:0 auto 1.1em;width:84px}
