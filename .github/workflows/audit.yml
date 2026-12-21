@@ -29,4 +29,5 @@ jobs:
       - name: Audit backend workspace
         run: cargo audit
       - name: Audit panel crate
+        if: always()
         run: cargo audit --file panel/Cargo.lock
