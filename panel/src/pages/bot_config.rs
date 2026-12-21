@@ -83,8 +83,10 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
     let editor_key = RwSignal::new(0u64);
     let load_key = RwSignal::new(0u64);
     let active_tab = RwSignal::new(String::new());
-    // "close" | "copy" | "reload" awaiting confirmation.
-    let pending_leave = RwSignal::new(Option::<&'static str>::None);
+    // Reload-after-conflict awaiting confirmation. Leaving the
+    // page (close/copy) is guarded once by the global unsaved
+    // dialog on navigate; no inline leave prompt here.
+    let pending_reload = RwSignal::new(false);
 
     // Memos gate the modal subtrees: model changes on every
     // keystroke and the bot list on every poll, so raw-signal
@@ -117,7 +119,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
         loading.set(true);
         loaded.set(false);
         load_error.set(String::new());
-        pending_leave.set(None);
+        pending_reload.set(false);
         let generation = load_generation.get_value() + 1;
         load_generation.set_value(generation);
         leptos::task::spawn_local(async move {
@@ -183,25 +185,15 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
         });
     });
 
-    let request_leave = move |action: &'static str| {
-        if dirty.get() {
-            pending_leave.set(Some(action));
-        } else {
-            match action {
-                "copy" => app.navigate(Route::BotCopy(bot_name.get_value())),
-                "reload" => load_key.update(|key| *key += 1),
-                _ => app.navigate(Route::Bots),
-            }
-        }
+    // Navigate directly: when dirty, the global unsaved guard
+    // intercepts and shows the single modal confirmation.
+    let request_leave = move |action: &'static str| match action {
+        "copy" => app.navigate(Route::BotCopy(bot_name.get_value())),
+        _ => app.navigate(Route::Bots),
     };
-    let confirm_leave = move |_| {
-        let action = pending_leave.get_untracked().unwrap_or("close");
-        pending_leave.set(None);
-        match action {
-            "copy" => app.navigate(Route::BotCopy(bot_name.get_value())),
-            "reload" => load_key.update(|key| *key += 1),
-            _ => app.navigate(Route::Bots),
-        }
+    let confirm_reload = move |_| {
+        pending_reload.set(false);
+        load_key.update(|key| *key += 1);
     };
 
     let on_save = move |_| {
@@ -290,7 +282,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                         fields.join(", ")
                     ));
                     if still_here {
-                        let _ = pending_leave.try_set(Some("reload"));
+                        let _ = pending_reload.try_set(true);
                     }
                 }
                 SaveOutcome::Saved { renamed } => {
@@ -452,32 +444,28 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                     }.into_any(),
                 }}
 
-                {move || pending_leave.get().map(|action| view! {
+                {move || pending_reload.get().then(|| view! {
                     <div
                         class="card"
                         style="position:sticky;bottom:5.5rem;z-index:210;margin-bottom:5em"
                         role="alertdialog"
-                        aria-label="Unsaved changes"
+                        aria-label="Reload config"
                     >
                         <p style="margin:0 0 1em">
-                            {if action == "reload" {
-                                "Reload the current config and discard your edits?"
-                            } else {
-                                "You have unsaved changes. Leave and discard them?"
-                            }}
+                            "Reload the current config and discard your edits?"
                         </p>
                         <div style="display:flex;gap:.6rem;justify-content:flex-end">
                             <button
                                 type="button"
                                 class="button button--ghost"
-                                on:click=move |_| pending_leave.set(None)
+                                on:click=move |_| pending_reload.set(false)
                             >
                                 "Stay"
                             </button>
                             <button
                                 type="button"
                                 class="button button--danger"
-                                on:click=confirm_leave
+                                on:click=confirm_reload
                             >
                                 "Discard"
                             </button>
