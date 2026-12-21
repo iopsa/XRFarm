@@ -439,7 +439,7 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .setup__logo{border-radius:24%;height:84px;margin:0 auto 1.1em;width:84px}
 .setup__title{font-size:1.6em;font-weight:700;letter-spacing:-.03em;margin:0}
 .setup__subtitle{color:var(--color-text-secondary);line-height:1.55;margin:.6em 0 1.6em}
-.setup__version{color:var(--color-text-secondary);font-size:.78em;line-height:1.4;margin:1.2em 0 0;opacity:.75}
+.setup__version{color:var(--color-text-secondary);font-size:.78em;line-height:1.4;margin:3em 0 0;opacity:.75}
 .setup__card .field{text-align:left}
 .setup__card .button{width:100%}
 .swatches{display:flex;flex-wrap:wrap;gap:.6rem}
