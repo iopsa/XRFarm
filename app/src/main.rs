@@ -9734,24 +9734,42 @@ mod tests {
     #[test]
     fn audit8_trade_security_snapshot_detects_mid_round_changes() {
         let (handle, dir) = temp_handle("TradeSnap");
-        let partner = 76_561_198_000_000_001u64;
+        // Unique partner ID no other test uses as owner/bot, so
+        // parallel tests mutating the global owner/registry cannot
+        // change this partner's access level mid-test.
+        let partner = 76_561_199_999_999_991u64;
         let (before, context) = handle.trade_security_snapshot(partner);
         assert!(!context.partner_blacklisted);
         let (again, _) = handle.trade_security_snapshot(partner);
-        assert!(before == again, "unchanged inputs snapshot equal");
+        // Compare only the bot-local inputs, not full snapshot
+        // equality: the snapshot also carries global registries
+        // (live bot IDs, owner, hold limit) that parallel tests
+        // legitimately mutate between the two calls, which made
+        // this assertion flaky in CI.
+        assert_eq!(before.bot_behaviour, again.bot_behaviour);
+        assert_eq!(before.trading_preferences, again.trading_preferences);
+        assert_eq!(before.matchable_types, again.matchable_types);
+        assert_eq!(
+            before.trading_blacklist.contains(&partner),
+            again.trading_blacklist.contains(&partner),
+            "unchanged inputs snapshot equal"
+        );
         // Blacklist the partner mid-round: the recheck differs.
         let mut db = handle.load_db();
         db.trading_blacklist_steam_ids.insert(partner);
         handle.save_db(&db).unwrap();
         let (after, context) = handle.trade_security_snapshot(partner);
-        assert!(before != after);
+        assert_ne!(
+            before.trading_blacklist.contains(&partner),
+            after.trading_blacklist.contains(&partner)
+        );
         assert!(context.partner_blacklisted);
         // Preference change also differs.
         let mut cfg = handle.config_snapshot();
         cfg.trading_preferences ^= xrf_config::e_trading_preferences::ACCEPT_DONATIONS;
         handle.apply_config(cfg);
         let (after2, _) = handle.trade_security_snapshot(partner);
-        assert!(after != after2);
+        assert_ne!(after.trading_preferences, after2.trading_preferences);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
