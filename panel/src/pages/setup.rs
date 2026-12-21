@@ -195,13 +195,19 @@ pub fn SetupPage() -> impl IntoView {
                 </button>
                 <p class="setup__version">
                     {move || {
-                        let version = app.xrf.get().version;
-                        let version = version.trim().trim_start_matches('v');
-                        if version.is_empty() {
-                            String::new()
+                        // Before login the authenticated xrf endpoint
+                        // answers 401, so app.xrf.version is still
+                        // empty; fall back to the panel's compile-time
+                        // version (kept in lockstep with the backend)
+                        // so the footer shows on the login page too.
+                        let backend = app.xrf.get().version;
+                        let backend = backend.trim().trim_start_matches('v');
+                        let version = if backend.is_empty() {
+                            env!("CARGO_PKG_VERSION")
                         } else {
-                            format!("XRF v{version}")
-                        }
+                            backend
+                        };
+                        format!("XRF v{version}")
                     }}
                 </p>
             </div>
