@@ -113,7 +113,10 @@ pub fn avatar_fallback_on_error(ev: &web_sys::Event) {
 
 /// Cursor spotlight dot-grid: CSS vars on <html>, smoothed with lerp
 /// in requestAnimationFrame (locked 0.30 strength / 140px in CSS).
-/// Registered once, and not at all under reduced-motion.
+/// Always-on by design (user-locked): lit from first paint at the
+/// CSS default position (50%/40%) and never fades out on pointer
+/// leave / window blur. Registered once, and not at all under
+/// reduced-motion.
 pub fn use_dot_tracking() {
     let started = StoredValue::new(false);
     Effect::new(move |_| {
@@ -124,8 +127,32 @@ pub fn use_dot_tracking() {
         let Some(window) = web_sys::window() else {
             return;
         };
-        let target = std::rc::Rc::new(std::cell::Cell::new((0.0f64, 0.0f64)));
-        let current = std::rc::Rc::new(std::cell::Cell::new((0.0f64, 0.0f64)));
+        // Start lit at the CSS default spot (50% / 40% of the
+        // viewport) so the glow is visible before any pointer move
+        // and the first move glides from there instead of jumping
+        // in from the corner.
+        let start = (
+            window
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                * 0.5,
+            window
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                * 0.4,
+        );
+        let target = std::rc::Rc::new(std::cell::Cell::new(start));
+        let current = std::rc::Rc::new(std::cell::Cell::new(start));
+        if let Some(root) = window.document().and_then(|d| d.document_element()) {
+            let style = root.unchecked_ref::<web_sys::HtmlElement>().style();
+            let _ = style.set_property("--dot-x", &format!("{}px", start.0));
+            let _ = style.set_property("--dot-y", &format!("{}px", start.1));
+            let _ = style.set_property("--dot-alpha", "1");
+        }
         let running = std::rc::Rc::new(std::cell::Cell::new(false));
 
         let target_move = target.clone();
@@ -133,13 +160,6 @@ pub fn use_dot_tracking() {
         let running_move = running.clone();
         let on_move = Closure::wrap(Box::new(move |ev: web_sys::PointerEvent| {
             target_move.set((ev.client_x() as f64, ev.client_y() as f64));
-            if let Some(root) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.document_element())
-            {
-                let style = root.unchecked_ref::<web_sys::HtmlElement>().style();
-                let _ = style.set_property("--dot-alpha", "1");
-            }
             if running_move.get() {
                 return;
             }
@@ -183,23 +203,92 @@ pub fn use_dot_tracking() {
         let _ = window
             .add_event_listener_with_callback("pointermove", on_move.as_ref().unchecked_ref());
         on_move.forget();
-        // The halo must not stay lit at the last position after
-        // the pointer leaves the window or the tab loses focus.
-        let hide = Closure::wrap(Box::new(move |_: web_sys::Event| {
-            if let Some(root) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.document_element())
-            {
-                let style = root.unchecked_ref::<web_sys::HtmlElement>().style();
-                let _ = style.set_property("--dot-alpha", "0");
-            }
-        }) as Box<dyn FnMut(web_sys::Event)>);
-        if let Some(document) = window.document() {
-            let _ = document
-                .add_event_listener_with_callback("pointerleave", hide.as_ref().unchecked_ref());
+    });
+}
+
+/// Live favicon: green dot on the tab icon while any bot is
+/// connected, plain logo otherwise (restored from the old panel).
+/// The dotted icon is drawn once on a canvas and cached; the DOM
+/// link only changes when the connected state flips, so the bot
+/// poll does not churn the favicon.
+pub fn use_live_favicon() {
+    let app = use_app();
+    let dotted = StoredValue::new_local(None::<String>);
+    let shown = StoredValue::new_local(None::<bool>);
+    Effect::new(move |_| {
+        let any_connected = app.authenticated() && app.bots.get().iter().any(|bot| bot.connected);
+        if shown.get_value() == Some(any_connected) {
+            return;
         }
-        let _ = window.add_event_listener_with_callback("blur", hide.as_ref().unchecked_ref());
-        hide.forget();
+        shown.set_value(Some(any_connected));
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let Ok(Some(link)) = document.query_selector("link[rel='icon']") else {
+            return;
+        };
+        if !any_connected {
+            let _ = link.set_attribute("href", "logo.png");
+            return;
+        }
+        if let Some(url) = dotted.get_value() {
+            let _ = link.set_attribute("href", &url);
+            return;
+        }
+        // First time: draw logo + green dot, cache the data URL.
+        // The logo is same-origin, so the canvas stays untainted.
+        let Ok(image) = web_sys::HtmlImageElement::new() else {
+            return;
+        };
+        let image_load = image.clone();
+        let on_load = Closure::wrap(Box::new(move || {
+            let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            let Ok(canvas) = document.create_element("canvas") else {
+                return;
+            };
+            let Ok(canvas) = canvas.dyn_into::<web_sys::HtmlCanvasElement>() else {
+                return;
+            };
+            canvas.set_width(64);
+            canvas.set_height(64);
+            let Ok(Some(ctx)) = canvas.get_context("2d") else {
+                return;
+            };
+            let Ok(ctx) = ctx.dyn_into::<web_sys::CanvasRenderingContext2d>() else {
+                return;
+            };
+            if ctx
+                .draw_image_with_html_image_element_and_dw_and_dh(&image_load, 0.0, 0.0, 64.0, 64.0)
+                .is_err()
+            {
+                return;
+            }
+            // Green dot bottom-right with a white ring, matching
+            // the Online status color.
+            ctx.set_fill_style_str("#ffffff");
+            ctx.begin_path();
+            let _ = ctx.arc(50.0, 50.0, 13.0, 0.0, std::f64::consts::TAU);
+            ctx.fill();
+            ctx.set_fill_style_str("#22c55e");
+            ctx.begin_path();
+            let _ = ctx.arc(50.0, 50.0, 10.0, 0.0, std::f64::consts::TAU);
+            ctx.fill();
+            let Ok(url) = canvas.to_data_url() else {
+                return;
+            };
+            dotted.set_value(Some(url.clone()));
+            // Only apply if a bot is still connected by now.
+            if shown.get_value() == Some(true) {
+                if let Ok(Some(link)) = document.query_selector("link[rel='icon']") {
+                    let _ = link.set_attribute("href", &url);
+                }
+            }
+        }) as Box<dyn FnMut()>);
+        image.set_onload(Some(on_load.as_ref().unchecked_ref()));
+        on_load.forget();
+        image.set_src("logo.png");
     });
 }
 

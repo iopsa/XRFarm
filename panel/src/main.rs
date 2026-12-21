@@ -141,6 +141,7 @@ fn App() -> impl IntoView {
     let app = AppState::new();
     provide_context(app);
     ui::use_dot_tracking();
+    ui::use_live_favicon();
     if let Some(theme) = query_param("theme") {
         app.dark.set(theme != "light");
     }

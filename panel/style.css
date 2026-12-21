@@ -116,7 +116,14 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 
 /* Content */
 .content{box-sizing:border-box;display:grid;grid-template-rows:minmax(0,1fr) auto;grid-template-areas:'main' 'footer';
-  height:100vh;height:100svh;height:100dvh;padding-top:calc(4.5rem + var(--safe-top));position:relative}
+  height:100vh;height:100svh;height:100dvh;padding-top:calc(4.5rem + var(--safe-top));position:relative;
+  /* Page transition: fade + rise on menu switch. Each page mounts
+     its own .content, while bot modals overlay without remounting
+     Bots, so opening a modal never replays this. .content is
+     exactly viewport-height, so fixed children (floating Save)
+     keep their viewport-relative spot while it rises. */
+  animation:page-in .38s cubic-bezier(.22,1,.36,1) backwards}
+@keyframes page-in{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 .main-container{grid-area:main;min-width:0;height:100%;overscroll-behavior:contain;overflow:auto;
   padding:.5em calc(1.5em + var(--safe-right)) 1.5em calc(1.5em + var(--safe-left));scroll-padding-bottom:5rem}
 .bots-overview{display:grid;grid-gap:.85rem;grid-template-columns:1fr;grid-template-rows:min-content min-content min-content;align-content:start}
@@ -445,7 +452,7 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;
     scroll-behavior:auto!important;transition-duration:.01ms!important}
-  .first-mount .bot,.bot.bot-card-in,.bot.bot--enter,.toast,.modal__body,.dropdown__menu,.skeleton,
+  .content,.first-mount .bot,.bot.bot-card-in,.bot.bot--enter,.toast,.modal__body,.dropdown__menu,.skeleton,
   .status--online .bot__chip-dot::after,.status--farming .bot__chip-dot::after{animation:none}
   /* Loading spinner: slowed, not frozen, so progress stays visible. */
   .fa--spin{animation:fa-spin 2.4s linear infinite!important}

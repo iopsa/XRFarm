@@ -27,7 +27,8 @@ web-sys = { version = "0.3", features = [
     "AbortController", "AbortSignal", "WebSocket", "MessageEvent",
     "CloseEvent", "Blob", "Url", "HtmlAnchorElement", "Navigator",
     "MediaQueryList", "DomRect", "NodeList", "DomTokenList", "Clipboard", "DomRectList", "ScrollBehavior", "ScrollIntoViewOptions", "ScrollLogicalPosition",
-    "MutationObserver", "MutationObserverInit", "Selection", "FocusEvent", "HtmlCollection",
+    "MutationObserver", "MutationObserverInit", "HtmlCanvasElement",
+    "CanvasRenderingContext2d", "HtmlImageElement", "Selection", "FocusEvent", "HtmlCollection",
 ] }
 
 [profile.release]
