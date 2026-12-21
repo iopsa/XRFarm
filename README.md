@@ -166,9 +166,9 @@ You need: a computer or server that stays on, and a Steam account.
 
 ## Build from source
 
-This repository is a monorepo: the Rust backend lives at the repository root
-and the web panel lives in the `panel-rust/` subfolder (Leptos, compiled to
-WebAssembly). The whole project is Rust — no Node.js anywhere.
+This repository is a monorepo: the backend lives at the repository root
+and the web panel lives in the `panel/` subfolder. The whole project is
+written in Rust (the panel compiles to WebAssembly) — no Node.js anywhere.
 
 You need a recent [Rust toolchain](https://rustup.rs), the
 `wasm32-unknown-unknown` target, and [Trunk](https://trunkrs.dev). Then:
@@ -180,21 +180,21 @@ cd XRFarm
 # Backend
 cargo build --release -p xrfarm --features steamkit
 
-# Web panel (Rust/WASM, no Node.js needed)
-cd panel-rust
+# Web panel
+cd panel
 trunk build --release
 cd ..
 ```
 
 The binary lands in `target/release/xrfarm` and the panel build in
-`panel-rust/dist`. To run your build, put the binary in a folder with the
+`panel/dist`. To run your build, put the binary in a folder with the
 panel build copied next to it as `www`, plus a `config` folder, as in the
 quick start above:
 
 ```sh
 mkdir -p xrfarm-app/config
 cp target/release/xrfarm xrfarm-app/
-cp -r panel-rust/dist xrfarm-app/www
+cp -r panel/dist xrfarm-app/www
 ```
 
 The `--features steamkit` flag is required — without it you get a test build
@@ -202,8 +202,7 @@ that never connects to Steam.
 
 Run the backend tests with `cargo test --workspace`.
 
-> **Note on the panel stack:** the panel is written in Rust (Leptos →
-> WebAssembly, `panel-rust/`). It is a local admin interface —
+> **Note:** the panel is a local admin interface —
 > keep it behind a password and do not expose it directly to the internet.
 
 ## License and credits

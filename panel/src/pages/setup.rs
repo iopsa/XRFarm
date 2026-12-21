@@ -1,6 +1,6 @@
 //! Setup (login) and Welcome pages. The IPC password lives in
 //! memory only, so a reload always lands back here; that is by
-//! design and matches the Vue panel.
+//! design and matches the previous panel.
 
 use crate::api::{self, AuthStatus};
 use crate::state::{storage_get, storage_set, use_app, Route};
@@ -10,7 +10,7 @@ use serde_json::json;
 use wasm_bindgen::JsCast;
 
 /// Plain-language text for a non-authenticated status, mirroring
-/// the Vue Setup page messages.
+/// the previous Setup page messages.
 fn status_message(status: AuthStatus) -> Option<&'static str> {
     match status {
         AuthStatus::Authenticated => None,
@@ -77,7 +77,7 @@ pub fn SetupPage() -> impl IntoView {
                     app.refresh_xrf().await;
                     let loaded = app.refresh_bots().await;
                     let has_bots = app.bots.with_untracked(|bots| !bots.is_empty());
-                    // Home logic from the Vue router: no bots and
+                    // Home logic from the previous router: no bots and
                     // setup never completed -> Welcome (which leads
                     // to creating the first bot); bots present ->
                     // setup is complete for good.
@@ -208,7 +208,7 @@ pub fn SetupPage() -> impl IntoView {
 #[component]
 pub fn WelcomePage() -> impl IntoView {
     let app = use_app();
-    // Visiting Welcome ends the first-time detour (Vue behaviour).
+    // Visiting Welcome ends the first-time detour (previous behaviour).
     storage_set("first-time", &json!(false));
 
     let get_started = move || {

@@ -1455,7 +1455,7 @@ fn pics_owned_inner(
                     )
                 })
                 .collect();
-            // Games only for the named list (XRF-ui's games
+            // Games only for the named list (the panel's games
             // picker): PICS marks DLC/tools/soundtracks via
             // common/type; entries whose type could not be read
             // are kept so real games never vanish silently.

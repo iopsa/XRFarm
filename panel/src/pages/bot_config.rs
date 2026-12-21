@@ -13,7 +13,7 @@ use crate::ui::{icon, magnetic, magnetic_reset, Modal};
 use leptos::prelude::*;
 use serde_json::{json, Map, Value};
 
-/// Mirror of the Vue panel's bot-name rules (the server enforces the
+/// Mirror of the previous panel's bot-name rules (the server enforces the
 /// same on create/rename): names become a route segment, a
 /// comma-joined API target, a command target and a config file name.
 fn bot_name_error(name: &str) -> Option<&'static str> {

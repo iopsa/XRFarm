@@ -1,6 +1,6 @@
 //! Global app state (Leptos context), routing, preferences.
 //! Preferences use the same localStorage keys and the same server
-//! snapshot (`/api/storage/xrfui-settings`) as the Vue panel, so
+//! snapshot (`/api/storage/xrfui-settings`) as the previous panel, so
 //! switching panels keeps dark mode / accent / UI settings.
 
 use crate::api::{self, AuthStatus};
@@ -116,18 +116,23 @@ pub struct AppState {
 
 pub fn storage_get(key: &str) -> Option<Value> {
     let storage = web_sys::window()?.local_storage().ok()??;
-    let raw = storage.get_item(&format!("xrf-ui:{key}")).ok()??;
+    let raw = storage
+        .get_item(&format!("xrf:{key}"))
+        .ok()
+        .flatten()
+        .or_else(|| storage.get_item(&format!("xrf-ui:{key}")).ok().flatten())?;
     serde_json::from_str(&raw).ok()
 }
 
 pub fn storage_set(key: &str, value: &Value) {
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = storage.set_item(&format!("xrf-ui:{key}"), &value.to_string());
+        let _ = storage.set_item(&format!("xrf:{key}"), &value.to_string());
     }
 }
 
 pub fn storage_remove(key: &str) {
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.remove_item(&format!("xrf:{key}"));
         let _ = storage.remove_item(&format!("xrf-ui:{key}"));
     }
 }
@@ -197,7 +202,7 @@ impl AppState {
         let path = web_sys::window()
             .and_then(|w| w.location().pathname().ok())
             .unwrap_or_else(|| "/bots".into());
-        // Legacy hygiene, same as the Vue panel: the IPC password is
+        // Legacy hygiene, same as the previous panel: the IPC password is
         // never persisted; clear old stored copies wherever they are.
         storage_remove("ipc-password");
         storage_remove("cache:authentication-required");
@@ -393,7 +398,7 @@ impl AppState {
                     .unwrap_or_default();
                 bots.sort_by(|a, b| a.name.cmp(&b.name));
                 // Skip the commit when nothing changed so cards do
-                // not re-render every poll (Vue panel does the same).
+                // not re-render every poll (previous panel does the same).
                 let unchanged = self.bots_loaded.get_untracked()
                     && self.bots.with_untracked(|old| *old == bots);
                 if !unchanged {

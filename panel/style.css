@@ -1,8 +1,4 @@
-/* Design values match the current Vue panel; CSS written fresh for the Rust rewrite.
-   Header.vue, Brand.vue, SideMenuSwitch.vue, Footer.vue,
-   Bots.vue, FarmingInfo.vue, Bot/Card.vue, _form.scss,
-   _container.scss, _status.scss, modals/Bot.vue, Modal.vue)
-   */
+/* XRFarm panel styles. */
 *{box-sizing:border-box}
 html{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:100%;height:100%}
 @media screen and (max-height:835px),screen and (max-width:1366px){html{font-size:87.5%}}

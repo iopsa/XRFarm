@@ -2,7 +2,7 @@
 //! config as stacked sections with pill tabs scrolling between them
 //! and one floating Save (UI settings + XRF config; bans act
 //! immediately). Theme dark/light and the accent picker apply
-//! instantly, like the Vue panel.
+//! instantly, like the previous panel.
 
 use crate::api;
 use crate::pages::config_editor::{
@@ -16,7 +16,7 @@ use leptos::prelude::*;
 use serde_json::{json, Map, Value};
 
 /// UI preferences: (settings key, localStorage key, default). Same
-/// keys/defaults as the Vue panel's SETTING_DEFS so switching panels
+/// keys/defaults as the previous panel's SETTING_DEFS so switching panels
 /// keeps every preference. `selectedBots` is deliberately not edited
 /// here; it is preserved untouched in the settings map.
 fn setting_defs() -> Vec<(&'static str, &'static str, Value)> {
@@ -883,7 +883,7 @@ async fn save_global(
     // An invalid LicenseID already in the file is hidden from the
     // editor and must not block every save invisibly: drop the
     // unchanged invalid value from the post (server regenerates /
-    // ignores it), mirroring the Vue panel.
+    // ignores it), mirroring the previous panel.
     let mut posted = strip_for_post(ours);
     if let Some(object) = posted.as_object_mut() {
         let invalid_license = object

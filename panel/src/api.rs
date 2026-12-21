@@ -1,4 +1,4 @@
-//! IPC client. Mirrors the Vue panel's contract (panel/src/plugins/http.js):
+//! IPC client. Mirrors the previous panel's contract (panel/src/plugins/http.js):
 //! base `/api`, password in the `Authentication` header (memory only,
 //! never persisted), envelope `{ Success, Message, Result }`, errors
 //! carry the server message + HTTP status.
@@ -128,7 +128,7 @@ pub async fn del(path: &str) -> ApiResult<Value> {
     request("DELETE", path, None).await
 }
 
-/// Bot action (start/stop/pause/resume/input...). The Vue panel reads
+/// Bot action (start/stop/pause/resume/input...). The previous panel reads
 /// the envelope Message here, not Result.
 pub async fn bot_action(bot: &str, action: &str, body: Option<Value>) -> ApiResult<String> {
     // Reuse request() but recover Message: on success the server puts

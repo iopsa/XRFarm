@@ -1,8 +1,8 @@
 //! Bot detail modal: profile, action circles (config / 2FA token /
 //! pause-resume / start-stop / delete), copy + background redeemer
 //! entry points, farming pills and game tiles. Behaviour mirrors
-//! the Vue panel's modals/Bot.vue + Bot/Games.vue, with the 2FA
-//! token and copy/BGR rows the Rust panel adds here.
+//! the previous panel's modals/Bot.vue + Bot/Games.vue, with the 2FA
+//! token and copy/BGR rows the panel adds here.
 
 use crate::api;
 use crate::model::{humanize_remaining, timespan_seconds, BotStatus, Game};

@@ -3,7 +3,7 @@
 //! checked fields are merged over each selected bot's own fresh
 //! config. Unchecked fields are never touched. The field list is
 //! schema-less: keys and value types come from the first selected
-//! bot's config, grouped by the same categories as the Vue panel.
+//! bot's config, grouped by the same categories as the previous panel.
 
 use crate::api;
 use crate::state::{use_app, Route};

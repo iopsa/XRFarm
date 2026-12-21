@@ -1,5 +1,5 @@
 //! Bot form modals: create, copy, delete, required-input and the
-//! background redeemer. Create/copy mirror the Vue panel's
+//! background redeemer. Create/copy mirror the previous panel's
 //! utils/botCreation.js connect-first flow: the bot must connect
 //! (Steam Guard approval or code) before it counts as created, and
 //! cancelling deletes the half-created bot server-side.

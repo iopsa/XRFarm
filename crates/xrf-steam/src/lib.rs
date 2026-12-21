@@ -6,7 +6,7 @@
 //! Rust port of SteamKit2 — CM over TCP/WebSocket/UDP, password/Steam Guard/QR
 //! logon, SteamUser/SteamFriends/SteamApps handlers) with `steamwire` as the
 //! reference for the web side (trades, inventory, mobile confirmations).
-//! See BLUEPRINT.md §4. A fake implementation drives the tests, so no live
+//! See docs/architecture.md. A fake implementation drives the tests, so no live
 //! Steam connection is ever needed (or allowed) in CI.
 
 #[derive(Debug, Clone, PartialEq, Eq)]

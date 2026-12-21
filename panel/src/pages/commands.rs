@@ -1,7 +1,7 @@
 //! Commands page: terminal (history, tab completion, sensitive
 //! command masking) over a searchable grid of every command
 //! XRFarm understands. The command list is the factual
-//! name/access/description table from the Vue panel; the UI
+//! name/access/description table from the previous panel; the UI
 //! commands (commands/help/clear/clearhistory) are handled
 //! client-side exactly as there.
 
@@ -339,7 +339,7 @@ pub fn CommandsPage() -> impl IntoView {
             last_tab_ms.set_value(now);
             return;
         }
-        // Alias expansion, as in the Vue terminal.
+        // Alias expansion, as in the previous terminal.
         match trimmed.as_str() {
             "oa" => return input.set("owns XRF".to_string()),
             "sa" => return input.set("status XRF".to_string()),

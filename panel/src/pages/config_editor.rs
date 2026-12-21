@@ -2,7 +2,7 @@
 //! merged Configuration page and (by design) the Mass Editor.
 //!
 //! Schema source: `GET /swagger/XRF/swagger.json`, the same document
-//! the Vue panel reads. The bot/global config schemas live in the
+//! the previous panel reads. The bot/global config schemas live in the
 //! `BotConfig` / `GlobalConfig` properties of the POST request bodies
 //! (`/Api/Bot/{botNames}`, `/Api/XRF`) and carry everything the editor
 //! needs: types, formats, defaults, enum name->value maps
@@ -206,7 +206,7 @@ fn category(name: &str, description: &str, fields: &[&str]) -> Category {
 }
 
 /// "Modern cards" grouping (user choice 2026-12-12), same groups and
-/// descriptions as the Vue panel. Fields not listed land in "Other".
+/// descriptions as the previous panel. Fields not listed land in "Other".
 pub fn bot_categories() -> Vec<Category> {
     vec![
         category(
@@ -741,7 +741,7 @@ pub fn merge_config_changes(base: &Value, local: &Value, server: &Value) -> (Val
 
 /// Download a config as `<name>.json`, restoring uint64 twins to
 /// exact numeric form. Masked secrets download as the mask, exactly
-/// like the Vue panel (the real values never reach the browser).
+/// like the previous panel (the real values never reach the browser).
 pub fn download_config(model: &Value, name: &str) {
     let mut copy = model.clone();
     if let Some(object) = copy.as_object_mut() {
@@ -946,7 +946,7 @@ fn validate_value(value: &Value, field: &FieldSchema, errors: &mut Vec<String>) 
 ///
 /// Note: `x-valid-values` is treated as exemptions from the range
 /// (its ASF meaning: `0` is a valid SteamOwnerID), not as a
-/// whitelist. The Vue validator treats it as a whitelist, which
+/// whitelist. The previous validator treats it as a whitelist, which
 /// would flag every real SteamOwnerID and the default
 /// LootableTypes; that behaviour is deliberately not mirrored.
 pub fn validate_model(model: &Value, schema: &[FieldSchema]) -> Vec<String> {

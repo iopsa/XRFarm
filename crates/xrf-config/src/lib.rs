@@ -1,6 +1,6 @@
 //! ASF-compatible configuration and databases.
 //!
-//! Contract (see BLUEPRINT.md §3): the JSON shapes are ASF's, field for field.
+//! Contract (see docs/architecture.md): the JSON shapes are ASF's, field for field.
 //! Unknown fields are preserved in `extra` so a config written by ASF survives
 //! a round-trip through this crate, and every known field is optional with the
 //! same default ASF uses, so old configs keep loading.
@@ -673,7 +673,7 @@ impl GlobalConfig {
 
 /// ASF's `BotConfig`. Secrets (passwords, tokens) are carried as opaque
 /// strings here; at rest they must go through the same obfuscation /
-/// file-permission rules as ASF — see BLUEPRINT.md §7. Never log them.
+/// file-permission rules as ASF — see docs/architecture.md. Never log them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BotConfig {
@@ -998,7 +998,7 @@ mod tests {
     fn global_config_defaults_match_asf() {
         let cfg = GlobalConfig::default();
         assert!(cfg.auto_restart);
-        assert!(cfg.ipc); // ASF defaults IPC on — the old skeleton had this wrong
+        assert!(cfg.ipc); // ASF defaults IPC on
         assert!(!cfg.headless);
         assert!(cfg.filter_bad_bots);
         assert_eq!(cfg.command_prefix.as_deref(), Some("!"));

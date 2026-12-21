@@ -1,6 +1,6 @@
 //! Bots overview: farming summary, toolbar and the clean bot card
 //! grid (avatar + name + status + chip only). Behaviour mirrors the
-//! Vue panel's Bots.vue / XRF/FarmingInfo.vue / XRF/Bots.vue /
+//! previous panel's Bots.vue / XRF/FarmingInfo.vue / XRF/Bots.vue /
 //! Bot/Card.vue, written fresh in Leptos.
 
 use crate::model::{humanize_remaining, timespan_seconds, Bot, BotStatus};
@@ -271,7 +271,7 @@ pub fn BotsPage() -> impl IntoView {
     let cards_shown = ui::count_up(move || farming_totals(app).2 as f64);
 
     // Skeleton only until the first list lands (2.5s fallback if
-    // that fetch fails, same as the Vue grid).
+    // that fetch fails, same as the previous grid).
     let waited = RwSignal::new(false);
     set_timeout(
         move || waited.set(true),

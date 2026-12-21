@@ -1,5 +1,5 @@
 //! Bot core: the Rust counterpart of ASF's `Steam/Bot.cs`, `Steam/Cards/`
-//! (CardsFarmer) and `Steam/Exchange/` (Trading) — see BLUEPRINT.md §2.
+//! (CardsFarmer) and `Steam/Exchange/` (Trading) — see docs/architecture.md.
 //! State machines only; all Steam I/O goes through `asf_steam::SteamClient`.
 //!
 //! Pure ASF logic ported with ASF's own test cases lives in [`trading`],
@@ -2336,7 +2336,7 @@ fn host_name() -> String {
         .unwrap_or_else(|_| "unknown".to_owned())
 }
 
-/// Count-only convenience kept from the skeleton. This is **not** ASF's
+/// Count-only convenience. This is **not** ASF's
 /// trade decision: ASF's pure logic is [`trading::is_fair_exchange`] /
 /// [`trading::is_trade_neutral_or_better`] (ported with ASF's tests in
 /// [`trading`]), and its full `ShouldAcceptTrade` additionally needs live

@@ -1,9 +1,9 @@
 [package]
-name = "xrfarm-panel-rust"
+name = "xrfarm-panel"
 version = "0.2.3"
 edition = "2021"
 license = "MIT"
-description = "XRFarm web panel rewritten in Rust (Leptos -> WebAssembly). Original implementation; design values match the Vue panel it replaces."
+description = "XRFarm web panel (Leptos -> WebAssembly)."
 
 # Standalone crate: deliberately NOT a workspace member, so backend
 # builds/tests never pull the WASM toolchain. Build with Trunk:

@@ -4,7 +4,7 @@
 //! or `!addlicense ASF 730`. This crate owns parsing ([`parse`]) and
 //! execution against a [`BotApi`] ([`execute`]); the bot machinery itself
 //! lives in `asf-core`. Command names and argument shapes stay
-//! ASF-compatible — see BLUEPRINT.md §3.
+//! ASF-compatible — see docs/architecture.md.
 //!
 //! Conventions, mirroring ASF's `Commands.Response`:
 //! - The first argument of a bot command is the *bot names* target. The
@@ -566,7 +566,7 @@ fn static_reply(text: &str) -> String {
 fn bot_reply(bot_name: &str, result: Result<String, String>) -> String {
     let text = result.unwrap_or_else(|err| err);
     // ASF formats every line of a bot response with the <Bot> prefix
-    // (multi-line replies like `owns` rely on it, e.g. XRF-ui's parser).
+    // (multi-line replies like `owns` rely on it, e.g. the panel's parser).
     text.lines()
         .map(|line| format!("<{bot_name}> {line}"))
         .collect::<Vec<_>>()

@@ -1,5 +1,5 @@
 //! XRFarm panel, rewritten in Rust (Leptos CSR -> WebAssembly).
-//! Same IPC contract and design as the Vue panel in ../panel,
+//! Same IPC contract and design as the previous panel in ../panel,
 //! original implementation (MIT-clean).
 
 mod api;
@@ -106,7 +106,7 @@ fn App() -> impl IntoView {
     }
 
     // Initial auth probe: reload requires login again because the
-    // password lives in memory only (same as the Vue panel).
+    // password lives in memory only (same as the previous panel).
     {
         let app = app;
         leptos::task::spawn_local(async move {
@@ -125,7 +125,7 @@ fn App() -> impl IntoView {
     }
 
     // Polling: bots 2.5s (1s while transitional, 30s hidden),
-    // xrf info 60s, clock 1s. Mirrors the Vue store intervals.
+    // xrf info 60s, clock 1s. Mirrors the previous store intervals.
     Effect::new(move |_| {
         let Some(window) = web_sys::window() else { return };
         let tick = Closure::wrap(Box::new(move || {
