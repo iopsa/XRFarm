@@ -406,8 +406,18 @@ fn App() -> impl IntoView {
         },
     });
     let page = move || match page_kind.get() {
+        // Neutral logo+spinner while the auth probe runs, matching
+        // the boot shell. Never the bot skeleton: on refresh the
+        // probe usually resolves to the login page, and a bot-shaped
+        // skeleton reads as a flicker of the Bots page.
         PageKind::Loading => view! {
-            <div class="content"><main class="main-container"><ui::Skeleton/></main></div>
+            <div class="setup">
+                <div class="auth-loading" role="status" aria-live="polite">
+                    <img class="setup__logo" src="/logo.png" alt=""/>
+                    <div class="auth-loading__spinner" aria-hidden="true"></div>
+                    <p class="auth-loading__text">"Loading XRFarm…"</p>
+                </div>
+            </div>
         }
         .into_any(),
         PageKind::Setup => view! { <pages::setup::SetupPage/> }.into_any(),

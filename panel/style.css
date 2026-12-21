@@ -440,6 +440,13 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .setup__title{font-size:1.6em;font-weight:700;letter-spacing:-.03em;margin:0}
 .setup__subtitle{color:var(--color-text-secondary);line-height:1.55;margin:.6em 0 1.6em}
 .setup__version{color:var(--color-text-secondary);font-size:.78em;line-height:1.4;margin:3em 0 0;opacity:.75}
+.auth-loading{align-items:center;display:flex;flex-direction:column;gap:1.1rem;text-align:center}
+.auth-loading .setup__logo{margin:0}
+.auth-loading__spinner{animation:auth-spin .9s linear infinite;border:3px solid rgba(128,116,96,.3);
+  border-radius:50%;border-top-color:var(--accent);height:34px;width:34px}
+.auth-loading__text{font-size:1rem;font-weight:600;letter-spacing:-.01em;margin:0}
+@keyframes auth-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.auth-loading__spinner{animation-duration:2.4s}}
 .setup__card .field{text-align:left}
 .setup__card .button{width:100%}
 .swatches{display:flex;flex-wrap:wrap;gap:.6rem}
