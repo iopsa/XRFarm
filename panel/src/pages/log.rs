@@ -33,10 +33,8 @@ struct LogEntry {
     time: Option<String>,
     process: Option<String>,
     level: String,
-    /// Precomputed once at parse: filtering/counting used to
-    /// lowercase every level and raw line on every append.
+    /// Precomputed once at parse for line coloring.
     category: &'static str,
-    search_text: String,
     logger: Option<String>,
     text: String,
 }
@@ -97,7 +95,6 @@ fn parse_entry(id: u64, raw: String) -> LogEntry {
                 };
                 return LogEntry {
                     id,
-                    search_text: raw.to_lowercase(),
                     raw: raw.clone(),
                     time: Some(time.to_string()),
                     process: Some(process.to_string()),
@@ -112,7 +109,6 @@ fn parse_entry(id: u64, raw: String) -> LogEntry {
     let level = detect_level(&raw).unwrap_or("Info");
     LogEntry {
         id,
-        search_text: raw.to_lowercase(),
         level: level.to_string(),
         category: level_category(level),
         text: raw.clone(),
@@ -654,49 +650,16 @@ pub fn LogPage() -> impl IntoView {
     let last_at = RwSignal::new(Option::<u64>::None);
     let loading = RwSignal::new(false);
     let downloading = RwSignal::new(false);
-    let levels = RwSignal::new(vec!["Info", "Warn", "Error", "Debug", "Other"]);
-    let search = RwSignal::new(String::new());
     let visible_count = RwSignal::new(400usize);
     let log_ref = NodeRef::<leptos::html::Div>::new();
-    let level_counts = Memo::new(move |_| {
-        ctx.lines.with(|list| {
-            let mut counts = [0usize; 5];
-            for entry in list {
-                let index = match entry.category {
-                    "Info" => 0,
-                    "Warn" => 1,
-                    "Error" => 2,
-                    "Debug" => 3,
-                    _ => 4,
-                };
-                counts[index] += 1;
-            }
-            counts
-        })
-    });
-    // (total matching, latest visible window): one pass, cloning
-    // only the rendered window instead of every matching entry
-    // on every append.
+    // (total loaded, latest visible window): clone only the
+    // rendered window instead of every entry on every append.
     let filtered = Memo::new(move |_| {
-        let selected = levels.get();
-        let query = search.get().to_lowercase();
         let visible = visible_count.get();
         ctx.lines.with(|list| {
-            let mut total = 0usize;
-            let mut window: std::collections::VecDeque<LogEntry> =
-                std::collections::VecDeque::new();
-            for entry in list {
-                if selected.contains(&entry.category)
-                    && (query.is_empty() || entry.search_text.contains(&query))
-                {
-                    total += 1;
-                    window.push_back(entry.clone());
-                    if window.len() > visible {
-                        window.pop_front();
-                    }
-                }
-            }
-            (total, window.into_iter().collect::<Vec<_>>())
+            let total = list.len();
+            let start = total.saturating_sub(visible);
+            (total, list[start..].to_vec())
         })
     });
     let layout_format = Memo::new(move |_| {
@@ -1010,57 +973,6 @@ pub fn LogPage() -> impl IntoView {
                                 }}
                             </button>
                         </span>
-                    </div>
-                    <div style="display:flex;flex-wrap:wrap;gap:.45em;align-items:center;margin-bottom:.8rem">
-                        {["Info", "Warn", "Error", "Debug", "Other"].into_iter().map(|level| {
-                            view! {
-                                <button type="button" class="chip"
-                                    style=move || if levels.get().contains(&level) {
-                                        "border:2px solid var(--accent);cursor:pointer;font:inherit"
-                                    } else {
-                                        "border:2px solid transparent;opacity:.65;cursor:pointer;font:inherit"
-                                    }
-                                    aria-pressed=move || levels.get().contains(&level).to_string()
-                                    on:click=move |_| {
-                                        visible_count.set(400);
-                                        levels.update(|selected| {
-                                            if let Some(pos) =
-                                                selected.iter().position(|item| *item == level)
-                                            {
-                                                selected.remove(pos);
-                                            } else {
-                                                selected.push(level);
-                                            }
-                                        });
-                                    }>
-                                    {level}
-                                    " "
-                                    {move || {
-                                        let index = match level {
-                                            "Info" => 0,
-                                            "Warn" => 1,
-                                            "Error" => 2,
-                                            "Debug" => 3,
-                                            _ => 4,
-                                        };
-                                        level_counts.get()[index]
-                                    }}
-                                </button>
-                            }
-                        }).collect_view()}
-                        <input class="search" type="search" placeholder="Filter text…"
-                            aria-label="Filter log text" style="margin-left:auto;min-width:160px"
-                            prop:value=move || search.get()
-                            on:input=move |ev| {
-                                if let Some(target) = ev.target() {
-                                    if let Ok(element) =
-                                        target.dyn_into::<web_sys::HtmlInputElement>()
-                                    {
-                                        visible_count.set(400);
-                                        search.set(element.value());
-                                    }
-                                }
-                            }/>
                     </div>
                     <div class="log-view" node_ref=log_ref role="log" aria-live="off" aria-label="Log"
                         on:scroll=move |_| {
