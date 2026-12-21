@@ -10,8 +10,8 @@
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4efe6"/>
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#242424"/>
 <title>XRFarm</title>
-<link rel="icon" href="logo.png"/>
-<link rel="preload" as="image" href="logo.png"/>
+<link rel="icon" type="image/png" href="/logo.png"/>
+<link rel="preload" as="image" href="/logo.png"/>
 <link data-trunk rel="css" href="style.css"/>
 <link data-trunk rel="copy-file" href="logo.png"/>
 <link data-trunk rel="rust" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int"/>
@@ -71,7 +71,7 @@
 </head>
 <body>
 <div class="boot-shell" id="boot-shell" role="status" aria-live="polite">
-  <img class="boot-shell__logo" src="logo.png" alt="" width="72" height="72"/>
+  <img class="boot-shell__logo" src="/logo.png" alt="" width="72" height="72"/>
   <div class="boot-shell__spinner" aria-hidden="true"></div>
   <p class="boot-shell__text" id="boot-shell-text">Loading XRFarm…</p>
   <button class="boot-shell__retry" id="boot-shell-retry" type="button">Reload</button>

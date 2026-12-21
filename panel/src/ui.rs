@@ -233,7 +233,7 @@ pub fn use_live_favicon() {
             return;
         };
         if !any_connected {
-            let _ = link.set_attribute("href", "logo.png");
+            let _ = link.set_attribute("href", "/logo.png");
             return;
         }
         if let Some(url) = dotted.get_value() {
@@ -293,7 +293,7 @@ pub fn use_live_favicon() {
         }) as Box<dyn FnMut()>);
         image.set_onload(Some(on_load.as_ref().unchecked_ref()));
         on_load.forget();
-        image.set_src("logo.png");
+        image.set_src("/logo.png");
     });
 }
 
