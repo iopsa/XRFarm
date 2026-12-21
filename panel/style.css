@@ -190,8 +190,12 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
     position:absolute;transition:opacity .35s;
     background:radial-gradient(circle 160px at var(--dot-x,50%) var(--dot-y,50%),rgba(var(--accent-rgb),.45),transparent 75%);
     background-attachment:fixed;
-    mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude;padding:1.5px;
-    -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor}
+    padding:1.5px;
+    /* Standard mask LAST: the minifier drops mask-composite when the
+       -webkit shorthand follows it, filling the whole card surface
+       in non-WebKit browsers. */
+    -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;
+    mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude}
   .bot:hover::after,.info-cards:hover::after,.card:hover::after,
   .command-card:hover::after,.mass-bot:hover::after,
   .setup__card:hover::after,.modal__main:hover::after,
