@@ -1,0 +1,1729 @@
+//! Bot form modals: create, copy, delete, required-input and the
+//! background redeemer. Create/copy mirror the Vue panel's
+//! utils/botCreation.js connect-first flow: the bot must connect
+//! (Steam Guard approval or code) before it counts as created, and
+//! cancelling deletes the half-created bot server-side.
+
+use crate::api;
+use crate::model::Bot;
+use crate::pages::bots::{display_name, input_label};
+use crate::state::{use_app, AppState, Route};
+use crate::ui;
+use leptos::prelude::*;
+use serde_json::{json, Map, Value};
+
+// ------------------------------------------------------------------
+// Shared helpers
+// ------------------------------------------------------------------
+
+/// Bot-name rules (utils/botName.js; the server enforces the same).
+/// Returns a user-facing error, or None when the name is usable.
+fn bot_name_error(name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return Some("You have to enter a name".to_string());
+    }
+    if name != name.trim() || name.chars().count() > 64 {
+        return Some(invalid_name_message());
+    }
+    if name.eq_ignore_ascii_case("xrf") || name.eq_ignore_ascii_case("new") {
+        return Some(format!(
+            "You can't name your bot {name} - that name is reserved"
+        ));
+    }
+    if name == "." || name == ".." || name.ends_with('.') {
+        return Some(invalid_name_message());
+    }
+    if name.starts_with('@') || name.starts_with('!') {
+        return Some(invalid_name_message());
+    }
+    if name
+        .chars()
+        .any(|c| "/\\,:*?\"<>|#%;".contains(c) || (c as u32) < 0x20 || c as u32 == 0x7f)
+    {
+        return Some(invalid_name_message());
+    }
+    None
+}
+
+fn invalid_name_message() -> String {
+    "That bot name is not allowed. Avoid slashes, commas and leading @ or !, \
+     and keep it under 64 characters."
+        .to_string()
+}
+
+fn validate_new_name(app: AppState, name: &str) -> Option<String> {
+    if let Some(err) = bot_name_error(name) {
+        return Some(err);
+    }
+    let exists = app
+        .bots
+        .with(|bots| bots.iter().any(|bot| bot.name.eq_ignore_ascii_case(name)));
+    if exists {
+        return Some(format!("There's already a bot named {name}"));
+    }
+    None
+}
+
+fn confirm_dialog(message: &str) -> bool {
+    web_sys::window()
+        .and_then(|window| window.confirm_with_message(message).ok())
+        .unwrap_or(true)
+}
+
+async fn sleep_ms(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+/// Close a bot modal back to Bots once a loaded list proves the bot
+/// does not exist (deep link / just deleted).
+fn missing_bot_redirect(app: AppState, name: StoredValue<String>) {
+    Effect::new(move |_| {
+        if app.bots_loaded.get() && app.bot(&name.get_value()).is_none() {
+            app.navigate(Route::Bots);
+        }
+    });
+}
+
+fn text_field(
+    label: &'static str,
+    value: RwSignal<String>,
+    placeholder: &'static str,
+    autocomplete: &'static str,
+    autofocus: bool,
+    help: Option<&'static str>,
+) -> impl IntoView {
+    view! {
+        <div class="field">
+            <label class="field__label">{label}</label>
+            <input class="input" type="text" placeholder=placeholder
+                aria-label=label
+                autocomplete=autocomplete autofocus=autofocus
+                prop:value=move || value.get()
+                on:input=move |ev| value.set(event_target_value(&ev))/>
+            {help.map(|text| view! { <p class="field__help">{text}</p> })}
+        </div>
+    }
+}
+
+fn password_field(
+    label: &'static str,
+    value: RwSignal<String>,
+    show: RwSignal<bool>,
+    autocomplete: &'static str,
+) -> impl IntoView {
+    view! {
+        <div class="field">
+            <label class="field__label">{label}</label>
+            <div class="input-wrap">
+                <input class="input" aria-label=label
+                    type=move || if show.get() { "text" } else { "password" }
+                    autocomplete=autocomplete
+                    prop:value=move || value.get()
+                    on:input=move |ev| value.set(event_target_value(&ev))/>
+                <button type="button" class="input-eye"
+                    aria-label=move || if show.get() { "Hide password" } else { "Show password" }
+                    title=move || if show.get() { "Hide password" } else { "Show password" }
+                    on:click=move |_| show.update(|shown| *shown = !*shown)>
+                    {move || ui::icon(if show.get() { "eye-off" } else { "eye" })}
+                </button>
+            </div>
+        </div>
+    }
+}
+
+// ------------------------------------------------------------------
+// Connect-first creation (create + copy)
+// ------------------------------------------------------------------
+
+const CREATION_TIMEOUT_MS: f64 = 10.0 * 60.0 * 1000.0;
+const APPEAR_TIMEOUT_MS: f64 = 60_000.0;
+
+#[derive(Clone, Copy)]
+struct CreationState {
+    app: AppState,
+    name: StoredValue<String>,
+    config: StoredValue<Value>,
+    connect: bool,
+    close_route: StoredValue<Route>,
+    expected_route: StoredValue<Route>,
+    on_back: Callback<()>,
+    creating: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+    pending: RwSignal<Option<Bot>>,
+    guard_code: RwSignal<String>,
+    code_submitting: RwSignal<bool>,
+    code_sent: RwSignal<bool>,
+    code_rejected: RwSignal<bool>,
+    rejections_at_submit: RwSignal<Option<i64>>,
+    cancel_error: RwSignal<Option<String>>,
+    cancelling: RwSignal<bool>,
+    cancelled: RwSignal<bool>,
+    finished: RwSignal<bool>,
+    run_generation: RwSignal<u64>,
+    poll_generation: RwSignal<u64>,
+    post_resolved_at: RwSignal<Option<f64>>,
+    post_error: RwSignal<Option<String>>,
+    cancel_post_resolved: RwSignal<bool>,
+    started_at: RwSignal<f64>,
+    seen_pending: RwSignal<bool>,
+}
+
+impl CreationState {
+    fn complete(bot: Option<&Bot>) -> bool {
+        let Some(bot) = bot else { return false };
+        if bot.connected {
+            return true;
+        }
+        // Created disabled: there is no logon to wait for.
+        !bot.keep_running && bot.required_input == 0 && !bot.awaiting_device_confirmation
+    }
+
+    fn current_bot(self) -> Option<Bot> {
+        self.pending
+            .get_untracked()
+            .or_else(|| self.app.bot(&self.name.get_value()))
+    }
+
+    fn start(self) {
+        let run = self.run_generation.get_untracked() + 1;
+        self.run_generation.set(run);
+        self.creating.set(true);
+        self.error.set(None);
+        self.pending.set(None);
+        self.guard_code.set(String::new());
+        self.code_submitting.set(false);
+        self.code_sent.set(false);
+        self.code_rejected.set(false);
+        self.rejections_at_submit.set(None);
+        self.cancel_error.set(None);
+        self.cancelling.set(false);
+        self.cancelled.set(false);
+        self.finished.set(false);
+        self.post_resolved_at.set(None);
+        self.post_error.set(None);
+        self.cancel_post_resolved.set(false);
+        self.started_at.set(js_sys::Date::now());
+        self.seen_pending.set(false);
+
+        // Creation POST (can block while the logon waits for Guard).
+        leptos::task::spawn_local(async move {
+            let name = self.name.get_value();
+            let body = json!({ "botConfig": self.config.get_value() });
+            let result = api::post(&format!("bot/{}", api::encode(&name)), body).await;
+            if self.run_generation.get_untracked() != run {
+                return;
+            }
+            match result {
+                Ok(_) => {
+                    self.post_resolved_at.set(Some(js_sys::Date::now()));
+                    if self.cancelled.get_untracked() {
+                        if self.cancelling.get_untracked() {
+                            // Cancel's delete is in flight; let it
+                            // delete again after it lands.
+                            self.cancel_post_resolved.set(true);
+                        } else {
+                            // Cancel already finished and the POST
+                            // won the race: remove what it created.
+                            let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    // Record even when cancelled: if the cancel
+                    // delete then fails and polling resumes, the
+                    // error view must still surface instead of
+                    // spinning until the overall timeout. A
+                    // successful cancel has already navigated away.
+                    self.post_error.set(Some(err.message));
+                }
+            }
+        });
+
+        self.spawn_poll();
+    }
+
+    fn spawn_poll(self) {
+        let poll = self.poll_generation.get_untracked() + 1;
+        self.poll_generation.set(poll);
+        leptos::task::spawn_local(async move {
+            self.poll_loop(poll).await;
+        });
+    }
+
+    /// Fetch the pending bot. Returns (bot, definitively_absent).
+    async fn fetch_pending(self) -> (Option<Bot>, bool) {
+        let name = self.name.get_value();
+        match api::get(&format!("bot/{}", api::encode(&name))).await {
+            Ok(value) => match value.get(&name) {
+                Some(entry) => match Bot::from_value(entry) {
+                    Some(bot) => (Some(bot), false),
+                    None => (self.current_bot(), false),
+                },
+                None => (None, true),
+            },
+            Err(err) => {
+                if err.status == Some(404) || err.message.contains("Couldn't find") {
+                    (None, true)
+                } else {
+                    (self.current_bot(), false)
+                }
+            }
+        }
+    }
+
+    async fn poll_loop(self, poll: u64) {
+        loop {
+            if self.poll_generation.get_untracked() != poll
+                || self.finished.get_untracked()
+                || self.cancelled.get_untracked()
+            {
+                return;
+            }
+            // Navigated away (header nav / browser back) while
+            // creating: abandon server-side instead of leaving a
+            // Guard-waiting bot behind or hijacking the route when
+            // it eventually connects.
+            if self.app.route.get_untracked() != self.expected_route.get_value() {
+                if !Self::complete(self.current_bot().as_ref()) {
+                    self.cancelled.set(true);
+                    let name = self.name.get_value();
+                    let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
+                }
+                return;
+            }
+
+            let (pending_bot, absent) = self.fetch_pending().await;
+            if self.poll_generation.get_untracked() != poll || self.cancelled.get_untracked() {
+                return;
+            }
+            if pending_bot.is_some() {
+                self.seen_pending.set(true);
+                self.pending.set(pending_bot.clone());
+            } else if absent {
+                self.pending.set(None);
+            }
+            let bot = pending_bot.as_ref();
+
+            if Self::complete(bot) {
+                self.finish().await;
+                return;
+            }
+
+            // A submitted code Steam rejected: the counter advanced.
+            if self.code_sent.get_untracked() {
+                if let (Some(baseline), Some(bot)) =
+                    (self.rejections_at_submit.get_untracked(), bot)
+                {
+                    if bot.guard_code_rejected > baseline {
+                        self.code_sent.set(false);
+                        self.code_rejected.set(true);
+                        self.rejections_at_submit.set(None);
+                    }
+                }
+            }
+
+            if let Some(message) = self.post_error.get_untracked() {
+                self.fail(message);
+                return;
+            }
+
+            // Appeared, then vanished without connecting: the
+            // server rolled the creation back (wrong password,
+            // Guard failure).
+            if self.seen_pending.get_untracked()
+                && bot.is_none()
+                && absent
+                && self.post_resolved_at.get_untracked().is_some()
+            {
+                self.fail(
+                    "The bot could not connect (wrong password or Steam Guard \
+                     failure), so it was not created. Check the login details \
+                     and try again."
+                        .to_string(),
+                );
+                return;
+            }
+
+            // POST succeeded but the bot never appeared.
+            if bot.is_none() && absent {
+                if let Some(resolved_at) = self.post_resolved_at.get_untracked() {
+                    if js_sys::Date::now() - resolved_at > APPEAR_TIMEOUT_MS {
+                        self.cancelled.set(true);
+                        let name = self.name.get_value();
+                        let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
+                        self.fail(
+                            "The bot did not appear after creation. Check the \
+                             log, then try again."
+                                .to_string(),
+                        );
+                        return;
+                    }
+                }
+            }
+
+            // Overall bound: a Guard wait nobody completes must not
+            // spin forever; cancel server-side.
+            if js_sys::Date::now() - self.started_at.get_untracked() > CREATION_TIMEOUT_MS {
+                self.cancelled.set(true);
+                let name = self.name.get_value();
+                let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
+                self.fail(
+                    "The bot did not appear after creation. Check the log, \
+                     then try again."
+                        .to_string(),
+                );
+                return;
+            }
+
+            sleep_ms(2000).await;
+        }
+    }
+
+    async fn finish(self) {
+        if self.finished.get_untracked() {
+            return;
+        }
+        self.finished.set(true);
+        self.creating.set(false);
+        self.app.refresh_bots().await;
+        let name = self.name.get_value();
+        self.app.ok(format!("Bot {name} created"));
+        self.app.navigate(Route::Bot(name));
+    }
+
+    fn fail(self, message: String) {
+        self.creating.set(false);
+        self.error.set(Some(message));
+    }
+
+    fn submit_code(self) {
+        let code = self.guard_code.get_untracked().trim().to_string();
+        if code.is_empty() || self.code_submitting.get_untracked() {
+            return;
+        }
+        self.code_submitting.set(true);
+        let pending = self.current_bot();
+        let baseline = pending
+            .as_ref()
+            .map(|bot| bot.guard_code_rejected)
+            .unwrap_or(0);
+        let required = pending.map(|bot| bot.required_input).unwrap_or(0);
+        let kind = if required == 3 || required == 5 {
+            required
+        } else {
+            5
+        };
+        let name = self.name.get_value();
+        leptos::task::spawn_local(async move {
+            let path = format!("bot/{}/input", api::encode(&name));
+            let result = api::post(&path, json!({ "type": kind, "value": code })).await;
+            self.code_submitting.set(false);
+            match result {
+                Ok(_) => {
+                    self.rejections_at_submit.set(Some(baseline));
+                    self.code_sent.set(true);
+                    self.code_rejected.set(false);
+                    self.guard_code.set(String::new());
+                }
+                Err(err) => self.app.err(err.message),
+            }
+        });
+    }
+
+    fn cancel(self) {
+        if self.cancelling.get_untracked() {
+            return;
+        }
+        if Self::complete(self.current_bot().as_ref()) {
+            leptos::task::spawn_local(async move {
+                self.finish().await;
+            });
+            return;
+        }
+        self.cancelling.set(true);
+        self.cancel_error.set(None);
+        self.cancelled.set(true);
+        leptos::task::spawn_local(async move {
+            let name = self.name.get_value();
+            let mut result = api::del(&format!("bot/{}", api::encode(&name))).await;
+            if result.is_ok() && self.cancel_post_resolved.get_untracked() {
+                self.cancel_post_resolved.set(false);
+                result = api::del(&format!("bot/{}", api::encode(&name))).await;
+            }
+            match result {
+                Ok(_) => {
+                    self.cancelling.set(false);
+                    self.app.refresh_bots().await;
+                    self.app.navigate(self.close_route.get_value());
+                }
+                Err(err) => {
+                    // Still connecting on the server: stay, say so,
+                    // and resume polling so the Guard flow (or a
+                    // second Cancel) can continue.
+                    self.cancelled.set(false);
+                    self.cancelling.set(false);
+                    self.cancel_post_resolved.set(false);
+                    self.cancel_error.set(Some(format!(
+                        "Cancelling {name} failed, so it may still be \
+                         connecting. Try Cancel again. ({})",
+                        err.message
+                    )));
+                    if self.creating.get_untracked() {
+                        self.spawn_poll();
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[component]
+fn ConnectBot(
+    title: &'static str,
+    name: String,
+    config: Value,
+    connect: bool,
+    close_route: Route,
+    expected_route: Route,
+    on_back: Callback<()>,
+) -> impl IntoView {
+    let app = use_app();
+    let state = CreationState {
+        app,
+        name: StoredValue::new(name),
+        config: StoredValue::new(config),
+        connect,
+        close_route: StoredValue::new(close_route),
+        expected_route: StoredValue::new(expected_route),
+        on_back,
+        creating: RwSignal::new(true),
+        error: RwSignal::new(None),
+        pending: RwSignal::new(None),
+        guard_code: RwSignal::new(String::new()),
+        code_submitting: RwSignal::new(false),
+        code_sent: RwSignal::new(false),
+        code_rejected: RwSignal::new(false),
+        rejections_at_submit: RwSignal::new(None),
+        cancel_error: RwSignal::new(None),
+        cancelling: RwSignal::new(false),
+        cancelled: RwSignal::new(false),
+        finished: RwSignal::new(false),
+        run_generation: RwSignal::new(0),
+        poll_generation: RwSignal::new(0),
+        post_resolved_at: RwSignal::new(None),
+        post_error: RwSignal::new(None),
+        cancel_post_resolved: RwSignal::new(false),
+        started_at: RwSignal::new(js_sys::Date::now()),
+        seen_pending: RwSignal::new(false),
+    };
+    state.start();
+
+    let close = Callback::new(move |_| {
+        if state.creating.get_untracked() {
+            state.cancel();
+        } else {
+            app.navigate(state.close_route.get_value());
+        }
+    });
+
+    view! {
+        <ui::Modal wide=false on_close=close>
+            <div class="modal-form">
+                <h3>{title}</h3>
+                {move || {
+                    if state.creating.get() {
+                        let status = if !state.connect {
+                            "Creating bot…".to_string()
+                        } else {
+                            match state.pending.get() {
+                                Some(bot) if bot.awaiting_device_confirmation => {
+                                    "Waiting for approval in the Steam app. Approve \
+                                     the sign-in there — or enter the code from the \
+                                     app below instead."
+                                        .to_string()
+                                }
+                                Some(bot)
+                                    if bot.required_input == 3
+                                        || bot.required_input == 5 =>
+                                {
+                                    "Steam Guard is waiting for a code. Enter it below."
+                                        .to_string()
+                                }
+                                _ => "Connecting to Steam…".to_string(),
+                            }
+                        };
+                        view! {
+                            <div class="guard-wait">
+                                {ui::icon("spinner")}
+                                <p class="modal-form__sub" role="status" aria-live="polite">
+                                    {status}
+                                </p>
+                            </div>
+                            {state.connect.then(|| view! {
+                                <form on:submit=move |ev| {
+                                    ev.prevent_default();
+                                    state.submit_code();
+                                }>
+                                    <div class="field">
+                                        <label class="field__label">"Steam Guard code"</label>
+                                        <input class="input" type="text"
+                                            aria-label="Steam Guard code"
+                                            autocomplete="one-time-code" autofocus=true
+                                            prop:value=move || state.guard_code.get()
+                                            on:input=move |ev| {
+                                                state.guard_code.set(event_target_value(&ev))
+                                            }/>
+                                    </div>
+                                    <div class="modal-form__actions">
+                                        <button type="button" class="button button--ghost"
+                                            disabled=move || state.cancelling.get()
+                                            on:click=move |_| state.cancel()>
+                                            {move || if state.cancelling.get() {
+                                                "Cancelling…"
+                                            } else {
+                                                "Cancel"
+                                            }}
+                                        </button>
+                                        <button type="submit" class="button"
+                                            disabled=move || {
+                                                state.guard_code.get().trim().is_empty()
+                                                    || state.code_submitting.get()
+                                                    || state.cancelling.get()
+                                            }>
+                                            {move || if state.code_submitting.get() {
+                                                "Submitting…"
+                                            } else {
+                                                "Submit code"
+                                            }}
+                                        </button>
+                                    </div>
+                                </form>
+                            })}
+                            {(!state.connect).then(|| view! {
+                                <div class="modal-form__actions">
+                                    <button type="button" class="button button--ghost"
+                                        disabled=move || state.cancelling.get()
+                                        on:click=move |_| state.cancel()>
+                                        {move || if state.cancelling.get() {
+                                            "Cancelling…"
+                                        } else {
+                                            "Cancel"
+                                        }}
+                                    </button>
+                                </div>
+                            })}
+                            {move || {
+                                if let Some(message) = state.cancel_error.get() {
+                                    Some(view! {
+                                        <p class="field__error" role="alert">{message}</p>
+                                    }.into_any())
+                                } else if state.code_rejected.get() {
+                                    Some(view! {
+                                        <p class="field__error" role="alert">
+                                            "That code was incorrect — Steam rejected it. \
+                                             Enter the current code and try again."
+                                        </p>
+                                    }.into_any())
+                                } else if state.code_sent.get() {
+                                    Some(view! {
+                                        <p class="field__help">
+                                            "Code submitted — waiting for Steam…"
+                                        </p>
+                                    }.into_any())
+                                } else if state.pending.get()
+                                    .map(|bot| bot.awaiting_device_confirmation)
+                                    .unwrap_or(false)
+                                {
+                                    Some(view! {
+                                        <p class="field__help">
+                                            "Approve the sign-in in the Steam app, or enter \
+                                             the Steam Guard code from the app here instead \
+                                             — entering a code restarts the sign-in so the \
+                                             code is used."
+                                        </p>
+                                    }.into_any())
+                                } else {
+                                    None
+                                }
+                            }}
+                        }.into_any()
+                    } else if let Some(message) = state.error.get() {
+                        view! {
+                            <p class="modal-form__sub">"The bot could not be created:"</p>
+                            <p class="field__error" role="alert">{message}</p>
+                            <div class="modal-form__actions">
+                                <button type="button" class="button button--ghost"
+                                    on:click=move |_| {
+                                        app.navigate(state.close_route.get_value())
+                                    }>
+                                    "Close"
+                                </button>
+                                <button type="button" class="button button--ghost"
+                                    on:click=move |_| state.on_back.run(())>
+                                    "Back"
+                                </button>
+                                <button type="button" class="button"
+                                    on:click=move |_| state.start()>
+                                    "Retry"
+                                </button>
+                            </div>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <div class="guard-wait">{ui::icon("spinner")}</div>
+                        }.into_any()
+                    }
+                }}
+            </div>
+        </ui::Modal>
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Phase {
+    Form,
+    Creating {
+        name: String,
+        config: Value,
+        connect: bool,
+    },
+}
+
+// ------------------------------------------------------------------
+// Create
+// ------------------------------------------------------------------
+
+#[component]
+pub fn CreateBot() -> impl IntoView {
+    let app = use_app();
+    let phase = RwSignal::new(Phase::Form);
+    let name = RwSignal::new(String::new());
+    let login = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let show_password = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+
+    let close = Callback::new(move |_| {
+        let dirty = !name.get_untracked().is_empty()
+            || !login.get_untracked().is_empty()
+            || !password.get_untracked().is_empty();
+        if dirty && !confirm_dialog("Discard the new bot details you entered?") {
+            return;
+        }
+        app.navigate(Route::Bots);
+    });
+
+    view! {
+        {move || match phase.get() {
+            Phase::Creating { name: bot_name, config, connect } => view! {
+                <ConnectBot title="Create new bot" name=bot_name config=config
+                    connect=connect close_route=Route::Bots
+                    expected_route=Route::BotCreate
+                    on_back=Callback::new(move |_| phase.set(Phase::Form))/>
+            }.into_any(),
+            Phase::Form => view! {
+                <ui::Modal wide=false on_close=close>
+                    <div class="modal-form">
+                        <h3>"Create new bot"</h3>
+                        <p class="modal-form__sub">
+                            "Just the essentials to get connected. Everything else \
+                             can be set later in the bot config."
+                        </p>
+                        <form on:submit=move |ev| {
+                            ev.prevent_default();
+                            let bot_name = name.get_untracked();
+                            let steam_login = login.get_untracked();
+                            let steam_password = password.get_untracked();
+                            let problem = validate_new_name(app, &bot_name)
+                                .or_else(|| {
+                                    steam_login.trim().is_empty().then(|| {
+                                        "You have to enter a Steam login".to_string()
+                                    })
+                                })
+                                .or_else(|| {
+                                    steam_password.is_empty().then(|| {
+                                        "You have to enter a Steam password".to_string()
+                                    })
+                                });
+                            if let Some(problem) = problem {
+                                error.set(Some(problem.clone()));
+                                app.err(problem);
+                                return;
+                            }
+                            error.set(None);
+                            phase.set(Phase::Creating {
+                                name: bot_name,
+                                config: json!({
+                                    "Enabled": true,
+                                    "SteamLogin": steam_login.trim(),
+                                    "SteamPassword": steam_password,
+                                }),
+                                connect: true,
+                            });
+                        }>
+                            {text_field(
+                                "Bot name",
+                                name,
+                                "",
+                                "off",
+                                true,
+                                Some("Name of the bot, used in commands and the panel."),
+                            )}
+                            {text_field("SteamLogin", login, "", "username", false, None)}
+                            {password_field(
+                                "SteamPassword",
+                                password,
+                                show_password,
+                                "current-password",
+                            )}
+                            {move || error.get().map(|message| view! {
+                                <p class="field__error" role="alert">{message}</p>
+                            })}
+                            <p class="field__help">
+                                "Connects right away. Other settings are in bot config."
+                            </p>
+                            <div class="modal-form__actions">
+                                <button type="button" class="button button--ghost"
+                                    on:click=move |_| close.run(())>
+                                    "Cancel"
+                                </button>
+                                <button type="submit" class="button"
+                                    on:pointermove=move |ev| ui::magnetic(&ev)
+                                    on:pointerleave=move |ev| ui::magnetic_reset(&ev)>
+                                    "Create bot"
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </ui::Modal>
+            }.into_any(),
+        }}
+    }
+}
+
+// ------------------------------------------------------------------
+// Copy
+// ------------------------------------------------------------------
+
+#[component]
+pub fn CopyBot(name: String) -> impl IntoView {
+    let app = use_app();
+    let source = StoredValue::new(name.clone());
+    missing_bot_redirect(app, source);
+    let phase = RwSignal::new(Phase::Form);
+    let new_name = RwSignal::new(String::new());
+    let login = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let show_password = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+
+    let close = Callback::new(move |_| {
+        let dirty = !new_name.get_untracked().is_empty()
+            || !login.get_untracked().is_empty()
+            || !password.get_untracked().is_empty();
+        if dirty && !confirm_dialog("Discard the copy details you entered?") {
+            return;
+        }
+        app.navigate(Route::Bot(source.get_value()));
+    });
+
+    // Existing bot using the typed login, if any: two bots on one
+    // Steam account fight over the login.
+    let same_account = Memo::new(move |_| {
+        let typed = login.get().trim().to_lowercase();
+        if typed.is_empty() {
+            return None;
+        }
+        app.bots.with(|bots| {
+            bots.iter()
+                .find(|bot| {
+                    bot.config
+                        .get("SteamLogin")
+                        .and_then(Value::as_str)
+                        .map(|existing| existing.trim().to_lowercase() == typed)
+                        .unwrap_or(false)
+                })
+                .map(|bot| bot.name.clone())
+        })
+    });
+
+    view! {
+        {move || match phase.get() {
+            Phase::Creating { name: bot_name, config, connect } => view! {
+                <ConnectBot title="Create new bot" name=bot_name config=config
+                    connect=connect
+                    close_route=Route::Bot(source.get_value())
+                    expected_route=Route::BotCopy(source.get_value())
+                    on_back=Callback::new(move |_| phase.set(Phase::Form))/>
+            }.into_any(),
+            Phase::Form => view! {
+                <ui::Modal wide=false on_close=close>
+                    <div class="modal-form">
+                        <h3>"Create new bot"</h3>
+                        <p class="modal-form__sub">
+                            {format!("Config based on bot: {}", source.get_value())}
+                        </p>
+                        {move || same_account.get().map(|other| view! {
+                            <p class="field__error" role="alert">
+                                {format!(
+                                    "This copy uses the same Steam account as {other}. \
+                                     Two bots on one account will fight over the \
+                                     login - change SteamLogin before creating it."
+                                )}
+                            </p>
+                        })}
+                        <form on:submit=move |ev| {
+                            ev.prevent_default();
+                            let bot_name = new_name.get_untracked();
+                            let steam_login = login.get_untracked();
+                            let steam_password = password.get_untracked();
+                            let has_login = !steam_login.trim().is_empty();
+                            let has_password = !steam_password.is_empty();
+                            let problem = validate_new_name(app, &bot_name).or_else(|| {
+                                (has_login != has_password).then(|| {
+                                    if has_login {
+                                        "You have to enter a Steam password".to_string()
+                                    } else {
+                                        "You have to enter a Steam login".to_string()
+                                    }
+                                })
+                            });
+                            if let Some(problem) = problem {
+                                error.set(Some(problem.clone()));
+                                app.err(problem);
+                                return;
+                            }
+                            let Some(source_bot) = app.bot(&source.get_value()) else {
+                                let problem = "The source bot no longer exists".to_string();
+                                error.set(Some(problem.clone()));
+                                app.err(problem);
+                                return;
+                            };
+                            if let Some(other) = same_account.get_untracked() {
+                                if !confirm_dialog(&format!(
+                                    "This copy still uses the same Steam account as \
+                                     {other}. Create it anyway?"
+                                )) {
+                                    return;
+                                }
+                            }
+                            // Clone the source config; login/password
+                            // start empty (typed above) and the
+                            // numeric uint64 twins never post back
+                            // when the exact s_ string is present.
+                            let mut config = match source_bot.config.clone() {
+                                Value::Object(map) => map,
+                                _ => Map::new(),
+                            };
+                            config.remove("Name");
+                            for field in ["SteamOwnerID", "SteamMasterClanID"] {
+                                if config.contains_key(&format!("s_{field}")) {
+                                    config.remove(field);
+                                }
+                            }
+                            if has_login {
+                                config.insert(
+                                    "SteamLogin".to_string(),
+                                    json!(steam_login.trim()),
+                                );
+                                config.insert(
+                                    "SteamPassword".to_string(),
+                                    json!(steam_password),
+                                );
+                                // The typed password is plain text,
+                                // whatever format the source used.
+                                config.insert("PasswordFormat".to_string(), json!(0));
+                                config.insert("Enabled".to_string(), json!(true));
+                            } else {
+                                config.remove("SteamLogin");
+                                config.remove("SteamPassword");
+                                config.insert("PasswordFormat".to_string(), json!(0));
+                                // No login yet: created disabled, set
+                                // credentials later in bot config.
+                                config.insert("Enabled".to_string(), json!(false));
+                            }
+                            error.set(None);
+                            phase.set(Phase::Creating {
+                                name: bot_name,
+                                config: Value::Object(config),
+                                connect: has_login,
+                            });
+                        }>
+                            {text_field("Bot name", new_name, "", "off", true, None)}
+                            {text_field(
+                                "SteamLogin",
+                                login,
+                                "",
+                                "username",
+                                false,
+                                Some(
+                                    "Leave login and password empty to create a \
+                                     disabled copy and add credentials later.",
+                                ),
+                            )}
+                            {password_field(
+                                "SteamPassword",
+                                password,
+                                show_password,
+                                "current-password",
+                            )}
+                            {move || error.get().map(|message| view! {
+                                <p class="field__error" role="alert">{message}</p>
+                            })}
+                            <div class="modal-form__actions">
+                                <button type="button" class="button button--ghost"
+                                    on:click=move |_| close.run(())>
+                                    "Cancel"
+                                </button>
+                                <button type="submit" class="button"
+                                    on:pointermove=move |ev| ui::magnetic(&ev)
+                                    on:pointerleave=move |ev| ui::magnetic_reset(&ev)>
+                                    "Create"
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </ui::Modal>
+            }.into_any(),
+        }}
+    }
+}
+
+// ------------------------------------------------------------------
+// Delete
+// ------------------------------------------------------------------
+
+#[component]
+pub fn DeleteBot(name: String) -> impl IntoView {
+    let app = use_app();
+    let name_store = StoredValue::new(name.clone());
+    missing_bot_redirect(app, name_store);
+    let confirmation = RwSignal::new(String::new());
+    let deleting = RwSignal::new(false);
+
+    let close = Callback::new(move |_| {
+        if !deleting.get_untracked() {
+            app.navigate(Route::Bot(name_store.get_value()));
+        }
+    });
+
+    view! {
+        <ui::Modal wide=false on_close=close>
+            <div class="modal-form">
+                <h3>"Are you absolutely sure?"</h3>
+                <p class="modal-form__sub">
+                    "This action "
+                    <b>"cannot"</b>
+                    " be undone. The bot "
+                    <b>{name.clone()}</b>
+                    " will permanently be deleted together with all its files."
+                </p>
+                <form on:submit=move |ev| {
+                    ev.prevent_default();
+                    let bot_name = name_store.get_value();
+                    if deleting.get_untracked()
+                        || confirmation.get_untracked() != bot_name
+                    {
+                        return;
+                    }
+                    deleting.set(true);
+                    leptos::task::spawn_local(async move {
+                        let result =
+                            api::del(&format!("bot/{}", api::encode(&bot_name))).await;
+                        match result {
+                            Ok(_) => {
+                                // Drop it locally at once, then refresh
+                                // so a stale poll cannot resurrect it
+                                // in the grid behind the modal.
+                                app.bots.update(|bots| {
+                                    bots.retain(|bot| bot.name != bot_name)
+                                });
+                                app.refresh_bots().await;
+                                deleting.set(false);
+                                app.ok(format!("Bot {bot_name} deleted"));
+                                app.navigate(Route::Bots);
+                            }
+                            Err(err) => {
+                                deleting.set(false);
+                                app.err(err.message);
+                            }
+                        }
+                    });
+                }>
+                    <div class="field">
+                        <label class="field__label">
+                            "Please type "
+                            <b>{name.clone()}</b>
+                            " to confirm."
+                        </label>
+                        <input class="input" type="text" autocomplete="off"
+                            aria-label="Delete confirmation" autofocus=true
+                            prop:value=move || confirmation.get()
+                            on:input=move |ev| {
+                                confirmation.set(event_target_value(&ev))
+                            }/>
+                    </div>
+                    <div class="modal-form__actions">
+                        <button type="button" class="button"
+                            disabled=move || deleting.get()
+                            on:click=move |_| close.run(())>
+                            "Cancel"
+                        </button>
+                        <button type="submit" class="button button--danger"
+                            disabled=move || {
+                                deleting.get()
+                                    || confirmation.get() != name_store.get_value()
+                            }>
+                            {move || if deleting.get() {
+                                "Deleting…"
+                            } else {
+                                "Delete"
+                            }}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </ui::Modal>
+    }
+}
+
+// ------------------------------------------------------------------
+// Required input
+// ------------------------------------------------------------------
+
+fn input_info(kind: i64) -> &'static str {
+    match kind {
+        1 => "You have not set a login name for this account.",
+        2 => "You have not set a password for this account.",
+        3 => "This account is currently using Steam Guard.",
+        4 => "This account is currently using Steam Family View.",
+        5 => "This account is currently using a Steam authenticator app.",
+        _ => "This bot is waiting for input.",
+    }
+}
+
+fn input_no_code(kind: i64) -> String {
+    format!("You have to enter a {}", input_label(kind).to_lowercase())
+}
+
+#[component]
+pub fn BotInput(name: String, kind: i64) -> impl IntoView {
+    let app = use_app();
+    let name_store = StoredValue::new(name.clone());
+    missing_bot_redirect(app, name_store);
+    let code = RwSignal::new(String::new());
+    let show_code = RwSignal::new(false);
+    let submitting = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+
+    let close = Callback::new(move |_| {
+        if !submitting.get_untracked() {
+            app.navigate(Route::Bot(name_store.get_value()));
+        }
+    });
+
+    // The route kind must still be what the bot is waiting for; a
+    // stale link must not post a code and start the bot anyway.
+    let type_matches = Memo::new(move |_| {
+        app.bot(&name_store.get_value())
+            .map(|bot| bot.required_input == kind && kind != 0)
+            .unwrap_or(false)
+    });
+    let title = Memo::new(move |_| {
+        app.bot(&name_store.get_value())
+            .map(|bot| display_name(app, &bot))
+            .unwrap_or_else(|| name_store.get_value())
+    });
+
+    view! {
+        <ui::Modal wide=false on_close=close>
+            <div class="modal-form">
+                <h3 title=name.clone()>{move || title.get()}</h3>
+                <p class="modal-form__sub">{input_info(kind)}</p>
+                {move || {
+                    (app.bots_loaded.get() && !type_matches.get()).then(|| view! {
+                        <p class="field__error" role="alert">
+                            "This bot is no longer waiting for this input."
+                        </p>
+                    })
+                }}
+                <form on:submit=move |ev| {
+                    ev.prevent_default();
+                    if submitting.get_untracked() {
+                        return;
+                    }
+                    if !type_matches.get_untracked() {
+                        let problem =
+                            "This bot is no longer waiting for this input.".to_string();
+                        error.set(Some(problem.clone()));
+                        app.err(problem);
+                        return;
+                    }
+                    let value = code.get_untracked();
+                    if value.is_empty() {
+                        let problem = input_no_code(kind);
+                        error.set(Some(problem.clone()));
+                        app.err(problem);
+                        return;
+                    }
+                    submitting.set(true);
+                    error.set(None);
+                    let bot_name = name_store.get_value();
+                    leptos::task::spawn_local(async move {
+                        let path = format!("bot/{}/input", api::encode(&bot_name));
+                        let result = api::post(
+                            &path,
+                            json!({ "type": kind, "value": value }),
+                        )
+                        .await;
+                        match result {
+                            Ok(_) => {
+                                match api::bot_action(&bot_name, "start", Some(json!({})))
+                                    .await
+                                {
+                                    Ok(message) => {
+                                        app.refresh_bots().await;
+                                        submitting.set(false);
+                                        app.ok(if message.trim().is_empty() {
+                                            "Input submitted".to_string()
+                                        } else {
+                                            message
+                                        });
+                                        app.navigate(Route::Bot(bot_name));
+                                    }
+                                    Err(err) => {
+                                        app.refresh_bots().await;
+                                        submitting.set(false);
+                                        error.set(Some(err.message.clone()));
+                                        app.err(err.message);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                submitting.set(false);
+                                error.set(Some(err.message.clone()));
+                                app.err(err.message);
+                            }
+                        }
+                    });
+                }>
+                    <div class="field">
+                        <label class="field__label">{input_label(kind)}</label>
+                        <div class="input-wrap">
+                            <input class="input" aria-label=input_label(kind)
+                                type=move || if show_code.get() { "text" } else { "password" }
+                                autocomplete=if kind == 3 || kind == 5 {
+                                    "one-time-code"
+                                } else {
+                                    "off"
+                                }
+                                autofocus=true
+                                prop:value=move || code.get()
+                                on:input=move |ev| code.set(event_target_value(&ev))/>
+                            <button type="button" class="input-eye"
+                                aria-label=move || if show_code.get() {
+                                    "Hide input"
+                                } else {
+                                    "Show input"
+                                }
+                                on:click=move |_| {
+                                    show_code.update(|shown| *shown = !*shown)
+                                }>
+                                {move || ui::icon(if show_code.get() {
+                                    "eye-off"
+                                } else {
+                                    "eye"
+                                })}
+                            </button>
+                        </div>
+                    </div>
+                    {move || error.get().map(|message| view! {
+                        <p class="field__error" role="alert">{message}</p>
+                    })}
+                    <div class="modal-form__actions">
+                        <button type="button" class="button button--ghost"
+                            disabled=move || submitting.get()
+                            on:click=move |_| close.run(())>
+                            "Cancel"
+                        </button>
+                        <button type="submit" class="button"
+                            disabled=move || {
+                                submitting.get() || !type_matches.get()
+                            }>
+                            {move || if submitting.get() {
+                                "Submitting…"
+                            } else {
+                                "Submit"
+                            }}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </ui::Modal>
+    }
+}
+
+// ------------------------------------------------------------------
+// Background redeemer (BGR)
+// ------------------------------------------------------------------
+
+type KeyEntries = Vec<(String, String)>;
+
+/// Find a Steam key in a line: 3-5 groups of 4-7 alphanumerics,
+/// not inside a longer alphanumeric word. Returns byte range and
+/// the uppercased key (components/BGR/Input.vue keyRegex).
+fn find_key(line: &str) -> Option<(usize, usize, String)> {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        if !bytes[start].is_ascii_alphanumeric()
+            || (start > 0 && bytes[start - 1].is_ascii_alphanumeric())
+        {
+            start += 1;
+            continue;
+        }
+        let mut pos = start;
+        let mut groups = 0;
+        let mut last_good = None;
+        loop {
+            let group_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_alphanumeric() {
+                pos += 1;
+            }
+            let group_len = pos - group_start;
+            if !(4..=7).contains(&group_len) {
+                break;
+            }
+            groups += 1;
+            if groups >= 3 {
+                last_good = Some(pos);
+            }
+            if groups < 5 && pos < bytes.len() && bytes[pos] == b'-' {
+                pos += 1;
+                continue;
+            }
+            break;
+        }
+        if let Some(end) = last_good {
+            if end >= bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                return Some((start, end, line[start..end].to_uppercase()));
+            }
+        }
+        start += 1;
+    }
+    None
+}
+
+fn trim_separators(text: &str) -> String {
+    text.trim_matches(|c: char| c.is_whitespace() || ":;|,-".contains(c))
+        .to_string()
+}
+
+/// Parse pasted keys, pairing each with a game name on the same or
+/// the neighbouring line; a bare key names itself. First wins on
+/// duplicates.
+fn parse_keys(input: &str) -> KeyEntries {
+    let lines: Vec<&str> = input
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let pairs: Vec<(Option<String>, String)> = lines
+        .iter()
+        .map(|line| match find_key(line) {
+            Some((start, end, key)) => {
+                let before = trim_separators(&line[..start]);
+                let after = trim_separators(&line[end..]);
+                let name = if before.is_empty() { after } else { before };
+                (Some(key), name)
+            }
+            None => (None, line.trim().to_string()),
+        })
+        .collect();
+
+    let mut keys: KeyEntries = Vec::new();
+    let push = |key: String, name: String, keys: &mut KeyEntries| {
+        if !keys.iter().any(|(existing, _)| existing == &key) {
+            keys.push((key, name));
+        }
+    };
+    let mut i = 0;
+    while i < pairs.len() {
+        let (key, name) = &pairs[i];
+        let next = pairs.get(i + 1);
+        match (key, name.is_empty(), next) {
+            (Some(key), false, _) => push(key.clone(), name.clone(), &mut keys),
+            (Some(key), true, Some((None, next_name))) if !next_name.is_empty() => {
+                push(key.clone(), next_name.clone(), &mut keys);
+                i += 1;
+            }
+            (None, false, Some((Some(next_key), next_name))) if next_name.is_empty() => {
+                push(next_key.clone(), name.clone(), &mut keys);
+                i += 1;
+            }
+            (Some(key), true, _) => push(key.clone(), key.clone(), &mut keys),
+            _ => {}
+        }
+        i += 1;
+    }
+    keys
+}
+
+fn entries_from_map(value: Option<&Value>) -> KeyEntries {
+    let mut entries: KeyEntries = value
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, name)| name.as_str().map(|name| (key.clone(), name.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    entries
+}
+
+fn key_list(title: String, entries: KeyEntries) -> impl IntoView {
+    let total = entries.len();
+    let shown: KeyEntries = entries.into_iter().take(100).collect();
+    view! {
+        <div class="field">
+            <p class="field__label">{title}</p>
+            <dl class="kv">
+                {shown.into_iter().map(|(key, name)| view! {
+                    <dt>{name}</dt>
+                    <dd>{key}</dd>
+                }).collect_view()}
+            </dl>
+            {(total > 100).then(|| view! {
+                <p class="field__help">{format!("…and {} more", total - 100)}</p>
+            })}
+        </div>
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BgrState {
+    app: AppState,
+    name: StoredValue<String>,
+    loading: RwSignal<bool>,
+    load_error: RwSignal<Option<String>>,
+    loaded: RwSignal<bool>,
+    unused: RwSignal<KeyEntries>,
+    used: RwSignal<KeyEntries>,
+    input: RwSignal<String>,
+    busy: RwSignal<bool>,
+    confirm_clear: RwSignal<bool>,
+    activated: RwSignal<KeyEntries>,
+}
+
+impl BgrState {
+    fn load(self) {
+        self.loading.set(true);
+        self.load_error.set(None);
+        leptos::task::spawn_local(async move {
+            let name = self.name.get_value();
+            let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
+            match api::get(&path).await {
+                Ok(value) => {
+                    // { <name>: { UnusedKeys: {key: name}, UsedKeys: {...} } }
+                    let entry = value.get(&name).cloned().unwrap_or(value);
+                    let entry = entry.get("Result").cloned().unwrap_or(entry);
+                    self.unused.set(entries_from_map(entry.get("UnusedKeys")));
+                    self.used.set(entries_from_map(entry.get("UsedKeys")));
+                    self.loaded.set(true);
+                }
+                Err(err) => {
+                    self.loaded.set(false);
+                    self.load_error.set(Some(err.message));
+                }
+            }
+            self.loading.set(false);
+        });
+    }
+
+    fn add(self) {
+        if self.busy.get_untracked() || !self.loaded.get_untracked() {
+            return;
+        }
+        let new_keys = parse_keys(&self.input.get_untracked());
+        if new_keys.is_empty() {
+            self.app.err("No game keys detected".to_string());
+            return;
+        }
+        // The POST replaces the whole queue server-side, so merge
+        // with the currently queued keys instead of wiping them.
+        let mut merged = self.unused.get_untracked();
+        for (key, name) in &new_keys {
+            if !merged.iter().any(|(existing, _)| existing == key) {
+                merged.push((key.clone(), name.clone()));
+            }
+        }
+        let mut map = Map::new();
+        for (key, name) in &merged {
+            map.insert(key.clone(), json!(name));
+        }
+        self.busy.set(true);
+        leptos::task::spawn_local(async move {
+            let name = self.name.get_value();
+            let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
+            let result = api::post(
+                &path,
+                json!({ "gamesToRedeemInBackground": Value::Object(map) }),
+            )
+            .await;
+            self.busy.set(false);
+            match result {
+                Ok(value) => {
+                    // Activated keys come back as a map on some
+                    // servers and as { <name>: true } here; either
+                    // way the submitted keys are the result.
+                    let entry = value.get(&name).cloned().unwrap_or(value);
+                    let entry = entry.get("Result").cloned().unwrap_or(entry);
+                    let returned = entries_from_map(Some(&entry));
+                    self.activated.set(if returned.is_empty() {
+                        new_keys.clone()
+                    } else {
+                        returned
+                    });
+                    self.input.set(String::new());
+                    self.confirm_clear.set(false);
+                    self.app.ok(format!(
+                        "{} {} added to the background redeemer",
+                        new_keys.len(),
+                        if new_keys.len() == 1 { "key" } else { "keys" }
+                    ));
+                    self.load();
+                    self.app.refresh_bots().await;
+                }
+                Err(err) => self.app.err(err.message),
+            }
+        });
+    }
+
+    fn clear(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        leptos::task::spawn_local(async move {
+            let name = self.name.get_value();
+            let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
+            let result = api::del(&path).await;
+            self.busy.set(false);
+            self.confirm_clear.set(false);
+            match result {
+                Ok(_) => {
+                    self.unused.set(Vec::new());
+                    self.used.set(Vec::new());
+                    self.activated.set(Vec::new());
+                    self.app.ok("Background redeemer keys cleared".to_string());
+                    self.load();
+                    self.app.refresh_bots().await;
+                }
+                Err(err) => self.app.err(err.message),
+            }
+        });
+    }
+}
+
+#[component]
+pub fn BgrPage(name: String) -> impl IntoView {
+    let app = use_app();
+    let name_store = StoredValue::new(name.clone());
+    missing_bot_redirect(app, name_store);
+    let state = BgrState {
+        app,
+        name: name_store,
+        loading: RwSignal::new(true),
+        load_error: RwSignal::new(None),
+        loaded: RwSignal::new(false),
+        unused: RwSignal::new(Vec::new()),
+        used: RwSignal::new(Vec::new()),
+        input: RwSignal::new(String::new()),
+        busy: RwSignal::new(false),
+        confirm_clear: RwSignal::new(false),
+        activated: RwSignal::new(Vec::new()),
+    };
+    state.load();
+
+    let title = Memo::new(move |_| {
+        app.bot(&name_store.get_value())
+            .map(|bot| display_name(app, &bot))
+            .unwrap_or_else(|| name_store.get_value())
+    });
+    let queue_note = Memo::new(move |_| {
+        app.bot(&name_store.get_value()).and_then(|bot| {
+            (bot.bgr_count != 0).then(|| {
+                let text = if bot.bgr_count == 1 {
+                    "There is 1 game remaining in the background queue.".to_string()
+                } else {
+                    format!(
+                        "There are {} games remaining in the background queue.",
+                        bot.bgr_count
+                    )
+                };
+                if bot.connected {
+                    format!("{text}..")
+                } else {
+                    text
+                }
+            })
+        })
+    });
+
+    let close = Callback::new(move |_| {
+        if !state.input.get_untracked().trim().is_empty()
+            && !confirm_dialog("Discard the keys you pasted?")
+        {
+            return;
+        }
+        app.navigate(Route::Bot(name_store.get_value()));
+    });
+
+    view! {
+        <ui::Modal wide=false on_close=close>
+            <div class="modal-form">
+                <h3 title=name.clone()>{move || title.get()}</h3>
+                <p class="modal-form__sub">"Background redeemer"</p>
+
+                {move || state.loading.get().then(|| view! {
+                    <div class="guard-wait">{ui::icon("spinner")}</div>
+                })}
+                {move || state.load_error.get().map(|message| view! {
+                    <p class="field__error" role="alert">{message}</p>
+                    <div class="modal-form__actions">
+                        <button type="button" class="button button--ghost"
+                            on:click=move |_| state.load()>
+                            "Retry"
+                        </button>
+                    </div>
+                })}
+                {move || queue_note.get().map(|note| view! {
+                    <p class="field__help">{note}</p>
+                })}
+
+                {move || {
+                    let unused = state.unused.get();
+                    (!unused.is_empty()).then(|| {
+                        key_list(
+                            format!("{} unused", unused.len()),
+                            unused,
+                        )
+                    })
+                }}
+                {move || {
+                    let used = state.used.get();
+                    (!used.is_empty()).then(|| {
+                        key_list(format!("{} used", used.len()), used)
+                    })
+                }}
+                {move || {
+                    let activated = state.activated.get();
+                    (!activated.is_empty()).then(|| {
+                        key_list(
+                            format!(
+                                "The following {} successfully added to BGR",
+                                if activated.len() == 1 {
+                                    "key was".to_string()
+                                } else {
+                                    format!("{} keys were", activated.len())
+                                }
+                            ),
+                            activated,
+                        )
+                    })
+                }}
+
+                <div class="field">
+                    <label class="field__label">"Add keys"</label>
+                    <textarea class="textarea" spellcheck="false" autofocus=true
+                        aria-label="Background redeemer keys"
+                        placeholder="Insert your keys here\n\nExample:\nAAAAA-BBBBB-CCCC0\nAAAAA-BBBBB-CCCC1\n\nYou can tag the keys with game names:\nAAAAA-BBBBB-CCCC2\tTurbo Pug\nAAAAA-BBBBB-CCCC3\tBad Rats"
+                        prop:value=move || state.input.get()
+                        on:input=move |ev| state.input.set(event_target_value(&ev))>
+                    </textarea>
+                    {move || {
+                        let text = state.input.get();
+                        if text.trim().is_empty() {
+                            None
+                        } else {
+                            let count = parse_keys(&text).len();
+                            Some(view! {
+                                <p class="field__help">
+                                    {if count == 0 {
+                                        "No game keys detected".to_string()
+                                    } else if count == 1 {
+                                        "1 key detected".to_string()
+                                    } else {
+                                        format!("{count} keys detected")
+                                    }}
+                                </p>
+                            })
+                        }
+                    }}
+                </div>
+
+                {move || state.confirm_clear.get().then(|| view! {
+                    <div class="field">
+                        <p class="field__label">
+                            "Do you want to reset your key files? This clears \
+                             used and unused keys."
+                        </p>
+                        <div class="modal-form__actions">
+                            <button type="button" class="button"
+                                disabled=move || state.busy.get()
+                                on:click=move |_| state.confirm_clear.set(false)>
+                                "Cancel"
+                            </button>
+                            <button type="button" class="button button--danger"
+                                disabled=move || state.busy.get()
+                                on:click=move |_| state.clear()>
+                                {move || if state.busy.get() {
+                                    "Resetting…"
+                                } else {
+                                    "Reset"
+                                }}
+                            </button>
+                        </div>
+                    </div>
+                })}
+
+                <div class="modal-form__actions">
+                    <button type="button" class="button button--ghost"
+                        disabled=move || {
+                            state.busy.get()
+                                || state.loading.get()
+                                || (state.unused.get().is_empty()
+                                    && state.used.get().is_empty())
+                        }
+                        on:click=move |_| state.confirm_clear.set(true)>
+                        "Reset keys"
+                    </button>
+                    <button type="button" class="button button--ghost"
+                        on:click=move |_| close.run(())>
+                        "Back"
+                    </button>
+                    <button type="button" class="button"
+                        disabled=move || {
+                            state.busy.get()
+                                || state.loading.get()
+                                || !state.loaded.get()
+                                || parse_keys(&state.input.get()).is_empty()
+                        }
+                        on:click=move |_| state.add()>
+                        {move || if state.busy.get() {
+                            "Adding…"
+                        } else {
+                            "Add keys"
+                        }}
+                    </button>
+                </div>
+            </div>
+        </ui::Modal>
+    }
+}

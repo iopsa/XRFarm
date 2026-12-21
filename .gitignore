@@ -4,3 +4,5 @@ config/*.json
 *.db
 /panel/node_modules
 /panel/dist
+/panel-rust/dist
+/panel-rust/target

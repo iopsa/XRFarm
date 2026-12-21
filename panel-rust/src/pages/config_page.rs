@@ -1,0 +1,923 @@
+//! Merged Configuration page: XRF global config, IP bans and UI
+//! config as stacked sections with pill tabs scrolling between them
+//! and one floating Save (UI settings + XRF config; bans act
+//! immediately). Theme dark/light and the accent picker apply
+//! instantly, like the Vue panel.
+
+use crate::api;
+use crate::pages::config_editor::{
+    download_config, global_categories, load_schema, merge_config_changes, normalize_model,
+    scroll_to_id, strip_for_post, validate_model, Category, ConfigEditor, FieldSchema, SchemaKind,
+    Toggle,
+};
+use crate::state::{storage_get, storage_set, use_app};
+use crate::ui::{icon, magnetic, magnetic_reset};
+use leptos::prelude::*;
+use serde_json::{json, Map, Value};
+
+/// UI preferences: (settings key, localStorage key, default). Same
+/// keys/defaults as the Vue panel's SETTING_DEFS so switching panels
+/// keeps every preference. `selectedBots` is deliberately not edited
+/// here; it is preserved untouched in the settings map.
+fn setting_defs() -> Vec<(&'static str, &'static str, Value)> {
+    vec![
+        ("defaultView", "settings:default-view", json!("bots")),
+        (
+            "notificationPosition",
+            "settings:notification-position",
+            json!("rightBottom"),
+        ),
+        ("nicknames", "settings:nicknames", json!(false)),
+        ("gameName", "settings:game-name", json!(false)),
+        (
+            "displayCategories",
+            "settings:display-categories",
+            json!(true),
+        ),
+        ("timestamps", "settings:timestamps", json!(false)),
+        ("tooltipDelay", "settings:tooltip-delay", json!(0)),
+        (
+            "orderDisabledBotsLast",
+            "settings:orderDisabledBotsLast",
+            json!(false),
+        ),
+        ("previousAmount", "settings:previousAmount", json!(50)),
+        ("logInformation", "settings:logInformation", json!(13)),
+        ("logTimestamp", "settings:logTimestamp", json!("timeOnlyEu")),
+        (
+            "orderBotsNumeric",
+            "settings:orderBotsNumeric",
+            json!(false),
+        ),
+    ]
+}
+
+fn ui_schema() -> Vec<FieldSchema> {
+    let text = |pairs: &[(&str, &str)]| -> Vec<(String, Value)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), json!(value)))
+            .collect()
+    };
+    vec![
+        FieldSchema::enumeration(
+            "defaultView",
+            "Default page",
+            "Decide which page XRF should open by default.",
+            text(&[
+                ("Bots", "bots"),
+                ("Commands", "commands"),
+                ("Log", "log"),
+                ("Config", "config"),
+                ("Mass Editor", "mass-editor"),
+                ("Last visited page", "_last-visited-page"),
+            ]),
+            json!("bots"),
+        ),
+        FieldSchema::enumeration(
+            "notificationPosition",
+            "Notification position",
+            "Decide where you want notifications to be displayed.",
+            text(&[
+                ("Left top", "leftTop"),
+                ("Left bottom", "leftBottom"),
+                ("Right top", "rightTop"),
+                ("Right bottom", "rightBottom"),
+                ("Center top", "centerTop"),
+                ("Center bottom", "centerBottom"),
+            ]),
+            json!("rightBottom"),
+        ),
+        FieldSchema::boolean(
+            "displayCategories",
+            "Display categories",
+            "Decide if you want config properties to be categorized.",
+            true,
+        ),
+        FieldSchema::enumeration(
+            "tooltipDelay",
+            "Tooltip delay",
+            "Select how fast you want tooltips to be shown.",
+            vec![
+                ("Instant".to_string(), json!(0)),
+                ("Delayed (800ms)".to_string(), json!(800)),
+                ("Hide tooltips".to_string(), json!(600_000)),
+            ],
+            json!(800),
+        ),
+        FieldSchema::boolean(
+            "nicknames",
+            "Nicknames",
+            "Display Steam nicknames (if available) instead of bot names.",
+            false,
+        ),
+        FieldSchema::boolean(
+            "gameName",
+            "Game names only",
+            "Only show game names (hide game banner).",
+            false,
+        ),
+        FieldSchema::boolean(
+            "orderBotsNumeric",
+            "Order bots numeric",
+            "Arrange bots numerically instead of alphabetically on the Bots page and in Mass Editor.",
+            false,
+        ),
+        FieldSchema::boolean(
+            "orderDisabledBotsLast",
+            "Order disabled bots last",
+            "Order disabled bots last on the Bots page and in Mass Editor.",
+            false,
+        ),
+        FieldSchema::boolean(
+            "timestamps",
+            "Timestamps",
+            "Show timestamps in terminal.",
+            false,
+        ),
+        FieldSchema::enumeration(
+            "previousAmount",
+            "Amount of previous lines",
+            "How many older log lines are loaded each time you open the Log page.",
+            vec![
+                ("25".to_string(), json!(25)),
+                ("50".to_string(), json!(50)),
+                ("75".to_string(), json!(75)),
+                ("100".to_string(), json!(100)),
+            ],
+            json!(50),
+        ),
+        FieldSchema::flag(
+            "logInformation",
+            "Log information",
+            "Select which logging information you want to be shown.",
+            vec![
+                ("None".to_string(), 0),
+                ("Time".to_string(), 1),
+                ("Process".to_string(), 2),
+                ("Level".to_string(), 4),
+                ("Logger".to_string(), 8),
+                ("All".to_string(), 15),
+            ],
+            13,
+        ),
+        FieldSchema::enumeration(
+            "logTimestamp",
+            "Timestamp format",
+            "Select how the timestamp should be formatted.",
+            text(&[
+                ("HH:MM:SS", "timeOnlyEu"),
+                ("Display time in your locale format", "timeOnlyLocale"),
+                ("HH:MM:SS PM/AM", "timeOnlyUs"),
+                ("DD.MM.YY HH:MM:SS", "timeDateEu"),
+                ("Display date and time in your locale format", "timeDateLocale"),
+                ("MM/DD/YY HH:MM:SS PM/AM", "timeDateUs"),
+            ]),
+            json!("timeOnlyEu"),
+        ),
+    ]
+}
+
+fn ui_categories() -> Vec<Category> {
+    let cat = |name: &str, description: &str, fields: &[&str]| Category {
+        name: name.to_string(),
+        description: description.to_string(),
+        fields: fields.iter().map(|f| f.to_string()).collect(),
+    };
+    vec![
+        cat(
+            "General",
+            "Panel-wide behaviour and tooltips.",
+            &[
+                "defaultView",
+                "notificationPosition",
+                "displayCategories",
+                "tooltipDelay",
+            ],
+        ),
+        cat(
+            "Bots",
+            "How bot cards are labelled and ordered.",
+            &[
+                "nicknames",
+                "gameName",
+                "orderBotsNumeric",
+                "orderDisabledBotsLast",
+            ],
+        ),
+        cat("Commands", "The console and its replies.", &["timestamps"]),
+        cat(
+            "Log",
+            "What the log page shows.",
+            &["previousAmount", "logInformation", "logTimestamp"],
+        ),
+    ]
+}
+
+/// Initial UI model: server-synced settings map first, then the
+/// per-key localStorage copies, then defaults. (The foundation does
+/// not hydrate `app.settings` from localStorage at startup, so the
+/// local copies are read here directly.)
+fn initial_ui_model(app: crate::state::AppState) -> Value {
+    let mut object = Map::new();
+    for (key, storage_key, default) in setting_defs() {
+        let mut value = app
+            .settings
+            .with_untracked(|settings| settings.get(key).cloned())
+            .or_else(|| storage_get(storage_key))
+            .filter(|value| {
+                // Only trust a stored value of the default's type.
+                std::mem::discriminant(value) == std::mem::discriminant(&default)
+            })
+            .unwrap_or(default);
+        if key == "defaultView" && matches!(value.as_str(), Some("xrf-config") | Some("ui-config"))
+        {
+            value = json!("config");
+        }
+        object.insert(key.to_string(), value);
+    }
+    Value::Object(object)
+}
+
+const ACCENT_SWATCHES: [(&str, &str); 8] = [
+    ("Orange", "#e86a2c"),
+    ("Green", "#22c55e"),
+    ("Blue", "#3b82f6"),
+    ("Purple", "#8b5cf6"),
+    ("Pink", "#ec4899"),
+    ("Red", "#ef4444"),
+    ("Teal", "#14b8a6"),
+    ("Gold", "#d97706"),
+];
+
+#[component]
+pub fn ConfigPage() -> impl IntoView {
+    let app = use_app();
+
+    // XRF global config section.
+    let xrf_model = RwSignal::new(Value::Object(Map::new()));
+    let xrf_snapshot = RwSignal::new(Value::Null);
+    let xrf_schema = RwSignal::new(Vec::<FieldSchema>::new());
+    let xrf_categories = RwSignal::new(Vec::<Category>::new());
+    let xrf_loading = RwSignal::new(true);
+    let xrf_error = RwSignal::new(String::new());
+    let xrf_loaded = RwSignal::new(false);
+    let xrf_editor_key = RwSignal::new(0u64);
+    let xrf_load_key = RwSignal::new(0u64);
+    let xrf_conflict = RwSignal::new(false);
+
+    // UI settings section.
+    let ui_model = RwSignal::new(initial_ui_model(app));
+    let ui_snapshot = RwSignal::new(ui_model.get_untracked());
+    let display_categories = ui_model
+        .get_untracked()
+        .get("displayCategories")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    // IP bans section.
+    let bans = RwSignal::new(Vec::<String>::new());
+    let bans_loading = RwSignal::new(true);
+    let bans_visible = RwSignal::new(100usize);
+    let bans_removing = RwSignal::new(Option::<String>::None);
+    let bans_confirm_all = RwSignal::new(false);
+
+    let saving = RwSignal::new(false);
+    let active_tab = RwSignal::new("config-section-xrf".to_string());
+
+    let dirty = move || {
+        (xrf_loaded.get() && xrf_model.get() != xrf_snapshot.get())
+            || ui_model.get() != ui_snapshot.get()
+    };
+
+    Effect::new(move |_| {
+        let _ = xrf_load_key.get();
+        xrf_loading.set(true);
+        xrf_loaded.set(false);
+        xrf_error.set(String::new());
+        xrf_conflict.set(false);
+        leptos::task::spawn_local(async move {
+            let schema_result = load_schema(SchemaKind::Global).await;
+            let config_result = api::get("xrf").await;
+            match (schema_result, config_result) {
+                (Ok(mut fields), Ok(response)) => {
+                    let mut config = response
+                        .get("GlobalConfig")
+                        .filter(|config| config.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    normalize_model(&mut config, &fields);
+                    if display_categories {
+                        xrf_categories.set(global_categories());
+                    } else {
+                        fields.sort_by(|a, b| a.param_name.cmp(&b.param_name));
+                        xrf_categories.set(Vec::new());
+                    }
+                    xrf_schema.set(fields);
+                    xrf_snapshot.set(config.clone());
+                    xrf_model.set(config);
+                    xrf_editor_key.update(|key| *key += 1);
+                    xrf_loaded.set(true);
+                }
+                (Err(message), _) => {
+                    xrf_error.set(message.clone());
+                    app.err(message);
+                }
+                (_, Err(err)) => {
+                    xrf_error.set(err.message.clone());
+                    app.err(err.message);
+                }
+            }
+            xrf_loading.set(false);
+        });
+    });
+
+    let refresh_bans = move || {
+        bans_loading.set(true);
+        leptos::task::spawn_local(async move {
+            match api::get("ipc/bans").await {
+                Ok(response) => {
+                    let list = response
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    bans.set(list);
+                }
+                Err(err) => app.err(err.message),
+            }
+            bans_loading.set(false);
+        });
+    };
+    refresh_bans();
+
+    let remove_ban = move |ip: Option<String>| {
+        if bans_removing.get_untracked().is_some() {
+            return;
+        }
+        bans_removing.set(Some(ip.clone().unwrap_or_default()));
+        leptos::task::spawn_local(async move {
+            let path = match &ip {
+                Some(ip) => format!("ipc/bans/{}", api::encode(ip)),
+                None => "ipc/bans".to_string(),
+            };
+            match api::del(&path).await {
+                Ok(_) => {
+                    app.ok(match &ip {
+                        Some(ip) => format!("Removed banned IP: {ip}"),
+                        None => "Removed all banned IPs".to_string(),
+                    });
+                    bans_confirm_all.set(false);
+                    refresh_bans();
+                }
+                Err(err) => app.err(err.message),
+            }
+            bans_removing.set(None);
+        });
+    };
+
+    let apply_ui_settings = move || {
+        let model = ui_model.get_untracked();
+        // Timestamp first so cross-tab/server sync sees the new
+        // updated-at with the values, not after them.
+        storage_set("settings:updated-at", &json!(js_sys::Date::now()));
+        for (key, storage_key, default) in setting_defs() {
+            let value = model.get(key).cloned().unwrap_or(default);
+            storage_set(storage_key, &value);
+            app.settings.update(|settings| {
+                settings.insert(key.to_string(), value);
+            });
+        }
+        // Preserve settings this page does not edit (selectedBots)
+        // in the posted snapshot even if the foundation never
+        // hydrated them into app.settings.
+        if app
+            .settings
+            .with_untracked(|settings| !settings.contains_key("selectedBots"))
+        {
+            if let Some(selected) = storage_get("settings:selected-bots") {
+                app.settings.update(|settings| {
+                    settings.insert("selectedBots".to_string(), selected);
+                });
+            }
+        }
+        app.post_preferences();
+        ui_snapshot.set(model);
+    };
+
+    let on_save = move |_| {
+        if saving.get_untracked() {
+            return;
+        }
+        // UI settings first (silent, local); the XRF save below may
+        // restart the app, which then also picks the UI settings up.
+        apply_ui_settings();
+
+        if !xrf_loaded.get_untracked() {
+            app.ok("Settings saved!");
+            if !xrf_error.get_untracked().is_empty() {
+                app.err("XRF config was not saved because it failed to load.");
+            }
+            return;
+        }
+        let mut ours = xrf_model.get_untracked();
+        if ours == xrf_snapshot.get_untracked() {
+            app.ok("Settings saved!");
+            return;
+        }
+        let errors = validate_model(&ours, &xrf_schema.get_untracked());
+        if !errors.is_empty() {
+            app.err(format!(
+                "Some values are invalid. Fix the highlighted fields and try again. ({})",
+                errors.join("; ")
+            ));
+            return;
+        }
+
+        saving.set(true);
+        leptos::task::spawn_local(async move {
+            let outcome = save_global(
+                app,
+                &mut ours,
+                xrf_model,
+                xrf_snapshot,
+                xrf_schema,
+                xrf_editor_key,
+            )
+            .await;
+            saving.set(false);
+            match outcome {
+                GlobalOutcome::NoChanges => app.ok("Settings saved!"),
+                GlobalOutcome::Conflict(fields) => {
+                    app.err(format!(
+                        "XRF config was changed elsewhere ({}). Reload it to see the current values; your XRF edits will be discarded. UI settings were saved.",
+                        fields.join(", ")
+                    ));
+                    xrf_conflict.set(true);
+                }
+                GlobalOutcome::Saved { password_changed } => {
+                    xrf_snapshot.set(ours.clone());
+                    app.refresh_xrf().await;
+                    app.ok(if password_changed {
+                        "Settings and XRF config saved! The new IPC password is active now. Some other changes may need a restart to apply."
+                    } else {
+                        "Settings and XRF config saved! Some changes may need a restart to apply."
+                    });
+                }
+                GlobalOutcome::Failed(message) => {
+                    app.err(format!("XRF config was not saved: {message}"));
+                }
+            }
+        });
+    };
+
+    let tabs: Vec<(&str, &str)> = vec![
+        ("config-section-xrf", "XRF Config"),
+        ("config-section-bans", "IP Bans"),
+        ("config-section-ui", "UI Config"),
+    ];
+
+    view! {
+        <div class="content">
+            <main class="main-container">
+                <div class="page">
+                    <h1 class="page__title">"Configuration"</h1>
+                    <p class="page__subtitle">
+                        "Global settings for the farm. Changes apply when you save."
+                        {move || dirty().then(|| view! {
+                            <span style="color:var(--accent-text);font-weight:700">
+                                " ● Unsaved changes"
+                            </span>
+                        })}
+                    </p>
+
+                    <nav class="tabs" aria-label="Sections">
+                        {tabs.into_iter().map(|(id, label)| {
+                            let id_click = id.to_string();
+                            let id_class = id.to_string();
+                            view! {
+                                <button
+                                    type="button"
+                                    class=move || if active_tab.get() == id_class {
+                                        "active"
+                                    } else {
+                                        ""
+                                    }
+                                    on:click=move |_| {
+                                        active_tab.set(id_click.clone());
+                                        scroll_to_id(&id_click);
+                                    }
+                                >
+                                    {label}
+                                </button>
+                            }
+                        }).collect_view()}
+                    </nav>
+
+                    <section
+                        id="config-section-xrf"
+                        aria-label="XRF Config"
+                        style="scroll-margin-top:8.5rem"
+                    >
+                        <p class="page__subtitle">
+                            "Saving the XRF config may restart XRFarm for some changes. "
+                            "A new IPC password takes effect immediately, without a restart."
+                        </p>
+                        {move || if xrf_loading.get() {
+                            view! {
+                                <p class="empty-note">{icon("spinner")}" Loading…"</p>
+                            }.into_any()
+                        } else if !xrf_error.get().is_empty() {
+                            view! {
+                                <div class="card">
+                                    <p class="empty-note">
+                                        {format!(
+                                            "Could not load this config: {}",
+                                            xrf_error.get()
+                                        )}
+                                    </p>
+                                    <div style="text-align:center">
+                                        <button
+                                            type="button"
+                                            class="button"
+                                            on:click=move |_| {
+                                                xrf_load_key.update(|key| *key += 1)
+                                            }
+                                        >
+                                            "Retry"
+                                        </button>
+                                    </div>
+                                </div>
+                            }.into_any()
+                        } else {
+                            view! {
+                                {move || xrf_conflict.get().then(|| view! {
+                                    <div class="card" role="alertdialog" aria-label="Config conflict">
+                                        <p style="margin:0 0 1em">
+                                            "The XRF config changed elsewhere. Reload it and discard your XRF edits?"
+                                        </p>
+                                        <div style="display:flex;gap:.6rem;justify-content:flex-end">
+                                            <button
+                                                type="button"
+                                                class="button button--ghost"
+                                                on:click=move |_| xrf_conflict.set(false)
+                                            >
+                                                "Keep editing"
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="button button--danger"
+                                                on:click=move |_| {
+                                                    xrf_load_key.update(|key| *key += 1)
+                                                }
+                                            >
+                                                "Reload"
+                                            </button>
+                                        </div>
+                                    </div>
+                                })}
+                                {move || {
+                                    let _key = xrf_editor_key.get();
+                                    view! {
+                                        <ConfigEditor
+                                            model=xrf_model
+                                            schema=xrf_schema.get_untracked()
+                                            categories=xrf_categories.get_untracked()
+                                            id_prefix="xrf"
+                                            on_change=None
+                                        />
+                                    }
+                                }}
+                                <div style="text-align:center;margin:1em 0">
+                                    <button
+                                        type="button"
+                                        class="button button--ghost"
+                                        disabled=move || !xrf_loaded.get()
+                                        on:click=move |_| {
+                                            download_config(&xrf_model.get_untracked(), "XRF")
+                                        }
+                                    >
+                                        {icon("download")}" Download raw config file"
+                                    </button>
+                                </div>
+                            }.into_any()
+                        }}
+                    </section>
+
+                    <section
+                        id="config-section-bans"
+                        aria-label="IP Bans"
+                        style="scroll-margin-top:8.5rem"
+                    >
+                        <div class="card">
+                            <h3 class="card__title">"IP Bans"</h3>
+                            <p class="card__desc">"IP addresses blocked from the panel"</p>
+                            <div style="display:flex;gap:.6rem;justify-content:center;margin-bottom:1em;flex-wrap:wrap">
+                                <button
+                                    type="button"
+                                    class="button button--ghost button--small"
+                                    disabled=move || bans_loading.get()
+                                    on:click=move |_| refresh_bans()
+                                >
+                                    {move || if bans_loading.get() {
+                                        view! { <span>{icon("spinner")}</span> }.into_any()
+                                    } else {
+                                        view! { <span>"Refresh"</span> }.into_any()
+                                    }}
+                                </button>
+                                {move || (!bans.get().is_empty()).then(|| {
+                                    if bans_confirm_all.get() {
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="button button--danger button--small"
+                                                disabled=move || bans_removing.get().is_some()
+                                                on:click=move |_| remove_ban(None)
+                                            >
+                                                {format!(
+                                                    "Confirm: remove all {} banned IPs?",
+                                                    bans.get_untracked().len()
+                                                )}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="button button--ghost button--small"
+                                                on:click=move |_| bans_confirm_all.set(false)
+                                            >
+                                                "Cancel"
+                                            </button>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="button button--small"
+                                                on:click=move |_| bans_confirm_all.set(true)
+                                            >
+                                                "Remove all bans"
+                                            </button>
+                                        }.into_any()
+                                    }
+                                })}
+                            </div>
+                            {move || if bans_loading.get() && bans.get().is_empty() {
+                                view! {
+                                    <p class="empty-note">{icon("spinner")}" Loading…"</p>
+                                }.into_any()
+                            } else if bans.get().is_empty() {
+                                view! {
+                                    <p class="empty-note">"✓ No banned IPs to show"</p>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <div>
+                                        {move || bans.get().into_iter()
+                                            .take(bans_visible.get())
+                                            .map(|ip| {
+                                                let ip_remove = ip.clone();
+                                                let ip_busy = ip.clone();
+                                                view! {
+                                                    <div class="ban-row">
+                                                        <span style="font-weight:600">{ip}</span>
+                                                        <button
+                                                            type="button"
+                                                            class="button button--ghost button--small"
+                                                            aria-label="Remove ban"
+                                                            disabled=move || bans_removing.get().is_some()
+                                                            on:click=move |_| {
+                                                                remove_ban(Some(ip_remove.clone()))
+                                                            }
+                                                        >
+                                                            {move || if bans_removing.get().as_deref()
+                                                                == Some(ip_busy.as_str())
+                                                            {
+                                                                view! { <span>{icon("spinner")}</span> }
+                                                                    .into_any()
+                                                            } else {
+                                                                view! { <span>{icon("trash")}</span> }
+                                                                    .into_any()
+                                                            }}
+                                                        </button>
+                                                    </div>
+                                                }
+                                            }).collect_view()}
+                                        {move || (bans.get().len() > bans_visible.get()).then(|| view! {
+                                            <div style="text-align:center;margin-top:1em">
+                                                <button
+                                                    type="button"
+                                                    class="button button--ghost"
+                                                    on:click=move |_| {
+                                                        bans_visible.update(|limit| *limit += 100)
+                                                    }
+                                                >
+                                                    {format!(
+                                                        "Show {} more",
+                                                        bans.get_untracked().len()
+                                                            - bans_visible.get_untracked()
+                                                    )}
+                                                </button>
+                                            </div>
+                                        })}
+                                    </div>
+                                }.into_any()
+                            }}
+                        </div>
+                    </section>
+
+                    <section
+                        id="config-section-ui"
+                        aria-label="UI Config"
+                        style="scroll-margin-top:8.5rem"
+                    >
+                        <div class="card">
+                            <h3 class="card__title">"Theme"</h3>
+                            <p class="card__desc">
+                                "Accent color for glows, highlights and effects. "
+                                "The logo stays orange and the online status stays green."
+                            </p>
+                            <div class="field">
+                                <span class="field__label">"Dark mode"</span>
+                                <Toggle
+                                    checked=Signal::derive(move || app.dark.get())
+                                    label="Dark mode"
+                                    on_toggle=Callback::new(move |dark: bool| app.set_dark(dark))
+                                />
+                            </div>
+                            <div class="field">
+                                <span class="field__label">"Accent"</span>
+                                <div class="swatches">
+                                    {ACCENT_SWATCHES.into_iter().map(|(name, hex)| {
+                                        view! {
+                                            <button
+                                                type="button"
+                                                title=name
+                                                aria-label=name
+                                                aria-pressed=move || {
+                                                    if app.accent.get().eq_ignore_ascii_case(hex) {
+                                                        "true"
+                                                    } else {
+                                                        "false"
+                                                    }
+                                                }
+                                                class=move || if app.accent.get()
+                                                    .eq_ignore_ascii_case(hex)
+                                                {
+                                                    "swatch swatch--active"
+                                                } else {
+                                                    "swatch"
+                                                }
+                                                style=format!(
+                                                    "background:{hex};color:#fff;font-weight:800"
+                                                )
+                                                on:click=move |_| app.set_accent(hex.to_string())
+                                            >
+                                                {move || app.accent.get()
+                                                    .eq_ignore_ascii_case(hex)
+                                                    .then(|| "✔")}
+                                            </button>
+                                        }
+                                    }).collect_view()}
+                                    <label
+                                        style="align-items:center;cursor:pointer;display:flex;font-size:.9em;font-weight:600;gap:.6rem"
+                                    >
+                                        <input
+                                            type="color"
+                                            style="background:none;border:0;cursor:pointer;height:40px;padding:0;width:40px"
+                                            prop:value=move || app.accent.get()
+                                            on:input=move |ev| {
+                                                app.set_accent(event_target_value(&ev))
+                                            }
+                                        />
+                                        "Custom"
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <ConfigEditor
+                            model=ui_model
+                            schema=ui_schema()
+                            categories=if display_categories {
+                                ui_categories()
+                            } else {
+                                Vec::new()
+                            }
+                            id_prefix="ui"
+                            on_change=None
+                        />
+                    </section>
+                </div>
+            </main>
+
+            <button
+                type="button"
+                class="button floating-save"
+                data-magnetic-base="translateX(-50%)"
+                disabled=move || saving.get()
+                on:pointermove=move |ev| magnetic(&ev)
+                on:pointerleave=move |ev| magnetic_reset(&ev)
+                on:click=on_save
+            >
+                {move || if saving.get() {
+                    view! { <span>{icon("spinner")}</span> }.into_any()
+                } else {
+                    view! { <span>"Save"</span> }.into_any()
+                }}
+            </button>
+        </div>
+    }
+}
+
+enum GlobalOutcome {
+    NoChanges,
+    Conflict(Vec<String>),
+    Saved { password_changed: bool },
+    Failed(String),
+}
+
+/// Fetch-current, three-way merge on conflict, post the global
+/// config. A newly typed IPC password takes effect on the server as
+/// soon as the save lands, so the in-memory panel password is
+/// updated to match instead of logging the user out.
+async fn save_global(
+    app: crate::state::AppState,
+    ours: &mut Value,
+    model: RwSignal<Value>,
+    snapshot: RwSignal<Value>,
+    schema: RwSignal<Vec<FieldSchema>>,
+    editor_key: RwSignal<u64>,
+) -> GlobalOutcome {
+    let current_response = match api::get("xrf").await {
+        Ok(response) => response,
+        Err(err) => return GlobalOutcome::Failed(err.message),
+    };
+    let mut current = current_response
+        .get("GlobalConfig")
+        .filter(|config| config.is_object())
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    normalize_model(&mut current, &schema.get_untracked());
+
+    if *ours == current {
+        return GlobalOutcome::NoChanges;
+    }
+    let base = snapshot.get_untracked();
+    if base != current {
+        let (merged, conflicts) = merge_config_changes(&base, ours, &current);
+        if !conflicts.is_empty() {
+            return GlobalOutcome::Conflict(conflicts);
+        }
+        *ours = merged;
+        model.set(ours.clone());
+        editor_key.update(|key| *key += 1);
+        app.ok("XRF config changed elsewhere; your edits were merged in.");
+        if *ours == current {
+            return GlobalOutcome::NoChanges;
+        }
+    }
+
+    // An invalid LicenseID already in the file is hidden from the
+    // editor and must not block every save invisibly: drop the
+    // unchanged invalid value from the post (server regenerates /
+    // ignores it), mirroring the Vue panel.
+    let mut posted = strip_for_post(ours);
+    if let Some(object) = posted.as_object_mut() {
+        let invalid_license = object
+            .get("LicenseID")
+            .and_then(Value::as_str)
+            .map(|license| {
+                let hex: String = license.chars().filter(|c| *c != '-').collect();
+                !(hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+            })
+            .unwrap_or(false);
+        if invalid_license {
+            if object.get("LicenseID") == current.get("LicenseID") {
+                object.remove("LicenseID");
+            } else {
+                return GlobalOutcome::Failed(
+                    "LicenseID is not a valid GUID; the config was not saved.".to_string(),
+                );
+            }
+        }
+    }
+
+    let new_password = ours
+        .get("IPCPassword")
+        .and_then(Value::as_str)
+        .filter(|password| !password.is_empty())
+        .filter(|password| Some(*password) != base.get("IPCPassword").and_then(Value::as_str))
+        .map(str::to_string);
+
+    if let Err(err) = api::post("xrf", json!({ "globalConfig": posted })).await {
+        return GlobalOutcome::Failed(err.message);
+    }
+    let password_changed = new_password.is_some();
+    if let Some(password) = new_password {
+        api::set_password(Some(password));
+    }
+    GlobalOutcome::Saved { password_changed }
+}

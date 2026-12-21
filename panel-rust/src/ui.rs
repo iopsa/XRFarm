@@ -1,0 +1,374 @@
+//! Shared chrome: header pills, footer pills, toasts, modal shell,
+//! icons, and the panel effects (dot-grid spotlight, count-up,
+//! magnetic buttons). Original code; design values match the
+//! current panel.
+
+use crate::model::humanize_uptime;
+use crate::state::{use_app, Route};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+
+/// Stroke icon set (own paths, FontAwesome stand-ins).
+pub fn icon(name: &str) -> impl IntoView {
+    let inner = match name {
+        "console" => r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M12.5 15H17"/>"#,
+        "log" => r#"<path d="M6 3h9l4 4v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5M8.5 13h7M8.5 17h5"/>"#,
+        "bots" => r#"<rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 8V4"/><circle cx="12" cy="4" r="1.4"/><circle cx="9" cy="13" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="13" r="1" fill="currentColor" stroke="none"/><path d="M9.5 16.5h5"/>"#,
+        "config" => r#"<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/>"#,
+        "mass" => r#"<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><path d="M17 13v8M13 17h8"/>"#,
+        "wrench" => r#"<path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7Z"/>"#,
+        "key" => r#"<circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16 7l3 3M13.5 9.5l2.5 2.5"/>"#,
+        "pause" => r#"<path d="M9 5v14M15 5v14"/>"#,
+        "play" => r#"<path d="M7 4.5v15l13-7.5Z"/>"#,
+        "rocket" => r#"<path d="M12 15c5-3.5 7-8.5 7-12-3.5 0-8.5 2-12 7l-2.5-.5L6 12l-1.5 2.5L7 13c1.2 1.2 3 2 5 2Z"/><circle cx="14.5" cy="9.5" r="1.8"/><path d="M7 13c-1.5 1-2.5 3-3 5 2-.5 4-1.5 5-3"/>"#,
+        "hand" => r#"<path d="M8 11V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-6a1.5 1.5 0 0 1 3 0v7m0-4a1.5 1.5 0 0 1 3 0v5a7 7 0 0 1-7 7h-1c-2.8 0-4.5-1.2-6-3.5L4 13c-.6-1 .8-2.2 1.8-1.4L8 13"/>"#,
+        "trash" => r#"<path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v6M14 11v6"/>"#,
+        "gamepad" => r#"<rect x="2.5" y="7" width="19" height="11" rx="5.5"/><path d="M7.5 10.5v4M5.5 12.5h4"/><circle cx="16" cy="11" r=".6" fill="currentColor"/><circle cx="18.5" cy="14" r=".6" fill="currentColor"/>"#,
+        "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>"#,
+        "clone" => r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#,
+        "copy" => r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#,
+        "sun" => r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>"#,
+        "moon" => r#"<path d="M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5Z"/>"#,
+        "angle-down" => r#"<path d="m5 9 7 7 7-7"/>"#,
+        "spinner" => r#"<path d="M12 3a9 9 0 1 0 9 9"/>"#,
+        "check" => r#"<path d="m4 12.5 5 5L20 6.5"/>"#,
+        "eye" => r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>"#,
+        "eye-off" => r#"<path d="M4 4l16 16M9.9 6.2A9.6 9.6 0 0 1 12 6c6 0 9.5 6 9.5 6a17 17 0 0 1-3 3.7M6.6 7.6A16.4 16.4 0 0 0 2.5 12S6 18 12 18c1.5 0 2.9-.4 4.1-1"/>"#,
+        "download" => r#"<path d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4 19h16"/>"#,
+        "ban" => r#"<circle cx="12" cy="12" r="9"/><path d="M5.5 5.5l13 13"/>"#,
+        "info" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>"#,
+        _ => r#"<path d="M5 5l14 14M19 5L5 19"/>"#,
+    };
+    let class = if name == "spinner" { "fa fa--spin" } else { "fa" };
+    view! {
+        <svg class=class viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" inner_html=inner></svg>
+    }
+}
+
+/// Cursor spotlight dot-grid: CSS vars on <html>, smoothed with lerp
+/// in requestAnimationFrame (locked 0.30 strength / 140px in CSS).
+pub fn use_dot_tracking() {
+    Effect::new(move |_| {
+        let Some(window) = web_sys::window() else { return };
+        let target = std::rc::Rc::new(std::cell::Cell::new((0.0f64, 0.0f64)));
+        let current = std::rc::Rc::new(std::cell::Cell::new((0.0f64, 0.0f64)));
+        let running = std::rc::Rc::new(std::cell::Cell::new(false));
+
+        let target_move = target.clone();
+        let current_move = current.clone();
+        let running_move = running.clone();
+        let on_move = Closure::wrap(Box::new(move |ev: web_sys::PointerEvent| {
+            target_move.set((ev.client_x() as f64, ev.client_y() as f64));
+            if let Some(root) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.document_element())
+            {
+                let style = root.unchecked_ref::<web_sys::HtmlElement>().style();
+                let _ = style.set_property("--dot-alpha", "1");
+            }
+            if running_move.get() {
+                return;
+            }
+            running_move.set(true);
+            // Animation loop via recursive rAF closure.
+            let target_loop = target_move.clone();
+            let current_loop = current_move.clone();
+            let running_loop = running_move.clone();
+            let frame: std::rc::Rc<std::cell::RefCell<Option<Closure<dyn FnMut()>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let frame_inner = frame.clone();
+            *frame.borrow_mut() = Some(Closure::wrap(Box::new(move || {
+                let (tx, ty) = target_loop.get();
+                let (cx, cy) = current_loop.get();
+                let nx = cx + (tx - cx) * 0.22;
+                let ny = cy + (ty - cy) * 0.22;
+                current_loop.set((nx, ny));
+                if let Some(root) = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.document_element())
+                {
+                    let style = root.unchecked_ref::<web_sys::HtmlElement>().style();
+                    let _ = style.set_property("--dot-x", &format!("{nx}px"));
+                    let _ = style.set_property("--dot-y", &format!("{ny}px"));
+                }
+                if (tx - nx).abs() > 0.5 || (ty - ny).abs() > 0.5 {
+                    if let (Some(window), Some(cb)) =
+                        (web_sys::window(), frame_inner.borrow().as_ref())
+                    {
+                        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+                    }
+                } else {
+                    running_loop.set(false);
+                }
+            }) as Box<dyn FnMut()>));
+            if let (Some(window), Some(cb)) = (web_sys::window(), frame.borrow().as_ref()) {
+                let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+            }
+            std::mem::forget(frame);
+        }) as Box<dyn FnMut(web_sys::PointerEvent)>);
+        let _ = window.add_event_listener_with_callback(
+            "pointermove",
+            on_move.as_ref().unchecked_ref(),
+        );
+        on_move.forget();
+    });
+}
+
+/// Count-up ease-out cubic over 1.1s toward a reactive target.
+pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
+    let (shown, set_shown) = signal(0.0);
+    let from = StoredValue::new(0.0f64);
+    Effect::new(move |_| {
+        let goal = target();
+        let start_value = from.get_value();
+        if (goal - start_value).abs() < 0.5 {
+            set_shown.set(goal);
+            from.set_value(goal);
+            return;
+        }
+        let start = js_sys::Date::now();
+        let handle = std::rc::Rc::new(std::cell::Cell::new(0));
+        let handle2 = handle.clone();
+        let tick = Closure::wrap(Box::new(move || {
+            let p = ((js_sys::Date::now() - start) / 1100.0).min(1.0);
+            let eased = 1.0 - (1.0 - p).powi(3);
+            set_shown.set(start_value + (goal - start_value) * eased);
+            if p >= 1.0 {
+                from.set_value(goal);
+                if let Some(w) = web_sys::window() {
+                    w.clear_interval_with_handle(handle2.get());
+                }
+            }
+        }) as Box<dyn FnMut()>);
+        if let Some(w) = web_sys::window() {
+            if let Ok(id) = w.set_interval_with_callback_and_timeout_and_arguments_0(
+                tick.as_ref().unchecked_ref(),
+                16,
+            ) {
+                handle.set(id);
+            }
+        }
+        tick.forget();
+    });
+    shown
+}
+
+/// Magnetic pull toward the cursor for primary buttons (desktop).
+pub fn magnetic(ev: &web_sys::PointerEvent) {
+    let Some(target) = ev.current_target() else { return };
+    let Ok(element) = target.dyn_into::<web_sys::HtmlElement>() else {
+        return;
+    };
+    let rect = element.get_bounding_client_rect();
+    let dx = (ev.client_x() as f64 - (rect.left() + rect.width() / 2.0)) * 0.18;
+    let dy = (ev.client_y() as f64 - (rect.top() + rect.height() / 2.0)) * 0.28;
+    let base = element
+        .get_attribute("data-magnetic-base")
+        .unwrap_or_default();
+    let _ = element.style().set_property(
+        "transform",
+        &format!("{base} translate({dx}px,{dy}px)"),
+    );
+}
+
+pub fn magnetic_reset(ev: &web_sys::PointerEvent) {
+    let Some(target) = ev.current_target() else { return };
+    if let Ok(element) = target.dyn_into::<web_sys::HtmlElement>() {
+        let base = element
+            .get_attribute("data-magnetic-base")
+            .unwrap_or_default();
+        let _ = element.style().set_property("transform", &base);
+    }
+}
+
+#[component]
+pub fn Header() -> impl IntoView {
+    let app = use_app();
+    let (menu_open, set_menu_open) = signal(false);
+    let (confirm, set_confirm) = signal::<Option<&'static str>>(None);
+
+    let nav_items: [(&str, &str, Route); 5] = [
+        ("Console", "console", Route::Commands),
+        ("Log", "log", Route::Log),
+        ("Bots", "bots", Route::Bots),
+        ("Config", "config", Route::Config),
+        ("Mass Editor", "mass", Route::MassEditor),
+    ];
+
+    let do_action = move |action: &'static str| {
+        set_confirm.set(None);
+        set_menu_open.set(false);
+        leptos::task::spawn_local(async move {
+            match crate::api::post(&format!("xrf/{action}"), serde_json::json!({})).await {
+                Ok(_) => app.ok(if action == "restart" {
+                    "Restarting XRFarm…"
+                } else {
+                    "Shutting down XRFarm…"
+                }),
+                Err(err) => app.err(err.message),
+            }
+        });
+    };
+
+    view! {
+        <header class="upper-navigation">
+            <div class="brand-wrap">
+                <button type="button" class="brand" aria-haspopup="menu"
+                    on:click=move |_| set_menu_open.update(|o| *o = !*o)>
+                    <img class="brand__logo" src="/logo.png" alt="XRF logo"/>
+                    <span class="brand__name"><b>"Xinu"</b>"RustyFarm"</span>
+                    <span class="brand__icon">{icon("angle-down")}</span>
+                </button>
+                {move || menu_open.get().then(|| view! {
+                    <div class="brand-menu" role="menu">
+                        <button type="button" on:click=move |_| set_confirm.set(Some("restart"))>"Restart XRFarm"</button>
+                        <button type="button" class="brand-menu__danger" on:click=move |_| set_confirm.set(Some("exit"))>"Shutdown XRFarm"</button>
+                    </div>
+                })}
+            </div>
+
+            <nav class="header-nav">
+                {nav_items.into_iter().map(|(name, icon_name, route)| {
+                    let route_click = route.clone();
+                    view! {
+                        <a class=move || if app.route.get().nav() == name {
+                                "header-nav__link router-link-active"
+                            } else { "header-nav__link" }
+                            href=route.path() data-name=name aria-label=name
+                            on:click=move |ev| { ev.prevent_default(); app.navigate(route_click.clone()); }>
+                            {icon(icon_name)}
+                        </a>
+                    }
+                }).collect_view()}
+            </nav>
+
+            <div class="header-actions">
+                <button type="button" class="side-menu__switch" role="switch"
+                    aria-checked=move || app.dark.get().to_string()
+                    aria-label="Dark mode"
+                    on:click=move |_| app.set_dark(!app.dark.get_untracked())>
+                    <span class=move || if app.dark.get() { "switch-track switch-track--on" } else { "switch-track" }>
+                        <span class="switch-track__icon switch-track__icon--left">{icon("sun")}</span>
+                        <span class="switch-track__icon switch-track__icon--right">{icon("moon")}</span>
+                        <span class="switch-knob"></span>
+                    </span>
+                </button>
+                <button type="button" class="header-logout" on:click=move |_| app.logout()>"Logout"</button>
+            </div>
+        </header>
+
+        {move || confirm.get().map(|action| view! {
+            <div class="modal" role="dialog" aria-modal="true">
+                <div class="modal__background" on:click=move |_| set_confirm.set(None)></div>
+                <div class="modal__body">
+                    <div class="modal__main modal__main--small">
+                        <div class="confirm">
+                            <h3>{if action == "restart" { "Restart XRFarm?" } else { "Shutdown XRFarm?" }}</h3>
+                            <p>{if action == "restart" {
+                                "All bots log out and back in. The panel reconnects when XRFarm is back."
+                            } else {
+                                "XRFarm stops completely and every bot logs out. You will need to start it again on the server."
+                            }}</p>
+                            <div class="confirm__actions">
+                                <button type="button" class="button button--ghost"
+                                    on:click=move |_| set_confirm.set(None)>"Cancel"</button>
+                                <button type="button"
+                                    class=if action == "restart" { "button" } else { "button button--danger" }
+                                    on:click=move |_| do_action(action)>"Yes"</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        })}
+    }
+}
+
+#[component]
+pub fn Footer() -> impl IntoView {
+    let app = use_app();
+    view! {
+        <footer class="footer footer--stats">
+            <span class="footer__statistic-name">"RAM"</span>
+            {move || format!(" {:.1} MB", app.xrf.get().memory_kb as f64 / 1024.0)}
+            <span class="footer__separator">"·"</span>
+            <span class="footer__statistic-name">"Uptime"</span>
+            {move || {
+                let start = app.xrf.get().start_ms;
+                if start > 0.0 {
+                    format!(" {}", humanize_uptime(app.now_ms.get() - start))
+                } else {
+                    " -".to_string()
+                }
+            }}
+        </footer>
+        <footer class="footer footer--version">
+            <span class="footer__statistic-name">"XRF"</span>
+            {move || {
+                let info = app.xrf.get();
+                if info.version.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {} - {}", info.version, info.build_variant)
+                }
+            }}
+        </footer>
+    }
+}
+
+#[component]
+pub fn Toasts() -> impl IntoView {
+    let app = use_app();
+    view! {
+        <div class="toasts" aria-live="polite">
+            <For each=move || app.toasts.get() key=|toast| toast.id children=move |toast| {
+                view! {
+                    <div class=if toast.error { "toast toast--error" } else { "toast" }>
+                        {toast.text}
+                    </div>
+                }
+            }/>
+        </div>
+    }
+}
+
+/// Modal shell: backdrop click + close button + Escape.
+#[component]
+pub fn Modal(
+    #[prop(into)] wide: Signal<bool>,
+    on_close: Callback<()>,
+    children: Children,
+) -> impl IntoView {
+    let close_key = on_close;
+    let key_handler = move |ev: web_sys::KeyboardEvent| {
+        if ev.key() == "Escape" {
+            close_key.run(());
+        }
+    };
+    view! {
+        <div class="modal" role="dialog" aria-modal="true" tabindex="-1"
+            on:keydown=key_handler>
+            <div class="modal__background" on:click=move |_| on_close.run(())></div>
+            <div class="modal__body">
+                <button type="button" class="modal__close" aria-label="Close"
+                    on:click=move |_| on_close.run(())>{icon("times")}</button>
+                <div class=move || if wide.get() { "modal__main modal__main--wide" } else { "modal__main" }>
+                    {children()}
+                </div>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+pub fn Skeleton() -> impl IntoView {
+    view! {
+        <div class="skeleton-wrap" aria-hidden="true">
+            <div class="skeleton skeleton--summary"></div>
+            <div class="skeleton-grid">
+                {(0..5).map(|_| view! { <div class="skeleton skeleton--card"></div> }).collect_view()}
+            </div>
+        </div>
+    }
+}

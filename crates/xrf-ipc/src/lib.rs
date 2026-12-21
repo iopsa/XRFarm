@@ -3514,7 +3514,12 @@ pub fn router(state: AppState) -> Router {
 /// downgrade protection. The panel shell carries
 /// an inline `<script>` and inline styles, so script/style keep
 /// `'unsafe-inline'` (external loads, framing, plugins and base-uri
-/// hijack stay blocked); game header art and avatars come from the
+/// hijack stay blocked); `'wasm-unsafe-eval'` additionally allows
+/// compiling the Rust/WASM panel (`panel-rust/`) — Chrome refuses
+/// `WebAssembly.compile` under a bare `script-src 'self'`, and this
+/// token permits WASM compilation only, it does not enable JS
+/// `eval()` (that would be `'unsafe-eval'`, which stays absent);
+/// game header art and avatars come from the
 /// two Steam CDN hosts the panel hard-codes. `connect-src 'self'`
 /// covers the same-origin NLog websocket. API/swagger/health and
 /// the SPA shell are `no-store` so a proxy/browser never caches
@@ -3574,7 +3579,7 @@ async fn security_headers(request: axum::extract::Request, next: Next) -> axum::
     // while the fallback-shaped idle tiles still showed.
     headers.insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
          style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: https://steamcdn-a.akamaihd.net \
          https://avatars.akamai.steamstatic.com \
@@ -3606,7 +3611,7 @@ async fn security_headers(request: axum::extract::Request, next: Next) -> axum::
 /// Directory holding the XRF-ui static files, mirroring ASF serving its
 /// bundled `www` folder at the IPC root (the UI itself prompts for the IPC
 /// password when the API answers 401, so static files are public by design).
-/// Resolution: `$ASF_WWW_DIR`, else `www` next to the executable, else `./www`.
+/// Resolution: `$XRF_WWW_DIR`, else `www` next to the executable, else `./www`.
 fn www_dir() -> Option<std::path::PathBuf> {
     use std::sync::OnceLock;
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -3809,6 +3814,15 @@ async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
 /// so a panel update is picked up on reload instead of serving
 /// a stale shell pointing at deleted bundles; everything else
 /// (icons, logos) caches briefly.
+///
+/// The Rust/WASM panel (`panel-rust/`, built by Trunk) puts its
+/// hashed bundles at the dist root instead of under assets/:
+/// `xrfarm-panel-rust-<hash>.js`, `xrfarm-panel-rust-<hash>_bg.wasm`
+/// and `style-<hash>.css`. Those get the same immutable policy,
+/// but only on a strict Trunk shape — a `-<hex>` hash segment
+/// (8+ hex chars, optional `_bg` tail) on a .js/.css/.wasm file —
+/// so an unhashed root file like `logo.png` or a long plain name
+/// like `my-longfilename.js` still caches briefly.
 fn cache_control_for(relative: &std::path::Path, content_type: &str) -> &'static str {
     if content_type.starts_with("text/html") {
         return "no-cache";
@@ -3827,7 +3841,19 @@ fn cache_control_for(relative: &std::path::Path, content_type: &str) -> &'static
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         })
         .unwrap_or(false);
-    if in_assets && hashed {
+    let trunk_hashed = matches!(
+        relative.extension().and_then(|e| e.to_str()),
+        Some("js" | "css" | "wasm")
+    ) && relative
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit('-').next())
+        .map(|suffix| {
+            let hash = suffix.strip_suffix("_bg").unwrap_or(suffix);
+            hash.len() >= 8 && hash.chars().all(|c| c.is_ascii_hexdigit())
+        })
+        .unwrap_or(false);
+    if (in_assets && hashed) || trunk_hashed {
         "public, max-age=31536000, immutable"
     } else {
         "public, max-age=3600"
@@ -3838,6 +3864,10 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()) {
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
+        // Browsers refuse to compile a WASM module served as
+        // application/octet-stream (streaming compilation checks
+        // the MIME type); the Rust panel needs application/wasm.
+        Some("wasm") => "application/wasm",
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json",
         Some("png") => "image/png",
@@ -3925,6 +3955,13 @@ mod tests {
             assert_eq!(h["referrer-policy"], "no-referrer", "{uri}");
             let csp = h["content-security-policy"].to_str().unwrap();
             assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
+            // The Rust/WASM panel cannot compile under a bare
+            // script-src 'self' in Chrome; 'wasm-unsafe-eval'
+            // permits WASM compilation without enabling JS eval.
+            assert!(
+                csp.contains("script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'"),
+                "{uri}: {csp}"
+            );
             assert!(csp.contains("steamcdn-a.akamaihd.net"), "{uri}: {csp}");
             // Store header_image artwork host (farming thumbnails).
             assert!(
@@ -4394,6 +4431,45 @@ mod tests {
             cache_control_for(Path::new("assets/logo.png"), "image/png"),
             "public, max-age=3600"
         );
+    }
+
+    #[test]
+    fn wasm_panel_static_serving() {
+        use std::path::Path;
+        // Browsers require application/wasm for streaming
+        // compilation; octet-stream would break the Rust panel.
+        assert_eq!(
+            content_type_for(Path::new("xrfarm-panel-rust-27fd98da9640dacc_bg.wasm")),
+            "application/wasm"
+        );
+        // Trunk puts hashed bundles at the dist root, not under
+        // assets/: wasm/js/css all cache immutable for a year.
+        for hashed in [
+            "xrfarm-panel-rust-27fd98da9640dacc_bg.wasm",
+            "xrfarm-panel-rust-27fd98da9640dacc.js",
+            "style-bd3038b58749785.css",
+        ] {
+            assert_eq!(
+                cache_control_for(Path::new(hashed), content_type_for(Path::new(hashed))),
+                "public, max-age=31536000, immutable",
+                "{hashed}"
+            );
+        }
+        // The shell always revalidates (a stale index.html would
+        // point at deleted hashed bundles after a panel update),
+        // and unhashed root files cache only briefly — including
+        // a long non-hex name that merely looks suffix-y.
+        assert_eq!(
+            cache_control_for(Path::new("index.html"), "text/html; charset=utf-8"),
+            "no-cache"
+        );
+        for unhashed in ["logo.png", "my-longfilename.js", "app_bg.wasm"] {
+            assert_eq!(
+                cache_control_for(Path::new(unhashed), content_type_for(Path::new(unhashed))),
+                "public, max-age=3600",
+                "{unhashed}"
+            );
+        }
     }
 
     #[test]

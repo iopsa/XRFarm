@@ -1,0 +1,2259 @@
+//! Schema-driven config editor shared by the bot config modal, the
+//! merged Configuration page and (by design) the Mass Editor.
+//!
+//! Schema source: `GET /swagger/XRF/swagger.json`, the same document
+//! the Vue panel reads. The bot/global config schemas live in the
+//! `BotConfig` / `GlobalConfig` properties of the POST request bodies
+//! (`/Api/Bot/{botNames}`, `/Api/XRF`) and carry everything the editor
+//! needs: types, formats, defaults, enum name->value maps
+//! (`x-definition`, `format: "flags"` for flag enums), ranges,
+//! `x-security-critical`, `x-key-type` for dictionaries and
+//! `uniqueItems` for hash sets. The `/api/type/...` decomposition was
+//! rejected: it only reports coarse .NET type names and defaults, with
+//! no enum/flag/dictionary detail.
+//!
+//! The swagger document is fetched bare (no `Authentication` header):
+//! the IPC password is private to `api.rs`, and the backend guard is
+//! explicitly designed for the panel's bare bootstrap fetch (allowed
+//! when a password is set unless the IP is banned; loopback-only in
+//! open mode). If a future backend requires auth here, `api.rs` needs
+//! a raw-request helper that attaches the password.
+//!
+//! Model contract: the editor edits a whole config object in an
+//! `RwSignal<Value>` in place. Fields the schema hides, and unknown
+//! extra keys already in the model, are never touched, so posting the
+//! whole model back preserves them. Secret fields
+//! (password/parental-code/trade-token) render empty with a
+//! "<keep unchanged>" placeholder when a value is stored: the server
+//! masks stored secrets in GET responses and treats the posted mask
+//! as "keep", so an untouched field round-trips the mask and an
+//! emptied field restores it instead of clearing the secret. Typing a
+//! new value replaces it. (Clearing a secret entirely is therefore
+//! not possible from this editor, by design.)
+//!
+//! Field controls keep small local buffers (number/secret/tag entry),
+//! so remount the editor (e.g. key it) when swapping in a different
+//! bot's model rather than replacing the model under a mounted editor.
+
+use crate::api;
+use crate::model::clean_game_name;
+use crate::state::use_app;
+use crate::ui::icon;
+use leptos::prelude::*;
+use serde_json::{json, Map, Value};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{Headers, Request, RequestInit, Response};
+
+// ---------------------------------------------------------------------
+// Schema model
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaKind {
+    Bot,
+    Global,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldKind {
+    Boolean,
+    Text,
+    /// 64-bit integer edited as its exact `s_<field>` string twin.
+    UInt64,
+    /// byte / uint16 / uint32; `max` is the type ceiling.
+    Number {
+        max: u64,
+    },
+    Enum {
+        values: Vec<(String, Value)>,
+    },
+    Flag {
+        values: Vec<(String, i64)>,
+    },
+    List {
+        element: Box<FieldSchema>,
+    },
+    HashSet {
+        element: Box<FieldSchema>,
+    },
+    Dictionary {
+        key: Box<FieldSchema>,
+        value: Box<FieldSchema>,
+    },
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldSchema {
+    /// Config property name as the server spells it (`SteamLogin`).
+    pub param: String,
+    /// Key actually read/written in the model (`s_SteamOwnerID` for
+    /// uint64 fields, otherwise the same as `param`).
+    pub param_name: String,
+    /// Display label; falls back to `param`.
+    pub label: Option<String>,
+    pub help: Option<String>,
+    pub kind: FieldKind,
+    /// Schema default. `None` for security-critical fields: an
+    /// untouched one must stay absent/unchanged, never become null.
+    pub default: Option<Value>,
+    pub nullable: bool,
+    pub security_critical: bool,
+    /// Exact decimal text (schema bounds can exceed f64 precision).
+    pub minimum: Option<String>,
+    pub maximum: Option<String>,
+    pub max_items: Option<usize>,
+    /// Extra values that are valid despite the declared range
+    /// (e.g. `0` for SteamOwnerID), not a whitelist.
+    pub valid_values: Vec<Value>,
+    pub placeholder: Option<String>,
+}
+
+impl FieldSchema {
+    fn blank(param: &str, kind: FieldKind) -> FieldSchema {
+        FieldSchema {
+            param: param.to_string(),
+            param_name: param.to_string(),
+            label: None,
+            help: None,
+            kind,
+            default: None,
+            nullable: false,
+            security_critical: false,
+            minimum: None,
+            maximum: None,
+            max_items: None,
+            valid_values: Vec::new(),
+            placeholder: None,
+        }
+    }
+
+    /// Manual field constructors for non-schema editors (UI settings).
+    pub fn boolean(param: &str, label: &str, help: &str, default: bool) -> FieldSchema {
+        let mut field = FieldSchema::blank(param, FieldKind::Boolean);
+        field.label = Some(label.to_string());
+        field.help = Some(help.to_string());
+        field.default = Some(json!(default));
+        field
+    }
+
+    pub fn enumeration(
+        param: &str,
+        label: &str,
+        help: &str,
+        values: Vec<(String, Value)>,
+        default: Value,
+    ) -> FieldSchema {
+        let mut field = FieldSchema::blank(param, FieldKind::Enum { values });
+        field.label = Some(label.to_string());
+        field.help = Some(help.to_string());
+        field.default = Some(default);
+        field
+    }
+
+    pub fn flag(
+        param: &str,
+        label: &str,
+        help: &str,
+        values: Vec<(String, i64)>,
+        default: i64,
+    ) -> FieldSchema {
+        let mut field = FieldSchema::blank(param, FieldKind::Flag { values });
+        field.label = Some(label.to_string());
+        field.help = Some(help.to_string());
+        field.default = Some(json!(default));
+        field
+    }
+
+    pub fn display_label(&self) -> String {
+        self.label.clone().unwrap_or_else(|| self.param.clone())
+    }
+
+    fn is_secret(&self) -> bool {
+        let param = self.param.to_ascii_lowercase();
+        param.contains("password") || param.contains("parentalcode") || param.contains("tradetoken")
+    }
+}
+
+/// Synthetic bot-name field. `Name` is not part of the BotConfig
+/// schema; the bot config page binds it to a separate signal and
+/// renames through `POST bot/{name}/rename` on save.
+pub fn name_field() -> FieldSchema {
+    let mut field = FieldSchema::blank("Name", FieldKind::Text);
+    field.help = Some(
+        "The bot's name in this panel and its config file name. Changing it renames the bot when you save."
+            .to_string(),
+    );
+    field
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Category {
+    pub name: String,
+    pub description: String,
+    pub fields: Vec<String>,
+}
+
+fn category(name: &str, description: &str, fields: &[&str]) -> Category {
+    Category {
+        name: name.to_string(),
+        description: description.to_string(),
+        fields: fields.iter().map(|f| f.to_string()).collect(),
+    }
+}
+
+/// "Modern cards" grouping (user choice 2026-12-12), same groups and
+/// descriptions as the Vue panel. Fields not listed land in "Other".
+pub fn bot_categories() -> Vec<Category> {
+    vec![
+        category(
+            "Account",
+            "How this bot signs in, and how friends see it.",
+            &[
+                "Name",
+                "SteamLogin",
+                "SteamPassword",
+                "PasswordFormat",
+                "Enabled",
+                "OnlineStatus",
+                "BotBehaviour",
+            ],
+        ),
+        category(
+            "Idle games",
+            "Played when no card drops remain. Any playable game may be added.",
+            &["GamesPlayedWhileIdle"],
+        ),
+        category(
+            "Farming",
+            "How this bot hunts trading-card drops.",
+            &["FarmingPreferences", "FarmingOrders", "HoursUntilCardDrops"],
+        ),
+        category(
+            "Trading",
+            "What may leave this inventory without asking you.",
+            &[
+                "SteamTradeToken",
+                "AcceptGifts",
+                "TradingPreferences",
+                "TradeCheckPeriod",
+                "SendTradePeriod",
+                "CompleteTypesToSend",
+                "LootableTypes",
+                "TransferableTypes",
+                "MatchableTypes",
+            ],
+        ),
+        category(
+            "Access & safety",
+            "Who may command this bot, and Family View.",
+            &["SteamUserPermissions", "SteamParentalCode"],
+        ),
+        category(
+            "Connection",
+            "Optional web proxy for this bot's Steam web requests.",
+            &["WebProxy", "WebProxyUsername", "WebProxyPassword"],
+        ),
+        category(
+            "Customization",
+            "How the login looks to Steam, and leftover preferences.",
+            &[
+                "GamingDeviceType",
+                "MachineName",
+                "OnlineFlags",
+                "RedeemingPreferences",
+            ],
+        ),
+    ]
+}
+
+pub fn global_categories() -> Vec<Category> {
+    vec![
+        category(
+            "Owner & access",
+            "Who commands the bots, and who may open this panel.",
+            &["SteamOwnerID", "IPCPassword", "IPCPasswordFormat"],
+        ),
+        category(
+            "Farming rhythm",
+            "How often bots look for card drops, and how patiently they retry.",
+            &[
+                "FarmingDelay",
+                "MaxFarmingTime",
+                "MinFarmingDelayAfterBlock",
+            ],
+        ),
+        category(
+            "Trading",
+            "Limits that apply to trade offers across the farm.",
+            &["MaxTradeHoldDuration"],
+        ),
+        category(
+            "Connection",
+            "Optional web proxy for Steam web requests.",
+            &["WebProxy", "WebProxyUsername", "WebProxyPassword"],
+        ),
+        category(
+            "Customization",
+            "Accounts the farm should keep at arm's length.",
+            &["Blacklist"],
+        ),
+    ]
+}
+
+pub fn category_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    slug.trim_end_matches('-').to_string()
+}
+
+pub fn scroll_to_id(id: &str) {
+    if let Some(element) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+    {
+        element.scroll_into_view_with_bool(true);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Help texts (plain English, written for XRFarm's actual behaviour)
+// ---------------------------------------------------------------------
+
+fn parameter_help(param: &str) -> Option<&'static str> {
+    Some(match param {
+        // Bot config
+        "AcceptGifts" => "Automatically accept games gifted to this bot. Off means you accept gifts yourself in Steam. Default: off.",
+        "BotBehaviour" => "Small automatic housekeeping: rejecting invalid friend/group invites and trade offers, marking messages as read. Leave all unticked to do none of it. Default: nothing ticked.",
+        "CompleteTypesToSend" => "When items are sent to the master account (loot), these types are only sent as complete sets, e.g. a full set of trading cards. Default: none.",
+        "Enabled" => "Turns this bot on or off. Enabled bots log in and farm; disabled bots stay offline. Default: off for a new bot.",
+        "FarmingOrders" => "The order games are farmed in, e.g. fewest card drops left first. Leave empty to let the bot decide. Default: empty.",
+        "FarmingPreferences" => "Extra farming behaviour: pause by default, skip refundable or unplayed games, send farmed items to the master when done. Default: nothing ticked.",
+        "GamesPlayedWhileIdle" => "Games the bot pretends to play when no cards remain, so playtime keeps growing. Type a name or AppID and pick from the list; owning the game is not required. Default: none.",
+        "GamingDeviceType" => "What device Steam thinks this bot is on, e.g. a normal PC or a Steam Deck. Only changes how the login looks. Default: StandardPC.",
+        "HoursUntilCardDrops" => "Playtime a game needs before Steam starts dropping its cards. Games below it are farmed together first; 0 if drops start right away. Default: 3.",
+        "LootableTypes" => "Item types the loot command may send to the master account. Default: booster packs, foil cards and trading cards.",
+        "MachineName" => "Computer name Steam sees at login. Empty uses this computer's real name. Changing it looks like a new device, so a Steam Guard check may follow.",
+        "MatchableTypes" => "Item types that may be traded when SteamTradeMatcher is on. Default: trading cards only.",
+        "OnlineFlags" => "Extra details shown with the bot's Steam status, e.g. appearing on mobile or in VR. Most people leave this empty. Default: nothing ticked.",
+        "OnlineStatus" => "Status shown on the bot's Steam profile after login: Online, Busy, Away, Snooze, LookingToTrade, LookingToPlay or Invisible. Default: Online.",
+        "PasswordFormat" => "How the Steam password is stored: plain text, encrypted (AES), or read from a file/environment variable. Default: PlainText.",
+        "RedeemingPreferences" => "What happens to game keys received in Steam chat: forward to the master, share with other bots, or keep keys for owned games. Default: nothing ticked, keys redeem on this bot.",
+        "SendTradePeriod" => "How often, in days, farmed items are automatically sent to the master account. 0 turns this off. Default: 0.",
+        "SteamLogin" => "The Steam account name this bot logs in with. Always fill it in here; empty only for bots that should ask at startup.",
+        "SteamParentalCode" => "Steam Family View PIN for this account, if Family View is on. Leave empty otherwise. An untouched field keeps the stored PIN.",
+        "SteamPassword" => "Password of the Steam account above, stored in the bot's config file on this server. Leave the field untouched to keep the stored password.",
+        "SteamTradeToken" => "Trade token so other accounts can send trade offers without being friends (Steam trade offer privacy settings). Empty if the bot only trades with friends.",
+        "SteamUserPermissions" => "Steam accounts that may command this bot: FamilySharing (borrow the library), Operator (most commands) or Master (full control, receives loot). One SteamID per row.",
+        "TradeCheckPeriod" => "How often, in seconds, the bot checks for trade offers to accept automatically, e.g. donations. Default: 60.",
+        "TradingPreferences" => "Which offers the bot accepts by itself. AcceptDonations accepts give-only offers; offers asking for the bot's items always wait for you. SteamTradeMatcher enables fair card-for-card trades. Default: nothing ticked.",
+        "TransferableTypes" => "Item types the transfer command may move to another account. Default: booster packs, foil cards and trading cards.",
+        // Global config
+        "Blacklist" => "Games the bots must never farm, by AppID, e.g. a game you play yourself. Default: empty.",
+        "FarmingDelay" => "How often, in minutes, bots check for new games to farm. Lower reacts quicker but asks Steam more often. Default: 15.",
+        "IPCPassword" => "Password for this web panel. Empty means no password, and the panel then only listens on this computer (127.0.0.1). Always set one before exposing the panel. A new password takes effect as soon as you save; leave the field untouched to keep the current one.",
+        "IPCPasswordFormat" => "How the panel password is stored: plain text, or hashed (SCrypt/Pbkdf2) so it cannot be read back. Changing the format requires entering the actual password. Default: PlainText.",
+        "MaxFarmingTime" => "Longest time, in hours, a bot farms one game in a single session before moving on. Default: 10.",
+        "MaxTradeHoldDuration" => "Trade offers with a hold longer than this many days are not accepted automatically. Default: 15.",
+        "MinFarmingDelayAfterBlock" => "After Steam rate-limits a bot, wait at least this many minutes before checking for cards again. Default: 60.",
+        "SteamOwnerID" => "SteamID of the owner account. Bots accept its commands as master and send looted items to it. 0 means no owner is set.",
+        // Both
+        "WebProxy" => "Send Steam web traffic through a proxy, written as address:port (or a proxy URL). On a bot this overrides the global proxy. Empty means a direct connection; most people leave this empty.",
+        "WebProxyPassword" => "Password for the proxy above, if it needs one. Leave untouched to keep the stored password.",
+        "WebProxyUsername" => "Username for the proxy above, if it needs one. Leave empty otherwise.",
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Schema loading
+// ---------------------------------------------------------------------
+
+thread_local! {
+    static SWAGGER_CACHE: RefCell<Option<Value>> = const { RefCell::new(None) };
+}
+
+/// Config fields kept only so ASF config files keep loading; the
+/// server never reads them, so the panel does not show them. Values
+/// already in a config survive saves because the whole loaded model
+/// is posted back and unrendered fields are never modified.
+fn hidden_fields(kind: SchemaKind) -> &'static [&'static str] {
+    match kind {
+        SchemaKind::Bot => &["UseLoginKeys"],
+        SchemaKind::Global => &[
+            "AutoRestart",
+            "CommandPrefix",
+            "ConfirmationsLimiterDelay",
+            "ConnectionTimeout",
+            "CurrentCulture",
+            "Debug",
+            "DefaultBot",
+            "FilterBadBots",
+            "GiftsLimiterDelay",
+            "Headless",
+            "IdleFarmingPeriod",
+            "InventoryLimiterDelay",
+            // IPC is built in and always on; nothing to switch.
+            "IPC",
+            "LicenseID",
+            "LoginLimiterDelay",
+            "OptimizationMode",
+            "PluginsUpdateList",
+            "PluginsUpdateMode",
+            "ShutdownIfPossible",
+            "SteamMessagePrefix",
+            "SteamProtocols",
+            "UpdateChannel",
+            "UpdatePeriod",
+            "WebLimiterDelay",
+        ],
+    }
+}
+
+async fn fetch_swagger() -> Result<Value, String> {
+    if let Some(cached) = SWAGGER_CACHE.with(|cache| cache.borrow().clone()) {
+        return Ok(cached);
+    }
+    let headers = Headers::new().map_err(|_| "headers".to_string())?;
+    let _ = headers.set("Accept", "application/json");
+    let init = RequestInit::new();
+    init.set_method("GET");
+    init.set_headers(&headers);
+    let request = Request::new_with_str_and_init("/swagger/XRF/swagger.json", &init)
+        .map_err(|_| "request".to_string())?;
+    let window = web_sys::window().ok_or_else(|| "no window".to_string())?;
+    let response: Response = JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(|_| "Network Error".to_string())?
+        .dyn_into()
+        .map_err(|_| "response".to_string())?;
+    let status = response.status();
+    let text = JsFuture::from(response.text().map_err(|_| "body".to_string())?)
+        .await
+        .map_err(|_| "body".to_string())?
+        .as_string()
+        .unwrap_or_default();
+    if status != 200 {
+        return Err(format!("Could not load the config schema (HTTP {status})"));
+    }
+    let document: Value =
+        serde_json::from_str(&text).map_err(|_| "Invalid config schema".to_string())?;
+    SWAGGER_CACHE.with(|cache| *cache.borrow_mut() = Some(document.clone()));
+    Ok(document)
+}
+
+fn deref<'a>(document: &'a Value, schema: &'a Value) -> &'a Value {
+    let mut current = schema;
+    for _ in 0..8 {
+        let Some(reference) = current.get("$ref").and_then(Value::as_str) else {
+            return current;
+        };
+        let Some(name) = reference.rsplit('/').next() else {
+            return current;
+        };
+        match document
+            .get("components")
+            .and_then(|c| c.get("schemas"))
+            .and_then(|s| s.get(name))
+        {
+            Some(target) => current = target,
+            None => return current,
+        }
+    }
+    current
+}
+
+fn schema_types(schema: &Value) -> Vec<String> {
+    match schema.get("type") {
+        Some(Value::String(single)) => vec![single.clone()],
+        Some(Value::Array(many)) => many
+            .iter()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn bound_text(schema: &Value, key: &str) -> Option<String> {
+    schema.get(key).and_then(|value| match value {
+        Value::Number(number) => Some(number.to_string()),
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+fn key_kind(x_key_type: Option<&str>) -> FieldKind {
+    match x_key_type {
+        Some("System.Boolean") => FieldKind::Boolean,
+        Some("System.Byte") => FieldKind::Number { max: 255 },
+        Some("System.UInt16") => FieldKind::Number { max: 65_535 },
+        Some("System.UInt32") => FieldKind::Number { max: 4_294_967_295 },
+        Some("System.UInt64") => FieldKind::UInt64,
+        Some("System.String") | Some("System.Guid") => FieldKind::Text,
+        _ => FieldKind::Unknown,
+    }
+}
+
+/// Resolve one property schema (nested `$ref`s are followed here).
+fn resolve_field(document: &Value, param: &str, raw_schema: &Value) -> FieldSchema {
+    let schema = deref(document, raw_schema);
+    let mut field = FieldSchema::blank(param, FieldKind::Unknown);
+    field.help = parameter_help(param).map(str::to_string);
+    field.security_critical = schema
+        .get("x-security-critical")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    field.minimum = bound_text(schema, "minimum");
+    field.maximum = bound_text(schema, "maximum");
+    field.max_items = schema
+        .get("maxItems")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    if let Some(values) = schema.get("x-valid-values").and_then(Value::as_array) {
+        field.valid_values = values.clone();
+    }
+    // Security-critical fields get no default: untouched stays out of
+    // the post / keeps the stored value, a null would clear it.
+    if !field.security_critical {
+        if let Some(default) = raw_schema.get("default").or_else(|| schema.get("default")) {
+            field.default = Some(default.clone());
+        }
+    }
+    if param == "SteamLogin" {
+        field.placeholder = Some("<keep unchanged>".to_string());
+    }
+
+    // Enums carry their name -> value map in x-definition.
+    if let Some(definition) = schema.get("x-definition").and_then(Value::as_object) {
+        let mut pairs: Vec<(String, i64)> = definition
+            .iter()
+            .filter_map(|(name, value)| value.as_i64().map(|v| (name.clone(), v)))
+            .collect();
+        pairs.sort_by_key(|(_, value)| *value);
+        field.kind = if schema.get("format").and_then(Value::as_str) == Some("flags") {
+            FieldKind::Flag { values: pairs }
+        } else {
+            FieldKind::Enum {
+                values: pairs
+                    .into_iter()
+                    .map(|(name, value)| (name, json!(value)))
+                    .collect(),
+            }
+        };
+        return field;
+    }
+
+    let types = schema_types(schema);
+    field.nullable = types.iter().any(|t| t == "null");
+    let format = schema.get("format").and_then(Value::as_str).unwrap_or("");
+    field.kind = match format {
+        "uint8" => FieldKind::Number { max: 255 },
+        "uint16" => FieldKind::Number { max: 65_535 },
+        "uint32" => FieldKind::Number { max: 4_294_967_295 },
+        "uint64" => FieldKind::UInt64,
+        "uuid" => FieldKind::Text,
+        _ if types.iter().any(|t| t == "boolean") => FieldKind::Boolean,
+        _ if types.iter().any(|t| t == "string") => FieldKind::Text,
+        _ if types.iter().any(|t| t == "array") => {
+            let items = schema.get("items").cloned().unwrap_or(Value::Null);
+            let element = Box::new(resolve_field(document, "", &items));
+            if schema
+                .get("uniqueItems")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                FieldKind::HashSet { element }
+            } else {
+                FieldKind::List { element }
+            }
+        }
+        _ if types.iter().any(|t| t == "object")
+            && schema.get("additionalProperties").is_some() =>
+        {
+            let value_schema = schema
+                .get("additionalProperties")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut key = FieldSchema::blank(
+                "",
+                key_kind(schema.get("x-key-type").and_then(Value::as_str)),
+            );
+            key.param_name = String::new();
+            FieldKind::Dictionary {
+                key: Box::new(key),
+                value: Box::new(resolve_field(document, "", &value_schema)),
+            }
+        }
+        _ if types.iter().any(|t| t == "integer" || t == "number") => {
+            FieldKind::Number { max: 4_294_967_295 }
+        }
+        _ => FieldKind::Unknown,
+    };
+    if field.kind == FieldKind::UInt64 {
+        field.param_name = format!("s_{param}");
+    }
+    field
+}
+
+/// Load the editor schema for a bot or the global config.
+pub async fn load_schema(kind: SchemaKind) -> Result<Vec<FieldSchema>, String> {
+    let document = fetch_swagger().await?;
+    let (path, property) = match kind {
+        SchemaKind::Bot => ("/Api/Bot/{botNames}", "BotConfig"),
+        SchemaKind::Global => ("/Api/XRF", "GlobalConfig"),
+    };
+    let body_schema = document
+        .get("paths")
+        .and_then(|paths| paths.get(path))
+        .and_then(|op| op.get("post"))
+        .and_then(|post| post.get("requestBody"))
+        .and_then(|body| body.get("content"))
+        .and_then(|content| content.get("application/json"))
+        .and_then(|json| json.get("schema"))
+        .ok_or_else(|| format!("No {property} schema in the OpenAPI document"))?;
+    let body_schema = deref(&document, body_schema);
+    let config_schema = body_schema
+        .get("properties")
+        .and_then(|props| props.get(property))
+        .ok_or_else(|| format!("No {property} schema in the OpenAPI document"))?;
+    let config_schema = deref(&document, config_schema);
+    let properties = config_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("No {property} properties in the OpenAPI document"))?;
+
+    let hidden = hidden_fields(kind);
+    let mut fields = Vec::new();
+    for (param, property_schema) in properties {
+        if hidden.contains(&param.as_str()) {
+            continue;
+        }
+        // uint64 properties are listed twice; the s_ copy is the
+        // string twin and is derived from the numeric property.
+        if param.starts_with("s_") {
+            continue;
+        }
+        fields.push(resolve_field(&document, param, property_schema));
+    }
+    Ok(fields)
+}
+
+// ---------------------------------------------------------------------
+// Model helpers
+// ---------------------------------------------------------------------
+
+/// Normalize a loaded config for editing: every uint64 field gets its
+/// exact `s_<field>` string twin and the numeric twin is dropped, so
+/// a save can never post a rounded ID back. (Rust's `Value` keeps
+/// u64 exact, unlike JS, so deriving the twin here is lossless.)
+pub fn normalize_model(model: &mut Value, schema: &[FieldSchema]) {
+    let Some(object) = model.as_object_mut() else {
+        return;
+    };
+    for field in schema {
+        if field.kind != FieldKind::UInt64 {
+            continue;
+        }
+        if object.contains_key(&field.param_name) {
+            object.remove(&field.param);
+        } else if let Some(numeric) = object.remove(&field.param) {
+            let text = match &numeric {
+                Value::Number(number) => number.to_string(),
+                Value::String(text) => text.clone(),
+                _ => continue,
+            };
+            object.insert(field.param_name.clone(), Value::String(text));
+        }
+    }
+}
+
+/// Copy of a model ready to post: numeric uint64 twins stripped
+/// wherever the exact `s_` string is present.
+pub fn strip_for_post(model: &Value) -> Value {
+    let mut copy = model.clone();
+    if let Some(object) = copy.as_object_mut() {
+        let twins: Vec<String> = object
+            .keys()
+            .filter_map(|key| key.strip_prefix("s_").map(str::to_string))
+            .collect();
+        for twin in twins {
+            object.remove(&twin);
+        }
+    }
+    copy
+}
+
+/// Three-way merge for a save-time conflict: keys only the local
+/// model changed apply onto the current server copy, keys only the
+/// server changed are kept, keys both sides changed differently are
+/// reported as conflicts. Deletions count as changes.
+pub fn merge_config_changes(base: &Value, local: &Value, server: &Value) -> (Value, Vec<String>) {
+    let empty = Map::new();
+    let base = base.as_object().unwrap_or(&empty);
+    let local = local.as_object().unwrap_or(&empty);
+    let server = server.as_object().unwrap_or(&empty);
+    let mut merged = server.clone();
+    let mut conflicts = Vec::new();
+    let keys: HashSet<&String> = base
+        .keys()
+        .chain(local.keys())
+        .chain(server.keys())
+        .collect();
+    for key in keys {
+        let in_base = base.get(key);
+        let in_local = local.get(key);
+        let in_server = server.get(key);
+        let local_changed = in_local != in_base;
+        let server_changed = in_server != in_base;
+        if !local_changed {
+            continue;
+        }
+        if !server_changed {
+            match in_local {
+                Some(value) => {
+                    merged.insert(key.clone(), value.clone());
+                }
+                None => {
+                    merged.remove(key);
+                }
+            }
+            continue;
+        }
+        if in_local != in_server {
+            conflicts.push(key.clone());
+        }
+    }
+    conflicts.sort();
+    (Value::Object(merged), conflicts)
+}
+
+/// Download a config as `<name>.json`, restoring uint64 twins to
+/// exact numeric form. Masked secrets download as the mask, exactly
+/// like the Vue panel (the real values never reach the browser).
+pub fn download_config(model: &Value, name: &str) {
+    let mut copy = model.clone();
+    if let Some(object) = copy.as_object_mut() {
+        let twins: Vec<(String, String)> = object
+            .iter()
+            .filter_map(|(key, value)| {
+                let base = key.strip_prefix("s_")?;
+                let text = value.as_str()?;
+                text.parse::<u64>().ok()?;
+                Some((key.clone(), base.to_string()))
+            })
+            .collect();
+        for (twin, base) in twins {
+            if let Some(Value::String(text)) = object.remove(&twin) {
+                if let Ok(number) = text.parse::<u64>() {
+                    object.insert(base, json!(number));
+                }
+            }
+        }
+    }
+    let text = serde_json::to_string_pretty(&copy).unwrap_or_default();
+    let parts = js_sys::Array::new();
+    parts.push(&JsValue::from_str(&text));
+    let Ok(blob) = web_sys::Blob::new_with_str_sequence(&parts) else {
+        return;
+    };
+    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
+        return;
+    };
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Ok(element) = document.create_element("a") else {
+        return;
+    };
+    let Ok(anchor) = element.dyn_into::<web_sys::HtmlAnchorElement>() else {
+        return;
+    };
+    anchor.set_href(&url);
+    anchor.set_download(&format!("{name}.json"));
+    if let Some(body) = document.body() {
+        let _ = body.append_child(&anchor);
+        anchor.click();
+        let _ = body.remove_child(&anchor);
+    }
+    set_timeout(
+        move || {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        },
+        std::time::Duration::from_millis(1000),
+    );
+}
+
+// ---------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------
+
+fn is_valid_value_exempt(value: &Value, field: &FieldSchema) -> bool {
+    field.valid_values.iter().any(|allowed| {
+        allowed == value
+            || match (allowed, value) {
+                (Value::Number(a), Value::String(b)) => a.to_string() == *b,
+                (Value::String(a), Value::Number(b)) => *a == b.to_string(),
+                _ => false,
+            }
+    })
+}
+
+fn validate_value(value: &Value, field: &FieldSchema, errors: &mut Vec<String>) {
+    if value.is_null() {
+        let optional = field.nullable
+            || matches!(field.kind, FieldKind::Text | FieldKind::Unknown)
+            || field.default == Some(Value::Null);
+        if !optional {
+            errors.push("must not be empty".to_string());
+        }
+        return;
+    }
+    match &field.kind {
+        FieldKind::Boolean => {
+            if !value.is_boolean() {
+                errors.push("must be on or off".to_string());
+            }
+        }
+        FieldKind::Text => {
+            if !value.is_string() {
+                errors.push("must be text".to_string());
+            }
+        }
+        FieldKind::UInt64 => {
+            let text = match value {
+                Value::String(text) => text.trim().to_string(),
+                Value::Number(number) => number.to_string(),
+                _ => {
+                    errors.push("is not a number".to_string());
+                    return;
+                }
+            };
+            if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+                errors.push("is not a number".to_string());
+                return;
+            }
+            let Ok(number) = text.parse::<u128>() else {
+                errors.push("is too large".to_string());
+                return;
+            };
+            if number > u64::MAX as u128 {
+                errors.push(format!("is greater than allowed ({})", u64::MAX));
+                return;
+            }
+            if is_valid_value_exempt(value, field) {
+                return;
+            }
+            if let Some(minimum) = field
+                .minimum
+                .as_deref()
+                .and_then(|m| m.parse::<u128>().ok())
+            {
+                if number < minimum {
+                    errors.push(format!("is lesser than allowed ({minimum})"));
+                }
+            }
+            if let Some(maximum) = field
+                .maximum
+                .as_deref()
+                .and_then(|m| m.parse::<u128>().ok())
+            {
+                if number > maximum {
+                    errors.push(format!("is greater than allowed ({maximum})"));
+                }
+            }
+        }
+        FieldKind::Number { max } => {
+            let number = match value {
+                Value::Number(number) => number.as_i64(),
+                Value::String(text) => text.trim().parse::<i64>().ok(),
+                _ => None,
+            };
+            let Some(number) = number else {
+                errors.push("is not a number".to_string());
+                return;
+            };
+            let minimum = field
+                .minimum
+                .as_deref()
+                .and_then(|m| m.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0);
+            let maximum = field
+                .maximum
+                .as_deref()
+                .and_then(|m| m.parse::<i64>().ok())
+                .unwrap_or(*max as i64)
+                .min(*max as i64);
+            if number < minimum {
+                errors.push(format!("is lesser than allowed ({minimum})"));
+            }
+            if number > maximum {
+                errors.push(format!("is greater than allowed ({maximum})"));
+            }
+        }
+        FieldKind::Enum { values } => {
+            if !values.iter().any(|(_, allowed)| allowed == value) {
+                errors.push("is not one of the allowed values".to_string());
+            }
+        }
+        FieldKind::Flag { .. } => match value.as_i64() {
+            Some(number) if number >= 0 => {}
+            _ => errors.push("is not a valid selection".to_string()),
+        },
+        FieldKind::List { element } | FieldKind::HashSet { element } => {
+            let Some(items) = value.as_array() else {
+                errors.push("must be a list".to_string());
+                return;
+            };
+            if let Some(max_items) = field.max_items {
+                if items.len() > max_items {
+                    errors.push(format!("has more than {max_items} items"));
+                }
+            }
+            for item in items {
+                validate_value(item, element, errors);
+            }
+        }
+        FieldKind::Dictionary { key, value: entry } => {
+            let Some(object) = value.as_object() else {
+                errors.push("must be a set of entries".to_string());
+                return;
+            };
+            for (entry_key, entry_value) in object {
+                validate_value(&Value::String(entry_key.clone()), key, errors);
+                validate_value(entry_value, entry, errors);
+            }
+        }
+        FieldKind::Unknown => {}
+    }
+}
+
+/// Validate a whole model against the schema. Returns
+/// `"<Field>: <problem>"` strings; empty means saveable. Untouched
+/// security-critical fields (absent, no default) never block a save.
+///
+/// Note: `x-valid-values` is treated as exemptions from the range
+/// (its ASF meaning: `0` is a valid SteamOwnerID), not as a
+/// whitelist. The Vue validator treats it as a whitelist, which
+/// would flag every real SteamOwnerID and the default
+/// LootableTypes; that behaviour is deliberately not mirrored.
+pub fn validate_model(model: &Value, schema: &[FieldSchema]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for field in schema {
+        let value = model
+            .get(&field.param_name)
+            .cloned()
+            .or_else(|| field.default.clone());
+        let Some(value) = value else {
+            continue;
+        };
+        let mut field_errors = Vec::new();
+        validate_value(&value, field, &mut field_errors);
+        field_errors.sort();
+        field_errors.dedup();
+        for error in field_errors {
+            errors.push(format!("{}: {}", field.display_label(), error));
+        }
+    }
+    errors
+}
+
+// ---------------------------------------------------------------------
+// Shared controls
+// ---------------------------------------------------------------------
+
+/// Slider toggle with a ✔/✖ knob.
+#[component]
+pub fn Toggle(
+    checked: Signal<bool>,
+    on_toggle: Callback<bool>,
+    #[prop(optional, into)] label: String,
+) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            role="switch"
+            aria-label=label
+            aria-checked=move || if checked.get() { "true" } else { "false" }
+            class=move || if checked.get() { "toggle toggle--on" } else { "toggle" }
+            on:click=move |_| on_toggle.run(!checked.get_untracked())
+        >
+            <span class="toggle__knob">{move || if checked.get() { "✔" } else { "✖" }}</span>
+        </button>
+    }
+}
+
+/// Custom pill dropdown: chevron rotates open, the selected item is
+/// bold with a ✔. `options`/`value`/`placeholder`/`disabled` are
+/// signals so callers can derive them from a model; e.g.
+/// `value=Signal::derive(move || current())`.
+#[component]
+pub fn EnumDropdown(
+    options: Signal<Vec<(String, Value)>>,
+    value: Signal<Value>,
+    on_select: Callback<Value>,
+    placeholder: Signal<String>,
+    disabled: Signal<bool>,
+    #[prop(optional, into)] label: String,
+) -> impl IntoView {
+    let open = RwSignal::new(false);
+    let selected_name = move || {
+        let current = value.get();
+        options
+            .get()
+            .into_iter()
+            .find(|(_, option)| *option == current)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| placeholder.get())
+    };
+    view! {
+        <div
+            class=move || if open.get() { "dropdown dropdown--open" } else { "dropdown" }
+            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                if ev.key() == "Escape" && open.get_untracked() {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    open.set(false);
+                }
+            }
+        >
+            <button
+                type="button"
+                class="dropdown__button"
+                aria-label=label
+                aria-haspopup="listbox"
+                aria-expanded=move || if open.get() { "true" } else { "false" }
+                disabled=move || disabled.get()
+                on:click=move |_| {
+                    if !disabled.get_untracked() {
+                        open.update(|o| *o = !*o);
+                    }
+                }
+            >
+                <span>{selected_name}</span>
+                {icon("angle-down")}
+            </button>
+            {move || open.get().then(|| view! {
+                <div
+                    style="position:fixed;inset:0;z-index:59"
+                    on:click=move |_| open.set(false)
+                ></div>
+                <div class="dropdown__menu" role="listbox">
+                    {options.get().into_iter().map(|(name, option)| {
+                        let option_click = option.clone();
+                        let option_class = option.clone();
+                        let option_check = option.clone();
+                        view! {
+                            <button
+                                type="button"
+                                role="option"
+                                aria-selected=move || if value.get() == option_check { "true" } else { "false" }
+                                class=move || if value.get() == option_class {
+                                    "dropdown__item dropdown__item--selected"
+                                } else {
+                                    "dropdown__item"
+                                }
+                                on:click=move |_| {
+                                    on_select.run(option_click.clone());
+                                    open.set(false);
+                                }
+                            >
+                                <span>{name}</span>
+                                {move || (value.get() == option).then(|| view! { <span>"✔"</span> })}
+                            </button>
+                        }
+                    }).collect_view()}
+                    {move || options.get().is_empty().then(|| view! {
+                        <p class="empty-note" style="padding:.6em 1em;text-align:left">
+                            {move || placeholder.get()}
+                        </p>
+                    })}
+                </div>
+            })}
+        </div>
+    }
+}
+
+// ---------------------------------------------------------------------
+// Field controls
+// ---------------------------------------------------------------------
+
+fn effective_value(model: RwSignal<Value>, field: &FieldSchema) -> Value {
+    model.with(|model| {
+        model
+            .get(&field.param_name)
+            .cloned()
+            .or_else(|| field.default.clone())
+            .unwrap_or(Value::Null)
+    })
+}
+
+fn set_model_value(
+    model: RwSignal<Value>,
+    field: &FieldSchema,
+    value: Value,
+    delete_defaults: bool,
+    on_change: Option<Callback<String>>,
+) {
+    let param_name = field.param_name.clone();
+    let remove = delete_defaults && field.default.as_ref() == Some(&value);
+    model.update(|model| {
+        if !model.is_object() {
+            *model = Value::Object(Map::new());
+        }
+        if let Some(object) = model.as_object_mut() {
+            if remove {
+                object.remove(&param_name);
+            } else {
+                object.insert(param_name.clone(), value);
+            }
+        }
+    });
+    if let Some(on_change) = on_change {
+        on_change.run(param_name);
+    }
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn default_placeholder(field: &FieldSchema) -> String {
+    if let Some(placeholder) = &field.placeholder {
+        return placeholder.clone();
+    }
+    field.default.as_ref().map(value_text).unwrap_or_default()
+}
+
+fn array_items(model: RwSignal<Value>, field: &FieldSchema) -> Vec<Value> {
+    effective_value(model, field)
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[component]
+fn FieldControl(
+    model: RwSignal<Value>,
+    schema: FieldSchema,
+    id_prefix: String,
+    bot_name: Option<String>,
+    delete_defaults: bool,
+    on_change: Option<Callback<String>>,
+) -> impl IntoView {
+    let field = StoredValue::new(schema);
+    let control_id = format!("{}-{}", id_prefix, field.get_value().param_name);
+    let label = field.get_value().display_label();
+    let help = field.get_value().help.clone();
+
+    let set_value = move |value: Value| {
+        set_model_value(model, &field.get_value(), value, delete_defaults, on_change);
+    };
+
+    let control = match field.get_value().kind.clone() {
+        FieldKind::Boolean => {
+            let checked = Signal::derive(move || {
+                effective_value(model, &field.get_value())
+                    .as_bool()
+                    .unwrap_or(false)
+            });
+            view! {
+                <Toggle
+                    checked=checked
+                    label=label.clone()
+                    on_toggle=Callback::new(move |value: bool| set_value(json!(value)))
+                />
+            }
+            .into_any()
+        }
+        FieldKind::Enum { values } => {
+            let options = Signal::derive(move || values.clone());
+            let value = Signal::derive(move || effective_value(model, &field.get_value()));
+            view! {
+                <EnumDropdown
+                    options=options
+                    value=value
+                    label=label.clone()
+                    placeholder=Signal::derive(|| "Select option".to_string())
+                    disabled=Signal::derive(|| false)
+                    on_select=Callback::new(move |value: Value| set_value(value))
+                />
+            }
+            .into_any()
+        }
+        FieldKind::Flag { values } => {
+            let current = move || {
+                effective_value(model, &field.get_value())
+                    .as_i64()
+                    .unwrap_or(0)
+            };
+            view! {
+                <div class="chips">
+                    {values.into_iter().map(|(name, flag)| {
+                        let selected = move || {
+                            let current = current();
+                            if flag == 0 { current == 0 } else { current & flag == flag }
+                        };
+                        view! {
+                            <button
+                                type="button"
+                                class="chip"
+                                aria-pressed=move || if selected() { "true" } else { "false" }
+                                style=move || if selected() {
+                                    "background:var(--accent);color:#fff;border:0;cursor:pointer;font:inherit"
+                                } else {
+                                    "border:0;cursor:pointer;font:inherit;opacity:.75"
+                                }
+                                on:click=move |_| {
+                                    let current = current();
+                                    let next = if flag == 0 {
+                                        0
+                                    } else if current & flag == flag {
+                                        current & !flag
+                                    } else {
+                                        current | flag
+                                    };
+                                    set_value(json!(next));
+                                }
+                            >
+                                {name}
+                            </button>
+                        }
+                    }).collect_view()}
+                </div>
+            }
+            .into_any()
+        }
+        FieldKind::Text if field.get_value().is_secret() => {
+            // Stored secrets arrive masked; render empty and keep the
+            // loaded value in the model until a new one is typed.
+            // Emptying the field restores the loaded value instead of
+            // clearing the secret.
+            let initial = StoredValue::new(
+                model.with_untracked(|m| m.get(&field.get_value().param_name).cloned()),
+            );
+            let has_stored = initial
+                .get_value()
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(|text| !text.is_empty())
+                .unwrap_or(false);
+            let typed = RwSignal::new(String::new());
+            let visible = RwSignal::new(false);
+            let placeholder = if has_stored {
+                "<keep unchanged>".to_string()
+            } else {
+                default_placeholder(&field.get_value())
+            };
+            view! {
+                <div class="input-wrap">
+                    <input
+                        id=control_id.clone()
+                        class="input"
+                        type=move || if visible.get() { "text" } else { "password" }
+                        autocomplete="off"
+                        placeholder=placeholder
+                        prop:value=move || typed.get()
+                        on:input=move |ev| {
+                            let text = event_target_value(&ev);
+                            typed.set(text.clone());
+                            if text.is_empty() {
+                                match initial.get_value() {
+                                    Some(value) => set_value(value),
+                                    None => {
+                                        let param_name = field.get_value().param_name.clone();
+                                        model.update(|model| {
+                                            if let Some(object) = model.as_object_mut() {
+                                                object.remove(&param_name);
+                                            }
+                                        });
+                                    }
+                                }
+                            } else {
+                                set_value(Value::String(text));
+                            }
+                        }
+                    />
+                    <button
+                        type="button"
+                        class="input-eye"
+                        aria-label=move || if visible.get() { "Hide value" } else { "Show value" }
+                        on:click=move |_| visible.update(|v| *v = !*v)
+                    >
+                        {move || if visible.get() { icon("eye-off") } else { icon("eye") }}
+                    </button>
+                </div>
+            }
+            .into_any()
+        }
+        FieldKind::Text => {
+            let placeholder = default_placeholder(&field.get_value());
+            let nullable = field.get_value().nullable;
+            view! {
+                <input
+                    id=control_id.clone()
+                    class="input"
+                    type="text"
+                    placeholder=placeholder
+                    prop:value=move || value_text(&effective_value(model, &field.get_value()))
+                    on:input=move |ev| {
+                        let text = event_target_value(&ev);
+                        if text.is_empty() && nullable {
+                            set_value(Value::Null);
+                        } else {
+                            set_value(Value::String(text));
+                        }
+                    }
+                />
+            }
+            .into_any()
+        }
+        FieldKind::UInt64 => {
+            let buffer = RwSignal::new(value_text(&effective_value(model, &field.get_value())));
+            let placeholder = default_placeholder(&field.get_value());
+            view! {
+                <input
+                    id=control_id.clone()
+                    class="input"
+                    type="text"
+                    inputmode="numeric"
+                    placeholder=placeholder
+                    prop:value=move || buffer.get()
+                    on:input=move |ev| {
+                        let text: String = event_target_value(&ev)
+                            .chars()
+                            .filter(|c| c.is_ascii_digit())
+                            .collect();
+                        buffer.set(text.clone());
+                        set_value(Value::String(text));
+                    }
+                />
+            }
+            .into_any()
+        }
+        FieldKind::Number { max } => {
+            let buffer = RwSignal::new(value_text(&effective_value(model, &field.get_value())));
+            let placeholder = default_placeholder(&field.get_value());
+            let minimum = field
+                .get_value()
+                .minimum
+                .clone()
+                .unwrap_or_else(|| "0".to_string());
+            let maximum = field
+                .get_value()
+                .maximum
+                .clone()
+                .unwrap_or_else(|| max.to_string());
+            let nullable = field.get_value().nullable;
+            view! {
+                <input
+                    id=control_id.clone()
+                    class="input"
+                    type="number"
+                    inputmode="numeric"
+                    min=minimum
+                    max=maximum
+                    step="1"
+                    placeholder=placeholder
+                    prop:value=move || buffer.get()
+                    on:input=move |ev| {
+                        let text = event_target_value(&ev);
+                        buffer.set(text.clone());
+                        if text.trim().is_empty() {
+                            if nullable {
+                                set_value(Value::Null);
+                            } else {
+                                // Kept as an invalid marker so
+                                // validation blocks the save visibly
+                                // instead of silently restoring a
+                                // default.
+                                set_value(Value::String(String::new()));
+                            }
+                        } else if let Ok(number) = text.trim().parse::<i64>() {
+                            set_value(json!(number));
+                        } else {
+                            set_value(Value::String(text));
+                        }
+                    }
+                />
+            }
+            .into_any()
+        }
+        FieldKind::List { element } | FieldKind::HashSet { element } => {
+            let is_set = matches!(field.get_value().kind, FieldKind::HashSet { .. });
+            if field.get_value().param == "GamesPlayedWhileIdle" {
+                if let Some(bot) = bot_name.clone() {
+                    // Label/help render in the outer field wrapper.
+                    return_games_picker(model, field.get_value(), bot, delete_defaults, on_change)
+                } else {
+                    scalar_list_control(
+                        model,
+                        field,
+                        element,
+                        is_set,
+                        control_id.clone(),
+                        label.clone(),
+                        delete_defaults,
+                        on_change,
+                    )
+                }
+            } else if matches!(element.kind, FieldKind::Enum { .. }) {
+                enum_list_control(
+                    model,
+                    field,
+                    element,
+                    is_set,
+                    label.clone(),
+                    delete_defaults,
+                    on_change,
+                )
+            } else if matches!(
+                element.kind,
+                FieldKind::Number { .. } | FieldKind::Text | FieldKind::UInt64
+            ) {
+                scalar_list_control(
+                    model,
+                    field,
+                    element,
+                    is_set,
+                    control_id.clone(),
+                    label.clone(),
+                    delete_defaults,
+                    on_change,
+                )
+            } else {
+                view! {
+                    <span class="field__help">"Unknown field type"</span>
+                }
+                .into_any()
+            }
+        }
+        FieldKind::Dictionary { .. } => dictionary_control(
+            model,
+            field,
+            control_id.clone(),
+            label.clone(),
+            delete_defaults,
+            on_change,
+        ),
+        FieldKind::Unknown => view! {
+            <span class="field__help">
+                "Unknown field type"
+                {move || {
+                    let value = effective_value(model, &field.get_value());
+                    if value.is_null() {
+                        String::new()
+                    } else {
+                        format!(": {}", value_text(&value))
+                    }
+                }}
+            </span>
+        }
+        .into_any(),
+    };
+
+    let errors = move || {
+        let value = model
+            .with(|m| m.get(&field.get_value().param_name).cloned())
+            .or_else(|| field.get_value().default.clone());
+        let Some(value) = value else {
+            return Vec::new();
+        };
+        // A masked secret is not the real value; never flag its shape.
+        if field.get_value().is_secret() {
+            return Vec::new();
+        }
+        let mut errors = Vec::new();
+        validate_value(&value, &field.get_value(), &mut errors);
+        errors.sort();
+        errors.dedup();
+        errors
+    };
+
+    view! {
+        <div class="field">
+            <label class="field__label" for=control_id>{label}</label>
+            {help.map(|help| view! { <p class="field__help">{help}</p> })}
+            {control}
+            {move || errors().into_iter().map(|error| view! {
+                <p class="field__error">{format!("Value {error}!")}</p>
+            }).collect_view()}
+        </div>
+    }
+}
+
+// The list/dictionary arms live in helpers so FieldControl's match
+// stays one expression per kind (and the games picker needs no
+// early return past the label/help wrapper).
+
+fn return_games_picker(
+    model: RwSignal<Value>,
+    schema: FieldSchema,
+    bot_name: String,
+    delete_defaults: bool,
+    on_change: Option<Callback<String>>,
+) -> AnyView {
+    view! {
+        <GamesPicker
+            model=model
+            schema=schema
+            bot_name=bot_name
+            delete_defaults=delete_defaults
+            on_change=on_change
+        />
+    }
+    .into_any()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enum_list_control(
+    model: RwSignal<Value>,
+    field: StoredValue<FieldSchema>,
+    element: Box<FieldSchema>,
+    is_set: bool,
+    label: String,
+    delete_defaults: bool,
+    on_change: Option<Callback<String>>,
+) -> AnyView {
+    let FieldKind::Enum { values } = element.kind.clone() else {
+        return view! { <span class="field__help">"Unknown field type"</span> }.into_any();
+    };
+    let set_value = move |value: Value| {
+        set_model_value(model, &field.get_value(), value, delete_defaults, on_change);
+    };
+    let values_stored = StoredValue::new(values);
+    let options = Signal::derive(move || {
+        let selected = array_items(model, &field.get_value());
+        values_stored
+            .get_value()
+            .into_iter()
+            .filter(|(_, value)| !selected.contains(value))
+            .collect::<Vec<_>>()
+    });
+    let placeholder = Signal::derive(move || {
+        if options.get().is_empty() {
+            "All values selected".to_string()
+        } else {
+            "Select option".to_string()
+        }
+    });
+    let disabled = Signal::derive(move || options.get().is_empty());
+    view! {
+        <EnumDropdown
+            options=options
+            value=Signal::derive(|| Value::Null)
+            label=label
+            placeholder=placeholder
+            disabled=disabled
+            on_select=Callback::new(move |value: Value| {
+                let mut items = array_items(model, &field.get_value());
+                if !items.contains(&value) {
+                    items.push(value);
+                    if is_set {
+                        items.sort_by_key(|item| item.as_i64().unwrap_or(0));
+                    }
+                    set_value(Value::Array(items));
+                }
+            })
+        />
+        <div class="chips" style="margin-top:.6em">
+            {move || array_items(model, &field.get_value()).into_iter().enumerate().map(|(index, item)| {
+                let name = values_stored.get_value().into_iter()
+                    .find(|(_, value)| *value == item)
+                    .map(|(name, _)| name)
+                    .unwrap_or_else(|| value_text(&item));
+                view! {
+                    <span class="chip">
+                        {name}
+                        <button
+                            type="button"
+                            aria-label="Remove"
+                            on:click=move |_| {
+                                let mut items = array_items(model, &field.get_value());
+                                if index < items.len() {
+                                    items.remove(index);
+                                    set_value(Value::Array(items));
+                                }
+                            }
+                        >
+                            "✕"
+                        </button>
+                    </span>
+                }
+            }).collect_view()}
+        </div>
+    }
+    .into_any()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scalar_list_control(
+    model: RwSignal<Value>,
+    field: StoredValue<FieldSchema>,
+    element: Box<FieldSchema>,
+    is_set: bool,
+    control_id: String,
+    label: String,
+    delete_defaults: bool,
+    on_change: Option<Callback<String>>,
+) -> AnyView {
+    let set_value = move |value: Value| {
+        set_model_value(model, &field.get_value(), value, delete_defaults, on_change);
+    };
+    let entry = RwSignal::new(String::new());
+    let error = RwSignal::new(String::new());
+    let element_schema = StoredValue::new((*element).clone());
+    let add = move || {
+        let text = entry.get_untracked().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let element = element_schema.get_value();
+        let parsed = match element.kind {
+            FieldKind::Number { .. } => text.parse::<i64>().map(|n| json!(n)).ok(),
+            _ => Some(Value::String(text.clone())),
+        };
+        let Some(value) = parsed else {
+            error.set("Value is not a number!".to_string());
+            return;
+        };
+        let mut errors = Vec::new();
+        validate_value(&value, &element, &mut errors);
+        if let Some(first) = errors.first() {
+            error.set(format!("Value {first}!"));
+            return;
+        }
+        let mut items = array_items(model, &field.get_value());
+        if let Some(max_items) = field.get_value().max_items {
+            if items.len() >= max_items && !items.contains(&value) {
+                error.set(format!("More than {max_items} items!"));
+                return;
+            }
+        }
+        if !items.contains(&value) {
+            items.push(value);
+            if is_set {
+                items.sort_by(|a, b| match (a.as_i64(), b.as_i64()) {
+                    (Some(a), Some(b)) => a.cmp(&b),
+                    _ => value_text(a).cmp(&value_text(b)),
+                });
+            }
+            set_value(Value::Array(items));
+        }
+        entry.set(String::new());
+        error.set(String::new());
+    };
+    view! {
+        <div class="chips" style="margin-bottom:.6em">
+            {move || array_items(model, &field.get_value()).into_iter().enumerate().map(|(index, item)| {
+                view! {
+                    <span class="chip">
+                        {value_text(&item)}
+                        <button
+                            type="button"
+                            aria-label="Remove"
+                            on:click=move |_| {
+                                let mut items = array_items(model, &field.get_value());
+                                if index < items.len() {
+                                    items.remove(index);
+                                    set_value(Value::Array(items));
+                                }
+                            }
+                        >
+                            "✕"
+                        </button>
+                    </span>
+                }
+            }).collect_view()}
+        </div>
+        <div style="display:flex;gap:.6em">
+            <input
+                id=control_id
+                class="input"
+                type="text"
+                inputmode=move || match element_schema.get_value().kind {
+                    FieldKind::Text => "text",
+                    _ => "numeric",
+                }
+                aria-label=label
+                prop:value=move || entry.get()
+                on:input=move |ev| entry.set(event_target_value(&ev))
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if ev.key() == "Enter" {
+                        ev.prevent_default();
+                        add();
+                    }
+                }
+            />
+            <button type="button" class="button button--ghost" on:click=move |_| add()>
+                "Add"
+            </button>
+        </div>
+        {move || (!error.get().is_empty()).then(|| view! {
+            <p class="field__error">{move || error.get()}</p>
+        })}
+    }
+    .into_any()
+}
+
+fn dictionary_control(
+    model: RwSignal<Value>,
+    field: StoredValue<FieldSchema>,
+    control_id: String,
+    label: String,
+    delete_defaults: bool,
+    on_change: Option<Callback<String>>,
+) -> AnyView {
+    let FieldKind::Dictionary { key, value } = field.get_value().kind.clone() else {
+        return view! { <span class="field__help">"Unknown field type"</span> }.into_any();
+    };
+    let set_value = move |value: Value| {
+        set_model_value(model, &field.get_value(), value, delete_defaults, on_change);
+    };
+    let app = use_app();
+    let entry_key = RwSignal::new(String::new());
+    let entry_error = RwSignal::new(String::new());
+    let is_permissions = field.get_value().param == "SteamUserPermissions";
+    let value_schema = StoredValue::new((*value).clone());
+    let key_schema = StoredValue::new((*key).clone());
+    let initial_entry_value = match &value.kind {
+        FieldKind::Enum { values } => values
+            .first()
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Value::Null),
+        _ => Value::String(String::new()),
+    };
+    let entry_value = RwSignal::new(initial_entry_value);
+    let datalist_id = format!("{control_id}-bots");
+
+    let add = move || {
+        let key_text = entry_key.get_untracked().trim().to_string();
+        if key_text.is_empty() {
+            return;
+        }
+        if is_permissions {
+            let valid = key_text.len() >= 17
+                && key_text.len() <= 18
+                && key_text.chars().all(|c| c.is_ascii_digit())
+                && !key_text.starts_with('0');
+            if !valid {
+                entry_error.set("Enter a valid SteamID (17-18 digits).".to_string());
+                return;
+            }
+        } else {
+            let mut errors = Vec::new();
+            validate_value(
+                &Value::String(key_text.clone()),
+                &key_schema.get_value(),
+                &mut errors,
+            );
+            if let Some(first) = errors.first() {
+                entry_error.set(format!("Key {first}!"));
+                return;
+            }
+        }
+        let mut object = effective_value(model, &field.get_value())
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        object.insert(key_text, entry_value.get_untracked());
+        set_value(Value::Object(object));
+        entry_key.set(String::new());
+        entry_error.set(String::new());
+    };
+
+    let value_control = match value.kind.clone() {
+        FieldKind::Enum { values } => {
+            let options = Signal::derive(move || values.clone());
+            view! {
+                <div style="flex:1;min-width:10em">
+                    <EnumDropdown
+                        options=options
+                        value=Signal::derive(move || entry_value.get())
+                        label=format!("{label} value")
+                        placeholder=Signal::derive(|| "Select option".to_string())
+                        disabled=Signal::derive(|| false)
+                        on_select=Callback::new(move |value: Value| entry_value.set(value))
+                    />
+                </div>
+            }
+            .into_any()
+        }
+        _ => view! {
+            <input
+                class="input"
+                type="text"
+                style="flex:1;min-width:10em"
+                aria-label=format!("{label} value")
+                prop:value=move || value_text(&entry_value.get())
+                on:input=move |ev| entry_value.set(Value::String(event_target_value(&ev)))
+            />
+        }
+        .into_any(),
+    };
+
+    view! {
+        <div style="display:flex;gap:.6em;flex-wrap:wrap">
+            <input
+                id=control_id
+                class="input"
+                type="text"
+                inputmode=if is_permissions { "numeric" } else { "text" }
+                style="flex:2;min-width:12em"
+                placeholder=if is_permissions { "SteamID" } else { "Key" }
+                list=if is_permissions { datalist_id.clone() } else { String::new() }
+                aria-label=label
+                prop:value=move || entry_key.get()
+                on:input=move |ev| entry_key.set(event_target_value(&ev))
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if ev.key() == "Enter" {
+                        ev.prevent_default();
+                        add();
+                    }
+                }
+            />
+            {is_permissions.then(|| view! {
+                <datalist id=datalist_id.clone()>
+                    {move || app.bots.get().into_iter().filter_map(|bot| {
+                        bot.steam_id.map(|steam_id| view! {
+                            <option value=steam_id label=bot.name.clone()></option>
+                        })
+                    }).collect_view()}
+                </datalist>
+            })}
+            {value_control}
+            <button type="button" class="button button--ghost" on:click=move |_| add()>
+                "Add"
+            </button>
+        </div>
+        {move || (!entry_error.get().is_empty()).then(|| view! {
+            <p class="field__error">{move || entry_error.get()}</p>
+        })}
+        <div class="chips" style="margin-top:.6em">
+            {move || {
+                let object = effective_value(model, &field.get_value())
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                object.into_iter().map(|(entry_key_text, entry_val)| {
+                    let resolved = match &value_schema.get_value().kind {
+                        FieldKind::Enum { values } => values
+                            .iter()
+                            .find(|(_, v)| *v == entry_val)
+                            .map(|(name, _)| name.clone())
+                            .unwrap_or_else(|| value_text(&entry_val)),
+                        _ => value_text(&entry_val),
+                    };
+                    let bot_note = if is_permissions {
+                        app.bots.with(|bots| {
+                            bots.iter()
+                                .find(|bot| bot.steam_id.as_deref() == Some(entry_key_text.as_str()))
+                                .map(|bot| format!(" ({})", bot.name))
+                                .unwrap_or_default()
+                        })
+                    } else {
+                        String::new()
+                    };
+                    let remove_key = entry_key_text.clone();
+                    view! {
+                        <span class="chip">
+                            {format!("{entry_key_text}{bot_note} => {resolved}")}
+                            <button
+                                type="button"
+                                aria-label=format!("Remove {entry_key_text}")
+                                on:click=move |_| {
+                                    let mut object = effective_value(model, &field.get_value())
+                                        .as_object()
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    object.remove(&remove_key);
+                                    set_value(Value::Object(object));
+                                }
+                            >
+                                "✕"
+                            </button>
+                        </span>
+                    }
+                }).collect_view()
+            }}
+        </div>
+    }
+    .into_any()
+}
+
+// ---------------------------------------------------------------------
+// GamesPlayedWhileIdle picker
+// ---------------------------------------------------------------------
+
+/// Type-to-search game picker. Shows nothing until the user types,
+/// then at most 10 results from `GET bot/{name}/GamesSearch`
+/// (owned matches plus any other playable app; ownership is not
+/// required). Selected games are chips with resolved names.
+#[component]
+fn GamesPicker(
+    model: RwSignal<Value>,
+    schema: FieldSchema,
+    bot_name: String,
+    delete_defaults: bool,
+    on_change: Option<Callback<String>>,
+) -> impl IntoView {
+    let field = StoredValue::new(schema);
+    let bot = StoredValue::new(bot_name);
+    let names = RwSignal::new(HashMap::<u64, String>::new());
+    let query = RwSignal::new(String::new());
+    let results = RwSignal::new(Vec::<(u64, String)>::new());
+    let loading = RwSignal::new(false);
+    let unavailable = RwSignal::new(false);
+    let error = RwSignal::new(String::new());
+    let search_seq = RwSignal::new(0u64);
+
+    let selected = move || -> Vec<u64> {
+        array_items(model, &field.get_value())
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect()
+    };
+    let set_selected = move |ids: Vec<u64>| {
+        set_model_value(
+            model,
+            &field.get_value(),
+            Value::Array(ids.into_iter().map(|id| json!(id)).collect()),
+            delete_defaults,
+            on_change,
+        );
+    };
+
+    // Resolve names for already-selected games (best effort; an
+    // unresolvable chip shows its AppID).
+    {
+        let initial: Vec<u64> = selected().into_iter().take(50).collect();
+        if !initial.is_empty() {
+            let bot_name = bot.get_value();
+            leptos::task::spawn_local(async move {
+                for app_id in initial {
+                    let path = format!("bot/{}/GamesSearch?q={}", api::encode(&bot_name), app_id);
+                    if let Ok(response) = api::get(&path).await {
+                        if let Some(list) = response.get(&bot_name).and_then(Value::as_array) {
+                            if let Some(hit) = list.iter().find(|game| {
+                                game.get("AppID").and_then(Value::as_u64) == Some(app_id)
+                            }) {
+                                if let Some(name) = hit.get("Name").and_then(Value::as_str) {
+                                    let name = clean_game_name(name);
+                                    names.update(|names| {
+                                        names.insert(app_id, name);
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    let on_search_input = move |ev: web_sys::Event| {
+        let text = event_target_value(&ev);
+        query.set(text.clone());
+        error.set(String::new());
+        let seq = search_seq.get_untracked() + 1;
+        search_seq.set(seq);
+        if text.trim().is_empty() {
+            results.set(Vec::new());
+            loading.set(false);
+            unavailable.set(false);
+            return;
+        }
+        // Loading from the first keystroke; previous results are
+        // dropped so stale games are never offered.
+        loading.set(true);
+        results.set(Vec::new());
+        let bot_name = bot.get_value();
+        set_timeout(
+            move || {
+                if search_seq.get_untracked() != seq {
+                    return;
+                }
+                let query_text = text.trim().to_string();
+                let exclude = selected()
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                leptos::task::spawn_local(async move {
+                    let path = format!(
+                        "bot/{}/GamesSearch?q={}&exclude={}",
+                        api::encode(&bot_name),
+                        api::encode(&query_text),
+                        api::encode(&exclude)
+                    );
+                    match api::get(&path).await {
+                        Ok(response) => {
+                            if search_seq.get_untracked() != seq {
+                                return;
+                            }
+                            let list = response
+                                .get(&bot_name)
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let games: Vec<(u64, String)> = list
+                                .iter()
+                                .filter_map(|game| {
+                                    let app_id = game.get("AppID")?.as_u64()?;
+                                    let name = clean_game_name(
+                                        game.get("Name").and_then(Value::as_str).unwrap_or(""),
+                                    );
+                                    Some((app_id, name))
+                                })
+                                .filter(|(app_id, _)| !selected().contains(app_id))
+                                .take(10)
+                                .collect();
+                            names.update(|names| {
+                                for (app_id, name) in &games {
+                                    names.insert(*app_id, name.clone());
+                                }
+                            });
+                            results.set(games);
+                            unavailable.set(false);
+                        }
+                        Err(_) => {
+                            if search_seq.get_untracked() != seq {
+                                return;
+                            }
+                            // Bot is most likely offline.
+                            results.set(Vec::new());
+                            unavailable.set(true);
+                        }
+                    }
+                    if search_seq.get_untracked() == seq {
+                        loading.set(false);
+                    }
+                });
+            },
+            std::time::Duration::from_millis(350),
+        );
+    };
+
+    view! {
+        <div class="chips" style="margin-bottom:.6em">
+            {move || selected().into_iter().map(|app_id| {
+                let label = move || {
+                    names.with(|names| match names.get(&app_id) {
+                        Some(name) if !name.is_empty() => format!("{name} ({app_id})"),
+                        _ => app_id.to_string(),
+                    })
+                };
+                view! {
+                    <span class="chip">
+                        {label}
+                        <button
+                            type="button"
+                            aria-label=format!("Remove {app_id}")
+                            on:click=move |_| {
+                                set_selected(
+                                    selected().into_iter().filter(|id| *id != app_id).collect(),
+                                );
+                            }
+                        >
+                            "✕"
+                        </button>
+                    </span>
+                }
+            }).collect_view()}
+        </div>
+        <div class="dropdown">
+            <input
+                class="input"
+                type="text"
+                placeholder="Search by name or AppID"
+                aria-label="GamesPlayedWhileIdle"
+                prop:value=move || query.get()
+                on:input=on_search_input
+            />
+            {move || (!query.get().trim().is_empty()).then(|| view! {
+                <div class="dropdown__menu" role="listbox">
+                    {move || if loading.get() {
+                        view! {
+                            <p class="empty-note" style="padding:.6em 1em;text-align:left">
+                                "Searching…"
+                            </p>
+                        }.into_any()
+                    } else if results.get().is_empty() {
+                        view! {
+                            <p class="empty-note" style="padding:.6em 1em;text-align:left">
+                                {if unavailable.get() {
+                                    "Could not load the games of this bot, which requires it to be online."
+                                } else {
+                                    "No playable game found."
+                                }}
+                            </p>
+                        }.into_any()
+                    } else {
+                        results.get().into_iter().map(|(app_id, name)| {
+                            let label = if name.is_empty() {
+                                app_id.to_string()
+                            } else {
+                                format!("{name} ({app_id})")
+                            };
+                            view! {
+                                <button
+                                    type="button"
+                                    role="option"
+                                    class="dropdown__item"
+                                    on:click=move |_| {
+                                        let mut ids = selected();
+                                        if !ids.contains(&app_id) {
+                                            if let Some(max_items) = field.get_value().max_items {
+                                                if ids.len() >= max_items {
+                                                    error.set(format!(
+                                                        "More than {max_items} items!"
+                                                    ));
+                                                    return;
+                                                }
+                                            }
+                                            ids.push(app_id);
+                                            set_selected(ids);
+                                        }
+                                        query.set(String::new());
+                                        results.set(Vec::new());
+                                        search_seq.update(|seq| *seq += 1);
+                                    }
+                                >
+                                    <span>{label}</span>
+                                </button>
+                            }
+                        }).collect_view().into_any()
+                    }}
+                </div>
+            })}
+        </div>
+        {move || (!error.get().is_empty()).then(|| view! {
+            <p class="field__error">{move || error.get()}</p>
+        })}
+    }
+}
+
+// ---------------------------------------------------------------------
+// Editor
+// ---------------------------------------------------------------------
+
+/// Schema-driven editor: category cards (centered title +
+/// description) with label + help + control per field. Fields not in
+/// any category land in an "Other" card; with no categories at all,
+/// every field renders in one untitled card in schema order.
+///
+/// `bot_name` enables the GamesPlayedWhileIdle picker (without it
+/// that field falls back to plain AppID chips). `delete_defaults`
+/// removes a key from the model when it is set back to its schema
+/// default (Mass Editor semantics); whole-config editors pass false
+/// and post the loaded model back whole.
+#[component]
+pub fn ConfigEditor(
+    model: RwSignal<Value>,
+    schema: Vec<FieldSchema>,
+    categories: Vec<Category>,
+    #[prop(optional)] bot_name: Option<String>,
+    #[prop(optional, into)] id_prefix: String,
+    #[prop(optional)] delete_defaults: bool,
+    on_change: Option<Callback<String>>,
+) -> impl IntoView {
+    let id_prefix = if id_prefix.is_empty() {
+        "config".to_string()
+    } else {
+        id_prefix
+    };
+
+    if schema.is_empty() {
+        return view! { <p class="empty-note">"No fields to show."</p> }.into_any();
+    }
+
+    // Group once: category order and field order inside a category
+    // come from the category definition, not the schema order.
+    let by_param: HashMap<String, FieldSchema> = schema
+        .iter()
+        .map(|field| (field.param.clone(), field.clone()))
+        .collect();
+    let mut groups: Vec<(Option<Category>, Vec<FieldSchema>)> = Vec::new();
+    if categories.is_empty() {
+        groups.push((None, schema.clone()));
+    } else {
+        let mut categorized: HashSet<String> = HashSet::new();
+        for cat in &categories {
+            let fields: Vec<FieldSchema> = cat
+                .fields
+                .iter()
+                .filter_map(|param| {
+                    categorized.insert(param.clone());
+                    by_param.get(param).cloned()
+                })
+                .collect();
+            if !fields.is_empty() {
+                groups.push((Some(cat.clone()), fields));
+            }
+        }
+        let uncategorized: Vec<FieldSchema> = schema
+            .iter()
+            .filter(|field| !categorized.contains(&field.param))
+            .cloned()
+            .collect();
+        if !uncategorized.is_empty() {
+            groups.push((
+                Some(Category {
+                    name: "Other".to_string(),
+                    description: "Everything else this config carries.".to_string(),
+                    fields: Vec::new(),
+                }),
+                uncategorized,
+            ));
+        }
+    }
+
+    view! {
+        <div>
+            {groups.into_iter().map(|(cat, fields)| {
+                let card_id = cat.as_ref().map(|cat| {
+                    format!("{}-{}", id_prefix, category_slug(&cat.name))
+                });
+                view! {
+                    <section
+                        class="card"
+                        id=card_id.unwrap_or_default()
+                        style="scroll-margin-top:8.5rem"
+                    >
+                        {cat.map(|cat| view! {
+                            <h3 class="card__title">{cat.name}</h3>
+                            <p class="card__desc">{cat.description}</p>
+                        })}
+                        {fields.into_iter().map(|field| view! {
+                            <FieldControl
+                                model=model
+                                schema=field
+                                id_prefix=id_prefix.clone()
+                                bot_name=bot_name.clone()
+                                delete_defaults=delete_defaults
+                                on_change=on_change
+                            />
+                        }).collect_view()}
+                    </section>
+                }
+            }).collect_view()}
+        </div>
+    }
+    .into_any()
+}

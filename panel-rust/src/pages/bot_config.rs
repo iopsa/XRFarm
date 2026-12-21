@@ -1,0 +1,543 @@
+//! Bot config modal: schema-driven editor over the Bots page with a
+//! floating Save + Copy pair, a static raw-config download at the
+//! form bottom, rename-on-save and an unsaved-changes guard.
+
+use crate::api;
+use crate::pages::config_editor::{
+    bot_categories, category_slug, download_config, load_schema, merge_config_changes, name_field,
+    normalize_model, scroll_to_id, strip_for_post, validate_model, Category, ConfigEditor,
+    FieldSchema, SchemaKind,
+};
+use crate::state::{use_app, Route};
+use crate::ui::{icon, magnetic, magnetic_reset, Modal};
+use leptos::prelude::*;
+use serde_json::{json, Map, Value};
+
+/// Mirror of the Vue panel's bot-name rules (the server enforces the
+/// same on create/rename): names become a route segment, a
+/// comma-joined API target, a command target and a config file name.
+fn bot_name_error(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        return Some("empty");
+    }
+    if name != name.trim() || name.chars().count() > 64 {
+        return Some("invalid");
+    }
+    if name.eq_ignore_ascii_case("xrf") || name.eq_ignore_ascii_case("new") {
+        return Some("reserved");
+    }
+    if name == "." || name == ".." || name.ends_with('.') {
+        return Some("invalid");
+    }
+    if name.starts_with('@') || name.starts_with('!') {
+        return Some("invalid");
+    }
+    if name.chars().any(|c| {
+        matches!(
+            c,
+            '/' | '\\' | ',' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '#' | '%' | ';'
+        ) || c.is_control()
+    }) {
+        return Some("invalid");
+    }
+    None
+}
+
+#[component]
+pub fn BotConfigPage(name: String) -> impl IntoView {
+    let app = use_app();
+    let bot_name = StoredValue::new(name.clone());
+
+    let model = RwSignal::new(Value::Object(Map::new()));
+    let snapshot = RwSignal::new(Value::Null);
+    let schema = RwSignal::new(Vec::<FieldSchema>::new());
+    let categories = RwSignal::new(Vec::<Category>::new());
+    let loading = RwSignal::new(true);
+    let load_error = RwSignal::new(String::new());
+    let loaded = RwSignal::new(false);
+    let saving = RwSignal::new(false);
+    let editor_key = RwSignal::new(0u64);
+    let load_key = RwSignal::new(0u64);
+    let active_tab = RwSignal::new(String::new());
+    // "close" | "copy" | "reload" awaiting confirmation.
+    let pending_leave = RwSignal::new(Option::<&'static str>::None);
+
+    let dirty = move || loaded.get() && model.get() != snapshot.get();
+
+    // Load (and reload) the schema + current bot config. The model
+    // carries a synthetic `Name` key for the rename field; it is
+    // stripped again before posting/downloading.
+    Effect::new(move |_| {
+        let _ = load_key.get();
+        let name = bot_name.get_value();
+        loading.set(true);
+        loaded.set(false);
+        load_error.set(String::new());
+        pending_leave.set(None);
+        leptos::task::spawn_local(async move {
+            let display_categories = app.settings.with_untracked(|settings| {
+                settings
+                    .get("displayCategories")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            });
+            let schema_result = load_schema(SchemaKind::Bot).await;
+            let config_result = api::get(&format!("bot/{}", api::encode(&name))).await;
+            match (schema_result, config_result) {
+                (Ok(mut fields), Ok(response)) => {
+                    let mut config = response
+                        .as_object()
+                        .and_then(|bots| bots.get(&name).or_else(|| bots.values().next()))
+                        .and_then(|bot| bot.get("BotConfig"))
+                        .filter(|config| config.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    normalize_model(&mut config, &fields);
+                    if let Some(object) = config.as_object_mut() {
+                        object.insert("Name".to_string(), json!(name));
+                    }
+                    fields.insert(0, name_field());
+                    if display_categories {
+                        categories.set(bot_categories());
+                    } else {
+                        fields.sort_by(|a, b| a.param_name.cmp(&b.param_name));
+                        categories.set(Vec::new());
+                    }
+                    schema.set(fields);
+                    snapshot.set(config.clone());
+                    model.set(config);
+                    editor_key.update(|key| *key += 1);
+                    loaded.set(true);
+                }
+                (Err(message), _) => {
+                    load_error.set(message.clone());
+                    app.err(message);
+                }
+                (_, Err(err)) => {
+                    load_error.set(err.message.clone());
+                    app.err(err.message);
+                }
+            }
+            loading.set(false);
+        });
+    });
+
+    let request_leave = move |action: &'static str| {
+        if dirty() {
+            pending_leave.set(Some(action));
+        } else {
+            match action {
+                "copy" => app.navigate(Route::BotCopy(bot_name.get_value())),
+                "reload" => load_key.update(|key| *key += 1),
+                _ => app.navigate(Route::Bots),
+            }
+        }
+    };
+    let confirm_leave = move |_| {
+        let action = pending_leave.get_untracked().unwrap_or("close");
+        pending_leave.set(None);
+        match action {
+            "copy" => app.navigate(Route::BotCopy(bot_name.get_value())),
+            "reload" => load_key.update(|key| *key += 1),
+            _ => app.navigate(Route::Bots),
+        }
+    };
+
+    let on_save = move |_| {
+        if saving.get_untracked() || loading.get_untracked() || !loaded.get_untracked() {
+            return;
+        }
+        let name = bot_name.get_value();
+        let mut ours = model.get_untracked();
+        let new_name = ours
+            .get("Name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let renaming = new_name != name;
+
+        let errors = validate_model(&ours, &schema.get_untracked());
+        if !errors.is_empty() {
+            app.err(format!(
+                "Some values are invalid. Fix the highlighted fields and try again. ({})",
+                errors.join("; ")
+            ));
+            return;
+        }
+        if renaming {
+            match bot_name_error(&new_name) {
+                Some("reserved") => {
+                    app.err(format!(
+                        "You can't name your bot {new_name} - that name is reserved"
+                    ));
+                    return;
+                }
+                Some(_) => {
+                    app.err("That bot name is not allowed. Avoid slashes, commas and leading @ or !, and keep it under 64 characters.");
+                    return;
+                }
+                None => {}
+            }
+            let exists = app.bots.with_untracked(|bots| {
+                bots.iter()
+                    .any(|bot| bot.name != name && bot.name.eq_ignore_ascii_case(&new_name))
+            });
+            if exists {
+                app.err(format!("There's already a bot named {new_name}"));
+                return;
+            }
+        }
+
+        saving.set(true);
+        leptos::task::spawn_local(async move {
+            let result = save_bot(
+                app, &name, &new_name, &mut ours, model, snapshot, schema, editor_key,
+            )
+            .await;
+            saving.set(false);
+            match result {
+                SaveOutcome::NoChanges => {
+                    app.ok("You did not make any changes!");
+                }
+                SaveOutcome::Conflict(fields) => {
+                    app.err(format!(
+                        "This config was changed elsewhere ({}). Reload to see the current values; your edits will be discarded.",
+                        fields.join(", ")
+                    ));
+                    pending_leave.set(Some("reload"));
+                }
+                SaveOutcome::Saved { renamed } => {
+                    app.refresh_bots().await;
+                    if model.get_untracked() == ours {
+                        app.ok(if renamed {
+                            format!("Bot renamed to {new_name} and config saved!")
+                        } else {
+                            "Bot config saved!".to_string()
+                        });
+                        app.navigate(Route::Bots);
+                    } else {
+                        // Edited again while saving: stay open, the
+                        // new edits are still unsaved.
+                        snapshot.set(ours.clone());
+                        app.ok("Bot config saved!");
+                    }
+                }
+                SaveOutcome::Failed(message) => app.err(message),
+            }
+        });
+    };
+
+    let on_download = move |_| {
+        if !loaded.get_untracked() {
+            return;
+        }
+        let mut config = model.get_untracked();
+        if let Some(object) = config.as_object_mut() {
+            object.remove("Name");
+        }
+        download_config(&config, &bot_name.get_value());
+    };
+
+    let tabs = move || {
+        let present: Vec<String> = schema
+            .get()
+            .iter()
+            .map(|field| field.param.clone())
+            .collect();
+        let mut tabs: Vec<(String, String)> = categories
+            .get()
+            .into_iter()
+            .filter(|cat| cat.fields.iter().any(|field| present.contains(field)))
+            .map(|cat| (format!("bot-{}", category_slug(&cat.name)), cat.name))
+            .collect();
+        let categorized: Vec<String> = categories
+            .get()
+            .into_iter()
+            .flat_map(|cat| cat.fields)
+            .collect();
+        if present.iter().any(|param| !categorized.contains(param)) {
+            tabs.push(("bot-other".to_string(), "Other".to_string()));
+        }
+        tabs
+    };
+
+    view! {
+        <Modal
+            wide=true
+            on_close=Callback::new(move |_| request_leave("close"))
+        >
+            <div class="modal-form">
+                {move || {
+                    let bot = app.bots.with(|bots| {
+                        bots.iter().find(|bot| bot.name == bot_name.get_value()).cloned()
+                    });
+                    view! {
+                        <div class="bot-profile">
+                            {match &bot {
+                                Some(bot) => view! {
+                                    <div class="bot-profile__avatar">
+                                        <img src=bot.avatar_url() alt=bot.name.clone() />
+                                    </div>
+                                }.into_any(),
+                                None => view! {
+                                    <div class="bot-profile__avatar">
+                                        {bot_name.get_value().chars().next().unwrap_or('?').to_string()}
+                                    </div>
+                                }.into_any(),
+                            }}
+                            <div class="bot-profile__meta">
+                                <h3 class="bot-profile__name">{bot_name.get_value()}</h3>
+                                <p class="bot-profile__status">
+                                    {bot.as_ref().map(|bot| bot.status_text()).unwrap_or_default()}
+                                    {move || dirty().then(|| view! {
+                                        <span style="color:var(--accent-text);font-weight:700">
+                                            " ● Unsaved changes"
+                                        </span>
+                                    })}
+                                </p>
+                            </div>
+                        </div>
+                    }
+                }}
+
+                {move || if loading.get() {
+                    view! {
+                        <p class="empty-note">{icon("spinner")}" Loading…"</p>
+                    }.into_any()
+                } else if !load_error.get().is_empty() {
+                    view! {
+                        <p class="empty-note">
+                            {format!("Could not load this config: {}", load_error.get())}
+                        </p>
+                        <div style="text-align:center">
+                            <button
+                                type="button"
+                                class="button"
+                                on:click=move |_| load_key.update(|key| *key += 1)
+                            >
+                                "Retry"
+                            </button>
+                        </div>
+                    }.into_any()
+                } else {
+                    view! {
+                        {(!categories.get().is_empty()).then(|| view! {
+                            <nav class="tabs" aria-label="Sections" style="margin-top:1.2em">
+                                {tabs().into_iter().map(|(id, label)| {
+                                    let id_click = id.clone();
+                                    let id_class = id.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=move || if active_tab.get() == id_class {
+                                                "active"
+                                            } else {
+                                                ""
+                                            }
+                                            on:click=move |_| {
+                                                active_tab.set(id_click.clone());
+                                                scroll_to_id(&id_click);
+                                            }
+                                        >
+                                            {label}
+                                        </button>
+                                    }
+                                }).collect_view()}
+                            </nav>
+                        })}
+                        {move || {
+                            // Remount on load/merge so field buffers
+                            // never show a previous model's values.
+                            let _key = editor_key.get();
+                            view! {
+                                <ConfigEditor
+                                    model=model
+                                    schema=schema.get_untracked()
+                                    categories=categories.get_untracked()
+                                    bot_name=bot_name.get_value()
+                                    id_prefix="bot"
+                                    on_change=None
+                                />
+                            }
+                        }}
+                        // Static at the form bottom: only Save and
+                        // Copy bot float (user request 2026-12-12).
+                        <div style="text-align:center;margin:1em 0 5em">
+                            <button
+                                type="button"
+                                class="button button--ghost"
+                                disabled=move || !loaded.get()
+                                on:click=on_download
+                            >
+                                {icon("download")}" Download raw config file"
+                            </button>
+                        </div>
+                    }.into_any()
+                }}
+
+                {move || pending_leave.get().map(|action| view! {
+                    <div
+                        class="card"
+                        style="position:sticky;bottom:5.5rem;z-index:210;margin-bottom:5em"
+                        role="alertdialog"
+                        aria-label="Unsaved changes"
+                    >
+                        <p style="margin:0 0 1em">
+                            {if action == "reload" {
+                                "Reload the current config and discard your edits?"
+                            } else {
+                                "You have unsaved changes. Leave and discard them?"
+                            }}
+                        </p>
+                        <div style="display:flex;gap:.6rem;justify-content:flex-end">
+                            <button
+                                type="button"
+                                class="button button--ghost"
+                                on:click=move |_| pending_leave.set(None)
+                            >
+                                "Stay"
+                            </button>
+                            <button
+                                type="button"
+                                class="button button--danger"
+                                on:click=confirm_leave
+                            >
+                                "Discard"
+                            </button>
+                        </div>
+                    </div>
+                })}
+
+                <div class="floating-pair">
+                    <button
+                        type="button"
+                        class="button"
+                        disabled=move || saving.get() || loading.get() || !loaded.get()
+                        on:pointermove=move |ev| magnetic(&ev)
+                        on:pointerleave=move |ev| magnetic_reset(&ev)
+                        on:click=on_save
+                    >
+                        {move || if saving.get() {
+                            view! { <span>{icon("spinner")}</span> }.into_any()
+                        } else {
+                            view! { <span>"Save"</span> }.into_any()
+                        }}
+                    </button>
+                    <button
+                        type="button"
+                        class="button button--ghost"
+                        disabled=move || !loaded.get()
+                        on:pointermove=move |ev| magnetic(&ev)
+                        on:pointerleave=move |ev| magnetic_reset(&ev)
+                        on:click=move |_| request_leave("copy")
+                    >
+                        "Copy bot"
+                    </button>
+                </div>
+            </div>
+        </Modal>
+    }
+}
+
+enum SaveOutcome {
+    NoChanges,
+    Conflict(Vec<String>),
+    Saved { renamed: bool },
+    Failed(String),
+}
+
+/// Fetch-current, three-way merge on conflict, post config, then
+/// rename. `ours` is updated to the merged model when a merge
+/// happens so the caller can compare against later edits.
+#[allow(clippy::too_many_arguments)]
+async fn save_bot(
+    app: crate::state::AppState,
+    name: &str,
+    new_name: &str,
+    ours: &mut Value,
+    model: RwSignal<Value>,
+    snapshot: RwSignal<Value>,
+    schema: RwSignal<Vec<FieldSchema>>,
+    editor_key: RwSignal<u64>,
+) -> SaveOutcome {
+    let renaming = new_name != name;
+    let current_response = match api::get(&format!("bot/{}", api::encode(name))).await {
+        Ok(response) => response,
+        Err(err) => return SaveOutcome::Failed(err.message),
+    };
+    let mut current = current_response
+        .as_object()
+        .and_then(|bots| bots.get(name).or_else(|| bots.values().next()))
+        .and_then(|bot| bot.get("BotConfig"))
+        .filter(|config| config.is_object())
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    normalize_model(&mut current, &schema.get_untracked());
+    if let Some(object) = current.as_object_mut() {
+        object.insert("Name".to_string(), json!(name));
+    }
+
+    if *ours == current {
+        return SaveOutcome::NoChanges;
+    }
+
+    let base = snapshot.get_untracked();
+    if base != current {
+        let (merged, conflicts) = merge_config_changes(&base, ours, &current);
+        if !conflicts.is_empty() {
+            return SaveOutcome::Conflict(conflicts);
+        }
+        *ours = merged;
+        model.set(ours.clone());
+        editor_key.update(|key| *key += 1);
+        app.ok("Config changed elsewhere; your edits were merged in.");
+        if *ours == current {
+            return SaveOutcome::NoChanges;
+        }
+    }
+
+    // Post the config under the old name first, then rename, so a
+    // failed rename never loses the config edits.
+    let mut posted = ours.clone();
+    if let Some(object) = posted.as_object_mut() {
+        object.remove("Name");
+    }
+    let mut current_posted = current.clone();
+    if let Some(object) = current_posted.as_object_mut() {
+        object.remove("Name");
+    }
+    if posted != current_posted {
+        if let Err(err) = api::post(
+            &format!("bot/{}", api::encode(name)),
+            json!({ "botConfig": strip_for_post(&posted) }),
+        )
+        .await
+        {
+            return SaveOutcome::Failed(err.message);
+        }
+    }
+
+    if renaming {
+        if let Err(err) = api::post(
+            &format!("bot/{}/rename", api::encode(name)),
+            json!({ "NewName": new_name }),
+        )
+        .await
+        {
+            // Config saved, rename not: keep the typed name in the
+            // model and re-base the snapshot so only the rename
+            // remains unsaved and can be retried.
+            let mut rebased = ours.clone();
+            if let Some(object) = rebased.as_object_mut() {
+                object.insert("Name".to_string(), json!(name));
+            }
+            snapshot.set(rebased);
+            return SaveOutcome::Failed(format!(
+                "Config saved, but renaming failed: {}",
+                err.message
+            ));
+        }
+    }
+
+    SaveOutcome::Saved { renamed: renaming }
+}
