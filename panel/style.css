@@ -48,14 +48,15 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .app--dark-mode .status--online{--color-status:#178a42}
 .status--farming{--color-status:var(--accent)}
 
-/* Spotlight dot grid: always lit above 700px on every pointer and
-   under prefers-reduced-motion (user order 2026-12-21); off in the
-   mobile responsive layout at 700px and below. Layering: z-index 0
+/* Spotlight dot grid: always lit above 700px for mouse pointers
+   (hover:hover + pointer:fine) and under prefers-reduced-motion
+   (user orders 2026-12-21); off at 700px and below and on touch
+   devices. Layering: z-index 0
    inside .app's isolated stacking context, with .content/.setup at
    z-index 1, so the lit dots only show on empty background and are
    fully covered by every card (user order 2026-12-21). */
 .dot-glow,.dot-halo{inset:0;opacity:var(--dot-alpha,1);pointer-events:none;position:fixed;transition:opacity .4s;z-index:0}
-@media (max-width:700px){.dot-glow,.dot-halo{display:none}}
+@media (max-width:700px),(hover:none),(pointer:coarse){.dot-glow,.dot-halo{display:none}}
   .dot-glow{background-image:radial-gradient(circle,rgba(var(--accent-rgb),.30) 1.6px,transparent 2.2px);background-size:22px 22px;
     mask-image:radial-gradient(circle 140px at var(--dot-x,50%) var(--dot-y,40%),black 0%,rgba(0,0,0,.55) 45%,transparent 72%);
     -webkit-mask-image:radial-gradient(circle 140px at var(--dot-x,50%) var(--dot-y,40%),black 0%,rgba(0,0,0,.55) 45%,transparent 72%)}
@@ -178,11 +179,12 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 @keyframes bot-card-in{from{opacity:0;transform:translateY(18px) scale(.97)}to{opacity:1;transform:none}}
 /* Card edge glow, user preview choice B 2026-12-21: clean orange
    1px border following the cursor on every card, surface stays
-   clean, no hover-lift, desktop only. Mask order matters: the
+   clean, no hover-lift, mouse only (hover:hover + pointer:fine,
+   above 700px; touch devices get no hover effect). Mask order: the
    -webkit pair first, standard mask + mask-composite:exclude LAST,
    or the CSS minifier drops exclude and the gradient fills the
    whole card in non-WebKit browsers (bug d888e40). */
-@media (min-width:701px){
+@media (min-width:701px) and (hover:hover) and (pointer:fine){
 .info-cards,.card,.command-card,.mass-bot,.setup__card,.tabs button{position:relative}
 .bot::after,.info-cards::after,.card::after,.command-card::after,.mass-bot::after,
 .setup__card::after,.modal__main::after,.tabs button::after{
