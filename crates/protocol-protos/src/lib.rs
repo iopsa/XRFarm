@@ -1,21 +1,7 @@
 //! Steam protobuf message and enum types used by XRFarm, generated
 //! with prost from Valve's `.proto` files, based on steamkit-rs-protos
 //! v1.1.1; see the repository README for provenance and license credits.
-
-#[cfg(feature = "csgo")]
-pub mod csgo {
-    include!(concat!(env!("OUT_DIR"), "/csgo/csgo.rs"));
-}
-
-#[cfg(feature = "deadlock")]
-pub mod deadlock {
-    include!(concat!(env!("OUT_DIR"), "/deadlock/deadlock.rs"));
-}
-
-#[cfg(feature = "dota2")]
-pub mod dota2 {
-    include!(concat!(env!("OUT_DIR"), "/dota2/dota2.rs"));
-}
+//! Only the `steam` and `gc` sets are kept; the per-game sets were trimmed.
 
 pub mod gc {
     include!(concat!(env!("OUT_DIR"), "/gc/gc.rs"));
@@ -23,14 +9,4 @@ pub mod gc {
 
 pub mod steam {
     include!(concat!(env!("OUT_DIR"), "/steam/steam.rs"));
-}
-
-#[cfg(feature = "tf2")]
-pub mod tf2 {
-    include!(concat!(env!("OUT_DIR"), "/tf2/tf2.rs"));
-}
-
-#[cfg(feature = "webui")]
-pub mod webui {
-    include!(concat!(env!("OUT_DIR"), "/webui/webui.rs"));
 }

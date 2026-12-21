@@ -15,7 +15,7 @@ crates/xrf-commands/ command parsing and dispatch
 crates/xrf-ipc/    HTTP API and static panel serving
 crates/xrf-steam/  Steam client abstraction and web calls
 crates/protocol/   Steam network protocol (based on steamkit-rs v1.1.1)
-crates/protocol-protos/ Steam protobuf types
+crates/protocol-protos/ Steam protobuf types (steam/gc only; per-game sets trimmed)
 panel/             web panel (Leptos, compiled to WebAssembly)
 config/            example configuration
 ```

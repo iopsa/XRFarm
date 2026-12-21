@@ -7,16 +7,8 @@ license.workspace = true
 [lib]
 name = "steamkit_protos"
 
-# The `steam` and `gc` messages are always built. Each of the others is a
-# large generated module of its own; XRFarm needs none of them, so they
-# are opt-in only (building them all takes several GB of RAM).
-[features]
-default = []
-csgo = []
-dota2 = []
-tf2 = []
-deadlock = []
-webui = []
+# Only the `steam` and `gc` messages XRFarm uses are kept; the per-game
+# proto sets from upstream were trimmed (re-apply on upstream updates).
 
 [dependencies]
 prost = { workspace = true }
