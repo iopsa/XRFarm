@@ -152,7 +152,8 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .bots-toolbar__tools{align-items:center;display:flex;gap:.6rem}
 .search{background:var(--color-input);border:0;border-radius:999px;box-sizing:border-box;color:inherit;
   font:inherit;font-size:.9375em;height:2.66667em;padding:0 1.2em;outline:none;min-width:200px}
-.search:focus{box-shadow:0 0 0 2px var(--accent-text),0 0 0 5px rgba(var(--accent-rgb),.35);transition:box-shadow .25s}
+/* Focus ring: single 1px line, user choice D 2026-12-21 */
+.search:focus{box-shadow:0 0 0 1px color-mix(in srgb,var(--accent-text) 80%,transparent);transition:box-shadow .25s}
 .button{align-items:center;background:var(--color-button-default);border:0 solid transparent;border-radius:999px;
   box-sizing:border-box;color:var(--color-button-text);font:inherit;font-weight:600;gap:.6em;
   letter-spacing:-.01em;cursor:pointer;display:inline-flex;font-size:.9375em;justify-content:center;
@@ -358,7 +359,7 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .input,.textarea{background:var(--color-input);border:0;border-radius:999px;box-sizing:border-box;color:inherit;
   font:inherit;font-size:.9375em;min-height:2.66667em;outline:none;padding:.55em 1.2em;width:100%}
 .textarea{border-radius:16px;min-height:7em;resize:vertical;line-height:1.5}
-.input:focus,.textarea:focus{box-shadow:0 0 0 2px var(--accent-text),0 0 0 5px rgba(var(--accent-rgb),.35)}
+.input:focus,.textarea:focus,.dropdown__button:focus{box-shadow:0 0 0 1px color-mix(in srgb,var(--accent-text) 80%,transparent)}
 .input-wrap{position:relative}
 .input-wrap .input{padding-right:3em}
 .input-eye{background:transparent;border:0;color:var(--color-text-secondary);cursor:pointer;
@@ -464,6 +465,8 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 
 /* ===== Audit fixes: a11y, toasts, time, mobile targets ===== */
 :focus-visible{outline:3px solid var(--accent-text);outline-offset:2px}
+/* Inputs already carry the 1px ring; no doubled outline */
+.input:focus-visible,.textarea:focus-visible,.search:focus-visible,.dropdown__button:focus-visible{outline:none}
 .button:focus-visible,.bot:focus-visible,.header-nav__link:focus-visible,
 .command-card:focus-visible,.mass-bot:focus-visible,.tabs button:focus-visible{
   outline:3px solid var(--accent-text);outline-offset:3px}
