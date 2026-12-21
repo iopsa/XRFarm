@@ -64,6 +64,12 @@ pub struct WebSocketReceive {
 /// `ClientWebSocket.KeepAliveInterval` default.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Hard cap on one reassembled websocket message (and its
+/// fragment count): a peer streaming endless non-final fragments
+/// otherwise grows the buffer without bound.
+const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WEBSOCKET_FRAGMENTS: usize = 1024;
+
 /// A WebSocket socket.
 #[async_trait]
 pub trait WebSocketSocket: Send + Sync {
@@ -202,10 +208,25 @@ impl WebSocketContext {
 
             match received.message_type {
                 WebSocketMessageType::Binary => {
+                    if received.data.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
+                        self.notify_disconnected(false);
+                        return;
+                    }
                     let mut message = received.data.to_vec();
+                    let mut fragments = 1usize;
 
                     while !received.end_of_message {
-                        let Ok(next) = socket.receive().await else {
+                        // Cancellation must interrupt a fragment
+                        // stream that never finishes.
+                        let next = tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => {
+                                self.notify_disconnected(false);
+                                return;
+                            }
+                            result = socket.receive() => result,
+                        };
+                        let Ok(next) = next else {
                             self.notify_disconnected(false);
                             return;
                         };
@@ -215,6 +236,13 @@ impl WebSocketContext {
                             return;
                         }
 
+                        fragments += 1;
+                        if fragments > MAX_WEBSOCKET_FRAGMENTS
+                            || message.len() + next.data.len() > MAX_WEBSOCKET_MESSAGE_BYTES
+                        {
+                            self.notify_disconnected(false);
+                            return;
+                        }
                         message.extend_from_slice(&next.data);
 
                         if next.end_of_message {

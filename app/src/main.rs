@@ -277,6 +277,11 @@ struct BotHandle {
     /// can tell its own pause apart from a later, unrelated one.
     pause_gen: std::sync::atomic::AtomicU64,
     ma: Mutex<Option<MaData>>,
+    /// Serializes authenticator import/remove against each other
+    /// (and the file write/delete they perform): two racing IPC
+    /// calls used to interleave write/delete/activate so the file
+    /// and the in-memory authenticator disagreed.
+    ma_lock: Mutex<()>,
     tokens_path: Option<PathBuf>,
     config_dir: PathBuf,
     global_blacklist: Mutex<std::collections::BTreeSet<u32>>,
@@ -312,6 +317,25 @@ struct BotHandle {
     discovery_schedule: Mutex<Option<DiscoverySchedule>>,
     /// A corrupt bot database is logged once, not on every load.
     db_corrupt_logged: std::sync::atomic::AtomicBool,
+    /// The bot database currently fails to load. Persistent-stop
+    /// reads fail CLOSED while this is set: the marker may be
+    /// true inside the corrupt file, and defaulting it to false
+    /// auto-started a bot the user had stopped.
+    db_corrupt: std::sync::atomic::AtomicBool,
+    /// In-memory stopped-by-user marker used only when the marker
+    /// cannot be persisted (corrupt/unwritable database): an
+    /// explicit Start/Stop still governs this process even though
+    /// the file cannot record it.
+    stopped_by_user_memory: Mutex<Option<bool>>,
+    /// Last full details answer, served (with live lifecycle /
+    /// input fields merged in) while the bot mutex is busy
+    /// instead of the empty skeleton that made games/status
+    /// flicker on every long operation.
+    last_details: Mutex<Option<serde_json::Value>>,
+    /// Offers Steam accepted but whose mobile confirmation has
+    /// not succeeded yet: later rounds retry ONLY the
+    /// confirmation, never the accept.
+    pending_trade_confirmations: Mutex<std::collections::BTreeSet<u64>>,
     /// ASF's `Trading.HandledTradeOfferIDs`: offers already decided
     /// in this process run (retryable outcomes remove themselves).
     handled_trades: Mutex<std::collections::BTreeMap<u64, std::time::Instant>>,
@@ -521,11 +545,14 @@ impl BotHandle {
             retired: std::sync::atomic::AtomicBool::new(false),
             pause_gen: std::sync::atomic::AtomicU64::new(0),
             ma: Mutex::new(ma),
+            ma_lock: Mutex::new(()),
             tokens_path: None,
             awaiting_probe: Mutex::new(None),
             guard_rejections_probe: None,
             manual_code: None,
             last_known: Mutex::new((false, None, None, None, false)),
+            last_details: Mutex::new(None),
+            pending_trade_confirmations: Mutex::new(std::collections::BTreeSet::new()),
             bgr_count_cache: Mutex::new(None),
             lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
             persisted_tokens: Mutex::new(None),
@@ -544,6 +571,8 @@ impl BotHandle {
             op_stopped: std::sync::atomic::AtomicBool::new(true),
             discovery_schedule: Mutex::new(None),
             db_corrupt_logged: std::sync::atomic::AtomicBool::new(false),
+            db_corrupt: std::sync::atomic::AtomicBool::new(false),
+            stopped_by_user_memory: Mutex::new(None),
             handled_trades: Mutex::new(std::collections::BTreeMap::new()),
             handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
         })
@@ -577,11 +606,14 @@ impl BotHandle {
             retired: std::sync::atomic::AtomicBool::new(false),
             pause_gen: std::sync::atomic::AtomicU64::new(0),
             ma: Mutex::new(ma),
+            ma_lock: Mutex::new(()),
             tokens_path: Some(tokens_path),
             awaiting_probe: Mutex::new(Some(awaiting_probe)),
             guard_rejections_probe: Some(guard_rejections_probe),
             manual_code: Some(manual_code),
             last_known: Mutex::new((false, None, None, None, false)),
+            last_details: Mutex::new(None),
+            pending_trade_confirmations: Mutex::new(std::collections::BTreeSet::new()),
             bgr_count_cache: Mutex::new(None),
             lifecycle: Mutex::new((LifecycleState::Stopped, 0)),
             persisted_tokens: Mutex::new(None),
@@ -600,6 +632,8 @@ impl BotHandle {
             op_stopped: std::sync::atomic::AtomicBool::new(true),
             discovery_schedule: Mutex::new(None),
             db_corrupt_logged: std::sync::atomic::AtomicBool::new(false),
+            db_corrupt: std::sync::atomic::AtomicBool::new(false),
+            stopped_by_user_memory: Mutex::new(None),
             handled_trades: Mutex::new(std::collections::BTreeMap::new()),
             handled_gifts: Mutex::new(std::collections::BTreeSet::new()),
         })
@@ -622,6 +656,18 @@ impl BotHandle {
             min_farming_delay_after_block_minutes,
             false,
         );
+    }
+
+    fn set_connection_options(&self, protocols: i32, timeout_secs: u8) {
+        match &self.inner {
+            Inner::Fake(bot) => bot
+                .lock_recover()
+                .set_connection_options(protocols, timeout_secs),
+            #[cfg(feature = "steamkit")]
+            Inner::Live(bot) => bot
+                .lock_recover()
+                .set_connection_options(protocols, timeout_secs),
+        }
     }
 
     /// Non-blocking configure_farming for live global-config
@@ -986,19 +1032,43 @@ impl BotHandle {
             }
             let value: serde_json::Value =
                 serde_json::from_str(&body).map_err(|e| format!("Invalid trade response: {e}"))?;
-            if let Some(error) = value.get("strError").and_then(|v| v.as_str()) {
-                return Err(format!("Steam refused the trade offer: {error}"));
+            match value.get("strError") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(error)) if error.trim().is_empty() => {}
+                Some(serde_json::Value::String(error)) => {
+                    return Err(format!("Steam refused the trade offer: {error}"));
+                }
+                Some(_) => {
+                    return Err("Invalid trade response: malformed strError.".into());
+                }
             }
-            let offer_id = value
-                .get("tradeofferid")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?")
-                .to_owned();
-            if value
-                .get("needs_mobile_confirmation")
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
+            // A created offer must carry a usable numeric ID;
+            // "?" used to be reported as a sent offer.
+            let offer_id = match value.get("tradeofferid") {
+                Some(serde_json::Value::String(id))
+                    if id.parse::<u64>().is_ok_and(|id| id != 0) =>
+                {
+                    id.clone()
+                }
+                Some(serde_json::Value::Number(id)) if id.as_u64().is_some_and(|id| id != 0) => {
+                    id.to_string()
+                }
+                _ => {
+                    return Err(
+                        "Invalid trade response: Steam returned no usable trade offer ID.".into(),
+                    );
+                }
+            };
+            let needs_confirmation = match value.get("needs_mobile_confirmation") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::Bool(flag)) => *flag,
+                Some(_) => {
+                    return Err(format!(
+                        "Trade offer {offer_id} was created but Steam's confirmation flag was malformed; check it in the Steam app."
+                    ));
+                }
+            };
+            if needs_confirmation {
                 // Audit-5 mobile confirmation honest: an offer
                 // Steam holds for mobile confirmation is NOT sent
                 // until confirmed. The old code ignored the
@@ -1358,6 +1428,9 @@ impl BotHandle {
                 active_ids.contains(id)
                     && now.duration_since(*at) < std::time::Duration::from_secs(7 * 24 * 3600)
             });
+            self.pending_trade_confirmations
+                .lock_recover()
+                .retain(|id| active_ids.contains(id));
         }
         if active.is_empty() {
             return;
@@ -1366,6 +1439,42 @@ impl BotHandle {
             std::collections::BTreeSet::new();
         let mut inventory: Option<Vec<Asset>> = None;
         for offer_data in active {
+            if offer_data.malformed {
+                // Never decide a half-parsed offer: a dropped
+                // items_to_give entry once made an exchange look
+                // like a donation. Leave it for a later round
+                // (Steam may answer cleanly then) / manual handling.
+                elog(&format!(
+                    "Bot {}: trade offer {} skipped: Steam's response was malformed.",
+                    self.name, offer_data.id
+                ));
+                continue;
+            }
+            if self
+                .pending_trade_confirmations
+                .lock_recover()
+                .contains(&offer_data.id)
+            {
+                // Already accepted; only the mobile confirmation
+                // is outstanding. Retry that alone — re-accepting
+                // an accepted offer repeats the accept call.
+                match self.handle_confirmations(true, Some(vec![offer_data.id]), Some(2)) {
+                    Ok(_) => {
+                        self.pending_trade_confirmations
+                            .lock_recover()
+                            .remove(&offer_data.id);
+                        elog(&format!(
+                            "Bot {}: trade {} mobile-confirmed.",
+                            self.name, offer_data.id
+                        ));
+                    }
+                    Err(e) => elog(&format!(
+                        "Bot {}: trade {} mobile confirmation still failing ({e}).",
+                        self.name, offer_data.id
+                    )),
+                }
+                continue;
+            }
             {
                 let mut handled = self.handled_trades.lock_recover();
                 if handled.contains_key(&offer_data.id) {
@@ -1402,6 +1511,7 @@ impl BotHandle {
                     .get_trade_offer(view.id)
                     .ok()
                     .flatten()
+                    .filter(|offer| !offer.malformed)
                     .map(|offer| escrow_hold_days(offer.escrow_end_date))
             } else {
                 None
@@ -1470,7 +1580,11 @@ impl BotHandle {
             match result {
                 TradeResult::Accepted => match session.accept_trade_offer(view.id) {
                     Ok(needs_confirmation) => {
-                        self.handled_trades.lock_recover().remove(&view.id);
+                        // Keep the handled record: Steam may keep
+                        // listing the offer as active briefly, and
+                        // removing it re-decided and re-accepted it
+                        // next round. Eviction happens when it
+                        // leaves the active list.
                         if needs_confirmation {
                             // Audit-5: never report an accepted
                             // trade as done while its mobile
@@ -1482,10 +1596,15 @@ impl BotHandle {
                                     "Bot {}: trade {} accepted and mobile-confirmed.",
                                     self.name, view.id
                                 )),
-                                Err(e) => elog(&format!(
-                                    "Bot {}: trade {} accepted but mobile confirmation FAILED ({e}); it needs confirmation in the Steam app.",
-                                    self.name, view.id
-                                )),
+                                Err(e) => {
+                                    self.pending_trade_confirmations
+                                        .lock_recover()
+                                        .insert(view.id);
+                                    elog(&format!(
+                                        "Bot {}: trade {} accepted but mobile confirmation FAILED ({e}); confirmation will be retried, the accept will not be repeated.",
+                                        self.name, view.id
+                                    ));
+                                }
                             }
                         }
                         if cfg_bot_behaviour
@@ -1504,30 +1623,29 @@ impl BotHandle {
                     }
                 },
                 TradeResult::Blacklisted => {
-                    // ASF converts a failed decline into TryAgain:
-                    // the ID leaves the handled set either way, so a
-                    // failed decline retries next round instead of
-                    // stranding the offer as already decided.
+                    // A failed decline retries next round; a
+                    // successful one keeps its handled record so a
+                    // lagging active listing is not declined again.
                     if !session.decline_trade_offer(view.id) {
                         elog(&format!(
                             "Bot {}: declining trade {} failed, will retry.",
                             self.name, view.id
                         ));
+                        self.handled_trades.lock_recover().remove(&view.id);
                     }
-                    self.handled_trades.lock_recover().remove(&view.id);
                 }
                 TradeResult::Rejected
                     if cfg_bot_behaviour & xrf_config::e_bot_behaviour::REJECT_INVALID_TRADES
                         != 0 =>
                 {
-                    // Same TryAgain conversion as the Blacklisted arm.
+                    // Same handling as the Blacklisted arm.
                     if !session.decline_trade_offer(view.id) {
                         elog(&format!(
                             "Bot {}: declining trade {} failed, will retry.",
                             self.name, view.id
                         ));
+                        self.handled_trades.lock_recover().remove(&view.id);
                     }
-                    self.handled_trades.lock_recover().remove(&view.id);
                 }
                 TradeResult::TryAgain | TradeResult::RetryAfterOthers => {
                     self.handled_trades.lock_recover().remove(&view.id);
@@ -1844,6 +1962,53 @@ fn note_image_miss(misses: &mut std::collections::HashMap<u32, std::time::Instan
     }
 }
 
+/// Merge a busy-bot skeleton over the last full details answer:
+/// games/online/wallet come from the cache (they only change
+/// under the bot mutex that is currently busy), while lifecycle,
+/// required-input, pause, config and counters come from the
+/// skeleton (lock-free / file-backed, so they are current). A
+/// settled-stopped lifecycle always wins outright — a cached
+/// "running" must never resurrect a stopped bot in the panel.
+fn merge_busy_details(
+    mut cached: serde_json::Value,
+    skeleton: serde_json::Value,
+) -> serde_json::Value {
+    let lifecycle = skeleton
+        .get("LifecycleState")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if matches!(lifecycle, "stopped" | "stopping") {
+        return skeleton;
+    }
+    for key in [
+        "BotConfig",
+        "KeepRunning",
+        "LifecycleState",
+        "RequiredInput",
+        "AwaitingDeviceConfirmation",
+        "GuardCodeRejected",
+        "HasMobileAuthenticator",
+        "GamesToRedeemInBackgroundCount",
+        "BadgeRateLimited",
+        "BadgeDiscoveryBlockedUntil",
+    ] {
+        if let Some(value) = skeleton.get(key) {
+            cached[key] = value.clone();
+        }
+    }
+    if let (Some(cached_farmer), Some(skeleton_farmer)) = (
+        cached
+            .get_mut("CardsFarmer")
+            .and_then(|v| v.as_object_mut()),
+        skeleton.get("CardsFarmer").and_then(|v| v.as_object()),
+    ) {
+        if let Some(paused) = skeleton_farmer.get("Paused") {
+            cached_farmer.insert("Paused".into(), paused.clone());
+        }
+    }
+    cached
+}
+
 impl BotHandle {
     /// ASF's full `Bot` object for the IPC (the panel's dashboard data).
     fn details(&self) -> serde_json::Value {
@@ -1901,6 +2066,7 @@ impl BotHandle {
                 )
             }),
         };
+        let busy = snapshot.is_none();
         let mut value = match snapshot {
             Some(snapshot) => self.details_full(snapshot),
             None => self.details_skeleton(),
@@ -1908,6 +2074,16 @@ impl BotHandle {
         if let Some(config) = value.get_mut("BotConfig") {
             mask_secret_fields(config, BOT_SECRET_FIELDS);
         }
+        if busy {
+            // Serve the last full answer with the skeleton's live
+            // fields merged over it, instead of empty games and a
+            // zeroed clock flickering in for one poll.
+            if let Some(cached) = self.last_details.lock_some().and_then(|c| c.clone()) {
+                return merge_busy_details(cached, value);
+            }
+            return value;
+        }
+        *self.last_details.lock_recover() = Some(value.clone());
         value
     }
 
@@ -2370,13 +2546,27 @@ impl BotHandle {
         // Start): an unrelated in-place save (idle games, persona)
         // used to clear the latch and resume automatic retries
         // against the same rejected password.
-        if credential_config_changed(&self.config_snapshot(), &cfg) {
+        let old = self.config_snapshot();
+        if credential_config_changed(&old, &cfg) {
             self.clear_auth_terminal();
         }
+        let farming_changed = old.farming_preferences != cfg.farming_preferences
+            || old.farming_orders != cfg.farming_orders
+            || old.hours_until_card_drops != cfg.hours_until_card_drops;
         match &self.inner {
             Inner::Fake(bot) => bot.lock_recover().apply_config(cfg),
             #[cfg(feature = "steamkit")]
             Inner::Live(bot) => bot.lock_recover().apply_config(cfg),
+        }
+        if farming_changed && !self.badge_rate_limited() {
+            // Farming preference/order/threshold edits used to
+            // wait out the whole FarmingDelay before discovery
+            // re-evaluated the queue. Bring the next discovery
+            // to the next loop tick — unless rate-limited, where
+            // the block delay must still be honored.
+            if let Some(schedule) = self.discovery_schedule.lock_recover().as_mut() {
+                schedule.next_in_secs = schedule.next_in_secs.min(60);
+            }
         }
     }
 
@@ -2435,8 +2625,14 @@ impl BotHandle {
     fn load_db(&self) -> xrf_config::database::BotDatabase {
         let path = self.config_dir.join(format!("{}.db", self.name));
         match xrf_config::database::BotDatabase::load(&path) {
-            Ok(db) => db,
+            Ok(db) => {
+                self.db_corrupt
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                db
+            }
             Err(e) => {
+                self.db_corrupt
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 // Fail closed, loudly, once: the in-memory default
                 // is only a read fallback — save_db refuses to
                 // overwrite the corrupt file, so the stored token
@@ -2634,6 +2830,7 @@ impl BotHandle {
     /// TwoFactorAuthentication): validates the maFile JSON, stores it as
     /// `<bot>.maFile` and activates it for this handle.
     fn import_authenticator(&self, value: &serde_json::Value) -> Result<bool, String> {
+        let _ma_guard = self.ma_lock.lock_recover();
         let ma = ma_data_from_json(value)
             .ok_or_else(|| "Invalid mobile authenticator (missing shared_secret).".to_string())?;
         // Account binding (audit-4): a maFile naming a different
@@ -2650,6 +2847,13 @@ impl BotHandle {
         let text = serde_json::to_string_pretty(&ma.raw).map_err(|e| e.to_string())?;
         xrf_config::atomic_write(&path, &text)
             .map_err(|e| format!("Couldn't save the authenticator: {e}"))?;
+        if self.is_retired() {
+            // Deleted/replaced while writing: do not leave a
+            // maFile behind for a bot that no longer exists (or
+            // for its same-name successor).
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Bot {} was replaced or deleted.", self.name));
+        }
         *self.ma.lock_recover() = Some(ma);
         self.arm_mafile_code();
         Ok(true)
@@ -2658,11 +2862,27 @@ impl BotHandle {
     /// Remove the mobile authenticator (ASF's IPC DELETE
     /// TwoFactorAuthentication): drops the maFile and deactivates it.
     fn remove_authenticator(&self) -> Result<String, String> {
-        if self.ma.lock_recover().take().is_none() {
+        let _ma_guard = self.ma_lock.lock_recover();
+        let path = self.config_dir.join(format!("{}.maFile", self.name));
+        let had_ma = self.ma.lock_recover().is_some();
+        if !had_ma && !path.exists() {
             return Err("Mobile authenticator is not enabled on this bot.".into());
         }
-        let path = self.config_dir.join(format!("{}.maFile", self.name));
-        let _ = std::fs::remove_file(path);
+        // Delete first and report failure honestly: the old code
+        // dropped the in-memory copy, ignored the delete result,
+        // and reported success while the maFile (and its secrets)
+        // stayed on disk to resurrect at the next start.
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Couldn't remove the authenticator file {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+        *self.ma.lock_recover() = None;
         // Disarm the fresh-code source too: a removed maFile must
         // not keep minting codes for the next logon.
         self.arm_mafile_code();
@@ -3252,13 +3472,60 @@ impl BotHandle {
         self.stop_locked(lifecycle_generation)
     }
 
+    /// Epoch-guarded stop (background completion of a user Stop):
+    /// if a newer explicit Start/Stop bumped the epoch at any
+    /// point — before this ran, or while it waited for the op
+    /// lock behind the newer start — this stop is superseded and
+    /// must not cancel or stop the newer operation. The old
+    /// check-then-stop_inner shape raced exactly there.
+    fn stop_inner_epoch(&self, expected_epoch: u64) -> Result<String, String> {
+        use std::sync::atomic::Ordering;
+        if self.start_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(format!(
+                "Bot {} stop superseded by a newer Start/Stop.",
+                self.name
+            ));
+        }
+        self.request_cancel();
+        let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
+        let _op_guard = self.op_lock.lock();
+        if self.start_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(format!(
+                "Bot {} stop superseded by a newer Start/Stop.",
+                self.name
+            ));
+        }
+        self.stop_locked(lifecycle_generation)
+    }
+
     /// Stop with a bounded op-lock wait; `None` when an in-flight
     /// start did not conclude within `timeout` (the caller then
     /// completes the stop in the background).
     fn stop_inner_timeout(&self, timeout: std::time::Duration) -> Option<Result<String, String>> {
+        self.stop_inner_timeout_epoch(timeout, None)
+    }
+
+    fn stop_inner_timeout_epoch(
+        &self,
+        timeout: std::time::Duration,
+        expected_epoch: Option<u64>,
+    ) -> Option<Result<String, String>> {
+        use std::sync::atomic::Ordering;
+        if expected_epoch.is_some_and(|epoch| epoch != self.start_epoch.load(Ordering::SeqCst)) {
+            return Some(Ok(format!(
+                "Bot {} stop superseded by a newer Start/Stop.",
+                self.name
+            )));
+        }
         self.request_cancel();
         let lifecycle_generation = self.begin_lifecycle(LifecycleState::Stopping);
         let _op_guard = self.op_lock.lock_timeout(timeout)?;
+        if expected_epoch.is_some_and(|epoch| epoch != self.start_epoch.load(Ordering::SeqCst)) {
+            return Some(Ok(format!(
+                "Bot {} stop superseded by a newer Start/Stop.",
+                self.name
+            )));
+        }
         Some(self.stop_locked(lifecycle_generation))
     }
 
@@ -3327,7 +3594,15 @@ impl BotHandle {
     }
 
     fn is_stopped_by_user(&self) -> bool {
-        self.load_db().stopped_by_user
+        if let Some(marker) = *self.stopped_by_user_memory.lock_recover() {
+            return marker;
+        }
+        let db = self.load_db();
+        // Fail closed on a corrupt database: the marker inside it
+        // is unreadable and may be set, so automatic starts stay
+        // off until the file is repaired or the user explicitly
+        // starts the bot (which records the in-memory marker).
+        db.stopped_by_user || self.db_corrupt.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Steam rejected this bot password and automatic reconnect
@@ -3407,15 +3682,25 @@ impl BotHandle {
     fn set_stopped_by_user(&self, stopped: bool) {
         let _db_guard = self.db_guard();
         let mut db = self.load_db();
+        let corrupt = self.db_corrupt.load(std::sync::atomic::Ordering::SeqCst);
+        if corrupt {
+            // The file cannot record the marker (save_db refuses
+            // to overwrite it); govern this process in memory.
+            *self.stopped_by_user_memory.lock_recover() = Some(stopped);
+            return;
+        }
         if db.stopped_by_user != stopped {
             db.stopped_by_user = stopped;
             if let Err(e) = self.save_db(&db) {
+                *self.stopped_by_user_memory.lock_recover() = Some(stopped);
                 elog(&format!(
                     "Bot {}: couldn't persist the stopped-by-user marker: {e}",
                     self.name
                 ));
+                return;
             }
         }
+        *self.stopped_by_user_memory.lock_recover() = None;
     }
 
     /// Explicit user Start (IPC/the panel Start, or the START command):
@@ -3469,16 +3754,13 @@ impl BotHandle {
         // a 30-minute Guard wait. The background completion
         // rechecks the epoch/marker, so a later explicit Start
         // always wins over it.
-        match self.stop_inner_timeout(std::time::Duration::from_secs(20)) {
+        match self.stop_inner_timeout_epoch(std::time::Duration::from_secs(20), Some(stop_epoch)) {
             Some(result) => result,
             None => {
                 if let Some(handle) = self.weak_self.upgrade() {
                     std::thread::spawn(move || {
-                        if handle.start_epoch.load(std::sync::atomic::Ordering::SeqCst)
-                            == stop_epoch
-                            && handle.is_stopped_by_user()
-                        {
-                            let _ = handle.stop_inner();
+                        if handle.is_stopped_by_user() {
+                            let _ = handle.stop_inner_epoch(stop_epoch);
                         }
                     });
                 }
@@ -3665,21 +3947,34 @@ fn peer_name_alive(name: &str) -> bool {
 /// ASF's effective redeem switches (Commands.cs `ResponseRedeem`):
 /// each behavior is on when its `R^` Skip flag is absent AND (its Force
 /// flag is present OR the bot's `RedeemingPreferences` config sets it).
-/// Of these, the single-bot redeem path consumes `assume_wallet`
-/// directly; `forward`/`distribute` describe ASF's multi-bot
-/// orchestration (our dispatcher fans a redeem out to every targeted
-/// bot with all keys, which is the forwarding outcome; ASF's key
-/// splitting is not replicated), and `keep_missing` is not consumed
-/// (the background redeemer processes the queue as stored). The
-/// switches are computed faithfully regardless, so the config is read
-/// exactly like ASF reads it.
+/// `assume_wallet`/`validate`/`skip_initial` are consumed by the
+/// single-bot path; `forward`/`distribute` by the multi-bot
+/// orchestration in `run_redeem_family` (forward to the master
+/// bot, distribute across bots on already-owned). `keep_missing`
+/// is not consumed (the background redeemer processes the queue
+/// as stored).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 struct RedeemSwitches {
     forward: bool,
     distribute: bool,
     keep_missing: bool,
     assume_wallet: bool,
+    validate: bool,
+    skip_initial: bool,
+}
+
+/// Whether a key has Steam product/wallet-key shape
+/// (5-character alphanumeric groups). This is the whole of
+/// validate-only mode: Steam has no non-consuming validation
+/// endpoint we can call, so V checks format locally and never
+/// redeems, queues or contacts Steam.
+fn product_key_format_valid(key: &str) -> bool {
+    let key = key.trim();
+    let groups: Vec<&str> = key.split('-').collect();
+    (3..=5).contains(&groups.len())
+        && groups
+            .iter()
+            .all(|g| g.len() == 5 && g.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 fn redeem_switches(
@@ -3716,6 +4011,8 @@ fn redeem_switches(
             &["FAWK", "FORCEASSUMEWALLETKEY"],
             p::ASSUME_WALLET_KEY_ON_BAD_ACTIVATION_CODE,
         ),
+        validate: has(&["V", "VALIDATE"]),
+        skip_initial: has(&["SI", "SKIPINITIAL"]),
     }
 }
 
@@ -3995,6 +4292,34 @@ impl BotHandle {
                 keys.len()
             ));
         }
+        if switches.validate {
+            // V must never redeem: format-check only, no queue,
+            // no Steam contact, whatever the bot state.
+            return Ok(keys
+                .iter()
+                .map(|key| {
+                    format!(
+                        "{} | {} (validate only, not redeemed)",
+                        mask_product_key(key),
+                        if product_key_format_valid(key) {
+                            "valid key format"
+                        } else {
+                            "invalid key format"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"));
+        }
+        if switches.skip_initial {
+            // SI means "not this bot": the multi-bot orchestration
+            // strips the flag before calling a candidate. Reaching
+            // here means there was no other bot to skip to.
+            return Err(
+                "SkipInitial: no other bot to redeem on; the initial bot was skipped and nothing was redeemed."
+                    .into(),
+            );
+        }
         let keys = &keys[..];
         if !self.is_running() {
             if foreground {
@@ -4055,6 +4380,31 @@ impl BotHandle {
             }
         }
         Ok(lines.join("\n"))
+    }
+
+    /// Redeem (or queue) exactly one key on this bot, returning
+    /// Steam's purchase_result_details when one was obtained.
+    /// The multi-bot orchestration drives candidates with this so
+    /// an already-owned result can move the key to the next bot.
+    fn redeem_single(
+        &self,
+        key: &str,
+        flags: &[String],
+        foreground: bool,
+    ) -> Result<(Option<i64>, String), String> {
+        // Reuse the full path's validation/queueing for one key,
+        // but recover the details code from a direct attempt when
+        // online: redeem() alone returns only text.
+        let switches = redeem_switches(flags, self.config_snapshot().redeeming_preferences);
+        if switches.validate || switches.skip_initial || !self.is_running() {
+            let text = self.redeem(&[key.to_owned()], flags, foreground)?;
+            return Ok((None, text));
+        }
+        let session = self
+            .web_session()
+            .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
+        let (details, text, _) = redeem_one_key(&session, key, switches.assume_wallet);
+        Ok((details, format!("{} | {text}", mask_product_key(key))))
     }
 
     /// ASF's BackgroundGamesRedeemer pass: redeem the queued keys
@@ -5029,7 +5379,7 @@ impl GlobalApi for Global {
         Ok(format!("XinuRustyFarm {VERSION}"))
     }
     fn help(&self) -> Result<String, String> {
-        Ok("Commands: status, start, stop, pause, resume, restart, 2fa, addlicense, owns, version, help, exit, update".into())
+        Ok("Commands: status [bot], sa, start/stop/pause/resume/restart <bot>, farm, balance, level, inventory, owns <bot> <query>, oa <query>, play <bot> <appIDs>, addlicense <bot> <appIDs>, ala <appIDs>, redeem <bot> <keys>, r^ <bot> <flags> <keys> (V validate, SI skip initial, FF forward, FD distribute), loot/transfer <bot> [destination], 2fa/2faok/2fano, input <bot> <property> <value>, nickname, privacy, fb/fq/mab/tb lists, bgr/bgrclear, encrypt/hash, version, help, exit, update".into())
     }
     fn exit(&self) -> Result<String, String> {
         Err("Exit is only available from the console.".into())
@@ -5146,6 +5496,181 @@ fn parse_app_id_args(arg: Option<&String>) -> Result<Vec<u32>, String> {
         }
     }
     Ok(apps)
+}
+
+/// Redeem orchestration for the switches the per-bot dispatcher
+/// cannot express: V (validate only), SI (skip the initial bot),
+/// forwarding (to the master bot) and distributing (move to the
+/// next bot on already-owned). Plain redeem without any of these
+/// switches falls through to the dispatcher unchanged. Each
+/// candidate is access-gated like a transfer source.
+fn run_redeem_family(
+    handles: &[Arc<BotHandle>],
+    receiving_name: &str,
+    cmd: &xrf_commands::Command,
+    receiving_access: u8,
+    access_of: &dyn Fn(&str) -> u8,
+) -> Option<String> {
+    use xrf_commands::Command;
+    let Command::Redeem {
+        target,
+        keys,
+        flags,
+        foreground,
+    } = cmd
+    else {
+        return None;
+    };
+    if receiving_access < xrf_commands::access::FAMILY_SHARING {
+        return Some(String::new());
+    }
+    let find = |name: &str| handles.iter().find(|h| h.name.eq_ignore_ascii_case(name));
+    // Resolve the targeted bots (comma list / XRF), deduped.
+    let mut targets: Vec<Arc<BotHandle>> = Vec::new();
+    for part in target.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if part.eq_ignore_ascii_case("XRF") {
+            for h in handles {
+                if !targets.iter().any(|t| t.name.eq_ignore_ascii_case(&h.name)) {
+                    targets.push(h.clone());
+                }
+            }
+        } else if let Some(h) = find(part) {
+            if !targets.iter().any(|t| t.name.eq_ignore_ascii_case(&h.name)) {
+                targets.push(h.clone());
+            }
+        } else {
+            return Some(format!("<XRF> Couldn't find any bot named {part}!"));
+        }
+    }
+    let Some(initial) = targets.first().cloned() else {
+        return Some(format!("<XRF> Couldn't find any bot named {target}!"));
+    };
+    let switches = redeem_switches(flags, initial.config_snapshot().redeeming_preferences);
+    if !switches.validate && !switches.skip_initial && !switches.forward && !switches.distribute {
+        return None;
+    }
+    let allowed = |h: &BotHandle| {
+        let effective = if h.name.eq_ignore_ascii_case(receiving_name) {
+            receiving_access
+        } else {
+            xrf_commands::proxy_access(receiving_access, access_of(&h.name))
+        };
+        effective >= xrf_commands::min_access(cmd)
+    };
+    if switches.validate {
+        if !allowed(&initial) {
+            return Some(format!("<{}> Access denied!", initial.name));
+        }
+        let text = initial
+            .redeem(keys, flags, *foreground)
+            .unwrap_or_else(|e| e);
+        return Some(format!("<{}> {text}", initial.name));
+    }
+    // Candidate sequence.
+    let mut candidates: Vec<Arc<BotHandle>> = Vec::new();
+    let push = |h: &Arc<BotHandle>, candidates: &mut Vec<Arc<BotHandle>>| {
+        if !candidates
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&h.name))
+        {
+            candidates.push(h.clone());
+        }
+    };
+    if switches.forward {
+        let master_id = initial.first_master_id();
+        match handles
+            .iter()
+            .find(|h| master_id != 0 && h.steam_id() == Some(master_id))
+        {
+            Some(master) if !master.name.eq_ignore_ascii_case(&initial.name) => {
+                push(master, &mut candidates);
+            }
+            _ => {
+                return Some(format!(
+                    "<{}> Forwarding requested but no master bot is available; nothing was redeemed.",
+                    initial.name
+                ));
+            }
+        }
+    } else {
+        if !switches.skip_initial {
+            push(&initial, &mut candidates);
+        }
+        // Distributing / skipping considers every other bot, the
+        // targeted ones first.
+        for h in targets.iter().chain(handles.iter()) {
+            if !h.name.eq_ignore_ascii_case(&initial.name) {
+                push(h, &mut candidates);
+            }
+        }
+        if !switches.distribute && !switches.skip_initial {
+            candidates.truncate(1);
+        }
+    }
+    if candidates.is_empty() {
+        return Some(format!(
+            "<{}> SkipInitial: no other bot to redeem on; nothing was redeemed.",
+            initial.name
+        ));
+    }
+    // Strip orchestration flags before handing a key to a bot so
+    // its own preferences cannot re-forward/re-skip it.
+    let inner_flags: Vec<String> = flags
+        .iter()
+        .filter(|f| {
+            !matches!(
+                f.to_ascii_uppercase().as_str(),
+                "V" | "VALIDATE"
+                    | "SI"
+                    | "SKIPINITIAL"
+                    | "FF"
+                    | "FORCEFORWARDING"
+                    | "FD"
+                    | "FORCEDISTRIBUTING"
+            )
+        })
+        .cloned()
+        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    for key in keys {
+        let mut settled = false;
+        for candidate in &candidates {
+            if !allowed(candidate) {
+                lines.push(format!("<{}> Access denied!", candidate.name));
+                continue;
+            }
+            match candidate.redeem_single(key, &inner_flags, *foreground) {
+                Ok((details, text)) => {
+                    lines.push(format!("<{}> {text}", candidate.name));
+                    // Already-owned (9) is the one outcome that
+                    // moves a distributing/skipping key onward;
+                    // activation, queueing, duplicate/invalid and
+                    // transport outcomes settle it here.
+                    if details == Some(9)
+                        && (switches.distribute || switches.skip_initial)
+                        && !switches.forward
+                    {
+                        continue;
+                    }
+                    settled = true;
+                    break;
+                }
+                Err(error) => {
+                    lines.push(format!("<{}> {error}", candidate.name));
+                    settled = true;
+                    break;
+                }
+            }
+        }
+        if !settled {
+            lines.push(format!(
+                "<{}> {} | already owned on every candidate bot",
+                initial.name,
+                mask_product_key(key)
+            ));
+        }
+    }
+    Some(lines.join("\n"))
 }
 
 /// The loot/transfer intercept, with the caller's access threaded
@@ -5400,6 +5925,15 @@ fn run_command_with_access(
         ));
     }
     let current = current.min(handles.len() - 1);
+    if let Some(reply) = run_redeem_family(
+        handles,
+        &handles[current].name,
+        &cmd,
+        receiving_access,
+        access_of,
+    ) {
+        return Ok(reply);
+    }
     if let Some(reply) = run_transfer_family(
         handles,
         &handles[current].name,
@@ -5446,7 +5980,10 @@ fn epoch_secs_now() -> Result<u64, String> {
 }
 
 fn elog(message: &str) {
-    println!("{message}");
+    // writeln! not println!: a closed stdout (broken pipe under
+    // a supervisor) must not panic the logging path.
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout().lock(), "{message}");
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -5836,6 +6373,8 @@ struct GlobalFarmingSettings {
     max_farming_time: u8,
     farming_delay: u8,
     min_farming_delay_after_block: u8,
+    steam_protocols: i32,
+    connection_timeout: u8,
 }
 
 impl IpcBots {
@@ -5891,6 +6430,7 @@ impl IpcBots {
                 settings.farming_delay,
                 settings.min_farming_delay_after_block,
             );
+            handle.set_connection_options(settings.steam_protocols, settings.connection_timeout);
         }
         handle.set_guard_code(self.guard_code.clone());
         handle.arm_mafile_code();
@@ -6993,12 +7533,15 @@ impl IpcBotApi for IpcBots {
             max_farming_time: parsed.max_farming_time,
             farming_delay: parsed.farming_delay,
             min_farming_delay_after_block: parsed.min_farming_delay_after_block,
+            steam_protocols: parsed.steam_protocols,
+            connection_timeout: parsed.connection_timeout,
         };
         *self.farming_settings.lock_recover() = settings.clone();
         for handle in self.snapshot() {
             if handle.is_retired() {
                 continue;
             }
+            handle.set_connection_options(settings.steam_protocols, settings.connection_timeout);
             if !handle.configure_farming_try(
                 &settings.global_blacklist,
                 settings.max_farming_time,
@@ -7737,9 +8280,13 @@ async fn main() {
                 max_farming_time: global.max_farming_time,
                 farming_delay: global.farming_delay,
                 min_farming_delay_after_block: global.min_farming_delay_after_block,
+                steam_protocols: global.steam_protocols,
+                connection_timeout: global.connection_timeout,
             }),
         };
-        let mut state = AppState::new(Arc::new(ipc)).with_version(VERSION);
+        let mut state = AppState::new(Arc::new(ipc))
+            .with_version(VERSION)
+            .with_storage_path(config_dir.join("storage.json"));
         // No IPC password = loopback only (audit 2026-12-19, severe):
         // a fresh install must never expose an unauthenticated panel
         // on all interfaces. The beginner flow is unaffected — an SSH
@@ -7863,6 +8410,7 @@ async fn main() {
             global.farming_delay,
             global.min_farming_delay_after_block,
         );
+        handle.set_connection_options(global.steam_protocols, global.connection_timeout);
         handle.set_guard_code(guard_code.clone());
         handle.arm_mafile_code();
         handles.lock_recover().push(handle.clone());
@@ -7941,9 +8489,7 @@ async fn main() {
     // logon to conclude, and that wait must not hold the global
     // handles lock.
     let shutdown_handles = handles.lock_recover().clone();
-    for h in &shutdown_handles {
-        let _ = h.stop_inner();
-    }
+    stop_all_bounded(&shutdown_handles, std::time::Duration::from_secs(25));
     if process_action == 3 {
         elog("IPC server failed; exiting nonzero for the supervisor to restart the service.");
         std::process::exit(1);
@@ -8024,14 +8570,72 @@ fn sd_notify(socket: &std::ffi::OsStr, message: &str) {
     }
 }
 
-/// Wait for Ctrl-C or an IPC-requested process action (Exit/Restart).
-/// Returns the PROCESS_ACTION value (0 = plain Ctrl-C shutdown).
+/// Stop every bot in parallel under one deadline. Sequential
+/// unbounded stops let one Guard-parked logon hold process exit
+/// (and systemd's stop) hostage; past the deadline we exit anyway
+/// and say which bots had not finished.
+fn stop_all_bounded(handles: &[Arc<BotHandle>], budget: std::time::Duration) {
+    if handles.is_empty() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    for h in handles {
+        let h = h.clone();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = h.stop_inner_timeout(budget);
+            let _ = tx.send(h.name.clone());
+        });
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + budget;
+    let mut done = 0usize;
+    while done < handles.len() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(_) => done += 1,
+            Err(_) => break,
+        }
+    }
+    if done < handles.len() {
+        elog(&format!(
+            "Shutdown deadline reached with {} bot(s) still stopping; exiting anyway.",
+            handles.len() - done
+        ));
+    }
+}
+
+/// Wait for Ctrl-C, SIGTERM (systemd stop / container stop), or
+/// an IPC-requested process action (Exit/Restart). Returns the
+/// PROCESS_ACTION value (0 = plain signal shutdown). SIGTERM
+/// used to kill the process outright, skipping the graceful bot
+/// stop entirely.
 async fn wait_for_shutdown() -> u8 {
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     loop {
         let action = PROCESS_ACTION.load(std::sync::atomic::Ordering::SeqCst);
         if action != 0 {
             return action;
         }
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return 0,
+                _ = async {
+                    match sigterm.as_mut() {
+                        Some(stream) => { stream.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => return 0,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            }
+        }
+        #[cfg(not(unix))]
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return 0,
             _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
@@ -8772,6 +9376,8 @@ mod tests {
                 max_farming_time: 10,
                 farming_delay: 15,
                 min_farming_delay_after_block: 60,
+                steam_protocols: 7,
+                connection_timeout: 90,
             }),
         }
     }
@@ -9598,6 +10204,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_dest);
         let _ = std::fs::remove_dir_all(&dir_alpha);
         let _ = std::fs::remove_dir_all(&dir_beta);
+    }
+
+    #[test]
+    fn corrupt_bot_db_fails_closed_for_background_start() {
+        let (handle, dir) = temp_handle("CorruptDb");
+        std::fs::write(dir.join("CorruptDb.db"), "{not json").unwrap();
+        assert!(handle.is_stopped_by_user(), "corrupt DB must fail closed");
+        assert!(handle.start_background().is_none());
+        assert!(!handle.is_running());
+        // Explicit user Start records the marker in memory and runs.
+        handle.start_by_user().unwrap();
+        assert!(handle.is_running());
+        assert!(!handle.is_stopped_by_user());
+        // Corrupt file was not overwritten.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("CorruptDb.db")).unwrap(),
+            "{not json"
+        );
+        let _ = handle.stop_inner();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn epoch_guarded_background_stop_spares_newer_start() {
+        let (handle, dir) = temp_handle("EpochStop");
+        handle.start_by_user().unwrap();
+        assert!(handle.is_running());
+        let stale_epoch = handle.start_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        // A newer Start bumps the epoch; the old background stop
+        // completion must not kill it.
+        handle
+            .start_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let reply = handle.stop_inner_epoch(stale_epoch).unwrap();
+        assert!(reply.contains("superseded"), "{reply}");
+        assert!(handle.is_running());
+        let _ = handle.stop_inner();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authenticator_remove_propagates_delete_failure() {
+        let (handle, dir) = temp_handle("MaRemove");
+        // A directory where the maFile should be: remove_file fails.
+        std::fs::create_dir(dir.join("MaRemove.maFile")).unwrap();
+        let result = handle.remove_authenticator();
+        assert!(result.is_err(), "delete failure must surface: {result:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_details_merge_keeps_games_but_not_stopped_state() {
+        let cached = serde_json::json!({
+            "LifecycleState": "running",
+            "GamesToFarm": [{"AppID": 730}],
+            "RequiredInput": null,
+        });
+        let skeleton = serde_json::json!({
+            "LifecycleState": "running",
+            "GamesToFarm": [],
+            "RequiredInput": "SteamGuard",
+        });
+        let merged = crate::merge_busy_details(cached.clone(), skeleton);
+        assert_eq!(merged["GamesToFarm"][0]["AppID"], 730);
+        assert_eq!(merged["RequiredInput"], "SteamGuard");
+        let stopped = serde_json::json!({
+            "LifecycleState": "stopped",
+            "GamesToFarm": [],
+        });
+        let merged = crate::merge_busy_details(cached, stopped);
+        assert_eq!(merged["LifecycleState"], "stopped");
+        assert_eq!(merged["GamesToFarm"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn redeem_validate_never_queues_and_skip_initial_skips() {
+        let (one, dir1) = temp_handle("RedeemOne");
+        let (two, dir2) = temp_handle("RedeemTwo");
+        let handles = vec![one.clone(), two.clone()];
+        // V: format only, nothing queued on either bot.
+        let reply =
+            crate::run_command(&handles, "r^ RedeemOne V ABCDE-12345-FGHIJ,not-a-key").unwrap();
+        assert!(reply.contains("valid key format"), "{reply}");
+        assert!(reply.contains("invalid key format"), "{reply}");
+        assert!(reply.contains("not redeemed"), "{reply}");
+        assert_eq!(one.bgr_count(), 0);
+        assert_eq!(two.bgr_count(), 0);
+        // SI: the initial bot is skipped; the foreground form
+        // refuses to queue on the offline candidate, and the
+        // initial bot still gets nothing.
+        let reply = crate::run_command(&handles, "r^ RedeemOne SI ABCDE-12345-FGHIJ").unwrap();
+        assert!(reply.contains("RedeemTwo"), "{reply}");
+        assert_eq!(one.bgr_count(), 0);
+        assert_eq!(two.bgr_count(), 0);
+        // The non-foreground candidate path queues on the other bot.
+        let (_, text) = two.redeem_single("ABCDE-12345-FGHIJ", &[], false).unwrap();
+        assert!(text.contains("background"), "{text}");
+        assert_eq!(two.bgr_count(), 1);
+        // SI with no other bot redeems nothing.
+        let reply = crate::run_command(
+            std::slice::from_ref(&one),
+            "r^ RedeemOne SI ABCDE-12345-FGHIJ",
+        )
+        .unwrap();
+        assert!(reply.contains("no other bot"), "{reply}");
+        assert_eq!(one.bgr_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]

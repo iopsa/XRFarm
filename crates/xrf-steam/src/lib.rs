@@ -12,6 +12,12 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogOnError {
     InvalidPassword,
+    /// Steam answered AccessDenied: not proof the password is
+    /// wrong (account restrictions, Guard state and token scope
+    /// all surface this way), so it must not latch the
+    /// InvalidPassword terminal state. Automatic retries still
+    /// back off through the reconnect schedule.
+    AccessDenied,
     /// The stored refresh token was rejected (revoked/expired): the
     /// credentials were never presented, so this must not latch the
     /// InvalidPassword terminal state. The caller clears the stored
@@ -374,6 +380,10 @@ pub trait SteamClient {
     /// logon (auth session device name + CM logon details). Default:
     /// ignored (fake client).
     fn set_logon_presentation(&mut self, _gaming_device_type: i32, _machine_name: Option<String>) {}
+
+    /// GlobalConfig.SteamProtocols / ConnectionTimeout for the
+    /// next connection. Default: ignored (fake records it).
+    fn set_connection_options(&mut self, _protocols: i32, _timeout_secs: u8) {}
 }
 
 /// Steam's concurrent-games cap (ASF's `MaxGamesPlayedConcurrently`).
@@ -423,6 +433,7 @@ pub struct FakeSteamClient {
     games_played_history: Vec<Vec<u32>>,
     playing_session: Option<(bool, u32)>,
     persona: Option<(i32, i32)>,
+    connection_options: Option<(i32, u8)>,
     logon_presentation: Option<(i32, Option<String>)>,
     parental: Option<ParentalSettings>,
     friend_invites: Vec<u64>,
@@ -489,6 +500,9 @@ impl FakeSteamClient {
     pub fn persona(&self) -> Option<(i32, i32)> {
         self.persona
     }
+    pub fn connection_options(&self) -> Option<(i32, u8)> {
+        self.connection_options
+    }
 
     /// Last `(gaming_device_type, machine_name)` logon presentation.
     pub fn logon_presentation(&self) -> Option<&(i32, Option<String>)> {
@@ -543,7 +557,7 @@ impl SteamClient for FakeSteamClient {
         self.playing_session = None;
         self.connected = true;
         Ok(LoggedOn {
-            steam_id: 76_561_197_960_265_728,
+            steam_id: 76_561_197_960_265_728 + 1,
             account_name: login.to_owned(),
         })
     }
@@ -585,6 +599,9 @@ impl SteamClient for FakeSteamClient {
     }
     fn set_persona(&mut self, status: i32, flags: i32) {
         self.persona = Some((status, flags));
+    }
+    fn set_connection_options(&mut self, protocols: i32, timeout_secs: u8) {
+        self.connection_options = Some((protocols, timeout_secs));
     }
     fn set_logon_presentation(&mut self, gaming_device_type: i32, machine_name: Option<String>) {
         self.logon_presentation = Some((gaming_device_type, machine_name));

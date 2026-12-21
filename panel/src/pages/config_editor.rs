@@ -28,8 +28,8 @@
 //! masks stored secrets in GET responses and treats the posted mask
 //! as "keep", so an untouched field round-trips the mask and an
 //! emptied field restores it instead of clearing the secret. Typing a
-//! new value replaces it. (Clearing a secret entirely is therefore
-//! not possible from this editor, by design.)
+//! new value replaces it, and the explicit Clear button posts an
+//! empty string, which the server treats as clearing the secret.
 //!
 //! Field controls keep small local buffers (number/secret/tag entry),
 //! so remount the editor (e.g. key it) when swapping in a different
@@ -423,6 +423,11 @@ fn hidden_fields(kind: SchemaKind) -> &'static [&'static str] {
 }
 
 async fn fetch_swagger() -> Result<Value, String> {
+    // Mock mode is fully offline: the schema document is a real
+    // backend request, so it is refused here like every api call.
+    if api::mock_mode() {
+        return Err("Mock mode — the config schema was not fetched.".to_string());
+    }
     if let Some(cached) = SWAGGER_CACHE.with(|cache| cache.borrow().clone()) {
         return Ok(cached);
     }
@@ -431,25 +436,51 @@ async fn fetch_swagger() -> Result<Value, String> {
     let init = RequestInit::new();
     init.set_method("GET");
     init.set_headers(&headers);
+    // Bounded like every other non-polling request.
+    let controller = web_sys::AbortController::new().ok();
+    if let Some(controller) = &controller {
+        init.set_signal(Some(&controller.signal()));
+    }
     let request = Request::new_with_str_and_init("/swagger/XRF/swagger.json", &init)
         .map_err(|_| "request".to_string())?;
     let window = web_sys::window().ok_or_else(|| "no window".to_string())?;
-    let response: Response = JsFuture::from(window.fetch_with_request(&request))
-        .await
-        .map_err(|_| "Network Error".to_string())?
-        .dyn_into()
-        .map_err(|_| "response".to_string())?;
-    let status = response.status();
-    let text = JsFuture::from(response.text().map_err(|_| "body".to_string())?)
-        .await
-        .map_err(|_| "body".to_string())?
-        .as_string()
-        .unwrap_or_default();
-    if status != 200 {
-        return Err(format!("Could not load the config schema (HTTP {status})"));
+    let timer = controller.as_ref().and_then(|controller| {
+        let controller = controller.clone();
+        let closure = Closure::once_into_js(move || controller.abort());
+        window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                closure.unchecked_ref(),
+                api::DEFAULT_TIMEOUT_MS,
+            )
+            .ok()
+    });
+    let outcome = async {
+        let response: Response = JsFuture::from(window.fetch_with_request(&request))
+            .await
+            .map_err(|_| "Network Error".to_string())?
+            .dyn_into()
+            .map_err(|_| "response".to_string())?;
+        let status = response.status();
+        let text = JsFuture::from(response.text().map_err(|_| "body".to_string())?)
+            .await
+            .map_err(|_| "body".to_string())?
+            .as_string()
+            .unwrap_or_default();
+        if status != 200 {
+            return Err(format!("Could not load the config schema (HTTP {status})"));
+        }
+        let document: Value =
+            serde_json::from_str(&text).map_err(|_| "Invalid config schema".to_string())?;
+        if !document.is_object() || document.get("paths").is_none() {
+            return Err("Invalid config schema".to_string());
+        }
+        Ok(document)
     }
-    let document: Value =
-        serde_json::from_str(&text).map_err(|_| "Invalid config schema".to_string())?;
+    .await;
+    if let Some(timer) = timer {
+        window.clear_timeout_with_handle(timer);
+    }
+    let document = outcome?;
     SWAGGER_CACHE.with(|cache| *cache.borrow_mut() = Some(document.clone()));
     Ok(document)
 }
@@ -980,11 +1011,19 @@ pub fn Toggle(
     checked: Signal<bool>,
     on_toggle: Callback<bool>,
     #[prop(optional, into)] label: String,
+    #[prop(optional, into)] id: String,
+    #[prop(optional, into)] describedby: String,
 ) -> impl IntoView {
     view! {
         <button
             type="button"
             role="switch"
+            id=id
+            aria-describedby=if describedby.is_empty() {
+                None
+            } else {
+                Some(describedby)
+            }
             aria-label=label
             aria-checked=move || if checked.get() { "true" } else { "false" }
             class=move || if checked.get() { "toggle toggle--on" } else { "toggle" }
@@ -1007,6 +1046,8 @@ pub fn EnumDropdown(
     placeholder: Signal<String>,
     disabled: Signal<bool>,
     #[prop(optional, into)] label: String,
+    #[prop(optional, into)] id: String,
+    #[prop(optional, into)] describedby: String,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
     let selected_name = move || {
@@ -1022,16 +1063,75 @@ pub fn EnumDropdown(
         <div
             class=move || if open.get() { "dropdown dropdown--open" } else { "dropdown" }
             on:keydown=move |ev: web_sys::KeyboardEvent| {
-                if ev.key() == "Escape" && open.get_untracked() {
-                    ev.prevent_default();
-                    ev.stop_propagation();
-                    open.set(false);
+                match ev.key().as_str() {
+                    "Escape" if open.get_untracked() => {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        open.set(false);
+                    }
+                    "ArrowDown" | "ArrowUp" | "Home" | "End" => {
+                        ev.prevent_default();
+                        if !open.get_untracked() {
+                            open.set(true);
+                            return;
+                        }
+                        // Roving focus among the option buttons.
+                        if let Some(target) = ev.current_target() {
+                            if let Ok(root) =
+                                target.dyn_into::<web_sys::HtmlElement>()
+                            {
+                                if let Ok(list) = root
+                                    .query_selector_all(".dropdown__item")
+                                {
+                                    let count = list.length();
+                                    if count == 0 {
+                                        return;
+                                    }
+                                    let active = web_sys::window()
+                                        .and_then(|w| w.document())
+                                        .and_then(|d| d.active_element());
+                                    let current = (0..count).find(|index| {
+                                        list.item(*index).map(|node| {
+                                            JsValue::from(node)
+                                                == JsValue::from(active.clone())
+                                        }) == Some(true)
+                                    });
+                                    let next = match (ev.key().as_str(), current) {
+                                        ("Home", _) => 0,
+                                        ("End", _) => count - 1,
+                                        ("ArrowDown", Some(i)) => {
+                                            (i + 1).min(count - 1)
+                                        }
+                                        ("ArrowDown", None) => 0,
+                                        ("ArrowUp", Some(i)) => {
+                                            i.saturating_sub(1)
+                                        }
+                                        _ => count - 1,
+                                    };
+                                    if let Some(node) = list.item(next) {
+                                        if let Ok(element) = node
+                                            .dyn_into::<web_sys::HtmlElement>()
+                                        {
+                                            let _ = element.focus();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         >
             <button
                 type="button"
                 class="dropdown__button"
+                id=id
+                aria-describedby=if describedby.is_empty() {
+                    None
+                } else {
+                    Some(describedby)
+                }
                 aria-label=label
                 aria-haspopup="listbox"
                 aria-expanded=move || if open.get() { "true" } else { "false" }
@@ -1161,6 +1261,18 @@ fn FieldControl(
     let control_id = format!("{}-{}", id_prefix, field.get_value().param_name);
     let label = field.get_value().display_label();
     let help = field.get_value().help.clone();
+    let help_id = format!("{control_id}-help");
+    let error_id = format!("{control_id}-error");
+    let describedby = if help.is_some() {
+        format!("{help_id} {error_id}")
+    } else {
+        error_id.clone()
+    };
+    // Narrow memo: the whole model changes on every keystroke in
+    // ANY field; subscribing every control to it re-rendered the
+    // entire editor per keystroke. This memo only notifies when
+    // THIS field's effective value changes.
+    let field_value = Memo::new(move |_| effective_value(model, &field.get_value()));
 
     let set_value = move |value: Value| {
         set_model_value(model, &field.get_value(), value, delete_defaults, on_change);
@@ -1168,14 +1280,12 @@ fn FieldControl(
 
     let control = match field.get_value().kind.clone() {
         FieldKind::Boolean => {
-            let checked = Signal::derive(move || {
-                effective_value(model, &field.get_value())
-                    .as_bool()
-                    .unwrap_or(false)
-            });
+            let checked = Signal::derive(move || field_value.get().as_bool().unwrap_or(false));
             view! {
                 <Toggle
                     checked=checked
+                    id=control_id.clone()
+                    describedby=describedby.clone()
                     label=label.clone()
                     on_toggle=Callback::new(move |value: bool| set_value(json!(value)))
                 />
@@ -1184,11 +1294,13 @@ fn FieldControl(
         }
         FieldKind::Enum { values } => {
             let options = Signal::derive(move || values.clone());
-            let value = Signal::derive(move || effective_value(model, &field.get_value()));
+            let value = Signal::derive(move || field_value.get());
             view! {
                 <EnumDropdown
                     options=options
                     value=value
+                    id=control_id.clone()
+                    describedby=describedby.clone()
                     label=label.clone()
                     placeholder=Signal::derive(|| "Select option".to_string())
                     disabled=Signal::derive(|| false)
@@ -1198,13 +1310,10 @@ fn FieldControl(
             .into_any()
         }
         FieldKind::Flag { values } => {
-            let current = move || {
-                effective_value(model, &field.get_value())
-                    .as_i64()
-                    .unwrap_or(0)
-            };
+            let current = move || field_value.get().as_i64().unwrap_or(0);
             view! {
-                <div class="chips">
+                <div id=control_id.clone() class="chips" role="group" aria-label=label.clone()
+                    aria-describedby=describedby.clone()>
                     {values.into_iter().map(|(name, flag)| {
                         let selected = move || {
                             let current = current();
@@ -1256,23 +1365,34 @@ fn FieldControl(
                 .unwrap_or(false);
             let typed = RwSignal::new(String::new());
             let visible = RwSignal::new(false);
+            // Explicit clear: emptying the input alone restores
+            // the stored mask (keep), so clearing needs its own
+            // deliberate action posting "".
+            let cleared = RwSignal::new(false);
             let placeholder = if has_stored {
                 "<keep unchanged>".to_string()
             } else {
                 default_placeholder(&field.get_value())
             };
             view! {
+                <div>
                 <div class="input-wrap">
                     <input
                         id=control_id.clone()
                         class="input"
+                        aria-describedby=describedby.clone()
                         type=move || if visible.get() { "text" } else { "password" }
                         autocomplete="off"
-                        placeholder=placeholder
+                        placeholder=move || if cleared.get() {
+                            "<will be cleared on save>".to_string()
+                        } else {
+                            placeholder.clone()
+                        }
                         prop:value=move || typed.get()
                         on:input=move |ev| {
                             let text = event_target_value(&ev);
                             typed.set(text.clone());
+                            cleared.set(false);
                             if text.is_empty() {
                                 match initial.get_value() {
                                     Some(value) => set_value(value),
@@ -1299,6 +1419,39 @@ fn FieldControl(
                         {move || if visible.get() { icon("eye-off") } else { icon("eye") }}
                     </button>
                 </div>
+                {(has_stored).then(|| view! {
+                    <div style="margin-top:.45em">
+                        {move || if cleared.get() {
+                            view! {
+                                <span class="field__help">
+                                    "The stored value will be cleared when you save. "
+                                </span>
+                                <button type="button" class="button button--ghost button--small"
+                                    on:click=move |_| {
+                                        cleared.set(false);
+                                        match initial.get_value() {
+                                            Some(value) => set_value(value),
+                                            None => set_value(Value::Null),
+                                        }
+                                    }>
+                                    "Keep stored value"
+                                </button>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <button type="button" class="button button--ghost button--small"
+                                    on:click=move |_| {
+                                        cleared.set(true);
+                                        typed.set(String::new());
+                                        set_value(Value::String(String::new()));
+                                    }>
+                                    "Clear stored value"
+                                </button>
+                            }.into_any()
+                        }}
+                    </div>
+                })}
+                </div>
             }
             .into_any()
         }
@@ -1309,9 +1462,10 @@ fn FieldControl(
                 <input
                     id=control_id.clone()
                     class="input"
+                    aria-describedby=describedby.clone()
                     type="text"
                     placeholder=placeholder
-                    prop:value=move || value_text(&effective_value(model, &field.get_value()))
+                    prop:value=move || value_text(&field_value.get())
                     on:input=move |ev| {
                         let text = event_target_value(&ev);
                         if text.is_empty() && nullable {
@@ -1331,6 +1485,7 @@ fn FieldControl(
                 <input
                     id=control_id.clone()
                     class="input"
+                    aria-describedby=describedby.clone()
                     type="text"
                     inputmode="numeric"
                     placeholder=placeholder
@@ -1365,6 +1520,7 @@ fn FieldControl(
                 <input
                     id=control_id.clone()
                     class="input"
+                    aria-describedby=describedby.clone()
                     type="number"
                     inputmode="numeric"
                     min=minimum
@@ -1400,7 +1556,15 @@ fn FieldControl(
             if field.get_value().param == "GamesPlayedWhileIdle" {
                 if let Some(bot) = bot_name.clone() {
                     // Label/help render in the outer field wrapper.
-                    return_games_picker(model, field.get_value(), bot, delete_defaults, on_change)
+                    return_games_picker(
+                        model,
+                        field.get_value(),
+                        bot,
+                        control_id.clone(),
+                        describedby.clone(),
+                        delete_defaults,
+                        on_change,
+                    )
                 } else {
                     scalar_list_control(
                         model,
@@ -1468,13 +1632,11 @@ fn FieldControl(
         .into_any(),
     };
 
-    let errors = move || {
-        let value = model
-            .with(|m| m.get(&field.get_value().param_name).cloned())
-            .or_else(|| field.get_value().default.clone());
-        let Some(value) = value else {
+    let errors = Memo::new(move |_| {
+        let value = field_value.get();
+        if value.is_null() && field.get_value().default.is_none() {
             return Vec::new();
-        };
+        }
         // A masked secret is not the real value; never flag its shape.
         if field.get_value().is_secret() {
             return Vec::new();
@@ -1484,16 +1646,18 @@ fn FieldControl(
         errors.sort();
         errors.dedup();
         errors
-    };
+    });
 
     view! {
         <div class="field">
             <label class="field__label" for=control_id>{label}</label>
-            {help.map(|help| view! { <p class="field__help">{help}</p> })}
+            {help.map(|help| view! { <p class="field__help" id=help_id>{help}</p> })}
             {control}
-            {move || errors().into_iter().map(|error| view! {
-                <p class="field__error">{format!("Value {error}!")}</p>
-            }).collect_view()}
+            <div id=error_id>
+                {move || errors.get().into_iter().map(|error| view! {
+                    <p class="field__error" role="alert">{format!("Value {error}!")}</p>
+                }).collect_view()}
+            </div>
         </div>
     }
 }
@@ -1502,10 +1666,13 @@ fn FieldControl(
 // stays one expression per kind (and the games picker needs no
 // early return past the label/help wrapper).
 
+#[allow(clippy::too_many_arguments)]
 fn return_games_picker(
     model: RwSignal<Value>,
     schema: FieldSchema,
     bot_name: String,
+    control_id: String,
+    describedby: String,
     delete_defaults: bool,
     on_change: Option<Callback<String>>,
 ) -> AnyView {
@@ -1514,6 +1681,8 @@ fn return_games_picker(
             model=model
             schema=schema
             bot_name=bot_name
+            control_id=control_id
+            describedby=describedby
             delete_defaults=delete_defaults
             on_change=on_change
         />
@@ -1578,12 +1747,13 @@ fn enum_list_control(
                     .find(|(_, value)| *value == item)
                     .map(|(name, _)| name)
                     .unwrap_or_else(|| value_text(&item));
+                let remove_label = format!("Remove {name}");
                 view! {
                     <span class="chip">
                         {name}
                         <button
                             type="button"
-                            aria-label="Remove"
+                            aria-label=remove_label
                             on:click=move |_| {
                                 let mut items = array_items(model, &field.get_value());
                                 if index < items.len() {
@@ -1662,12 +1832,14 @@ fn scalar_list_control(
     view! {
         <div class="chips" style="margin-bottom:.6em">
             {move || array_items(model, &field.get_value()).into_iter().enumerate().map(|(index, item)| {
+                let label = value_text(&item);
+                let remove_label = format!("Remove {label}");
                 view! {
                     <span class="chip">
-                        {value_text(&item)}
+                        {label}
                         <button
                             type="button"
-                            aria-label="Remove"
+                            aria-label=remove_label
                             on:click=move |_| {
                                 let mut items = array_items(model, &field.get_value());
                                 if index < items.len() {
@@ -1910,6 +2082,8 @@ fn GamesPicker(
     model: RwSignal<Value>,
     schema: FieldSchema,
     bot_name: String,
+    control_id: String,
+    describedby: String,
     delete_defaults: bool,
     on_change: Option<Callback<String>>,
 ) -> impl IntoView {
@@ -1945,10 +2119,11 @@ fn GamesPicker(
         let initial: Vec<u64> = selected().into_iter().take(50).collect();
         if !initial.is_empty() {
             let bot_name = bot.get_value();
-            leptos::task::spawn_local(async move {
-                for app_id in initial {
+            for app_id in initial {
+                let bot_name = bot_name.clone();
+                leptos::task::spawn_local(async move {
                     let path = format!("bot/{}/GamesSearch?q={}", api::encode(&bot_name), app_id);
-                    if let Ok(response) = api::get(&path).await {
+                    if let Ok(response) = api::get_with_timeout(&path, 10_000).await {
                         if let Some(list) = response.get(&bot_name).and_then(Value::as_array) {
                             if let Some(hit) = list.iter().find(|game| {
                                 game.get("AppID").and_then(Value::as_u64) == Some(app_id)
@@ -1962,8 +2137,8 @@ fn GamesPicker(
                             }
                         }
                     }
-                }
-            });
+                });
+            }
         }
     }
 
@@ -2002,7 +2177,7 @@ fn GamesPicker(
                         api::encode(&query_text),
                         api::encode(&exclude)
                     );
-                    match api::get(&path).await {
+                    match api::get_with_timeout(&path, 15_000).await {
                         Ok(response) => {
                             if search_seq.get_untracked() != seq {
                                 return;
@@ -2039,6 +2214,9 @@ fn GamesPicker(
                             // Bot is most likely offline.
                             results.set(Vec::new());
                             unavailable.set(true);
+                            if api::mock_mode() {
+                                error.set("Mock mode — game search was not sent.".to_string());
+                            }
                         }
                     }
                     if search_seq.get_untracked() == seq {
@@ -2079,10 +2257,11 @@ fn GamesPicker(
         </div>
         <div class="dropdown">
             <input
+                id=control_id
                 class="input"
                 type="text"
                 placeholder="Search by name or AppID"
-                aria-label="GamesPlayedWhileIdle"
+                aria-describedby=describedby
                 prop:value=move || query.get()
                 on:input=on_search_input
             />

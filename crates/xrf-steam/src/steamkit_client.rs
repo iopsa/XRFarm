@@ -800,6 +800,10 @@ pub struct SteamKitClient {
     /// (ASF's ResetPersonaState). Defaults mirror ASF's config defaults.
     persona_status: i32,
     persona_flags: i32,
+    /// GlobalConfig.SteamProtocols / ConnectionTimeout pending
+    /// application at the next logon (client recreation).
+    connection_options: Option<(i32, u8)>,
+    connection_options_applied: Option<(i32, u8)>,
     /// BotConfig.GamingDeviceType / MachineName for the next logon
     /// (ASF's LogOnDetails + auth-session device name).
     gaming_device_type: i32,
@@ -857,6 +861,8 @@ impl SteamKitClient {
             pending_guest_results: Arc::new(Mutex::new(std::collections::HashMap::new())),
             persona_status: 1, // EPersonaState::Online, ASF's default
             persona_flags: 0,
+            connection_options: None,
+            connection_options_applied: None,
             gaming_device_type: 1, // EGamingDeviceType::StandardPC, ASF's default
             machine_name: None,
             owned_expansion: Arc::new((
@@ -1041,11 +1047,13 @@ impl SteamKitClient {
 
     fn map_auth_error(error: SteamError) -> LogOnError {
         let text = error.to_string();
-        if text.contains("InvalidPassword") || text.contains("AccessDenied") {
+        if text.contains("InvalidPassword") {
             // Credentials-path rejection (this mapper only runs for
             // the credentials auth session, never for a stored
             // token): terminal for automatic retries.
             LogOnError::InvalidPassword
+        } else if text.contains("AccessDenied") {
+            LogOnError::AccessDenied
         } else if text.contains("no e-mail code available")
             || text.contains("no device (2FA) code available")
             || text.contains("AccountLogonDenied")
@@ -1865,6 +1873,10 @@ impl SteamClient for SteamKitClient {
         }
     }
 
+    fn set_connection_options(&mut self, protocols: i32, timeout_secs: u8) {
+        self.connection_options = Some((protocols, timeout_secs));
+    }
+
     fn set_logon_presentation(&mut self, gaming_device_type: i32, machine_name: Option<String>) {
         self.gaming_device_type = gaming_device_type;
         self.machine_name = machine_name;
@@ -1900,6 +1912,42 @@ impl SteamClient for SteamKitClient {
 
     fn log_on(&mut self, login: &str, password: &str) -> Result<LoggedOn, LogOnError> {
         use steamkit::base::generated::steam_language::EResult;
+
+        // SteamProtocols / ConnectionTimeout: the protocol client
+        // bakes these into its configuration at construction, so
+        // a change recreates the client before connecting (never
+        // mid-session). Invalid/empty protocol masks fall back to
+        // TCP+WebSocket rather than connecting with nothing.
+        if self.connection_options != self.connection_options_applied && !self.connected {
+            if let Some((protocols, timeout_secs)) = self.connection_options {
+                use steamkit::networking::steam3::protocol_type::ProtocolTypes;
+                use steamkit::steam::steam_client::configuration::i_steam_configuration_builder::ISteamConfigurationBuilder as _;
+                use steamkit::steam::steam_client::configuration::steam_configuration_builder::SteamConfigurationBuilder;
+                let mask = protocols & 0b111;
+                let types = if mask == 0 {
+                    ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET
+                } else {
+                    ProtocolTypes(mask as u32)
+                };
+                let mut builder = SteamConfigurationBuilder::new();
+                builder.with_protocol_types(types);
+                if timeout_secs > 0 {
+                    builder.with_connection_timeout(Duration::from_secs(u64::from(timeout_secs)));
+                }
+                let client = SkClient::with_configuration(std::sync::Arc::new(builder.build()));
+                let user = client
+                    .get_required_handler::<SteamUser>()
+                    .map_err(|e| LogOnError::Other(e.to_string()))?;
+                let friends = client
+                    .get_required_handler::<SteamFriends>()
+                    .map_err(|e| LogOnError::Other(e.to_string()))?;
+                self.client = client;
+                self.user = user;
+                self.friends = friends;
+                self.callbacks_registered = false;
+                self.connection_options_applied = self.connection_options;
+            }
+        }
 
         // Callback subscriptions (registered once per CLIENT, not per
         // logon: the SkClient outlives individual logons and the
@@ -2548,10 +2596,18 @@ impl SteamClient for SteamKitClient {
                             session_gate.invalidate();
                         }
                         return match result {
-                            EResult::OK => Ok(LoggedOn {
-                                steam_id: steam_id.unwrap_or_default(),
-                                account_name,
-                            }),
+                            EResult::OK
+                                if steam_id
+                                    .is_some_and(|id| id > 76_561_197_960_265_728) =>
+                            {
+                                Ok(LoggedOn {
+                                    steam_id: steam_id.unwrap_or_default(),
+                                    account_name,
+                                })
+                            }
+                            EResult::OK => Err(LogOnError::Other(
+                                "logon succeeded without a valid SteamID".into(),
+                            )),
                             EResult::InvalidPassword | EResult::AccessDenied
                                 if used_stored_token =>
                             {
@@ -2564,9 +2620,10 @@ impl SteamClient for SteamKitClient {
                                 // latching InvalidPassword forever.
                                 Err(LogOnError::TokenRejected)
                             }
-                            EResult::InvalidPassword | EResult::AccessDenied => {
+                            EResult::InvalidPassword => {
                                 Err(LogOnError::InvalidPassword)
                             }
+                            EResult::AccessDenied => Err(LogOnError::AccessDenied),
                             EResult::AccountLoginDeniedNeedTwoFactor
                             | EResult::AccountLogonDenied
                             | EResult::TwoFactorCodeMismatch => {

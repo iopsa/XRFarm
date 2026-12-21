@@ -17,6 +17,29 @@ pub use trading::{is_fair_exchange, is_trade_neutral_or_better, Asset, AssetRari
 use xrf_config::{BotConfig, MutexExt};
 use xrf_steam::{LogOnError, SessionTokens, SteamClient};
 
+/// Invalid persona values used to silently do nothing (the
+/// account stayed at whatever Steam defaulted to, with no log).
+/// Clamp to ASF's defaults and say so.
+fn sanitize_persona_status(status: i32) -> i32 {
+    if (0..=7).contains(&status) {
+        status
+    } else {
+        xrf_steam::log_line!(
+            "Invalid OnlineStatus {status}; using Online (1). Valid values are 0-7."
+        );
+        1
+    }
+}
+
+fn sanitize_persona_flags(flags: i32) -> i32 {
+    if flags >= 0 {
+        flags
+    } else {
+        xrf_steam::log_line!("Invalid OnlineFlags {flags}; using 0.");
+        0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotState {
     Disabled,
@@ -880,6 +903,12 @@ impl<C: SteamClient> Bot<C> {
         self.min_farming_delay_after_block_minutes = min_farming_delay_after_block_minutes;
     }
 
+    /// GlobalConfig.SteamProtocols / ConnectionTimeout, forwarded
+    /// to the client for its next connection.
+    pub fn set_connection_options(&mut self, protocols: i32, timeout_secs: u8) {
+        self.client.set_connection_options(protocols, timeout_secs);
+    }
+
     pub fn farming_delay_minutes(&self) -> u8 {
         self.farming_delay_minutes
     }
@@ -1590,8 +1619,10 @@ impl<C: SteamClient> Bot<C> {
         // Persona + logon presentation come from the config (ASF applies
         // them on every logon): OnlineStatus/OnlineFlags (A1),
         // GamingDeviceType + MachineName (A3/A4).
-        self.client
-            .set_persona(self.config.online_status, self.config.online_flags);
+        self.client.set_persona(
+            sanitize_persona_status(self.config.online_status),
+            sanitize_persona_flags(self.config.online_flags),
+        );
         self.client.set_logon_presentation(
             self.config.gaming_device_type,
             Some(machine_name_for(
@@ -1634,6 +1665,17 @@ impl<C: SteamClient> Bot<C> {
                 return Err(BotError::LogOn(e));
             }
         };
+        if logged.steam_id <= 76_561_197_960_265_728 {
+            // A logon "success" without a real individual SteamID
+            // (0 / the account base) is not a session: every
+            // identity-keyed path (trading trust, loot, peer
+            // lookup) would key on nobody/everybody.
+            self.client.log_off();
+            self.state = BotState::Stopped;
+            return Err(BotError::LogOn(LogOnError::Other(
+                "logon succeeded without a valid SteamID".into(),
+            )));
+        }
         self.steam_id = Some(logged.steam_id);
         self.account_name = Some(logged.account_name);
         self.state = BotState::Online;
@@ -1926,7 +1968,19 @@ impl<C: SteamClient> Bot<C> {
     /// take effect immediately instead of forcing a relogon.
     pub fn apply_config(&mut self, config: BotConfig) {
         self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        let orders_changed = self.config.farming_orders != config.farming_orders;
         self.config = config;
+        if orders_changed && self.farming.badge_data {
+            // Re-order the known queue now instead of at the next
+            // discovery: a FarmingOrders edit otherwise had no
+            // visible effect for a whole FarmingDelay.
+            let games = std::mem::take(&mut self.farming.games);
+            self.farming.games = crate::cards::order_games(
+                games,
+                &self.config.farming_orders,
+                &self.farming_priority,
+            );
+        }
         // Enabled toggles are state transitions, not just a flag:
         // enabling a Disabled bot makes it startable (Stopped),
         // disabling a settled bot parks it in Disabled. A live
@@ -1938,8 +1992,10 @@ impl<C: SteamClient> Bot<C> {
             self.state = BotState::Disabled;
         }
         if matches!(self.state, BotState::Online | BotState::Farming) {
-            self.client
-                .set_persona(self.config.online_status, self.config.online_flags);
+            self.client.set_persona(
+                sanitize_persona_status(self.config.online_status),
+                sanitize_persona_flags(self.config.online_flags),
+            );
             self.apply_play_selection();
         }
     }
@@ -3124,6 +3180,59 @@ mod tests {
         assert_eq!(bot.played_games(), &vec![440]);
         assert!(bot.is_paused());
         bot.stop();
+    }
+
+    struct ZeroIdClient {
+        inner: FakeSteamClient,
+    }
+    impl SteamClient for ZeroIdClient {
+        fn log_on(
+            &mut self,
+            _login: &str,
+            _password: &str,
+        ) -> Result<xrf_steam::LoggedOn, LogOnError> {
+            Ok(xrf_steam::LoggedOn {
+                steam_id: 0,
+                account_name: "zero".into(),
+            })
+        }
+        fn log_off(&mut self) {
+            self.inner.log_off()
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+        fn owned_app_ids(&self) -> Vec<u32> {
+            Vec::new()
+        }
+        fn set_games_played(&mut self, app_ids: &[u32]) {
+            self.inner.set_games_played(app_ids)
+        }
+    }
+
+    #[test]
+    fn logon_without_valid_steam_id_is_not_online() {
+        let mut cfg = BotConfig::default();
+        cfg.enabled = true;
+        cfg.steam_login = Some("example_bot".into());
+        let mut bot = Bot::new(
+            "b",
+            cfg,
+            ZeroIdClient {
+                inner: FakeSteamClient::default(),
+            },
+        );
+        assert!(bot.start().is_err());
+        assert_eq!(bot.state, BotState::Stopped);
+        assert_eq!(bot.steam_id, None);
+    }
+
+    #[test]
+    fn invalid_persona_values_clamp_to_defaults() {
+        assert_eq!(super::sanitize_persona_status(99), 1);
+        assert_eq!(super::sanitize_persona_status(3), 3);
+        assert_eq!(super::sanitize_persona_flags(-5), 0);
+        assert_eq!(super::sanitize_persona_flags(256), 256);
     }
 
     #[test]

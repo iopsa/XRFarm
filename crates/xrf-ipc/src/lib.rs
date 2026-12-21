@@ -378,6 +378,9 @@ pub struct AppState {
     /// ASF Storage endpoint backing map (the panel keeps its settings here).
     pub storage:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    /// Where the storage map persists across restarts (panel
+    /// settings). `None` keeps it process-local (tests).
+    pub storage_path: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     /// Failed-authentication counters per client IP (ASF's
     /// ApiAuthenticationMiddleware: 5 failures = banned, counters
     /// cleared hourly).
@@ -430,6 +433,20 @@ fn prune_failed_auth(
     map.retain(|_, (_, since)| now.duration_since(*since) < std::time::Duration::from_secs(3600));
 }
 
+/// Canonical ban-map key: an IPv4-mapped IPv6 address
+/// (`::ffff:203.0.113.7`) is the same client as its IPv4 form;
+/// keying them separately let one client hold two failure
+/// counters and dodge the ban by alternating spellings.
+fn normalize_ip(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        },
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+    }
+}
+
 impl AppState {
     pub fn new(handler: Arc<dyn BotApi>) -> Self {
         let bot_names = handler.bot_names();
@@ -439,6 +456,7 @@ impl AppState {
             ipc_password: Arc::new(RwLock::new(IpcPassword::default())),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             storage: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            storage_path: std::sync::Arc::new(std::sync::Mutex::new(None)),
             failed_auth: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -460,6 +478,44 @@ impl AppState {
             // the host. Excess attempts queue briefly, then shed.
             auth_verify_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             auth_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    /// Persist the storage map at `path`: load what a previous
+    /// run saved (a corrupt/oversized file is left untouched and
+    /// storage starts empty rather than overwriting evidence),
+    /// and write through atomically on every change.
+    pub fn with_storage_path(self, path: std::path::PathBuf) -> Self {
+        if let Ok(text) = xrf_config::read_capped(&path, 8 * 1024 * 1024)
+            .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+        {
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(&text)
+            {
+                let mut store = self.storage.lock_recover();
+                for (key, value) in map.into_iter().take(MAX_STORAGE_ENTRIES) {
+                    if key.len() <= MAX_STORAGE_KEY_BYTES {
+                        store.insert(key, value);
+                    }
+                }
+            }
+        }
+        *self.storage_path.lock_recover() = Some(path);
+        self
+    }
+
+    fn persist_storage(&self) {
+        let Some(path) = self.storage_path.lock_recover().clone() else {
+            return;
+        };
+        let snapshot = {
+            let store = self.storage.lock_recover();
+            serde_json::Value::Object(store.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        };
+        if let Ok(text) = serde_json::to_string(&snapshot) {
+            // Best effort: a failed write keeps the in-memory
+            // value for this run; the next change retries.
+            let _ = xrf_config::atomic_write(&path, &text);
         }
     }
 
@@ -533,13 +589,13 @@ impl AppState {
                     // malformed header, otherwise mints unbounded
                     // distinct non-IP ban keys / dodges the ban.
                     if let Ok(ip) = last.trim().parse::<std::net::IpAddr>() {
-                        return ip.to_string();
+                        return normalize_ip(ip);
                     }
                 }
             }
         }
         remote
-            .map(|a| a.ip().to_string())
+            .map(|a| normalize_ip(a.ip()))
             .unwrap_or_else(|| "unknown".into())
     }
 
@@ -603,10 +659,17 @@ impl AppState {
 
     /// ASF's IPCBans DELETE /{ip}: true when the IP was banned.
     pub fn unban_ip(&self, ip: &str) -> bool {
-        let was_banned = self.is_banned(ip);
+        // The ban map keys normalized addresses; accept the
+        // mapped/expanded spellings of the same address too.
+        let key = ip
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .map(normalize_ip)
+            .unwrap_or_else(|_| ip.to_owned());
+        let was_banned = self.is_banned(&key);
         {
             let mut map = self.failed_auth.lock_recover();
-            map.remove(ip);
+            map.remove(&key);
         }
         was_banned
     }
@@ -1364,6 +1427,7 @@ async fn storage_post(
         }
         store.insert(key, value);
     }
+    state.persist_storage();
     ok(true)
 }
 
@@ -1373,6 +1437,9 @@ async fn storage_delete(State(state): State<AppState>, Path(key): Path<String>) 
         .lock_some()
         .and_then(|mut s| s.remove(&key))
         .is_some();
+    if removed {
+        state.persist_storage();
+    }
     ok(removed)
 }
 
@@ -2034,10 +2101,16 @@ async fn bot_bgr_delete(State(state): State<AppState>, Path(bot_names): Path<Str
 
 async fn bot_inventory_ctx_get(
     State(state): State<AppState>,
-    Path((bot_names, _app_id, _context_id)): Path<(String, u32, u64)>,
+    Path((bot_names, app_id, context_id)): Path<(String, u32, u64)>,
 ) -> Envelope {
-    // Our inventory source is the community (753/6) endpoint; ASF's
-    // per-app/context shape is served from the same data.
+    // Our inventory source is the community (753/6) endpoint.
+    // Answering a different app/context with 753/6 data would
+    // silently hand back the wrong inventory, so refuse honestly.
+    if (app_id, context_id) != (753, 6) {
+        return fail(format!(
+            "Inventory for app {app_id} context {context_id} is not supported; only the community inventory (753/6) is available."
+        ));
+    }
     bot_inventory_get(State(state), Path(bot_names)).await
 }
 
@@ -2406,9 +2479,16 @@ async fn nlog_ws(
         if let Some(axum::Extension(pending)) = pending {
             let first =
                 tokio::time::timeout(std::time::Duration::from_secs(5), socket.recv()).await;
-            let candidate = match first {
-                Ok(Some(Ok(Message::Text(text)))) => parse_ws_auth_message(&text),
-                _ => None,
+            // A frame the client actually sent is a presented auth
+            // attempt even when it does not parse to a non-empty
+            // password (empty/malformed JSON, binary): counting only
+            // parseable wrong passwords left a Missing-shaped oracle
+            // shape that never accrued toward the ban. No frame at
+            // all (timeout/close) is still Missing, not a guess.
+            let (candidate, presented_frame) = match first {
+                Ok(Some(Ok(Message::Text(text)))) => (parse_ws_auth_message(&text), true),
+                Ok(Some(Ok(Message::Binary(_)))) => (None, true),
+                _ => (None, false),
             };
             // Epoch BEFORE the password snapshot: a rotation
             // racing this auth then disconnects the stream at
@@ -2426,6 +2506,15 @@ async fn nlog_ws(
                             .is_some() =>
                 {
                     verify_ipc_password(&state, &stored, &candidate, &pending.ip).await
+                }
+                _ if presented_frame
+                    && stored
+                        .password
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .is_some() =>
+                {
+                    AuthOutcome::Invalid
                 }
                 _ => AuthOutcome::Missing,
             };
@@ -2834,13 +2923,22 @@ fn is_loopback_host(host: &str) -> bool {
 /// browsers send) parse; `null`, file origins and anything malformed
 /// are `None` and fail the checks below.
 fn parse_origin(value: &str) -> Option<(String, Option<u16>)> {
-    let rest = value
-        .strip_prefix("http://")
-        .or_else(|| value.strip_prefix("https://"))?;
+    parse_origin_scheme(value).map(|(_, host, port)| (host, port))
+}
+
+fn parse_origin_scheme(value: &str) -> Option<(&'static str, String, Option<u16>)> {
+    let (scheme, rest) = if let Some(rest) = value.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = value.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return None;
+    };
     if rest.contains('/') {
         return None;
     }
-    parse_authority(rest)
+    let (host, port) = parse_authority(rest)?;
+    Some((scheme, host, port))
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -2897,10 +2995,33 @@ fn origin_matches_host(headers: &HeaderMap, remote: Option<std::net::SocketAddr>
     let Some(origin) = header_str(headers, "origin") else {
         return !headers.contains_key("origin");
     };
-    let Some((origin_host, origin_port)) = parse_origin(origin) else {
+    let Some((origin_scheme, origin_host, origin_port)) = parse_origin_scheme(origin) else {
         return false;
     };
     let from_proxy = remote.map(|a| a.ip().is_loopback()).unwrap_or(false);
+    // Scheme must match how the request actually arrived: this
+    // server speaks plain HTTP, so a direct https Origin cannot
+    // be the same-origin panel; behind the trusted proxy the
+    // forwarded proto decides. An http Origin on the https panel
+    // (or vice versa) is a different origin, not a match.
+    let expected_scheme = if from_proxy {
+        header_str(headers, "x-forwarded-proto")
+            .and_then(|v| v.rsplit(',').next())
+            .map(str::trim)
+            .filter(|v| v.eq_ignore_ascii_case("http") || v.eq_ignore_ascii_case("https"))
+            .map(|v| {
+                if v.eq_ignore_ascii_case("https") {
+                    "https"
+                } else {
+                    "http"
+                }
+            })
+    } else {
+        Some("http")
+    };
+    if expected_scheme.is_some_and(|scheme| scheme != origin_scheme) {
+        return false;
+    }
     let effective = if from_proxy {
         header_str(headers, "x-forwarded-host")
             .and_then(|v| v.rsplit(',').next())
@@ -3205,6 +3326,24 @@ async fn require_authentication(
             // Log WS: defer unauthenticated upgrades to first-message
             // auth (origin + ban already checked above; query-password
             // removed). Pending cap 32.
+            // A presented-and-wrong Authentication header is a guess
+            // and counts NOW: deferring it uncounted let an attacker
+            // test passwords in the header forever (101 = wrong,
+            // stream = right) and disconnect before the first
+            // message, never accruing toward the ban. Missing (the
+            // panel's first-message flow) and Shed still defer
+            // uncounted; a correct first message clears the count.
+            if is_log_ws && outcome == AuthOutcome::Invalid {
+                state.note_failed_auth(&ip);
+                if state.is_banned(&ip) {
+                    let body = ApiResponse::<serde_json::Value>::fail("Unauthorized");
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+                    )
+                        .into_response();
+                }
+            }
             if is_log_ws {
                 use std::sync::atomic::Ordering;
                 if state.pending_ws_auth.fetch_add(1, Ordering::SeqCst) >= 32 {
@@ -3613,22 +3752,30 @@ async fn security_headers(request: axum::extract::Request, next: Next) -> axum::
 /// password when the API answers 401, so static files are public by design).
 /// Resolution: `$XRF_WWW_DIR`, else `www` next to the executable, else `./www`.
 fn www_dir() -> Option<std::path::PathBuf> {
-    use std::sync::OnceLock;
-    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let candidates = [
-            std::env::var_os("XRF_WWW_DIR").map(std::path::PathBuf::from),
-            std::env::current_exe()
-                .ok()
-                .and_then(|e| e.parent().map(|d| d.join("www"))),
-            Some(std::path::PathBuf::from("www")),
-        ];
-        candidates
-            .into_iter()
-            .flatten()
-            .find(|d| d.join("index.html").is_file())
-    })
-    .clone()
+    // Re-resolve when nothing was found (or the found panel was
+    // removed): a panel installed after startup must be served
+    // without a restart. A still-valid cached dir is reused.
+    static DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+    let mut cached = DIR.lock_recover();
+    if let Some(dir) = cached.as_ref() {
+        if dir.join("index.html").is_file() {
+            return Some(dir.clone());
+        }
+        *cached = None;
+    }
+    let candidates = [
+        std::env::var_os("XRF_WWW_DIR").map(std::path::PathBuf::from),
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("www"))),
+        Some(std::path::PathBuf::from("www")),
+    ];
+    let found = candidates
+        .into_iter()
+        .flatten()
+        .find(|d| d.join("index.html").is_file());
+    *cached = found.clone();
+    found
 }
 
 fn not_found() -> Envelope {
@@ -3750,10 +3897,189 @@ fn safe_static_relative(raw: &str) -> Option<std::path::PathBuf> {
     Some(relative)
 }
 
+/// Literal route segments (lowercase canonical form). ASF
+/// routing is case-insensitive; only the two common casings are
+/// registered, so any other casing (`/API/BOT/x/START`) used to
+/// 404. The fallback normalizes literal segments position-aware
+/// — bot names, type names, storage keys, IPs and wiki pages keep
+/// their case — and redispatches once.
+const ROUTE_LITERALS: &[&str] = &[
+    "api",
+    "bot",
+    "xrf",
+    "command",
+    "type",
+    "structure",
+    "www",
+    "github",
+    "release",
+    "wiki",
+    "page",
+    "history",
+    "nlog",
+    "file",
+    "storage",
+    "ipc",
+    "bans",
+    "healthcheck",
+    "swagger",
+    "start",
+    "stop",
+    "pause",
+    "resume",
+    "rename",
+    "inventory",
+    "gamessearch",
+    "addlicense",
+    "redeem",
+    "input",
+    "encrypt",
+    "hash",
+    "exit",
+    "restart",
+    "update",
+    "plugins",
+    "twofactorauthentication",
+    "confirmations",
+    "token",
+    "gamestoredeeminbackground",
+];
+
+fn normalize_route_path(path: &str) -> Option<String> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut out: Vec<String> = Vec::with_capacity(segments.len());
+    let mut preserve_next = false;
+    let mut changed = false;
+    for segment in segments {
+        if segment.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let lower = segment.to_ascii_lowercase();
+        if preserve_next {
+            // Bot/type/storage/IP/page parameter: keep as sent.
+            out.push(segment.to_owned());
+            preserve_next = false;
+            continue;
+        }
+        if ROUTE_LITERALS.contains(&lower.as_str()) {
+            if lower != segment {
+                changed = true;
+            }
+            preserve_next = matches!(
+                lower.as_str(),
+                "bot" | "type" | "structure" | "storage" | "bans" | "page" | "history" | "release"
+            ) && !(lower == "release"
+                && out.last().is_some_and(|prev| prev == "github"));
+            // `release` is followed by a version (preserve), but
+            // the segment after `github` is the literal itself.
+            out.push(lower);
+        } else {
+            out.push(segment.to_owned());
+        }
+    }
+    changed.then(|| out.join("/"))
+}
+
+/// Bounds concurrent static-file reads so a flood of panel asset
+/// requests cannot park unbounded blocking threads.
+static STATIC_READ_SEMAPHORE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+fn static_read_semaphore() -> std::sync::Arc<tokio::sync::Semaphore> {
+    STATIC_READ_SEMAPHORE
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone()
+}
+
+/// Parse a single `Range: bytes=...` against `len`.
+/// Ok(Some((start,end))) inclusive, Ok(None) = no/ignored range,
+/// Err(()) = unsatisfiable/malformed single range.
+fn parse_single_range(header: Option<&str>, len: usize) -> Result<Option<(usize, usize)>, ()> {
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let Some(spec) = header.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        // Multi-range: not served; full body is a legal answer.
+        return Ok(None);
+    }
+    let (start, end) = spec.split_once('-').ok_or(())?;
+    if len == 0 {
+        return Err(());
+    }
+    if start.trim().is_empty() {
+        let suffix: usize = end.trim().parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = len.saturating_sub(suffix);
+        return Ok(Some((start, len - 1)));
+    }
+    let start: usize = start.trim().parse().map_err(|_| ())?;
+    if start >= len {
+        return Err(());
+    }
+    let end = if end.trim().is_empty() {
+        len - 1
+    } else {
+        end.trim().parse::<usize>().map_err(|_| ())?.min(len - 1)
+    };
+    if end < start {
+        return Err(());
+    }
+    Ok(Some((start, end)))
+}
+
+fn static_etag(bytes: &[u8]) -> String {
+    // FNV-1a over content + length: a validator, not security.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("\"{:x}-{hash:016x}\"", bytes.len())
+}
+
 /// Serve the panel (SPA): real files when they exist, `index.html` for
 /// client-side routes, ASF's JSON 404 envelope when no UI is installed.
-async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
+async fn static_fallback(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
+    // Case-insensitive routing redispatch (once).
+    if !request.headers().contains_key("x-xrf-route-normalized") {
+        if let Some(normalized) = normalize_route_path(request.uri().path()) {
+            let mut parts = request.uri().clone().into_parts();
+            let query = parts
+                .path_and_query
+                .as_ref()
+                .and_then(|pq| pq.query())
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default();
+            if let Ok(pq) = format!("{normalized}{query}").parse() {
+                parts.path_and_query = Some(pq);
+                if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+                    let (mut head, body) = request.into_parts();
+                    head.uri = uri;
+                    head.headers
+                        .insert("x-xrf-route-normalized", "1".parse().unwrap());
+                    let request = axum::extract::Request::from_parts(head, body);
+                    use tower::ServiceExt as _;
+                    let response = router(state)
+                        .oneshot(request)
+                        .await
+                        .unwrap_or_else(|never| match never {});
+                    return response;
+                }
+            }
+        }
+    }
+    let uri = request.uri().clone();
+    let headers = request.headers().clone();
     let Some(dir) = www_dir() else {
         return not_found().into_response();
     };
@@ -3789,22 +4115,70 @@ async fn static_fallback(uri: axum::http::Uri) -> axum::response::Response {
             return fail("Bad path").into_response();
         }
     }
+    let Ok(_permit) = static_read_semaphore().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "1")],
+            "Too many concurrent static requests",
+        )
+            .into_response();
+    };
     // Audit-5 async blocking: panel assets are read from disk;
     // a slow filesystem must not park a runtime worker.
     let content_type = content_type_for(&file);
     let cache_control = cache_control_for(&relative, content_type);
-    match tokio::task::spawn_blocking(move || xrf_config::read_capped(&file, 32 * 1024 * 1024))
-        .await
-    {
-        Ok(Ok(bytes)) => (
+    let bytes =
+        match tokio::task::spawn_blocking(move || xrf_config::read_capped(&file, 32 * 1024 * 1024))
+            .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            _ => return not_found().into_response(),
+        };
+    let etag = static_etag(&bytes);
+    if header_str(&headers, "if-none-match").is_some_and(|v| v.trim() == etag || v.trim() == "*") {
+        return (
+            StatusCode::NOT_MODIFIED,
             [
-                (axum::http::header::CONTENT_TYPE, content_type),
-                (axum::http::header::CACHE_CONTROL, cache_control),
+                (axum::http::header::ETAG, etag),
+                (axum::http::header::CACHE_CONTROL, cache_control.to_owned()),
+            ],
+        )
+            .into_response();
+    }
+    match parse_single_range(header_str(&headers, "range"), bytes.len()) {
+        Ok(Some((start, end))) => (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (axum::http::header::CONTENT_TYPE, content_type.to_owned()),
+                (axum::http::header::CACHE_CONTROL, cache_control.to_owned()),
+                (axum::http::header::ETAG, etag),
+                (axum::http::header::ACCEPT_RANGES, "bytes".to_owned()),
+                (
+                    axum::http::header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{}", bytes.len()),
+                ),
+            ],
+            bytes[start..=end].to_vec(),
+        )
+            .into_response(),
+        Ok(None) => (
+            [
+                (axum::http::header::CONTENT_TYPE, content_type.to_owned()),
+                (axum::http::header::CACHE_CONTROL, cache_control.to_owned()),
+                (axum::http::header::ETAG, etag),
+                (axum::http::header::ACCEPT_RANGES, "bytes".to_owned()),
             ],
             bytes,
         )
             .into_response(),
-        _ => not_found().into_response(),
+        Err(()) => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(
+                axum::http::header::CONTENT_RANGE,
+                format!("bytes */{}", bytes.len()),
+            )],
+        )
+            .into_response(),
     }
 }
 
@@ -4349,6 +4723,44 @@ mod tests {
         assert!(state.is_banned("127.0.0.1"));
     }
 
+    #[tokio::test]
+    async fn log_ws_header_guesses_count_toward_ban() {
+        // Regression: a wrong Authentication header on the log WS
+        // used to defer to first-message auth uncounted, so header
+        // guessing was an unlimited oracle (disconnect before the
+        // first message and nothing accrued).
+        let state = test_state().with_ipc_password(Some("s3cret".into()));
+        let app = router(state.clone());
+        for attempt in 0..5 {
+            let request = Request::builder()
+                .method("GET")
+                .uri("/Api/NLog")
+                .header("host", "panel.example")
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("Authentication", format!("guess{attempt}"))
+                .body(Body::empty())
+                .unwrap();
+            let (status, _) = call(app.clone(), request).await;
+            if attempt < 4 {
+                assert_ne!(status, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+            } else {
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "fifth guess bans");
+            }
+        }
+        assert!(state.is_banned("127.0.0.1"));
+        // Even the correct password is refused while banned.
+        let request = Request::builder()
+            .method("GET")
+            .uri("/Api/XRF")
+            .header("host", "panel.example")
+            .header("Authentication", "s3cret")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = call(app, request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
     #[test]
     fn enum_value_rejects_out_of_range_numbers() {
         let names = ["PlainText", "AES", "ProtectedDataForCurrentUser"];
@@ -4802,6 +5214,94 @@ mod tests {
             safe_static_relative("./assets/./app.js").unwrap(),
             std::path::PathBuf::from("assets/app.js")
         );
+    }
+
+    #[test]
+    fn route_casing_normalization_preserves_parameters() {
+        assert_eq!(
+            normalize_route_path("/API/BOT/Bot1/START").as_deref(),
+            Some("/api/bot/Bot1/start")
+        );
+        assert_eq!(
+            normalize_route_path("/Api/Storage/MyKey").as_deref(),
+            Some("/api/storage/MyKey")
+        );
+        assert_eq!(normalize_route_path("/api/bot/bot1/start"), None);
+        assert_eq!(normalize_route_path("/some/panel/route"), None);
+    }
+
+    #[test]
+    fn single_range_parsing() {
+        assert_eq!(parse_single_range(Some("bytes=2-5"), 10), Ok(Some((2, 5))));
+        assert_eq!(parse_single_range(Some("bytes=8-"), 10), Ok(Some((8, 9))));
+        assert_eq!(parse_single_range(Some("bytes=-3"), 10), Ok(Some((7, 9))));
+        assert_eq!(parse_single_range(Some("bytes=10-"), 10), Err(()));
+        assert_eq!(parse_single_range(Some("bytes=0-1,3-4"), 10), Ok(None));
+        assert_eq!(parse_single_range(None, 10), Ok(None));
+    }
+
+    #[test]
+    fn mapped_ipv6_normalizes_to_ipv4() {
+        assert_eq!(
+            normalize_ip("::ffff:203.0.113.7".parse().unwrap()),
+            "203.0.113.7"
+        );
+        assert_eq!(normalize_ip("203.0.113.7".parse().unwrap()), "203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn storage_persists_across_states_and_casing_works() {
+        let dir = std::env::temp_dir().join(format!("xrf-ipc-storage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("storage.json");
+        let app = router(test_state().with_storage_path(path.clone()));
+        let (status, json) = call(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri("/API/STORAGE/MyKey")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"theme":"dark"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(path.is_file());
+        // A fresh state (restart) reads it back, key case intact.
+        let app = router(test_state().with_storage_path(path));
+        let (status, json) = call(app, get("/api/storage/MyKey")).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["Result"]["theme"], "dark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inventory_other_context_is_refused_honestly() {
+        let app = router(test_state());
+        let (status, json) = call(app, get("/api/bot/bot1/inventory/730/2")).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["Success"], false, "{json}");
+        assert!(
+            json["Message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("753/6"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn origin_scheme_must_match_arrival() {
+        let remote: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "panel.example".parse().unwrap());
+        headers.insert("x-forwarded-host", "panel.example".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        headers.insert("origin", "http://panel.example".parse().unwrap());
+        assert!(!origin_matches_host(&headers, Some(remote)));
+        headers.insert("origin", "https://panel.example".parse().unwrap());
+        assert!(origin_matches_host(&headers, Some(remote)));
     }
 
     #[tokio::test]

@@ -276,7 +276,13 @@ impl CallbackManager {
             }
 
             match subscription.handler() {
-                CallbackHandler::Sync(handler) => handler(&*msg),
+                CallbackHandler::Sync(handler) => {
+                    // One panicking subscriber must not kill the
+                    // dispatch loop / callback pump for the rest.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handler(&*msg)
+                    }));
+                }
                 CallbackHandler::Async(handler) => {
                     let owned: Arc<dyn std::any::Any + Send + Sync> = msg.clone();
                     let future = handler(owned);
@@ -304,7 +310,13 @@ impl CallbackManager {
             }
 
             match subscription.handler() {
-                CallbackHandler::Sync(handler) => handler(&*msg),
+                CallbackHandler::Sync(handler) => {
+                    // One panicking subscriber must not kill the
+                    // dispatch loop / callback pump for the rest.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handler(&*msg)
+                    }));
+                }
                 CallbackHandler::Async(handler) => {
                     let owned: Arc<dyn std::any::Any + Send + Sync> = msg.clone();
                     handler(owned).await;
@@ -314,8 +326,16 @@ impl CallbackManager {
     }
 
     fn register(&self, subscription: CallbackSubscription) -> SubscriptionId {
+        // Cap total subscriptions: a subscribe-in-a-loop bug
+        // otherwise grows dispatch cost/memory without bound.
+        // Past the cap the subscription is dropped (its id will
+        // simply never fire / unsubscribe is a no-op).
+        const MAX_SUBSCRIPTIONS: usize = 4096;
         let id = SubscriptionId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        self.subscriptions.write().push((id, Arc::new(subscription)));
+        let mut subscriptions = self.subscriptions.write();
+        if subscriptions.len() < MAX_SUBSCRIPTIONS {
+            subscriptions.push((id, Arc::new(subscription)));
+        }
         id
     }
 

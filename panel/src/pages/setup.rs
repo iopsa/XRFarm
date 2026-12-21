@@ -84,11 +84,11 @@ pub fn SetupPage() -> impl IntoView {
                     let setup_complete = storage_get("setup-complete") == Some(json!(true));
                     if loaded && has_bots {
                         storage_set("setup-complete", &json!(true));
-                        app.navigate(Route::Bots);
+                        app.navigate_replace(Route::Bots);
                     } else if loaded && !setup_complete {
-                        app.navigate(Route::Welcome);
+                        app.navigate_replace(Route::Welcome);
                     } else {
-                        app.navigate(Route::Bots);
+                        app.navigate_replace(Route::Bots);
                     }
                 }
                 AuthStatus::Unauthorized => {
@@ -136,10 +136,9 @@ pub fn SetupPage() -> impl IntoView {
                     }}
                 </p>
                 <div class="field">
-                    <label class="field__label">"Password"</label>
+                    <label class="field__label" for="setup-password">"Password"</label>
                     <div class="input-wrap">
                         <input id="setup-password" class="input" node_ref=input_ref
-                            aria-label="Password"
                             type=move || if show_password.get() { "text" } else { "password" }
                             autocomplete="current-password"
                             prop:value=move || password.get()

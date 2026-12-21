@@ -1,0 +1,254 @@
+//! Password Encrypt and IPC Hash tools (the previous panel's
+//! pages, restored): turn a plain password into the stored form
+//! for `PasswordFormat` (bot config) or `IPCPasswordFormat`
+//! (global config) via `POST xrf/encrypt` / `POST xrf/hash`.
+//! The typed secret is sent only to this XRFarm instance, kept in
+//! memory only, and cleared on demand / page leave. Mock mode
+//! sends nothing (the api transport refuses).
+
+use crate::api;
+use crate::pages::config_editor::EnumDropdown;
+use crate::state::use_app;
+use crate::ui;
+use leptos::prelude::*;
+use serde_json::{json, Value};
+
+fn copy_text(app: crate::state::AppState, text: String) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let clipboard = window.navigator().clipboard();
+    leptos::task::spawn_local(async move {
+        match wasm_bindgen_futures::JsFuture::from(clipboard.write_text(&text)).await {
+            Ok(_) => app.ok("Copied to clipboard."),
+            Err(_) => app.err("Copy failed — select the result and copy it manually."),
+        }
+    });
+}
+
+#[component]
+fn CryptoTool(
+    title: &'static str,
+    subtitle: &'static str,
+    endpoint: &'static str,
+    method_field: &'static str,
+    text_field: &'static str,
+    methods: Vec<(&'static str, i64)>,
+    default_method: i64,
+    input_label: &'static str,
+    result_label: &'static str,
+    help: &'static str,
+) -> impl IntoView {
+    let app = use_app();
+    let method = RwSignal::new(json!(default_method));
+    let input = RwSignal::new(String::new());
+    let show_input = RwSignal::new(false);
+    let result = RwSignal::new(Option::<String>::None);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(Option::<String>::None);
+    let generation = StoredValue::new(0u64);
+
+    // Secrets do not outlive the page.
+    on_cleanup(move || {
+        input.set(String::new());
+        result.set(None);
+    });
+
+    let options: Vec<(String, Value)> = methods
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), json!(value)))
+        .collect();
+
+    let submit = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let text = input.get_untracked();
+        if text.is_empty() {
+            error.set(Some(format!("Enter a {input_label} first.")));
+            return;
+        }
+        if api::mock_mode() {
+            error.set(Some("Mock mode — nothing was sent to XRFarm.".to_string()));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        result.set(None);
+        let run = generation.get_value() + 1;
+        generation.set_value(run);
+        let body = json!({
+            method_field: method.get_untracked(),
+            text_field: text,
+        });
+        leptos::task::spawn_local(async move {
+            // Hashing (SCrypt/PBKDF2) is deliberately expensive.
+            let outcome = api::post_with_timeout(endpoint, body, api::ACTION_TIMEOUT_MS).await;
+            if generation.get_value() != run {
+                return;
+            }
+            busy.set(false);
+            match outcome {
+                Ok(Value::String(text)) if !text.is_empty() => result.set(Some(text)),
+                Ok(_) => error.set(Some(
+                    "XRFarm returned an empty result for that method.".to_string(),
+                )),
+                Err(err) => error.set(Some(err.message)),
+            }
+        });
+    };
+
+    view! {
+        <div class="content">
+            <main class="main-container">
+                <div class="page">
+                    <h1 class="page__title">{title}</h1>
+                    <p class="page__subtitle">{subtitle}</p>
+                    <section class="card">
+                        <form on:submit=move |ev| {
+                            ev.prevent_default();
+                            submit();
+                        }>
+                            <div class="field">
+                                <label class="field__label" for="crypto-method">"Method"</label>
+                                <EnumDropdown
+                                    id="crypto-method".to_string()
+                                    options=Signal::derive(move || options.clone())
+                                    value=Signal::derive(move || method.get())
+                                    label="Method".to_string()
+                                    placeholder=Signal::derive(|| "Select method".to_string())
+                                    disabled=Signal::derive(move || busy.get())
+                                    on_select=Callback::new(move |value: Value| {
+                                        method.set(value);
+                                        result.set(None);
+                                    })
+                                />
+                            </div>
+                            <div class="field">
+                                <label class="field__label" for="crypto-input">{input_label}</label>
+                                <div class="input-wrap">
+                                    <input id="crypto-input" class="input"
+                                        aria-describedby="crypto-help"
+                                        type=move || if show_input.get() { "text" } else { "password" }
+                                        autocomplete="off" autofocus=true
+                                        prop:value=move || input.get()
+                                        on:input=move |ev| {
+                                            input.set(event_target_value(&ev));
+                                            result.set(None);
+                                        }/>
+                                    <button type="button" class="input-eye"
+                                        aria-label=move || if show_input.get() {
+                                            "Hide value"
+                                        } else {
+                                            "Show value"
+                                        }
+                                        on:click=move |_| {
+                                            show_input.update(|shown| *shown = !*shown)
+                                        }>
+                                        {move || ui::icon(if show_input.get() {
+                                            "eye-off"
+                                        } else {
+                                            "eye"
+                                        })}
+                                    </button>
+                                </div>
+                                <p class="field__help" id="crypto-help">{help}</p>
+                            </div>
+                            {move || error.get().map(|message| view! {
+                                <p class="field__error" role="alert">{message}</p>
+                            })}
+                            <div class="modal-form__actions">
+                                <button type="button" class="button button--ghost"
+                                    on:click=move |_| {
+                                        generation.update_value(|run| *run += 1);
+                                        input.set(String::new());
+                                        result.set(None);
+                                        error.set(None);
+                                        busy.set(false);
+                                    }>
+                                    "Clear"
+                                </button>
+                                <button type="submit" class="button"
+                                    disabled=move || busy.get() || input.get().is_empty()>
+                                    {move || if busy.get() {
+                                        view! { {ui::icon("spinner")} " Working…" }.into_any()
+                                    } else {
+                                        view! { "Generate" }.into_any()
+                                    }}
+                                </button>
+                            </div>
+                        </form>
+                        {move || result.get().map(|text| {
+                            let copy = text.clone();
+                            view! {
+                                <div class="field" style="margin-top:1.4em">
+                                    <label class="field__label" for="crypto-result">
+                                        {result_label}
+                                    </label>
+                                    <textarea id="crypto-result" class="textarea"
+                                        readonly=true spellcheck="false"
+                                        prop:value=text.clone()></textarea>
+                                    <div class="modal-form__actions">
+                                        <button type="button" class="button button--ghost"
+                                            on:click=move |_| copy_text(app, copy.clone())>
+                                            {ui::icon("copy")} "Copy"
+                                        </button>
+                                    </div>
+                                </div>
+                            }
+                        })}
+                    </section>
+                </div>
+            </main>
+        </div>
+    }
+}
+
+#[component]
+pub fn PasswordEncryptPage() -> impl IntoView {
+    view! {
+        <CryptoTool
+            title="Password Encrypt"
+            subtitle="Encrypt a Steam password for a bot config's PasswordFormat. \
+                      Paste the result as SteamPassword and set PasswordFormat to the same method."
+            endpoint="xrf/encrypt"
+            method_field="CryptoMethod"
+            text_field="StringToEncrypt"
+            methods=vec![
+                ("PlainText", 0),
+                ("AES", 1),
+                ("ProtectedDataForCurrentUser", 2),
+                ("EnvironmentVariable", 3),
+                ("File", 4),
+            ]
+            default_method=1
+            input_label="Password"
+            result_label="Encrypted password"
+            help="AES is the usual choice. EnvironmentVariable and File store a \
+                  reference instead of the password itself: enter the variable \
+                  name or file path. ProtectedDataForCurrentUser only works on \
+                  the Windows account that encrypted it."
+        />
+    }
+}
+
+#[component]
+pub fn IpcHashPage() -> impl IntoView {
+    view! {
+        <CryptoTool
+            title="IPC Hash"
+            subtitle="Hash a panel password for the global config's IPCPasswordFormat. \
+                      Paste the result as IPCPassword and set IPCPasswordFormat to the same method."
+            endpoint="xrf/hash"
+            method_field="HashingMethod"
+            text_field="StringToHash"
+            methods=vec![("PlainText", 0), ("SCrypt", 1), ("Pbkdf2", 2)]
+            default_method=1
+            input_label="IPC password"
+            result_label="Hashed password"
+            help="A hash cannot be read back: the panel checks logins against it. \
+                  Keep the plain password somewhere safe — losing it means editing \
+                  the global config file on the server."
+        />
+    }
+}

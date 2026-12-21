@@ -90,6 +90,8 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
     // keystroke and the bot list on every poll, so raw-signal
     // subscriptions would remount the header/editor constantly.
     let dirty = Memo::new(move |_| loaded.get() && model.get() != snapshot.get());
+    Effect::new(move |_| app.set_unsaved(dirty.get()));
+    on_cleanup(move || app.set_unsaved(false));
     let profile_status = Memo::new(move |_| {
         app.bot(&bot_name.get_value())
             .map(|bot| bot.status_text())
@@ -126,7 +128,8 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                     .unwrap_or(true)
             });
             let schema_result = load_schema(SchemaKind::Bot).await;
-            let config_result = api::get(&format!("bot/{}", api::encode(&name))).await;
+            let config_result =
+                api::get_with_timeout(&format!("bot/{}", api::encode(&name)), 30_000).await;
             if load_generation.get_value() != generation {
                 return;
             }
@@ -246,10 +249,12 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
             // header nav bypass the unsaved guard) while saving:
             // report the outcome, but only navigate if this
             // config modal is still the current route.
-            let still_here =
-                app.route.get_untracked() == Route::BotConfig(name.clone());
+            let still_here = app.route.get_untracked() == Route::BotConfig(name.clone());
             match result {
                 SaveOutcome::NoChanges => {
+                    // Rebase: server already holds these values,
+                    // so the unsaved marker must clear.
+                    snapshot.set(model.get_untracked());
                     app.ok("You did not make any changes!");
                 }
                 SaveOutcome::Conflict(fields) => {
@@ -264,13 +269,17 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                 SaveOutcome::Saved { renamed } => {
                     app.refresh_bots().await;
                     if model.get_untracked() == ours {
+                        snapshot.set(ours.clone());
                         app.ok(if renamed {
                             format!("Bot renamed to {new_name} and config saved!")
                         } else {
                             "Bot config saved!".to_string()
                         });
                         if still_here {
-                            app.navigate(Route::Bots);
+                            // Land on the (possibly renamed) bot,
+                            // replacing the stale config route so
+                            // Back cannot reopen the old name.
+                            app.navigate_replace(Route::Bot(new_name.clone()));
                         }
                     } else {
                         // Edited again while saving: stay open, the
@@ -324,6 +333,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
     view! {
         <Modal
             wide=true
+            label=format!("Bot config for {name}")
             on_close=Callback::new(move |_| request_leave("close"))
         >
             <div class="modal-form">
@@ -501,10 +511,11 @@ async fn save_bot(
     editor_key: RwSignal<u64>,
 ) -> SaveOutcome {
     let renaming = new_name != name;
-    let current_response = match api::get(&format!("bot/{}", api::encode(name))).await {
-        Ok(response) => response,
-        Err(err) => return SaveOutcome::Failed(err.message),
-    };
+    let current_response =
+        match api::get_with_timeout(&format!("bot/{}", api::encode(name)), 30_000).await {
+            Ok(response) => response,
+            Err(err) => return SaveOutcome::Failed(err.message),
+        };
     let Some(mut current) = exact_config(&current_response, name) else {
         return SaveOutcome::Failed(not_found(name));
     };
@@ -543,9 +554,10 @@ async fn save_bot(
         object.remove("Name");
     }
     if posted != current_posted {
-        if let Err(err) = api::post(
+        if let Err(err) = api::post_with_timeout(
             &format!("bot/{}", api::encode(name)),
             json!({ "botConfig": strip_for_post(&posted) }),
+            api::ACTION_TIMEOUT_MS,
         )
         .await
         {
@@ -554,9 +566,10 @@ async fn save_bot(
     }
 
     if renaming {
-        if let Err(err) = api::post(
+        if let Err(err) = api::post_with_timeout(
             &format!("bot/{}/rename", api::encode(name)),
             json!({ "NewName": new_name }),
+            api::ACTION_TIMEOUT_MS,
         )
         .await
         {

@@ -1,0 +1,20 @@
+# Daily config backup timer. Install alongside
+# xrfarm-backup.service (from xrfarm-backup.service.example), then:
+#   systemctl daemon-reload
+#   systemctl enable --now xrfarm-backup.timer
+# Check it actually ran (and did not fail closed) with:
+#   systemctl status xrfarm-backup.service
+#   journalctl -u xrfarm-backup.service
+[Unit]
+Description=Daily XRFarm config backup
+
+[Timer]
+OnCalendar=daily
+# Spread load / avoid the exact top of the hour; also catch up after
+# downtime instead of silently skipping a day.
+RandomizedDelaySec=30m
+Persistent=true
+Unit=xrfarm-backup.service
+
+[Install]
+WantedBy=timers.target

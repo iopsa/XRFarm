@@ -18,6 +18,9 @@ crates/protocol/   Steam network protocol (based on steamkit-rs v1.1.1)
 crates/protocol-protos/ Steam protobuf types (steam/gc only; per-game sets trimmed)
 panel/             web panel (Leptos, compiled to WebAssembly)
 config/            example configuration
+scripts/           release packaging/verify, install, backup, bundle report
+.github/workflows/ CI, cargo-audit, tag-driven release
+docs/operations.md operations runbook (deploy/backup/CSP/HSTS/non-root)
 ```
 
 ## Compatibility contract
@@ -38,8 +41,13 @@ run the test suite.
   do not expose it directly to the internet.
 - Config files may contain passwords and tokens: they are written
   with restrictive permissions and must never be logged.
-- The panel is served with a strict CSP; the only relaxation is
-  `'wasm-unsafe-eval'`, required for WebAssembly compilation.
+- The panel is served with a CSP that blocks external loads, framing,
+  plugins, and base-uri hijack. Two relaxations are retained
+  deliberately: `'unsafe-inline'` for script/style (the panel shell
+  carries inline boot script/styles) and `'wasm-unsafe-eval'`
+  (WebAssembly compilation only, not JS `eval()`). HSTS is sent only
+  for requests that provably arrived over HTTPS via a loopback proxy.
+  Rationale and removal path: `docs/operations.md`.
 
 ## Panel notes
 
@@ -62,6 +70,12 @@ English-only and has no automated UI tests yet.
 Serving notes: `.wasm` must be served as `application/wasm`, and the CSP
 `script-src` includes `'wasm-unsafe-eval'` (WASM compilation only, not
 JavaScript `eval()`). Hashed Trunk bundles are cached immutably;
-`index.html` revalidates every load. The backend serves static files
-uncompressed, so a reverse proxy should gzip/brotli `application/wasm` if
-first-load time matters.
+`index.html` revalidates every load. Trunk emits `modulepreload` (JS)
+and `preload` (WASM) hints into `index.html`; do not hand-add them.
+The backend serves static files uncompressed, so a reverse proxy should
+gzip/brotli `application/wasm` (and JS/CSS/HTML) — snippets and bundle
+budgets are in `docs/operations.md`, measured by
+`scripts/panel-bundle-report.sh`. Release artifacts stamp provenance
+into `www/.xrfarm-manifest`; deploy packaged artifacts
+(`scripts/package-release.sh` + `scripts/verify-release.sh`), never a
+bare `panel/dist/` copy.

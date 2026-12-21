@@ -1,0 +1,54 @@
+# Example systemd unit for XRFarm running as a dedicated non-root user.
+# This is a template: adjust paths/user, then install as
+# /etc/systemd/system/xrfarm.service and `systemctl daemon-reload`.
+# See docs/operations.md ("Daemon user: non-root migration plan") before
+# switching an existing root-run install over.
+#
+# Layout assumed:
+#   /opt/xrfarm/xrfarm        binary
+#   /opt/xrfarm/www/          web panel (from the release artifact)
+#   /opt/xrfarm/config/       bot configs + .db tokens (writable, secret)
+#   user/group: xrfarm (system account, no login shell)
+[Unit]
+Description=XRFarm Steam card farming bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=xrfarm
+Group=xrfarm
+WorkingDirectory=/opt/xrfarm
+# Panel stays loopback-only; publish it through a reverse proxy that
+# terminates HTTPS and forwards to 127.0.0.1:1242 (docs/operations.md).
+Environment=XRF_IPC_BIND_ADDR=127.0.0.1:1242
+Environment=XRF_WWW_DIR=/opt/xrfarm/www
+ExecStart=/opt/xrfarm/xrfarm --live --config /opt/xrfarm/config
+# The in-panel Restart action exits 75 under systemd; on-failure brings
+# the new process up. A clean stop stays stopped.
+Restart=on-failure
+RestartSec=5
+# XRFarm pings the watchdog at half this interval and sends READY=1
+# once the panel is bound.
+WatchdogSec=120
+TimeoutStopSec=60
+
+# Hardening. config/ must stay writable (bot .db tokens, config saves);
+# everything else is read-only to the daemon.
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/xrfarm/config
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+# If your install needs paths outside /opt/xrfarm (e.g. a maFile store),
+# add them to ReadWritePaths explicitly instead of loosening the above.
+
+[Install]
+WantedBy=multi-user.target

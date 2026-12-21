@@ -3,7 +3,7 @@
 //! previous panel's Bots.vue / XRF/FarmingInfo.vue / XRF/Bots.vue /
 //! Bot/Card.vue, written fresh in Leptos.
 
-use crate::model::{humanize_remaining, timespan_seconds, Bot, BotStatus};
+use crate::model::{humanize_remaining, timespan_seconds, Bot, BotStatus, DEFAULT_AVATAR_URL};
 use crate::state::{use_app, AppState, Route};
 use crate::ui;
 use leptos::prelude::*;
@@ -49,9 +49,7 @@ pub(crate) fn BotAvatar(name: String, class: &'static str) -> impl IntoView {
     // Url and label memoised separately: a poll that only changes
     // e.g. time remaining (or the nickname) must not recreate the
     // <img> and reload the avatar.
-    let url = Memo::new(move |_| {
-        app.bot(&name_store.get_value()).map(|bot| bot.avatar_url())
-    });
+    let url = Memo::new(move |_| app.bot(&name_store.get_value()).map(|bot| bot.avatar_url()));
     let label = Memo::new(move |_| {
         app.bot(&name_store.get_value())
             .map(|bot| display_name(app, &bot))
@@ -62,7 +60,12 @@ pub(crate) fn BotAvatar(name: String, class: &'static str) -> impl IntoView {
     view! {
         <span class=class aria-hidden="true">
             {move || match url.get() {
-                Some(url) if failed_url.get().as_deref() != Some(url.as_str()) => {
+                // No valid hash: initial letter directly, no
+                // fallback-asset request at all.
+                Some(url)
+                    if url != DEFAULT_AVATAR_URL
+                        && failed_url.get().as_deref() != Some(url.as_str()) =>
+                {
                     let url_for_error = url.clone();
                     view! {
                         <img src=url alt="" loading="lazy" decoding="async"
@@ -319,12 +322,7 @@ pub fn BotsPage() -> impl IntoView {
             .as_array()
             .map(|list| !list.is_empty())
             .unwrap_or(false);
-        filter_active.then(|| {
-            (
-                entries.get().len(),
-                app.bots.with(|bots| bots.len()),
-            )
-        })
+        filter_active.then(|| (entries.get().len(), app.bots.with(|bots| bots.len())))
     });
 
     // Skeleton only until the first list lands (2.5s fallback if
@@ -364,14 +362,26 @@ pub fn BotsPage() -> impl IntoView {
                             <div class="info-card">
                                 <div class="info-card__body">
                                     <p class="info-card__value">
-                                        {move || {
-                                            let seconds = time_shown.get();
-                                            if seconds <= 0.0 {
-                                                "0Min".to_string()
-                                            } else {
-                                                humanize_remaining(seconds, false)
-                                            }
-                                        }}
+                                        <span class="time-remaining--desktop">
+                                            {move || {
+                                                let seconds = time_shown.get();
+                                                if seconds <= 0.0 {
+                                                    "0Min".to_string()
+                                                } else {
+                                                    humanize_remaining(seconds, false)
+                                                }
+                                            }}
+                                        </span>
+                                        <span class="time-remaining--compact">
+                                            {move || {
+                                                let seconds = time_shown.get();
+                                                if seconds <= 0.0 {
+                                                    "0M".to_string()
+                                                } else {
+                                                    humanize_remaining(seconds, true)
+                                                }
+                                            }}
+                                        </span>
                                     </p>
                                     <p class="info-card__title">"time remaining"</p>
                                 </div>

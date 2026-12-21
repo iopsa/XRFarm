@@ -7,6 +7,7 @@
 
 use crate::api;
 use crate::pages::bots::{chip_text, BotAvatar};
+use crate::pages::config_editor::{load_schema, EnumDropdown, FieldKind, FieldSchema, SchemaKind};
 use crate::state::{use_app, Route};
 use crate::ui;
 use leptos::prelude::*;
@@ -79,8 +80,16 @@ const CATEGORIES: &[(&str, &str, &[&str])] = &[
 /// RemoteCommunication was removed from the panel on purpose.
 const HIDDEN: &[&str] = &["Name", "SteamLogin", "UseLoginKeys", "RemoteCommunication"];
 
-/// Empty means "leave each bot's own value alone".
-const KEEP_UNCHANGED: &[&str] = &["SteamPassword", "SteamParentalCode"];
+/// Empty means "leave each bot's own value alone". Every secret
+/// starts empty: the first bot's (masked) secret must never be
+/// pre-filled into a mass write. A Null draft is the explicit
+/// "clear on save" sentinel (posted as "").
+const KEEP_UNCHANGED: &[&str] = &[
+    "SteamPassword",
+    "SteamParentalCode",
+    "WebProxyPassword",
+    "SteamTradeToken",
+];
 
 const SECRET: &[&str] = &[
     "SteamPassword",
@@ -139,7 +148,7 @@ enum GridState {
     Grid,
 }
 
-fn build_drafts(config: &Map<String, Value>, epoch: u64) -> Vec<Draft> {
+fn build_drafts(config: &Map<String, Value>, epoch: u64, schema_order: &[String]) -> Vec<Draft> {
     let mut ordered: Vec<String> = Vec::new();
     for (_, _, fields) in CATEGORIES {
         for field in *fields {
@@ -153,16 +162,26 @@ fn build_drafts(config: &Map<String, Value>, epoch: u64) -> Vec<Draft> {
         .filter(|key| !ordered.contains(key))
         .cloned()
         .collect();
-    rest.sort();
+    // Schema order for the rest (the editor's field order), then
+    // alphabetical for anything the schema does not know.
+    rest.sort_by(|a, b| {
+        let rank = |key: &String| {
+            schema_order
+                .iter()
+                .position(|param| param == key)
+                .unwrap_or(usize::MAX)
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
     ordered.extend(rest);
 
     ordered
         .into_iter()
         .filter(|key| !HIDDEN.contains(&key.as_str()) && !key.starts_with("s_"))
         .map(|key| {
-            // Secrets that are keep-unchanged start empty: the
-            // first bot's password must never be pre-filled into
-            // a mass write to the others.
+            // Secrets start empty (keep-unchanged): the first
+            // bot's secret must never be pre-filled into a mass
+            // write to the others.
             let value = if KEEP_UNCHANGED.contains(&key.as_str()) {
                 json!("")
             } else {
@@ -177,6 +196,21 @@ fn build_drafts(config: &Map<String, Value>, epoch: u64) -> Vec<Draft> {
             }
         })
         .collect()
+}
+
+/// Rebuild drafts from a newly-first-selected bot without losing
+/// work: fields the user ticked or edited keep their draft value
+/// and Apply tick; untouched fields refresh from the new bot.
+fn merge_drafts(old: Vec<Draft>, mut fresh: Vec<Draft>) -> Vec<Draft> {
+    for draft in &mut fresh {
+        if let Some(previous) = old.iter().find(|item| item.key == draft.key) {
+            if previous.apply || previous.value != previous.original {
+                draft.value = previous.value.clone();
+                draft.apply = previous.apply;
+            }
+        }
+    }
+    fresh
 }
 
 fn parse_number(text: &str, original: &Value) -> Option<Value> {
@@ -209,6 +243,7 @@ fn parse_number(text: &str, original: &Value) -> Option<Value> {
 
 fn value_summary(key: &str, value: &Value) -> String {
     match value {
+        Value::Null if SECRET.contains(&key) => "Clear on save".to_string(),
         Value::Null => "Empty".to_string(),
         Value::Bool(true) => "On".to_string(),
         Value::Bool(false) => "Off".to_string(),
@@ -255,6 +290,8 @@ fn field_help(key: &str) -> Option<&'static str> {
              to many bots is almost never intended.",
         ),
         "SteamParentalCode" => Some("Leave empty to keep each bot's own Family View PIN."),
+        "SteamTradeToken" => Some("Leave empty to keep each bot's own trade token."),
+        "WebProxyPassword" => Some("Leave empty to keep each bot's own proxy password."),
         "GamesPlayedWhileIdle" => Some("AppIDs played when no card drops remain."),
         "SteamUserPermissions" => {
             Some("JSON object mapping SteamID to access level, e.g. {\"76561198000000000\": 3}.")
@@ -280,10 +317,19 @@ fn set_error(errors: Errors, key: &str, message: Option<String>) {
 
 /// One field row: label + Apply switch + type-inferred editor.
 /// Editing a value ticks Apply automatically.
-fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl IntoView {
+fn field_row(
+    drafts: RwSignal<Vec<Draft>>,
+    errors: Errors,
+    draft: Draft,
+    schema: Option<FieldSchema>,
+    locked: RwSignal<bool>,
+) -> impl IntoView {
     let key = draft.key.clone();
     let original = draft.original.clone();
     let initial = draft.value.clone();
+    let control_id = format!("mass-{key}");
+    let help_id = format!("{control_id}-help");
+    let error_id = format!("{control_id}-error");
 
     let set_value = {
         let key = key.clone();
@@ -308,7 +354,161 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
         }
     };
 
-    let editor = match &initial {
+    // Schema-aware editors first (enum dropdown, flag chips,
+    // enum-list picker); the type-inferred editors below are the
+    // fallback when the schema could not be loaded (mock mode).
+    let schema_editor = schema.as_ref().and_then(|field| match &field.kind {
+        FieldKind::Enum { values } => {
+            let options = values.clone();
+            let current = current.clone();
+            let set_value = set_value.clone();
+            Some(
+                view! {
+                    <EnumDropdown
+                        options=Signal::derive(move || options.clone())
+                        value=Signal::derive(move || current())
+                        id=control_id.clone()
+                        label=key.clone()
+                        placeholder=Signal::derive(|| "Select option".to_string())
+                        disabled=Signal::derive(move || locked.get())
+                        on_select=Callback::new(move |value: Value| set_value(value))
+                    />
+                }
+                .into_any(),
+            )
+        }
+        FieldKind::Flag { values } => {
+            let values = values.clone();
+            let current = current.clone();
+            let set_value = set_value.clone();
+            Some(
+                view! {
+                    <div id=control_id.clone() class="chips" role="group" aria-label=key.clone()>
+                        {values.into_iter().map(|(name, flag)| {
+                            let current_selected = current.clone();
+                            let current_click = current.clone();
+                            let set_value = set_value.clone();
+                            let selected = move || {
+                                let value = current_selected().as_i64().unwrap_or(0);
+                                if flag == 0 { value == 0 } else { value & flag == flag }
+                            };
+                            let selected_style = selected.clone();
+                            view! {
+                                <button type="button" class="chip"
+                                    disabled=move || locked.get()
+                                    aria-pressed=move || selected().to_string()
+                                    style=move || if selected_style() {
+                                        "background:var(--accent);color:#fff;border:0;cursor:pointer;font:inherit"
+                                    } else {
+                                        "border:0;cursor:pointer;font:inherit;opacity:.75"
+                                    }
+                                    on:click=move |_| {
+                                        let value = current_click().as_i64().unwrap_or(0);
+                                        let next = if flag == 0 {
+                                            0
+                                        } else if value & flag == flag {
+                                            value & !flag
+                                        } else {
+                                            value | flag
+                                        };
+                                        set_value(json!(next));
+                                    }>
+                                    {name}
+                                </button>
+                            }
+                        }).collect_view()}
+                    </div>
+                }
+                .into_any(),
+            )
+        }
+        FieldKind::List { element } | FieldKind::HashSet { element }
+            if matches!(element.kind, FieldKind::Enum { .. }) =>
+        {
+            let FieldKind::Enum { values } = &element.kind else {
+                return None;
+            };
+            let values = values.clone();
+            let values_chips = values.clone();
+            let current = current.clone();
+            let current_options = current.clone();
+            let current_chips = current.clone();
+            let set_value = set_value.clone();
+            let set_value_chips = set_value.clone();
+            Some(
+                view! {
+                    <EnumDropdown
+                        options=Signal::derive(move || {
+                            let selected = match current_options() {
+                                Value::Array(items) => items,
+                                _ => Vec::new(),
+                            };
+                            values
+                                .iter()
+                                .filter(|(_, value)| !selected.contains(value))
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        })
+                        value=Signal::derive(|| Value::Null)
+                        id=control_id.clone()
+                        label=key.clone()
+                        placeholder=Signal::derive(|| "Add value…".to_string())
+                        disabled=Signal::derive(move || locked.get())
+                        on_select=Callback::new(move |value: Value| {
+                            let mut items = match current() {
+                                Value::Array(items) => items,
+                                _ => Vec::new(),
+                            };
+                            if !items.contains(&value) {
+                                items.push(value);
+                                set_value(Value::Array(items));
+                            }
+                        })
+                    />
+                    <div class="chips" style="margin-top:.6em">
+                        <For
+                            each={
+                                let current_chips = current_chips.clone();
+                                move || match current_chips() {
+                                    Value::Array(items) => items,
+                                    _ => Vec::new(),
+                                }
+                            }
+                            key=|item| item.to_string()
+                            children=move |item| {
+                                let label = values_chips
+                                    .iter()
+                                    .find(|(_, value)| *value == item)
+                                    .map(|(name, _)| name.clone())
+                                    .unwrap_or_else(|| item.to_string());
+                                let remove_label = format!("Remove {label}");
+                                let current = current_chips.clone();
+                                let set_value = set_value_chips.clone();
+                                view! {
+                                    <span class="chip">
+                                        {label}
+                                        <button type="button" aria-label=remove_label
+                                            disabled=move || locked.get()
+                                            on:click=move |_| {
+                                                if let Value::Array(mut items) = current() {
+                                                    items.retain(|existing| existing != &item);
+                                                    set_value(Value::Array(items));
+                                                }
+                                            }>
+                                            "×"
+                                        </button>
+                                    </span>
+                                }
+                            }/>
+                    </div>
+                }
+                .into_any(),
+            )
+        }
+        _ => None,
+    });
+
+    let editor = schema_editor.unwrap_or_else(|| match &initial {
         Value::Bool(_) => {
             let current_class = current.clone();
             let current_aria = current.clone();
@@ -318,7 +518,9 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
             let set_value = set_value.clone();
             view! {
                 <div style="display:flex;align-items:center;gap:.7em">
-                    <button type="button"
+                    <button type="button" id=control_id.clone()
+                        aria-label=key.clone()
+                        disabled=move || locked.get()
                         class=move || if current_class() == json!(true) {
                             "toggle toggle--on"
                         } else {
@@ -350,8 +552,26 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
             let set_value = set_value.clone();
             let key = key.clone();
             let original = original.clone();
+            let range = schema.as_ref().and_then(|field| match &field.kind {
+                FieldKind::Number { max } => Some((
+                    field
+                        .minimum
+                        .as_deref()
+                        .and_then(|m| m.parse::<i64>().ok())
+                        .unwrap_or(0),
+                    field
+                        .maximum
+                        .as_deref()
+                        .and_then(|m| m.parse::<i64>().ok())
+                        .unwrap_or(*max as i64)
+                        .min(*max as i64),
+                )),
+                _ => None,
+            });
             view! {
-                <input class="input" type="text" inputmode="decimal"
+                <input id=control_id.clone() class="input" type="text" inputmode="decimal"
+                    aria-describedby=format!("{help_id} {error_id}")
+                    disabled=move || locked.get()
                     prop:value=initial.to_string()
                     on:input=move |ev| {
                         let Some(target) = ev.target() else { return };
@@ -360,6 +580,18 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
                             return;
                         };
                         match parse_number(&element.value(), &original) {
+                            Some(value)
+                                if range.is_some_and(|(min, max)| {
+                                    value.as_i64().is_none_or(|n| n < min || n > max)
+                                }) =>
+                            {
+                                let (min, max) = range.unwrap();
+                                set_error(
+                                    errors,
+                                    &key,
+                                    Some(format!("Enter a number from {min} to {max}.")),
+                                );
+                            }
                             Some(value) => {
                                 set_error(errors, &key, None);
                                 set_value(value);
@@ -428,12 +660,15 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
                                     Value::String(text) => text.clone(),
                                     other => other.to_string(),
                                 };
+                                let remove_label = format!("Remove {label}");
                                 let current = current.clone();
                                 let set_value = set_value_chips.clone();
                                 view! {
                                     <span class="chip">
                                         {label}
-                                        <button type="button" aria-label="Remove"
+                                        <button type="button"
+                                            aria-label=remove_label
+                                            disabled=move || locked.get()
                                             on:click=move |_| {
                                                 if let Value::Array(mut items) = current() {
                                                     items.retain(|existing| existing != &item);
@@ -458,7 +693,8 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
                         }}
                     </div>
                     <div style="display:flex;gap:.5rem;margin-top:.55em">
-                        <input class="input" type="text"
+                        <input id=control_id.clone() class="input" type="text"
+                            disabled=move || locked.get()
                             placeholder=if NUMERIC_LIST.contains(&key.as_str()) {
                                 "Add AppID / number…"
                             } else {
@@ -481,6 +717,7 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
                                 }
                             }/>
                         <button type="button" class="button button--small button--ghost"
+                            disabled=move || locked.get()
                             on:click=move |_| add_item()>
                             "Add"
                         </button>
@@ -495,7 +732,9 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
             let initial_json =
                 serde_json::to_string_pretty(&initial).unwrap_or_else(|_| "{}".to_string());
             view! {
-                <textarea class="textarea" spellcheck="false"
+                <textarea id=control_id.clone() class="textarea" spellcheck="false"
+                    aria-describedby=format!("{help_id} {error_id}")
+                    disabled=move || locked.get()
                     prop:value=initial_json
                     on:input=move |ev| {
                         let Some(target) = ev.target() else { return };
@@ -505,8 +744,33 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
                         };
                         match serde_json::from_str::<Value>(&element.value()) {
                             Ok(value @ Value::Object(_)) => {
-                                set_error(errors, &key, None);
-                                set_value(value);
+                                // Schema-aware: permission values
+                                // must be known access levels and
+                                // keys SteamIDs.
+                                let invalid = if key == "SteamUserPermissions" {
+                                    value.as_object().is_some_and(|map| {
+                                        map.iter().any(|(id, level)| {
+                                            id.len() < 17
+                                                || !id.bytes().all(|b| b.is_ascii_digit())
+                                                || !matches!(level.as_i64(), Some(0..=3))
+                                        })
+                                    })
+                                } else {
+                                    false
+                                };
+                                if invalid {
+                                    set_error(
+                                        errors,
+                                        &key,
+                                        Some(
+                                            "Keys must be SteamIDs and values access levels 0-3."
+                                                .to_string(),
+                                        ),
+                                    );
+                                } else {
+                                    set_error(errors, &key, None);
+                                    set_value(value);
+                                }
                             }
                             _ => set_error(
                                 errors,
@@ -523,9 +787,16 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
             let set_value = set_value.clone();
             let was_null = original.is_null();
             let initial_text = initial.as_str().unwrap_or_default().to_string();
+            let is_secret = SECRET.contains(&key.as_str());
+            let current_secret = current.clone();
+            let set_value_clear = set_value.clone();
+            let set_value_keep = set_value.clone();
             view! {
-                <input class="input"
-                    type=if SECRET.contains(&key.as_str()) { "password" } else { "text" }
+                <div>
+                <input id=control_id.clone() class="input"
+                    aria-describedby=format!("{help_id} {error_id}")
+                    disabled=move || locked.get()
+                    type=if is_secret { "password" } else { "text" }
                     autocomplete="off"
                     placeholder=if KEEP_UNCHANGED.contains(&key.as_str()) {
                         "Keep unchanged"
@@ -548,18 +819,48 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
                             set_value(json!(text));
                         }
                     }/>
+                {is_secret.then(|| view! {
+                    <div style="margin-top:.45em">
+                        {move || {
+                            let set_value_keep = set_value_keep.clone();
+                            let set_value_clear = set_value_clear.clone();
+                            if current_secret().is_null() {
+                            view! {
+                                <span class="field__help">
+                                    "Each selected bot's stored value will be cleared. "
+                                </span>
+                                <button type="button" class="button button--ghost button--small"
+                                    disabled=move || locked.get()
+                                    on:click=move |_| set_value_keep(json!(""))>
+                                    "Keep unchanged instead"
+                                </button>
+                            }.into_any()
+                            } else {
+                            view! {
+                                <button type="button" class="button button--ghost button--small"
+                                    disabled=move || locked.get()
+                                    on:click=move |_| set_value_clear(Value::Null)>
+                                    "Clear on selected bots"
+                                </button>
+                            }.into_any()
+                            }
+                        }}
+                    </div>
+                })}
+                </div>
             }
             .into_any()
         }
-    };
+    });
 
     let key_apply = key.clone();
     let key_state = key.clone();
+    let key_checked = key.clone();
     let key_error = key.clone();
     view! {
         <div class="field" style="border-bottom:1px solid var(--color-border);padding-bottom:1.15em">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:1em">
-                <label class="field__label">{key.clone()}</label>
+                <label class="field__label" for=control_id>{key.clone()}</label>
                 <label style="display:inline-flex;align-items:center;gap:.5em;font-size:.85em;font-weight:600;cursor:pointer">
                     "Apply"
                     <button type="button"
@@ -573,6 +874,13 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
                             if applied { "toggle toggle--on" } else { "toggle" }
                         }
                         role="switch"
+                        disabled=move || locked.get()
+                        aria-checked=move || drafts.with(|list| {
+                            list.iter()
+                                .find(|item| item.key == key_checked)
+                                .map(|item| item.apply)
+                                .unwrap_or(false)
+                        }).to_string()
                         aria-label=format!("Apply {key} to selected bots")
                         on:click=move |_| {
                             drafts.update(|list| {
@@ -588,12 +896,18 @@ fn field_row(drafts: RwSignal<Vec<Draft>>, errors: Errors, draft: Draft) -> impl
                 </label>
             </div>
             {editor}
-            {field_help(&key).map(|help| view! { <p class="field__help">{help}</p> })}
-            {move || errors.with(|list| {
-                list.iter()
-                    .find(|(existing, _)| existing == &key_error)
-                    .map(|(_, message)| message.clone())
-            }).map(|message| view! { <p class="field__error">{message}</p> })}
+            {field_help(&key).map(|help| view! {
+                <p class="field__help" id=help_id>{help}</p>
+            })}
+            <div id=error_id>
+                {move || errors.with(|list| {
+                    list.iter()
+                        .find(|(existing, _)| existing == &key_error)
+                        .map(|(_, message)| message.clone())
+                }).map(|message| view! {
+                    <p class="field__error" role="alert">{message}</p>
+                })}
+            </div>
         </div>
     }
 }
@@ -607,6 +921,9 @@ pub fn MassPage() -> impl IntoView {
     let drafts = RwSignal::new(Vec::<Draft>::new());
     let errors: Errors = RwSignal::new(Vec::new());
     let loaded_for = RwSignal::new(Option::<String>::None);
+    let schema = RwSignal::new(Vec::<FieldSchema>::new());
+    let retry_counter = RwSignal::new(0u64);
+    let saved_signature = RwSignal::new(String::new());
     let loading_fields = RwSignal::new(false);
     let load_error = RwSignal::new(Option::<String>::None);
     let epoch = StoredValue::new(0u64);
@@ -642,16 +959,13 @@ pub fn MassPage() -> impl IntoView {
         let query = bot_search.get().to_lowercase();
         app.bots.with(|bots| {
             bots.iter()
-                .filter(|bot| {
-                    query.is_empty() || bot.name.to_lowercase().contains(&query)
-                })
+                .filter(|bot| query.is_empty() || bot.name.to_lowercase().contains(&query))
                 .map(|bot| bot.name.clone())
                 .collect::<Vec<_>>()
         })
     });
-    let applied_count = Memo::new(move |_| {
-        drafts.with(|list| list.iter().filter(|draft| draft.apply).count())
-    });
+    let applied_count =
+        Memo::new(move |_| drafts.with(|list| list.iter().filter(|draft| draft.apply).count()));
     let chosen_drafts = Memo::new(move |_| {
         drafts.with(|list| {
             list.iter()
@@ -664,6 +978,20 @@ pub fn MassPage() -> impl IntoView {
     let confirm = RwSignal::new(false);
     let applying = RwSignal::new(false);
     let progress = RwSignal::new((0usize, 0usize));
+    // Unsaved guard: ticked/edited drafts that differ from the
+    // last successful apply signature.
+    let dirty = Memo::new(move |_| {
+        let signature = drafts.with(|list| {
+            list.iter()
+                .filter(|draft| draft.apply || draft.value != draft.original)
+                .map(|draft| format!("{}={}", draft.key, draft.value))
+                .collect::<Vec<_>>()
+                .join(";")
+        });
+        !signature.is_empty() && signature != saved_signature.get()
+    });
+    Effect::new(move |_| app.set_unsaved(dirty.get()));
+    on_cleanup(move || app.set_unsaved(false));
 
     // Keep the selection pointing at live bots: a deleted bot
     // must not stay selected (and get saved to) forever.
@@ -682,13 +1010,18 @@ pub fn MassPage() -> impl IntoView {
     });
 
     // Load the field list from the first selected bot whenever
-    // that bot changes. loaded_for/loading_fields are tracked so
-    // a first-bot change during a load is picked up when the
-    // load settles instead of being dropped.
+    // that bot changes. Every change starts a new generation, so
+    // a slow fetch for a previously-first bot can never commit
+    // over the current selection; edited/ticked drafts survive
+    // the switch (merge_drafts).
     Effect::new(move |_| {
         let first = selected.with(|list| list.first().cloned());
-        let Some(first) = first else { return };
-        if loaded_for.get().as_deref() == Some(first.as_str()) || loading_fields.get() {
+        let _retry = retry_counter.get();
+        let Some(first) = first else {
+            load_generation.update_value(|generation| *generation += 1);
+            return;
+        };
+        if loaded_for.get_untracked().as_deref() == Some(first.as_str()) && _retry == 0 {
             return;
         }
         loading_fields.set(true);
@@ -697,11 +1030,21 @@ pub fn MassPage() -> impl IntoView {
         load_generation.set_value(generation);
         let name = first.clone();
         leptos::task::spawn_local(async move {
-            let fetched = api::get(&format!("bot/{}", api::encode(&name))).await;
-            if load_generation.get_value() != generation {
-                return;
+            let schema_result = load_schema(SchemaKind::Bot).await;
+            let fetched =
+                api::get_with_timeout(&format!("bot/{}", api::encode(&name)), 30_000).await;
+            if load_generation.get_value() != generation
+                || selected
+                    .with_untracked(|list| list.first().cloned())
+                    .as_deref()
+                    != Some(name.as_str())
+            {
+                return; // stale: a newer first-selected bot owns the page
             }
             loading_fields.set(false);
+            if let Ok(fields) = schema_result {
+                schema.set(fields);
+            }
             let config = match &fetched {
                 Ok(response) => extract_config(response, &name),
                 Err(_) => None,
@@ -714,8 +1057,14 @@ pub fn MassPage() -> impl IntoView {
                 Some(config) => {
                     let next_epoch = epoch.get_value() + 1;
                     epoch.set_value(next_epoch);
-                    drafts.set(build_drafts(&config, next_epoch));
-                    errors.set(Vec::new());
+                    let order: Vec<String> = schema
+                        .get_untracked()
+                        .iter()
+                        .map(|field| field.param.clone())
+                        .collect();
+                    let fresh = build_drafts(&config, next_epoch, &order);
+                    let old = drafts.get_untracked();
+                    drafts.set(merge_drafts(old, fresh));
                     loaded_for.set(Some(name));
                 }
                 None => {
@@ -724,8 +1073,6 @@ pub fn MassPage() -> impl IntoView {
                         Ok(_) => "The bot config could not be read.".to_string(),
                     };
                     load_error.set(Some(message));
-                    // Mark attempted so the load effect does not
-                    // retry in a loop; the Retry button clears it.
                     loaded_for.set(Some(name));
                 }
             }
@@ -752,6 +1099,13 @@ pub fn MassPage() -> impl IntoView {
             return;
         }
         applying.set(true);
+        let signature = drafts.with_untracked(|list| {
+            list.iter()
+                .filter(|draft| draft.apply || draft.value != draft.original)
+                .map(|draft| format!("{}={}", draft.key, draft.value))
+                .collect::<Vec<_>>()
+                .join(";")
+        });
         results.set(Vec::new());
         progress.set((0, bots.len()));
         leptos::task::spawn_local(async move {
@@ -779,6 +1133,9 @@ pub fn MassPage() -> impl IntoView {
                 }
             }
             applying.set(false);
+            if failures == 0 {
+                saved_signature.set(signature);
+            }
             if failures > 0 {
                 app.err(format!("Could not save {failures} of {} bots.", bots.len()));
             } else if saved > 0 {
@@ -830,6 +1187,7 @@ pub fn MassPage() -> impl IntoView {
                                 }}
                             </span>
                             <button type="button" class="button button--small button--ghost"
+                                disabled=move || applying.get()
                                 on:click=move |_| {
                                     selected.set(
                                         app.bots.with_untracked(|bots| {
@@ -840,10 +1198,12 @@ pub fn MassPage() -> impl IntoView {
                                 "Select all"
                             </button>
                             <button type="button" class="button button--small button--ghost"
+                                disabled=move || applying.get()
                                 on:click=move |_| selected.set(Vec::new())>
                                 "Deselect all"
                             </button>
                             <input class="search" type="search" placeholder="Search bots…"
+                                disabled=move || applying.get()
                                 aria-label="Search bots" style="margin-left:auto"
                                 prop:value=move || bot_search.get()
                                 on:input=move |ev| {
@@ -905,6 +1265,7 @@ pub fn MassPage() -> impl IntoView {
                                                 });
                                                 view! {
                                                     <button type="button"
+                                                        disabled=move || applying.get()
                                                         class=move || if is_selected.get() {
                                                             "mass-bot mass-bot--selected"
                                                         } else {
@@ -975,6 +1336,7 @@ pub fn MassPage() -> impl IntoView {
                                     {move || format!("{} chosen", applied_count.get())}
                                 </span>
                                 <input class="search" type="search"
+                                    disabled=move || applying.get()
                                     placeholder="Search properties…"
                                     aria-label="Search properties"
                                     style="margin-left:auto"
@@ -1013,6 +1375,7 @@ pub fn MassPage() -> impl IntoView {
                                             on:click=move |_| {
                                                 load_error.set(None);
                                                 loaded_for.set(None);
+                                                retry_counter.update(|count| *count += 1);
                                             }>
                                             "Retry"
                                         </button>
@@ -1023,51 +1386,96 @@ pub fn MassPage() -> impl IntoView {
                     })}
 
                     {move || has_selected.get().then(|| {
-                        categories.clone().into_iter().map(|(name, description, fields)| {
-                            let in_category = move |draft: &Draft| match fields {
-                                Some(list) => list.contains(&draft.key.as_str()),
-                                None => !CATEGORIES.iter().any(|(_, _, category_fields)| {
-                                    category_fields.contains(&draft.key.as_str())
-                                }),
+                        // displayCategories setting: one flat card
+                        // when off, category cards when on.
+                        let display_categories = app
+                            .setting("displayCategories", json!(true))
+                            .as_bool()
+                            .unwrap_or(true);
+                        let sections: Vec<(
+                            &'static str,
+                            &'static str,
+                            Option<&'static [&'static str]>,
+                        )> = if display_categories {
+                            categories.clone()
+                        } else {
+                            vec![(
+                                "All properties",
+                                "Every config field, in schema order.",
+                                None,
+                            )]
+                        };
+                        sections.into_iter().map(|(name, description, fields)| {
+                            let in_category = move |key: &str| match fields {
+                                Some(list) => list.contains(&key),
+                                None => {
+                                    !display_categories
+                                        || !CATEGORIES.iter().any(
+                                            |(_, _, category_fields)| {
+                                                category_fields.contains(&key)
+                                            },
+                                        )
+                                }
                             };
-                            let in_category_card = in_category.clone();
+                            // Keys-only memo: editing a value does
+                            // not change the key list, so <For> is
+                            // not re-diffed and rows keep focus.
+                            let visible_keys = Memo::new(move |_| {
+                                let query = field_search.get().to_lowercase();
+                                drafts.with(|list| {
+                                    list.iter()
+                                        .filter(|draft| {
+                                            in_category(&draft.key)
+                                                && (query.is_empty()
+                                                    || draft
+                                                        .key
+                                                        .to_lowercase()
+                                                        .contains(&query))
+                                        })
+                                        .map(|draft| (draft.epoch, draft.key.clone()))
+                                        .collect::<Vec<_>>()
+                                })
+                            });
                             view! {
                                 <section class="card"
                                     style=move || {
-                                        let query = field_search.get().to_lowercase();
-                                        let any = drafts.with(|list| {
-                                            list.iter().any(|draft| {
-                                                in_category_card(draft)
-                                                    && (query.is_empty()
-                                                        || draft
-                                                            .key
-                                                            .to_lowercase()
-                                                            .contains(&query))
-                                            })
-                                        });
-                                        if any { "" } else { "display:none" }
+                                        if visible_keys.get().is_empty() {
+                                            "display:none"
+                                        } else {
+                                            ""
+                                        }
                                     }>
                                     <h3 class="card__title">{name}</h3>
                                     <p class="card__desc">{description}</p>
                                     <For
-                                        each=move || {
-                                            let query = field_search.get().to_lowercase();
-                                            drafts.with(|list| {
-                                                list.iter()
-                                                    .filter(|draft| {
-                                                        in_category(draft)
-                                                            && (query.is_empty()
-                                                                || draft
-                                                                    .key
-                                                                    .to_lowercase()
-                                                                    .contains(&query))
-                                                    })
-                                                    .cloned()
-                                                    .collect::<Vec<_>>()
-                                            })
-                                        }
-                                        key=|draft| (draft.epoch, draft.key.clone())
-                                        children=move |draft| field_row(drafts, errors, draft)/>
+                                        each=move || visible_keys.get()
+                                        key=|entry| entry.clone()
+                                        children=move |(_, key)| {
+                                            let draft = drafts
+                                                .with_untracked(|list| {
+                                                    list.iter()
+                                                        .find(|draft| draft.key == key)
+                                                        .cloned()
+                                                })
+                                                .unwrap_or(Draft {
+                                                    key: key.clone(),
+                                                    apply: false,
+                                                    value: Value::Null,
+                                                    original: Value::Null,
+                                                    epoch: 0,
+                                                });
+                                            let field_schema = schema
+                                                .get_untracked()
+                                                .into_iter()
+                                                .find(|field| field.param == key);
+                                            field_row(
+                                                drafts,
+                                                errors,
+                                                draft,
+                                                field_schema,
+                                                applying,
+                                            )
+                                        }/>
                                 </section>
                             }
                         }).collect_view()
@@ -1176,6 +1584,7 @@ pub fn MassPage() -> impl IntoView {
                             });
                         view! {
                             <ui::Modal wide=Signal::derive(|| false)
+                                label="Confirm mass edit"
                                 on_close=Callback::new(move |_| confirm.set(false))>
                                 <div class="confirm">
                                     <h3>
@@ -1214,6 +1623,7 @@ pub fn MassPage() -> impl IntoView {
                                     </p>
                                     <div class="confirm__actions">
                                         <button type="button" class="button button--ghost"
+                                            autofocus=true
                                             on:click=move |_| confirm.set(false)>
                                             "Cancel"
                                         </button>
@@ -1235,7 +1645,7 @@ pub fn MassPage() -> impl IntoView {
 /// Fetch-compare-post for one bot. Ok(true) saved, Ok(false)
 /// already matched and was skipped.
 async fn save_for_bot(name: &str, changes: &[(String, Value)]) -> Result<bool, String> {
-    let response = api::get(&format!("bot/{}", api::encode(name)))
+    let response = api::get_with_timeout(&format!("bot/{}", api::encode(name)), 30_000)
         .await
         .map_err(|err| err.message)?;
     let old_config = extract_config(&response, name)
@@ -1248,9 +1658,9 @@ async fn save_for_bot(name: &str, changes: &[(String, Value)]) -> Result<bool, S
             continue;
         }
         // Keep-unchanged secrets: empty never overwrites a bot's
-        // own password/PIN.
-        if KEEP_UNCHANGED.contains(&key.as_str()) && (value.is_null() || value.as_str() == Some(""))
-        {
+        // own secret. Null is the explicit clear sentinel and
+        // posts "" (the server's clear semantics).
+        if KEEP_UNCHANGED.contains(&key.as_str()) && value.as_str() == Some("") {
             continue;
         }
         effective.push((key, value));
@@ -1258,26 +1668,84 @@ async fn save_for_bot(name: &str, changes: &[(String, Value)]) -> Result<bool, S
     if effective.is_empty() {
         return Ok(false);
     }
-    if effective
-        .iter()
-        .all(|(key, value)| old_config.get(key.as_str()) == Some(*value))
-    {
+    if effective.iter().all(|(key, value)| {
+        if KEEP_UNCHANGED.contains(&key.as_str()) && value.is_null() {
+            // Clearing an already-empty secret is a no-op.
+            matches!(old_config.get(key.as_str()), None | Some(Value::Null))
+                || old_config.get(key.as_str()).and_then(Value::as_str) == Some("")
+        } else {
+            old_config.get(key.as_str()) == Some(*value)
+        }
+    }) {
         return Ok(false);
     }
 
     let mut merged = old_config.clone();
     for (key, value) in &effective {
-        merged.insert((*key).clone(), (*value).clone());
+        let posted = if KEEP_UNCHANGED.contains(&key.as_str()) && value.is_null() {
+            json!("")
+        } else {
+            (*value).clone()
+        };
+        merged.insert((*key).clone(), posted);
         // Keep the exact string twin of a 64-bit ID in sync.
         if key.as_str() == "SteamMasterClanID" && merged.contains_key("s_SteamMasterClanID") {
             merged.insert("s_SteamMasterClanID".to_string(), json!(value.to_string()));
         }
     }
-    api::post(
+    api::post_with_timeout(
         &format!("bot/{}", api::encode(name)),
         json!({ "botConfig": Value::Object(merged) }),
+        api::ACTION_TIMEOUT_MS,
     )
     .await
     .map_err(|err| err.message)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drafts_preserve_edits_across_first_bot_change() {
+        let config_a: Map<String, Value> =
+            serde_json::from_value(json!({"Enabled": true, "HoursUntilCardDrops": 3})).unwrap();
+        let config_b: Map<String, Value> =
+            serde_json::from_value(json!({"Enabled": false, "HoursUntilCardDrops": 5})).unwrap();
+        let mut old = build_drafts(&config_a, 1, &[]);
+        old.iter_mut()
+            .find(|draft| draft.key == "HoursUntilCardDrops")
+            .unwrap()
+            .value = json!(9);
+        old.iter_mut()
+            .find(|draft| draft.key == "HoursUntilCardDrops")
+            .unwrap()
+            .apply = true;
+        let merged = merge_drafts(old, build_drafts(&config_b, 2, &[]));
+        let hours = merged
+            .iter()
+            .find(|draft| draft.key == "HoursUntilCardDrops")
+            .unwrap();
+        assert_eq!(hours.value, json!(9));
+        assert!(hours.apply);
+        let enabled = merged.iter().find(|draft| draft.key == "Enabled").unwrap();
+        assert_eq!(enabled.value, json!(false));
+    }
+
+    #[test]
+    fn secrets_start_empty() {
+        let config: Map<String, Value> = serde_json::from_value(json!({
+            "SteamPassword": "mask", "SteamTradeToken": "mask",
+            "WebProxyPassword": "mask", "SteamParentalCode": "mask"
+        }))
+        .unwrap();
+        for draft in build_drafts(&config, 1, &[]) {
+            assert_eq!(draft.value, json!(""), "{}", draft.key);
+        }
+        assert_eq!(
+            value_summary("SteamPassword", &Value::Null),
+            "Clear on save"
+        );
+    }
 }

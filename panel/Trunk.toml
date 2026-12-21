@@ -1,0 +1,5 @@
+# Panel build hooks: minify HTML/CSS/JS in release builds.
+# (Transport compression — gzip/brotli — is the server's job;
+# Trunk already emits modulepreload/preload for the JS/WASM.)
+[build]
+minify = "always"

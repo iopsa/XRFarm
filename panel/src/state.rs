@@ -23,19 +23,30 @@ pub enum Route {
     Log,
     Config,
     MassEditor,
+    PasswordEncrypt,
+    IpcHash,
     Setup,
     Welcome,
+    /// Unknown deep link: shown as a real not-found page instead
+    /// of silently landing on Bots (which hid broken links).
+    NotFound(String),
 }
 
 impl Route {
     pub fn parse(path: &str) -> Route {
-        let parts: Vec<&str> = path.trim_matches('/').split('/').filter(|p| !p.is_empty()).collect();
+        let parts: Vec<&str> = path
+            .trim_matches('/')
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .collect();
         match parts.as_slice() {
             [] | ["bots"] | ["home"] => Route::Bots,
             ["commands"] => Route::Commands,
             ["log"] => Route::Log,
             ["config"] | ["ui-config"] | ["xrf-config"] | ["xrf-bans"] => Route::Config,
             ["mass-editor"] => Route::MassEditor,
+            ["password-encrypt"] | ["encrypt"] => Route::PasswordEncrypt,
+            ["ipc-hash"] | ["hash"] => Route::IpcHash,
             ["setup"] => Route::Setup,
             ["welcome"] => Route::Welcome,
             ["bot", "new"] => Route::BotCreate,
@@ -47,8 +58,36 @@ impl Route {
             ["bot", name, "input", kind] => {
                 Route::BotInput(api::decode(name), kind.parse().unwrap_or(0))
             }
-            _ => Route::Bots,
+            _ => Route::NotFound(path.to_string()),
         }
+    }
+
+    /// Overlay routes render over the (persistent) Bots page.
+    pub fn is_overlay(&self) -> bool {
+        matches!(
+            self,
+            Route::Bot(_)
+                | Route::BotConfig(_)
+                | Route::BotCreate
+                | Route::BotCopy(_)
+                | Route::BotDelete(_)
+                | Route::BotInput(_, _)
+                | Route::BotBgr(_)
+        )
+    }
+
+    /// Main pages remembered for defaultView=_last-visited-page.
+    fn is_main_page(&self) -> bool {
+        matches!(
+            self,
+            Route::Bots
+                | Route::Commands
+                | Route::Log
+                | Route::Config
+                | Route::MassEditor
+                | Route::PasswordEncrypt
+                | Route::IpcHash
+        )
     }
 
     pub fn path(&self) -> String {
@@ -67,8 +106,17 @@ impl Route {
             Route::Log => "/log".into(),
             Route::Config => "/config".into(),
             Route::MassEditor => "/mass-editor".into(),
+            Route::PasswordEncrypt => "/password-encrypt".into(),
+            Route::IpcHash => "/ipc-hash".into(),
             Route::Setup => "/setup".into(),
             Route::Welcome => "/welcome".into(),
+            Route::NotFound(path) => {
+                if path.starts_with('/') {
+                    path.clone()
+                } else {
+                    format!("/{path}")
+                }
+            }
         }
     }
 
@@ -79,6 +127,7 @@ impl Route {
             Route::Log => "Log",
             Route::Config => "Config",
             Route::MassEditor => "Mass Editor",
+            Route::PasswordEncrypt | Route::IpcHash => "Config",
             _ => "Bots",
         }
     }
@@ -133,8 +182,7 @@ struct PollState {
 async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         if let Some(window) = web_sys::window() {
-            let _ = window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
         }
     });
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
@@ -179,7 +227,20 @@ pub struct AppState {
     pub settings: RwSignal<Map<String, Value>>,
     pub toasts: RwSignal<Vec<Toast>>,
     pub now_ms: RwSignal<f64>,
+    /// A page with unsaved edits registers here (see
+    /// `set_unsaved`); navigate()/popstate then ask before
+    /// discarding instead of silently losing the edits.
+    pub unsaved: RwSignal<bool>,
+    /// Route a guarded navigation is waiting to confirm.
+    pub pending_route: RwSignal<Option<Route>>,
     poll: StoredValue<PollState>,
+    /// Preference-post debounce/sequence state: a burst of accent
+    /// changes posts once, and a post that lands while another is
+    /// in flight re-posts the latest snapshot afterwards, so an
+    /// older snapshot can never overwrite a newer one server-side.
+    pref_gen: StoredValue<u64>,
+    pref_posting: StoredValue<bool>,
+    pref_pending: StoredValue<bool>,
 }
 
 pub fn storage_get(key: &str) -> Option<Value> {
@@ -225,9 +286,7 @@ fn initial_accent() -> String {
 }
 
 pub fn valid_hex(text: &str) -> bool {
-    text.len() == 7
-        && text.starts_with('#')
-        && text[1..].chars().all(|c| c.is_ascii_hexdigit())
+    text.len() == 7 && text.starts_with('#') && text[1..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
 pub fn accent_rgb(hex: &str) -> (u8, u8, u8) {
@@ -293,6 +352,41 @@ fn valid_xrf_payload(response: &Value) -> bool {
     true
 }
 
+thread_local! {
+    static SCROLL_POSITIONS: std::cell::RefCell<std::collections::HashMap<String, f64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn main_scroller() -> Option<web_sys::Element> {
+    web_sys::window()?
+        .document()?
+        .query_selector(".main-container")
+        .ok()
+        .flatten()
+}
+
+fn remember_scroll(route: &Route) {
+    if route.is_overlay() {
+        return;
+    }
+    if let Some(element) = main_scroller() {
+        SCROLL_POSITIONS.with(|map| {
+            map.borrow_mut()
+                .insert(route.path(), element.scroll_top() as f64);
+        });
+    }
+}
+
+fn saved_scroll(route: &Route) -> f64 {
+    SCROLL_POSITIONS.with(|map| map.borrow().get(&route.path()).copied().unwrap_or(0.0))
+}
+
+fn scroll_main_to(top: f64) {
+    if let Some(element) = main_scroller() {
+        element.set_scroll_top(top as i32);
+    }
+}
+
 impl AppState {
     pub fn new() -> AppState {
         let path = web_sys::window()
@@ -304,43 +398,175 @@ impl AppState {
         storage_remove("cache:authentication-required");
         let bots_loaded = RwSignal::new(false);
         let bots_stale = RwSignal::new(false);
+        let settings = hydrate_settings();
+        // defaultView only applies to the bare root; any real
+        // deep link wins. "_last-visited-page" reopens the last
+        // main page this browser visited.
+        let initial_route = if path == "/" || path.is_empty() {
+            match settings.get("defaultView").and_then(Value::as_str) {
+                Some("commands") => Route::Commands,
+                Some("log") => Route::Log,
+                Some("config") => Route::Config,
+                Some("mass-editor") => Route::MassEditor,
+                Some("_last-visited-page") => storage_get("settings:last-visited-page")
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .map(|saved| Route::parse(&saved))
+                    .filter(|route| route.is_main_page())
+                    .unwrap_or(Route::Bots),
+                _ => Route::Bots,
+            }
+        } else {
+            Route::parse(&path)
+        };
+        if initial_route.path() != path {
+            if let Some(window) = web_sys::window() {
+                if let Ok(history) = window.history() {
+                    let _ = history.replace_state_with_url(
+                        &JsValue::NULL,
+                        "",
+                        Some(&initial_route.path()),
+                    );
+                }
+            }
+        }
         AppState {
-            route: RwSignal::new(Route::parse(&path)),
+            route: RwSignal::new(initial_route),
             auth: RwSignal::new(None),
             bots: RwSignal::new(Vec::new()),
             bots_loaded,
-            show_bots_skeleton: Memo::new(move |_| {
-                !bots_loaded.get() && !bots_stale.get()
-            }),
+            show_bots_skeleton: Memo::new(move |_| !bots_loaded.get() && !bots_stale.get()),
             bots_stale,
             bots_last_success_ms: RwSignal::new(0.0),
             xrf: RwSignal::new(XrfInfo::default()),
             xrf_stale: RwSignal::new(false),
             dark: RwSignal::new(initial_dark()),
             accent: RwSignal::new(initial_accent()),
-            settings: RwSignal::new(hydrate_settings()),
+            settings: RwSignal::new(settings),
             toasts: RwSignal::new(Vec::new()),
             now_ms: RwSignal::new(js_sys::Date::now()),
+            unsaved: RwSignal::new(false),
+            pending_route: RwSignal::new(None),
             poll: StoredValue::new(PollState::default()),
+            pref_gen: StoredValue::new(0),
+            pref_posting: StoredValue::new(false),
+            pref_pending: StoredValue::new(false),
+        }
+    }
+
+    /// Register/clear unsaved edits on the current page. Pages
+    /// call this from an effect mirroring their dirty state and
+    /// clear it on cleanup, so the guard never outlives the page.
+    pub fn set_unsaved(&self, dirty: bool) {
+        if self.unsaved.get_untracked() != dirty {
+            self.unsaved.set(dirty);
+        }
+        if !dirty {
+            self.pending_route.set(None);
         }
     }
 
     pub fn navigate(&self, route: Route) {
+        self.navigate_inner(route, false, false);
+    }
+
+    /// Navigate without adding a history entry (login, logout,
+    /// after delete/rename/create): Back must not return to a
+    /// form for a bot that no longer exists under that name.
+    pub fn navigate_replace(&self, route: Route) {
+        // Completion navigations (login/logout/delete/rename/
+        // create) are intentional: they clear the unsaved guard
+        // instead of being blocked by the form they finish.
+        self.unsaved.set(false);
+        self.pending_route.set(None);
+        self.navigate_inner(route, true, true);
+    }
+
+    /// Confirm a guarded navigation: discard and go.
+    pub fn confirm_pending_route(&self) {
+        if let Some(route) = self.pending_route.get_untracked() {
+            self.pending_route.set(None);
+            self.unsaved.set(false);
+            self.navigate_inner(route, false, true);
+        }
+    }
+
+    pub fn cancel_pending_route(&self) {
+        self.pending_route.set(None);
+    }
+
+    fn navigate_inner(&self, route: Route, replace: bool, force: bool) {
+        let current = self.route.get_untracked();
+        if route == current {
+            // Same-route nav (clicking the active header pill):
+            // no history entry, no remount; just return to top
+            // unless an overlay is open over the grid.
+            if !route.is_overlay() {
+                scroll_main_to(0.0);
+            }
+            return;
+        }
+        if !force && self.unsaved.get_untracked() && !matches!(route, Route::Setup) {
+            self.pending_route.set(Some(route));
+            return;
+        }
+        remember_scroll(&current);
         if let Some(window) = web_sys::window() {
             if let Ok(history) = window.history() {
-                let _ = history.push_state_with_url(
-                    &JsValue::NULL,
-                    "",
-                    Some(&route.path()),
-                );
+                if replace {
+                    let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&route.path()));
+                } else {
+                    let _ = history.push_state_with_url(&JsValue::NULL, "", Some(&route.path()));
+                }
             }
         }
-        self.route.set(route);
+        if route.is_main_page() {
+            storage_set("settings:last-visited-page", &json!(route.path()));
+        }
+        let preserve_scroll = current.is_overlay()
+            || route.is_overlay()
+            || matches!(current, Route::Bots) && route.is_overlay();
+        self.route.set(route.clone());
+        if !preserve_scroll {
+            // Fresh page starts at the top; popstate restores.
+            set_timeout(
+                move || scroll_main_to(0.0),
+                std::time::Duration::from_millis(0),
+            );
+        }
+    }
+
+    /// Back/forward: restore the scroll position the page had,
+    /// and honour the unsaved guard by pushing the current route
+    /// back onto history until the user confirms.
+    pub fn handle_popstate(&self, path: &str) {
+        let target = Route::parse(path);
+        let current = self.route.get_untracked();
+        if target == current {
+            return;
+        }
+        if self.unsaved.get_untracked() {
+            if let Some(window) = web_sys::window() {
+                if let Ok(history) = window.history() {
+                    let _ = history.push_state_with_url(&JsValue::NULL, "", Some(&current.path()));
+                }
+            }
+            self.pending_route.set(Some(target));
+            return;
+        }
+        remember_scroll(&current);
+        let preserve_scroll = current.is_overlay() || target.is_overlay();
+        self.route.set(target.clone());
+        if !preserve_scroll {
+            let saved = saved_scroll(&target);
+            set_timeout(
+                move || scroll_main_to(saved),
+                std::time::Duration::from_millis(0),
+            );
+        }
     }
 
     pub fn toast(&self, text: impl Into<String>, error: bool) {
-        let id = (js_sys::Date::now() * 1000.0) as u64
-            + (js_sys::Math::random() * 1000.0) as u64;
+        let id = (js_sys::Date::now() * 1000.0) as u64 + (js_sys::Math::random() * 1000.0) as u64;
         self.toasts.update(|list| {
             list.push(Toast {
                 id,
@@ -356,6 +582,10 @@ impl AppState {
             move || toasts.update(|list| list.retain(|t| t.id != id)),
             std::time::Duration::from_millis(if error { 7000 } else { 4000 }),
         );
+    }
+
+    pub fn dismiss_toast(&self, id: u64) {
+        self.toasts.update(|list| list.retain(|t| t.id != id));
     }
 
     pub fn ok(&self, text: impl Into<String>) {
@@ -405,12 +635,39 @@ impl AppState {
     }
 
     /// Post the merged preference snapshot (server replaces whole
-    /// value). Best effort: on the login page this 401s and the
-    /// local copy already saved the choice.
+    /// value). Debounced and sequenced: rapid accent/dark changes
+    /// coalesce into one post of the latest snapshot, and a change
+    /// made while a post is in flight re-posts afterwards instead
+    /// of racing it. Best effort: on the login page this 401s and
+    /// the local copy already saved the choice.
     pub fn post_preferences(&self) {
         if api::mock_mode() || !self.authenticated() {
             return;
         }
+        let generation = self.pref_gen.get_value() + 1;
+        self.pref_gen.set_value(generation);
+        let app = *self;
+        set_timeout(
+            move || {
+                if app.pref_gen.get_value() != generation {
+                    return; // a newer change superseded this timer
+                }
+                app.post_preferences_now();
+            },
+            std::time::Duration::from_millis(400),
+        );
+    }
+
+    fn post_preferences_now(&self) {
+        if api::mock_mode() || !self.authenticated() {
+            return;
+        }
+        if self.pref_posting.get_value() {
+            self.pref_pending.set_value(true);
+            return;
+        }
+        self.pref_posting.set_value(true);
+        self.pref_pending.set_value(false);
         let snapshot = json!({
             "darkMode": self.dark.get_untracked(),
             "darkModeAt": storage_get("layout:dark-mode-at").unwrap_or(json!(0)),
@@ -419,13 +676,14 @@ impl AppState {
             "settings": Value::Object(self.settings.get_untracked()),
             "settingsAt": storage_get("settings:updated-at").unwrap_or(json!(0)),
         });
+        let app = *self;
         leptos::task::spawn_local(async move {
-            let _ = api::post_with_timeout(
-                "storage/xrfui-settings",
-                snapshot,
-                POLL_TIMEOUT_MS,
-            )
-            .await;
+            let _ =
+                api::post_with_timeout("storage/xrfui-settings", snapshot, POLL_TIMEOUT_MS).await;
+            app.pref_posting.set_value(false);
+            if app.pref_pending.get_value() {
+                app.post_preferences_now();
+            }
         });
     }
 
@@ -434,8 +692,7 @@ impl AppState {
         if api::mock_mode() {
             return;
         }
-        let Ok(response) =
-            api::get_with_timeout("storage/xrfui-settings", POLL_TIMEOUT_MS).await
+        let Ok(response) = api::get_with_timeout("storage/xrfui-settings", POLL_TIMEOUT_MS).await
         else {
             return;
         };
@@ -473,7 +730,7 @@ impl AppState {
                 .get("settingsAt")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
-            if server_at >= local_at && !server_settings.is_empty() {
+            if server_at > local_at && !server_settings.is_empty() {
                 self.settings.set(server_settings.clone());
             }
         }
@@ -509,9 +766,9 @@ impl AppState {
         });
         let result = api::get_with_timeout("xrf", POLL_TIMEOUT_MS).await;
         // Only the latest, non-invalidated flight may commit.
-        let eligible = self.poll.with_value(|p| {
-            p.xrf_seq == seq && seq > p.xrf_invalidated_through
-        });
+        let eligible = self
+            .poll
+            .with_value(|p| p.xrf_seq == seq && seq > p.xrf_invalidated_through);
         let mut ok = false;
         if eligible {
             match result {
@@ -538,10 +795,7 @@ impl AppState {
                             .and_then(Value::as_u64)
                             .unwrap_or(0),
                         start_ms,
-                        global_config: response
-                            .get("GlobalConfig")
-                            .cloned()
-                            .unwrap_or(Value::Null),
+                        global_config: response.get("GlobalConfig").cloned().unwrap_or(Value::Null),
                     };
                     let unchanged = self.xrf.with_untracked(|old| {
                         old.version == info.version
@@ -626,15 +880,11 @@ impl AppState {
                 match inflight {
                     None => {
                         if let Some(waited) = waited_for {
-                            let claimed = self
-                                .poll
-                                .with_value(|p| p.bots_rerun_claimed);
+                            let claimed = self.poll.with_value(|p| p.bots_rerun_claimed);
                             if claimed == Some(waited) {
                                 // Another waiter already ran the
                                 // follow-up flight for us.
-                                return self
-                                    .poll
-                                    .with_value(|p| p.bots_last_ok);
+                                return self.poll.with_value(|p| p.bots_last_ok);
                             }
                             self.poll.update_value(|p| {
                                 p.bots_rerun_claimed = Some(waited);
@@ -662,9 +912,7 @@ impl AppState {
                         sleep_ms(50).await;
                         waited_ms += 50;
                         if let Some(waited) = waited_for {
-                            let invalidated = self.poll.with_value(|p| {
-                                p.bots_invalidated_through
-                            });
+                            let invalidated = self.poll.with_value(|p| p.bots_invalidated_through);
                             if invalidated >= waited {
                                 // Logged out while waiting: do not
                                 // re-fetch against a dead session.
@@ -677,9 +925,9 @@ impl AppState {
         };
 
         let result = api::get_with_timeout("bot/xrf", POLL_TIMEOUT_MS).await;
-        let eligible = self.poll.with_value(|p| {
-            p.bots_seq == seq && seq > p.bots_invalidated_through
-        });
+        let eligible = self
+            .poll
+            .with_value(|p| p.bots_seq == seq && seq > p.bots_invalidated_through);
         let mut ok = false;
         if eligible {
             match result {
@@ -737,10 +985,8 @@ impl AppState {
     fn commit_bots(&self, bots: Vec<Bot>) {
         let (coarse_same, exact_same) = self.bots.with_untracked(|old| {
             (
-                old.len() == bots.len()
-                    && old.iter().zip(&bots).all(|(a, b)| a == b),
-                old.len() == bots.len()
-                    && old.iter().zip(&bots).all(|(a, b)| a.exact_eq(b)),
+                old.len() == bots.len() && old.iter().zip(&bots).all(|(a, b)| a == b),
+                old.len() == bots.len() && old.iter().zip(&bots).all(|(a, b)| a.exact_eq(b)),
             )
         });
         if coarse_same {
@@ -775,10 +1021,28 @@ impl AppState {
         // bots_loaded stays latched true by design (false -> true
         // only); show_bots_skeleton therefore stays false and a
         // re-login goes straight to the (refreshing) grid.
-        self.navigate(Route::Setup);
+        self.unsaved.set(false);
+        self.pending_route.set(None);
+        self.navigate_replace(Route::Setup);
     }
 }
 
 pub fn use_app() -> AppState {
     expect_context::<AppState>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_parse_and_paths() {
+        assert_eq!(Route::parse("/bots"), Route::Bots);
+        assert_eq!(Route::parse("/password-encrypt"), Route::PasswordEncrypt);
+        assert_eq!(Route::parse("/ipc-hash"), Route::IpcHash);
+        assert_eq!(Route::Bot("a b".into()).path(), "/bot/a%20b");
+        assert!(matches!(Route::parse("/nope/deep"), Route::NotFound(_)));
+        assert!(Route::Bot("Friday".into()).is_overlay());
+        assert!(!Route::Commands.is_overlay());
+    }
 }

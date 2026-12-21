@@ -42,7 +42,12 @@ pub struct Game {
 /// Fallback shown when a bot has no (valid) Steam avatar hash or the
 /// avatar image fails to load. Pages should use this (or
 /// [`Bot::avatar_fallback_url`]) instead of hard-coding the path.
-pub const DEFAULT_AVATAR_URL: &str = "/images/defaultAvatar.jpg";
+/// The bundled logo doubles as the avatar fallback asset: it is
+/// copied into dist/ by Trunk, unlike the previous panel's
+/// `/images/defaultAvatar.jpg`, which this build never shipped
+/// (every hash-less bot 404'd it). Pages render an initial letter
+/// instead of this URL; it exists for plain `<img>` callers.
+pub const DEFAULT_AVATAR_URL: &str = "/logo.png";
 
 /// Steam avatar URL for a hash, at the `_medium` (64px) size: cards
 /// render avatars at ~38-52px, so `_full` (184px) only wastes
@@ -52,8 +57,7 @@ pub const DEFAULT_AVATAR_URL: &str = "/images/defaultAvatar.jpg";
 pub fn avatar_url_for_hash(hash: Option<&str>) -> String {
     match hash {
         Some(hash)
-            if (32..=64).contains(&hash.len())
-                && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            if (32..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
             format!("https://avatars.akamai.steamstatic.com/{hash}_medium.jpg")
         }
@@ -73,7 +77,10 @@ pub struct Bot {
     pub steam_id: Option<String>,
     pub avatar_hash: Option<String>,
     pub bgr_count: i64,
-    pub wallet_balance: i64,
+    /// Exact decimal text as sent by the backend (`WalletBalance`
+    /// is a decimal amount like `12.34`, NOT minor units — parsing
+    /// it as i64 dropped every fractional balance to 0).
+    pub wallet_balance: String,
     pub wallet_currency: i64,
     pub required_input: i64,
     pub awaiting_device_confirmation: bool,
@@ -148,9 +155,7 @@ impl Bot {
     /// Exact field-for-field equality, including the full config and
     /// the un-bucketed `time_remaining` string.
     pub fn exact_eq(&self, other: &Self) -> bool {
-        self == other
-            && self.config == other.config
-            && self.time_remaining == other.time_remaining
+        self == other && self.config == other.config && self.time_remaining == other.time_remaining
     }
 }
 
@@ -188,11 +193,7 @@ pub fn clean_game_name(name: &str) -> String {
                     .strip_prefix("#x")
                     .or_else(|| entity.strip_prefix("#X"))
                     .and_then(|h| u32::from_str_radix(h, 16).ok())
-                    .or_else(|| {
-                        entity
-                            .strip_prefix('#')
-                            .and_then(|d| d.parse::<u32>().ok())
-                    })
+                    .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
                     .and_then(char::from_u32),
             };
             if let Some(ch) = decoded {
@@ -216,9 +217,7 @@ fn games(value: Option<&Value>) -> Vec<Game> {
                 .filter(|g| g.is_object())
                 .map(|g| Game {
                     app_id: g.get("AppID").and_then(Value::as_u64).unwrap_or(0),
-                    name: clean_game_name(
-                        g.get("GameName").and_then(Value::as_str).unwrap_or(""),
-                    ),
+                    name: clean_game_name(g.get("GameName").and_then(Value::as_str).unwrap_or("")),
                     cards_remaining: i(g, "CardsRemaining"),
                     header_image: s(g, "HeaderImage"),
                 })
@@ -268,8 +267,7 @@ pub fn parse_bot_map(value: &Value) -> Result<Vec<Bot>, &'static str> {
                 if let Some(list) = farmer.get(field) {
                     let list = list.as_array().ok_or("game list is not an array")?;
                     for game in list {
-                        if !game.is_object()
-                            || game.get("AppID").and_then(Value::as_u64).is_none()
+                        if !game.is_object() || game.get("AppID").and_then(Value::as_u64).is_none()
                         {
                             return Err("game entry is malformed");
                         }
@@ -294,7 +292,10 @@ impl Bot {
             steam_id: s(data, "s_SteamID"),
             avatar_hash: s(data, "AvatarHash"),
             bgr_count: i(data, "GamesToRedeemInBackgroundCount"),
-            wallet_balance: i(data, "WalletBalance"),
+            wallet_balance: data
+                .get("WalletBalance")
+                .map(wallet_balance_text)
+                .unwrap_or_else(|| "0".to_string()),
             wallet_currency: i(data, "WalletCurrency"),
             required_input: i(data, "RequiredInput"),
             awaiting_device_confirmation: b(data, "AwaitingDeviceConfirmation"),
@@ -306,9 +307,8 @@ impl Bot {
                 .cloned()
                 .unwrap_or_else(|| Value::Object(Default::default())),
             connected,
-            lifecycle: s(data, "LifecycleState").unwrap_or_else(|| {
-                if connected { "running" } else { "stopped" }.to_string()
-            }),
+            lifecycle: s(data, "LifecycleState")
+                .unwrap_or_else(|| if connected { "running" } else { "stopped" }.to_string()),
             playing_blocked: b(data, "PlayingBlocked"),
             playing_blocked_app_id: data
                 .get("PlayingBlockedAppID")
@@ -446,9 +446,8 @@ impl Bot {
         }
         match self.badge_blocked_until {
             Some(until) if until > 0 => {
-                let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(
-                    until as f64 * 1000.0,
-                ));
+                let date =
+                    js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(until as f64 * 1000.0));
                 Some(format!(
                     "Badge discovery blocked until {}",
                     date.to_locale_string("en-GB", &wasm_bindgen::JsValue::UNDEFINED)
@@ -526,5 +525,74 @@ pub fn humanize_uptime(ms: f64) -> String {
         format!("{minutes}m {seconds}s")
     } else {
         format!("{seconds}s")
+    }
+}
+
+/// Normalize a `WalletBalance` JSON value to exact decimal text
+/// with two fraction digits. Numbers keep their exact serde text
+/// (never via f64); strings are validated digit-by-digit.
+pub fn wallet_balance_text(value: &Value) -> String {
+    let raw = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_string(),
+        _ => return "0.00".to_string(),
+    };
+    let (sign, rest) = match raw.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", raw.as_str()),
+    };
+    let (whole, fraction) = match rest.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (rest, ""),
+    };
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || fraction.len() > 2
+    {
+        return "0.00".to_string();
+    }
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    format!("{sign}{whole}.{fraction:0<2}")
+}
+
+/// True when the decimal text is a positive amount.
+pub fn wallet_is_positive(text: &str) -> bool {
+    !text.starts_with('-') && text.bytes().any(|b| (b'1'..=b'9').contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wallet_decimal_contract() {
+        assert_eq!(wallet_balance_text(&json!(12.34)), "12.34");
+        assert_eq!(wallet_balance_text(&json!(12)), "12.00");
+        assert_eq!(wallet_balance_text(&json!(0.5)), "0.50");
+        assert_eq!(wallet_balance_text(&json!("007.5")), "7.50");
+        assert_eq!(wallet_balance_text(&json!("junk")), "0.00");
+        assert!(wallet_is_positive("0.01"));
+        assert!(!wallet_is_positive("0.00"));
+        assert!(!wallet_is_positive("-1.00"));
+    }
+
+    #[test]
+    fn remaining_has_no_seconds() {
+        assert_eq!(humanize_remaining(90.0, false), "2Min");
+        assert_eq!(humanize_remaining(3660.0, false), "1Hour 1Min");
+        assert_eq!(humanize_remaining(90000.0, true), "1D 1H 0M");
+        assert_eq!(humanize_remaining(0.0, false), "-");
+    }
+
+    #[test]
+    fn avatar_hash_validation() {
+        assert!(
+            avatar_url_for_hash(Some("0123456789abcdef0123456789abcdef")).contains("_medium.jpg")
+        );
+        assert_eq!(avatar_url_for_hash(Some("../etc")), DEFAULT_AVATAR_URL);
+        assert_eq!(avatar_url_for_hash(None), DEFAULT_AVATAR_URL);
     }
 }

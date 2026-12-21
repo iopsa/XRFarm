@@ -174,9 +174,8 @@ async fn transport(
         let _ = headers.set("Content-Type", "application/json");
         init.set_body(&JsValue::from_str(&body.to_string()));
     }
-    let window = web_sys::window().ok_or_else(|| {
-        ApiError::new("no window", ApiErrorKind::Network)
-    })?;
+    let window =
+        web_sys::window().ok_or_else(|| ApiError::new("no window", ApiErrorKind::Network))?;
 
     // AbortController + timer for the timeout. The closure lives
     // until the request settles and the timer is cleared, so nothing
@@ -190,8 +189,7 @@ async fn transport(
     if let (Some(controller), Some(timeout_ms)) = (&controller, timeout_ms) {
         init.set_signal(Some(&controller.signal()));
         let controller = controller.clone();
-        let closure = Closure::wrap(Box::new(move || controller.abort())
-            as Box<dyn FnMut()>);
+        let closure = Closure::wrap(Box::new(move || controller.abort()) as Box<dyn FnMut()>);
         timer = window
             .set_timeout_with_callback_and_timeout_and_arguments_0(
                 closure.as_ref().unchecked_ref(),
@@ -214,7 +212,10 @@ async fn transport(
             .await
             .map_err(|_| {
                 if timed_out(&controller) {
-                    ApiError::new("Request timed out.", ApiErrorKind::Timeout)
+                    ApiError::new(
+                        "Request timed out — it may still complete on the server. Check before retrying.",
+                        ApiErrorKind::Timeout,
+                    )
                 } else {
                     ApiError::new("Network Error", ApiErrorKind::Network)
                 }
@@ -226,7 +227,10 @@ async fn transport(
             .await
             .map_err(|_| {
                 if timed_out(&controller) {
-                    ApiError::new("Request timed out.", ApiErrorKind::Timeout)
+                    ApiError::new(
+                        "Request timed out — it may still complete on the server. Check before retrying.",
+                        ApiErrorKind::Timeout,
+                    )
                 } else {
                     ApiError::new("Network Error", ApiErrorKind::Network)
                 }
@@ -295,9 +299,42 @@ fn parse_envelope(status: u16, text: &str) -> ApiResult<Envelope> {
     })
 }
 
-/// One request, no timeout. Returns the envelope `Result`.
+/// Default bound for non-polling requests: long enough for a save
+/// that restarts a bot session, short enough that a hung proxy
+/// cannot lock a button/spinner forever. The abort is client-side
+/// only — the server may still complete the action, so timeout
+/// errors say to check before retrying.
+pub const DEFAULT_TIMEOUT_MS: i32 = 30_000;
+/// Bot actions (start/stop/pause) can wait on Steam logon.
+pub const ACTION_TIMEOUT_MS: i32 = 60_000;
+/// Console commands such as loot/transfer walk inventories.
+pub const COMMAND_TIMEOUT_MS: i32 = 120_000;
+/// Bot creation blocks while Steam Guard approval is pending
+/// (the creation flow itself gives up after 10 minutes).
+pub const CREATION_TIMEOUT_MS: i32 = 11 * 60 * 1000;
+
+/// One request with the default timeout. Returns the envelope
+/// `Result`. Use [`request_long`] only for creation.
 pub async fn request(method: &str, path: &str, body: Option<Value>) -> ApiResult<Value> {
-    Ok(transport(method, path, body, None).await?.result)
+    Ok(transport(method, path, body, Some(DEFAULT_TIMEOUT_MS))
+        .await?
+        .result)
+}
+
+/// One request with an explicit long bound (bot creation).
+pub async fn request_long(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    timeout_ms: i32,
+) -> ApiResult<Value> {
+    Ok(transport(method, path, body, Some(timeout_ms))
+        .await?
+        .result)
+}
+
+pub async fn post_long(path: &str, body: Value, timeout_ms: i32) -> ApiResult<Value> {
+    request_long("POST", path, Some(body), timeout_ms).await
 }
 
 /// One request aborted after `timeout_ms`. Returns the envelope
@@ -308,7 +345,9 @@ pub async fn request_with_timeout(
     body: Option<Value>,
     timeout_ms: i32,
 ) -> ApiResult<Value> {
-    Ok(transport(method, path, body, Some(timeout_ms)).await?.result)
+    Ok(transport(method, path, body, Some(timeout_ms))
+        .await?
+        .result)
 }
 
 pub async fn get(path: &str) -> ApiResult<Value> {
@@ -323,11 +362,7 @@ pub async fn post(path: &str, body: Value) -> ApiResult<Value> {
     request("POST", path, Some(body)).await
 }
 
-pub async fn post_with_timeout(
-    path: &str,
-    body: Value,
-    timeout_ms: i32,
-) -> ApiResult<Value> {
+pub async fn post_with_timeout(path: &str, body: Value, timeout_ms: i32) -> ApiResult<Value> {
     request_with_timeout("POST", path, Some(body), timeout_ms).await
 }
 
@@ -335,27 +370,42 @@ pub async fn del(path: &str) -> ApiResult<Value> {
     request("DELETE", path, None).await
 }
 
+pub async fn del_with_timeout(path: &str, timeout_ms: i32) -> ApiResult<Value> {
+    request_with_timeout("DELETE", path, None, timeout_ms).await
+}
+
 /// Bot action (start/stop/pause/resume/input...). The previous panel
-/// reads the envelope Message here, not Result. In mock mode this is
-/// a no-op that reports itself instead of sending anything.
+/// reads the envelope Message here, not Result. In mock mode it
+/// fails with [`ApiErrorKind::Mock`] like every other request, so
+/// callers never toast a fake success.
 pub async fn bot_action(bot: &str, action: &str, body: Option<Value>) -> ApiResult<String> {
     if mock_mode() {
-        return Ok("Mock mode — no action was sent.".to_string());
+        return Err(ApiError::mock());
     }
-    request_message("POST", &format!("bot/{}/{}", encode(bot), action), body).await
+    Ok(transport(
+        "POST",
+        &format!("bot/{}/{}", encode(bot), action),
+        body,
+        Some(ACTION_TIMEOUT_MS),
+    )
+    .await?
+    .message)
 }
 
 /// Same transport as [`request`], but returns the envelope Message.
-pub async fn request_message(
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> ApiResult<String> {
-    Ok(transport(method, path, body, None).await?.message)
+pub async fn request_message(method: &str, path: &str, body: Option<Value>) -> ApiResult<String> {
+    Ok(transport(method, path, body, Some(DEFAULT_TIMEOUT_MS))
+        .await?
+        .message)
 }
 
 pub async fn command(command: &str) -> ApiResult<Value> {
-    post("command", serde_json::json!({ "Command": command })).await
+    post_with_timeout(
+        "command",
+        serde_json::json!({ "Command": command }),
+        COMMAND_TIMEOUT_MS,
+    )
+    .await
 }
 
 /// Percent-encode one path segment (bot names).
@@ -413,7 +463,11 @@ pub async fn probe_status() -> AuthStatus {
         Ok(_) => AuthStatus::Authenticated,
         Err(err) => match err.status {
             Some(401) => {
-                if err.message.to_lowercase().contains("no ipc password is set") {
+                if err
+                    .message
+                    .to_lowercase()
+                    .contains("no ipc password is set")
+                {
                     AuthStatus::NoIpcPassword
                 } else {
                     AuthStatus::Unauthorized
@@ -425,5 +479,49 @@ pub async fn probe_status() -> AuthStatus {
             None => AuthStatus::NetworkError,
             _ => AuthStatus::NotConnected,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_decode_round_trip() {
+        for name in ["Friday", "bot name", "a/b?c", "ünïcode-1"] {
+            assert_eq!(decode(&encode(name)), name);
+        }
+    }
+
+    #[test]
+    fn validate_path_rejects_escapes() {
+        assert!(validate_path("bot/Friday").is_ok());
+        assert!(validate_path("nlog/file?count=50&lastAt=3").is_ok());
+        for bad in [
+            "",
+            "../xrf",
+            "bot/../xrf",
+            "https://evil.example",
+            "bot\\x",
+            "bot/a b",
+        ] {
+            assert!(validate_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn envelope_validation() {
+        assert!(parse_envelope(200, r#"{"Success":true,"Message":"","Result":1}"#).is_ok());
+        assert_eq!(
+            parse_envelope(200, "not json").err().unwrap().kind,
+            ApiErrorKind::Malformed
+        );
+        assert_eq!(
+            parse_envelope(401, r#"{"Success":false,"Message":"no"}"#)
+                .err()
+                .unwrap()
+                .status,
+            Some(401)
+        );
     }
 }

@@ -1,0 +1,28 @@
+# Example scheduled config backup (see xrfarm-backup.timer.example).
+# Fail-closed: without a public age recipient file this unit FAILS
+# instead of writing a plaintext archive of Steam passwords/tokens.
+# Provision the recipient first (docs/operations.md, "Backups (age)"):
+#   /etc/xrfarm/age-recipients.txt   public recipient line(s) only,
+#                                    mode 0600, owned by the backup user.
+# The age PRIVATE key never goes on this host.
+[Unit]
+Description=XRFarm config backup (age-encrypted, fail-closed)
+After=network.target
+
+[Service]
+Type=oneshot
+User=xrfarm
+Group=xrfarm
+UMask=0077
+ExecStart=/opt/xrfarm/scripts/backup-config.sh \
+  --config-dir /opt/xrfarm/config \
+  --backup-dir /var/backups/xrfarm \
+  --recipient-file /etc/xrfarm/age-recipients.txt \
+  --keep 14
+# /var/backups/xrfarm must exist and be owned by xrfarm (mode 0700);
+# the script also enforces 0700/0600 on what it writes.
+ProtectSystem=strict
+ReadWritePaths=/var/backups/xrfarm
+ReadOnlyPaths=/opt/xrfarm/config /etc/xrfarm
+PrivateTmp=true
+NoNewPrivileges=true

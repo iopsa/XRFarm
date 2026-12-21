@@ -11,35 +11,69 @@ use wasm_bindgen::prelude::*;
 /// Stroke icon set (own paths, FontAwesome stand-ins).
 pub fn icon(name: &str) -> impl IntoView {
     let inner = match name {
-        "console" => r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M12.5 15H17"/>"#,
-        "log" => r#"<path d="M6 3h9l4 4v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5M8.5 13h7M8.5 17h5"/>"#,
-        "bots" => r#"<rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 8V4"/><circle cx="12" cy="4" r="1.4"/><circle cx="9" cy="13" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="13" r="1" fill="currentColor" stroke="none"/><path d="M9.5 16.5h5"/>"#,
-        "config" => r#"<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/>"#,
-        "mass" => r#"<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><path d="M17 13v8M13 17h8"/>"#,
-        "wrench" => r#"<path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7Z"/>"#,
-        "key" => r#"<circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16 7l3 3M13.5 9.5l2.5 2.5"/>"#,
+        "console" => {
+            r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M12.5 15H17"/>"#
+        }
+        "log" => {
+            r#"<path d="M6 3h9l4 4v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5M8.5 13h7M8.5 17h5"/>"#
+        }
+        "bots" => {
+            r#"<rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 8V4"/><circle cx="12" cy="4" r="1.4"/><circle cx="9" cy="13" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="13" r="1" fill="currentColor" stroke="none"/><path d="M9.5 16.5h5"/>"#
+        }
+        "config" => {
+            r#"<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/>"#
+        }
+        "mass" => {
+            r#"<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><path d="M17 13v8M13 17h8"/>"#
+        }
+        "wrench" => {
+            r#"<path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7Z"/>"#
+        }
+        "key" => {
+            r#"<circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16 7l3 3M13.5 9.5l2.5 2.5"/>"#
+        }
         "pause" => r#"<path d="M9 5v14M15 5v14"/>"#,
         "play" => r#"<path d="M7 4.5v15l13-7.5Z"/>"#,
-        "rocket" => r#"<path d="M12 15c5-3.5 7-8.5 7-12-3.5 0-8.5 2-12 7l-2.5-.5L6 12l-1.5 2.5L7 13c1.2 1.2 3 2 5 2Z"/><circle cx="14.5" cy="9.5" r="1.8"/><path d="M7 13c-1.5 1-2.5 3-3 5 2-.5 4-1.5 5-3"/>"#,
-        "hand" => r#"<path d="M8 11V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-6a1.5 1.5 0 0 1 3 0v7m0-4a1.5 1.5 0 0 1 3 0v5a7 7 0 0 1-7 7h-1c-2.8 0-4.5-1.2-6-3.5L4 13c-.6-1 .8-2.2 1.8-1.4L8 13"/>"#,
+        "rocket" => {
+            r#"<path d="M12 15c5-3.5 7-8.5 7-12-3.5 0-8.5 2-12 7l-2.5-.5L6 12l-1.5 2.5L7 13c1.2 1.2 3 2 5 2Z"/><circle cx="14.5" cy="9.5" r="1.8"/><path d="M7 13c-1.5 1-2.5 3-3 5 2-.5 4-1.5 5-3"/>"#
+        }
+        "hand" => {
+            r#"<path d="M8 11V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-6a1.5 1.5 0 0 1 3 0v7m0-4a1.5 1.5 0 0 1 3 0v5a7 7 0 0 1-7 7h-1c-2.8 0-4.5-1.2-6-3.5L4 13c-.6-1 .8-2.2 1.8-1.4L8 13"/>"#
+        }
         "trash" => r#"<path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v6M14 11v6"/>"#,
-        "gamepad" => r#"<rect x="2.5" y="7" width="19" height="11" rx="5.5"/><path d="M7.5 10.5v4M5.5 12.5h4"/><circle cx="16" cy="11" r=".6" fill="currentColor"/><circle cx="18.5" cy="14" r=".6" fill="currentColor"/>"#,
+        "gamepad" => {
+            r#"<rect x="2.5" y="7" width="19" height="11" rx="5.5"/><path d="M7.5 10.5v4M5.5 12.5h4"/><circle cx="16" cy="11" r=".6" fill="currentColor"/><circle cx="18.5" cy="14" r=".6" fill="currentColor"/>"#
+        }
         "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>"#,
-        "clone" => r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#,
-        "copy" => r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#,
-        "sun" => r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>"#,
+        "clone" => {
+            r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#
+        }
+        "copy" => {
+            r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#
+        }
+        "sun" => {
+            r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>"#
+        }
         "moon" => r#"<path d="M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5Z"/>"#,
         "angle-down" => r#"<path d="m5 9 7 7 7-7"/>"#,
         "spinner" => r#"<path d="M12 3a9 9 0 1 0 9 9"/>"#,
         "check" => r#"<path d="m4 12.5 5 5L20 6.5"/>"#,
-        "eye" => r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>"#,
-        "eye-off" => r#"<path d="M4 4l16 16M9.9 6.2A9.6 9.6 0 0 1 12 6c6 0 9.5 6 9.5 6a17 17 0 0 1-3 3.7M6.6 7.6A16.4 16.4 0 0 0 2.5 12S6 18 12 18c1.5 0 2.9-.4 4.1-1"/>"#,
+        "eye" => {
+            r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>"#
+        }
+        "eye-off" => {
+            r#"<path d="M4 4l16 16M9.9 6.2A9.6 9.6 0 0 1 12 6c6 0 9.5 6 9.5 6a17 17 0 0 1-3 3.7M6.6 7.6A16.4 16.4 0 0 0 2.5 12S6 18 12 18c1.5 0 2.9-.4 4.1-1"/>"#
+        }
         "download" => r#"<path d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4 19h16"/>"#,
         "ban" => r#"<circle cx="12" cy="12" r="9"/><path d="M5.5 5.5l13 13"/>"#,
         "info" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>"#,
         _ => r#"<path d="M5 5l14 14M19 5L5 19"/>"#,
     };
-    let class = if name == "spinner" { "fa fa--spin" } else { "fa" };
+    let class = if name == "spinner" {
+        "fa fa--spin"
+    } else {
+        "fa"
+    };
     view! {
         <svg class=class viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round" inner_html=inner></svg>
@@ -65,7 +99,9 @@ pub fn prefers_reduced_motion() -> bool {
 /// Pages rendering `bot.avatar_url()` should attach this — or render
 /// `bot.avatar_initial()` — so a broken Steam CDN image never shows.
 pub fn avatar_fallback_on_error(ev: &web_sys::Event) {
-    let Some(target) = ev.current_target() else { return };
+    let Some(target) = ev.current_target() else {
+        return;
+    };
     let Ok(img) = target.dyn_into::<web_sys::HtmlElement>() else {
         return;
     };
@@ -85,7 +121,9 @@ pub fn use_dot_tracking() {
             return;
         }
         started.set_value(true);
-        let Some(window) = web_sys::window() else { return };
+        let Some(window) = web_sys::window() else {
+            return;
+        };
         let target = std::rc::Rc::new(std::cell::Cell::new((0.0f64, 0.0f64)));
         let current = std::rc::Rc::new(std::cell::Cell::new((0.0f64, 0.0f64)));
         let running = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -142,10 +180,8 @@ pub fn use_dot_tracking() {
             }
             std::mem::forget(frame);
         }) as Box<dyn FnMut(web_sys::PointerEvent)>);
-        let _ = window.add_event_listener_with_callback(
-            "pointermove",
-            on_move.as_ref().unchecked_ref(),
-        );
+        let _ = window
+            .add_event_listener_with_callback("pointermove", on_move.as_ref().unchecked_ref());
         on_move.forget();
     });
 }
@@ -160,6 +196,7 @@ pub fn use_dot_tracking() {
 /// value instantly with no interval at all.
 pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
     let (shown, set_shown) = signal(0.0);
+    let primed = StoredValue::new(false);
     let handle = StoredValue::new(None::<IntervalHandle>);
     let generation = StoredValue::new(0u64);
     on_cleanup(move || {
@@ -183,6 +220,14 @@ pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
             return;
         }
         let start_value = shown.get_untracked();
+        if !primed.get_value() {
+            // First mount shows the real value at once: counting
+            // up from 0 on every return to the Bots page flashed
+            // wrong totals (and replayed after modal remounts).
+            primed.set_value(true);
+            set_shown.set(goal);
+            return;
+        }
         if prefers_reduced_motion() || (goal - start_value).abs() < 0.5 {
             set_shown.set(goal);
             return;
@@ -212,10 +257,7 @@ pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
                 handle.set_value(None);
             }
         };
-        if let Ok(interval) = set_interval_with_handle(
-            tick,
-            std::time::Duration::from_millis(16),
-        ) {
+        if let Ok(interval) = set_interval_with_handle(tick, std::time::Duration::from_millis(16)) {
             handle.set_value(Some(interval));
         } else {
             set_shown.set(goal);
@@ -230,7 +272,9 @@ pub fn magnetic(ev: &web_sys::PointerEvent) {
     if prefers_reduced_motion() {
         return;
     }
-    let Some(target) = ev.current_target() else { return };
+    let Some(target) = ev.current_target() else {
+        return;
+    };
     let Ok(element) = target.dyn_into::<web_sys::HtmlElement>() else {
         return;
     };
@@ -240,14 +284,15 @@ pub fn magnetic(ev: &web_sys::PointerEvent) {
     let base = element
         .get_attribute("data-magnetic-base")
         .unwrap_or_default();
-    let _ = element.style().set_property(
-        "transform",
-        &format!("{base} translate({dx}px,{dy}px)"),
-    );
+    let _ = element
+        .style()
+        .set_property("transform", &format!("{base} translate({dx}px,{dy}px)"));
 }
 
 pub fn magnetic_reset(ev: &web_sys::PointerEvent) {
-    let Some(target) = ev.current_target() else { return };
+    let Some(target) = ev.current_target() else {
+        return;
+    };
     if let Ok(element) = target.dyn_into::<web_sys::HtmlElement>() {
         let base = element
             .get_attribute("data-magnetic-base")
@@ -280,7 +325,13 @@ pub fn Header() -> impl IntoView {
             return;
         }
         leptos::task::spawn_local(async move {
-            match crate::api::post(&format!("xrf/{action}"), serde_json::json!({})).await {
+            match crate::api::post_with_timeout(
+                &format!("xrf/{action}"),
+                serde_json::json!({}),
+                crate::api::ACTION_TIMEOUT_MS,
+            )
+            .await
+            {
                 Ok(_) => app.ok(if action == "restart" {
                     "Restarting XRFarm…"
                 } else {
@@ -295,15 +346,33 @@ pub fn Header() -> impl IntoView {
         <header class="upper-navigation">
             <div class="brand-wrap">
                 <button type="button" class="brand" aria-haspopup="menu"
+                    aria-expanded=move || menu_open.get().to_string()
+                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                        if ev.key() == "Escape" {
+                            set_menu_open.set(false);
+                        }
+                    }
                     on:click=move |_| set_menu_open.update(|o| *o = !*o)>
                     <img class="brand__logo" src="/logo.png" alt="XRF logo"/>
                     <span class="brand__name"><b>"Xinu"</b>"RustyFarm"</span>
                     <span class="brand__icon">{icon("angle-down")}</span>
                 </button>
                 {move || menu_open.get().then(|| view! {
-                    <div class="brand-menu" role="menu">
-                        <button type="button" on:click=move |_| set_confirm.set(Some("restart"))>"Restart XRFarm"</button>
-                        <button type="button" class="brand-menu__danger" on:click=move |_| set_confirm.set(Some("exit"))>"Shutdown XRFarm"</button>
+                    <div style="position:fixed;inset:0;z-index:1002"
+                        on:click=move |_| set_menu_open.set(false)></div>
+                    <div class="brand-menu" role="menu" aria-label="XRFarm actions">
+                        <button type="button" role="menuitem"
+                            on:click=move |_| {
+                                set_menu_open.set(false);
+                                app.navigate(Route::PasswordEncrypt);
+                            }>"Password Encrypt"</button>
+                        <button type="button" role="menuitem"
+                            on:click=move |_| {
+                                set_menu_open.set(false);
+                                app.navigate(Route::IpcHash);
+                            }>"IPC Hash"</button>
+                        <button type="button" role="menuitem" on:click=move |_| set_confirm.set(Some("restart"))>"Restart XRFarm"</button>
+                        <button type="button" role="menuitem" class="brand-menu__danger" on:click=move |_| set_confirm.set(Some("exit"))>"Shutdown XRFarm"</button>
                     </div>
                 })}
             </div>
@@ -316,6 +385,9 @@ pub fn Header() -> impl IntoView {
                                 "header-nav__link router-link-active"
                             } else { "header-nav__link" }
                             href=route.path() data-name=name aria-label=name
+                            aria-current=move || {
+                                (app.route.get().nav() == name).then_some("page")
+                            }
                             on:click=move |ev| { ev.prevent_default(); app.navigate(route_click.clone()); }>
                             {icon(icon_name)}
                         </a>
@@ -339,28 +411,28 @@ pub fn Header() -> impl IntoView {
         </header>
 
         {move || confirm.get().map(|action| view! {
-            <div class="modal" role="dialog" aria-modal="true">
-                <div class="modal__background" on:click=move |_| set_confirm.set(None)></div>
-                <div class="modal__body">
-                    <div class="modal__main modal__main--small">
-                        <div class="confirm">
-                            <h3>{if action == "restart" { "Restart XRFarm?" } else { "Shutdown XRFarm?" }}</h3>
-                            <p>{if action == "restart" {
-                                "All bots log out and back in. The panel reconnects when XRFarm is back."
-                            } else {
-                                "XRFarm stops completely and every bot logs out. You will need to start it again on the server."
-                            }}</p>
-                            <div class="confirm__actions">
-                                <button type="button" class="button button--ghost"
-                                    on:click=move |_| set_confirm.set(None)>"Cancel"</button>
-                                <button type="button"
-                                    class=if action == "restart" { "button" } else { "button button--danger" }
-                                    on:click=move |_| do_action(action)>"Yes"</button>
-                            </div>
-                        </div>
+            <Modal wide=false label=if action == "restart" {
+                    "Restart XRFarm?"
+                } else {
+                    "Shutdown XRFarm?"
+                }
+                on_close=Callback::new(move |_| set_confirm.set(None))>
+                <div class="confirm">
+                    <h3>{if action == "restart" { "Restart XRFarm?" } else { "Shutdown XRFarm?" }}</h3>
+                    <p>{if action == "restart" {
+                        "All bots log out and back in. The panel reconnects when XRFarm is back."
+                    } else {
+                        "XRFarm stops completely and every bot logs out. You will need to start it again on the server."
+                    }}</p>
+                    <div class="confirm__actions">
+                        <button type="button" class="button button--ghost" autofocus=true
+                            on:click=move |_| set_confirm.set(None)>"Cancel"</button>
+                        <button type="button"
+                            class=if action == "restart" { "button" } else { "button button--danger" }
+                            on:click=move |_| do_action(action)>"Yes"</button>
                     </div>
                 </div>
-            </div>
+            </Modal>
         })}
     }
 }
@@ -405,12 +477,35 @@ pub fn Footer() -> impl IntoView {
 #[component]
 pub fn Toasts() -> impl IntoView {
     let app = use_app();
+    // notificationPosition setting: left/right/center x top/bottom.
+    let position_class = move || {
+        let value = app
+            .setting("notificationPosition", serde_json::json!("rightBottom"))
+            .as_str()
+            .unwrap_or("rightBottom")
+            .to_string();
+        match value.as_str() {
+            "leftTop" => "toasts toasts--left-top",
+            "leftBottom" => "toasts toasts--left-bottom",
+            "rightTop" => "toasts toasts--right-top",
+            "centerTop" => "toasts toasts--center-top",
+            "centerBottom" => "toasts toasts--center-bottom",
+            _ => "toasts toasts--right-bottom",
+        }
+    };
     view! {
-        <div class="toasts" aria-live="polite">
+        <div class=position_class aria-live="polite">
             <For each=move || app.toasts.get() key=|toast| toast.id children=move |toast| {
+                let id = toast.id;
                 view! {
-                    <div class=if toast.error { "toast toast--error" } else { "toast" }>
-                        {toast.text}
+                    <div class=if toast.error { "toast toast--error" } else { "toast" }
+                        role=if toast.error { "alert" } else { "status" }>
+                        <span>{toast.text}</span>
+                        <button type="button" class="toast__dismiss"
+                            aria-label="Dismiss notification"
+                            on:click=move |_| app.dismiss_toast(id)>
+                            {icon("times")}
+                        </button>
                     </div>
                 }
             }/>
@@ -418,21 +513,164 @@ pub fn Toasts() -> impl IntoView {
     }
 }
 
-/// Modal shell: backdrop click + close button + Escape.
+/// Unsaved-changes confirmation for guarded navigation (header
+/// nav / browser back while a page has unsaved edits).
+#[component]
+pub fn UnsavedGuard() -> impl IntoView {
+    let app = use_app();
+    view! {
+        {move || app.pending_route.get().map(|_| view! {
+            <Modal wide=false label="Unsaved changes"
+                on_close=Callback::new(move |_| app.cancel_pending_route())>
+                <div class="confirm" role="alertdialog" aria-label="Unsaved changes">
+                    <h3>"Unsaved changes"</h3>
+                    <p>"You have unsaved changes on this page. Leave and discard them?"</p>
+                    <div class="confirm__actions">
+                        <button type="button" class="button button--ghost" autofocus=true
+                            on:click=move |_| app.cancel_pending_route()>"Stay"</button>
+                        <button type="button" class="button button--danger"
+                            on:click=move |_| app.confirm_pending_route()>"Discard"</button>
+                    </div>
+                </div>
+            </Modal>
+        })}
+    }
+}
+
+fn focusable_elements(root: &web_sys::Element) -> Vec<web_sys::HtmlElement> {
+    let Ok(list) = root.query_selector_all(
+        "a[href], button:not([disabled]), input:not([disabled]),          select:not([disabled]), textarea:not([disabled]),          [tabindex]:not([tabindex=\"-1\"])",
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for index in 0..list.length() {
+        if let Some(node) = list.item(index) {
+            if let Ok(element) = node.dyn_into::<web_sys::HtmlElement>() {
+                // Rendered (has a box) and not a hidden input.
+                // offset_parent is null for position:fixed
+                // controls (floating Save), so it cannot be the
+                // visibility test here.
+                if element.get_client_rects().length() > 0
+                    && element.get_attribute("type").as_deref() != Some("hidden")
+                {
+                    out.push(element);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Modal shell: backdrop click + close button + Escape, initial
+/// focus (autofocus element, else first focusable, else the
+/// dialog), Tab focus trap, focus restored to the opener on
+/// close, and a labelled `role="dialog"`.
 #[component]
 pub fn Modal(
     #[prop(into)] wide: Signal<bool>,
+    #[prop(optional, into)] label: String,
     on_close: Callback<()>,
     children: Children,
 ) -> impl IntoView {
+    let root_ref = NodeRef::<leptos::html::Div>::new();
+    let label = if label.is_empty() {
+        "Dialog".to_string()
+    } else {
+        label
+    };
+    // Remember the opener so focus returns there on close.
+    let opener = StoredValue::new_local(
+        web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.active_element())
+            .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok()),
+    );
+    on_cleanup(move || {
+        opener.with_value(|opener| {
+            if let Some(element) = opener {
+                if element.is_connected() {
+                    let _ = element.focus();
+                }
+            }
+        });
+    });
+    Effect::new(move |_| {
+        if let Some(root) = root_ref.get() {
+            set_timeout(
+                move || {
+                    let root: &web_sys::Element = root.as_ref();
+                    // Autofocus element if the form declares one,
+                    // else the dialog itself (announces its label;
+                    // Tab then enters the trap at the first control).
+                    let initial = root
+                        .query_selector("[autofocus]")
+                        .ok()
+                        .flatten()
+                        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok());
+                    match initial {
+                        Some(element) => {
+                            let _ = element.focus();
+                        }
+                        None => {
+                            if let Ok(element) = root.clone().dyn_into::<web_sys::HtmlElement>() {
+                                let _ = element.focus();
+                            }
+                        }
+                    }
+                },
+                std::time::Duration::from_millis(0),
+            );
+        }
+    });
     let close_key = on_close;
     let key_handler = move |ev: web_sys::KeyboardEvent| {
-        if ev.key() == "Escape" {
-            close_key.run(());
+        match ev.key().as_str() {
+            "Escape" => {
+                ev.prevent_default();
+                ev.stop_propagation();
+                close_key.run(());
+            }
+            "Tab" => {
+                let Some(root) = root_ref.get() else { return };
+                let focusable = focusable_elements(root.as_ref());
+                if focusable.is_empty() {
+                    ev.prevent_default();
+                    return;
+                }
+                let active = web_sys::window()
+                    .and_then(|window| window.document())
+                    .and_then(|document| document.active_element());
+                let index = active.as_ref().and_then(|active| {
+                    focusable.iter().position(|element| {
+                        JsValue::from(element.clone()) == JsValue::from(active.clone())
+                    })
+                });
+                let next = match (index, ev.shift_key()) {
+                    (Some(0), true) | (None, true) => focusable.len() - 1,
+                    (Some(i), true) => i - 1,
+                    (Some(i), false) if i + 1 < focusable.len() => i + 1,
+                    _ => 0,
+                };
+                // Only intercept at the edges (or when focus is
+                // outside the dialog); natural Tab order inside
+                // stays untouched.
+                let at_edge = match index {
+                    None => true,
+                    Some(0) => ev.shift_key(),
+                    Some(i) => !ev.shift_key() && i + 1 == focusable.len(),
+                };
+                if at_edge {
+                    ev.prevent_default();
+                    let _ = focusable[next].focus();
+                }
+            }
+            _ => {}
         }
     };
     view! {
-        <div class="modal" role="dialog" aria-modal="true" tabindex="-1"
+        <div class="modal" role="dialog" aria-modal="true" aria-label=label tabindex="-1"
+            node_ref=root_ref
             on:keydown=key_handler>
             <div class="modal__background" on:click=move |_| on_close.run(())></div>
             <div class="modal__body">

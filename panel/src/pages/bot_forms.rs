@@ -70,6 +70,13 @@ fn confirm_dialog(message: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Mirror form dirtiness into the global unsaved guard (header
+/// nav / browser back / tab close), clearing it on unmount.
+fn register_dirty(app: AppState, memo: Memo<bool>) {
+    Effect::new(move |_| app.set_unsaved(memo.get()));
+    on_cleanup(move || app.set_unsaved(false));
+}
+
 async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         if let Some(window) = web_sys::window() {
@@ -89,6 +96,17 @@ fn missing_bot_redirect(app: AppState, name: StoredValue<String>) {
     });
 }
 
+fn field_id(label: &str) -> String {
+    format!(
+        "field-{}",
+        label
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+    )
+}
+
 fn text_field(
     label: &'static str,
     value: RwSignal<String>,
@@ -97,15 +115,17 @@ fn text_field(
     autofocus: bool,
     help: Option<&'static str>,
 ) -> impl IntoView {
+    let id = field_id(label);
+    let help_id = format!("{id}-help");
     view! {
         <div class="field">
-            <label class="field__label">{label}</label>
-            <input class="input" type="text" placeholder=placeholder
-                aria-label=label
+            <label class="field__label" for=id.clone()>{label}</label>
+            <input id=id class="input" type="text" placeholder=placeholder
+                aria-describedby=help.map(|_| help_id.clone())
                 autocomplete=autocomplete autofocus=autofocus
                 prop:value=move || value.get()
                 on:input=move |ev| value.set(event_target_value(&ev))/>
-            {help.map(|text| view! { <p class="field__help">{text}</p> })}
+            {help.map(|text| view! { <p class="field__help" id=help_id>{text}</p> })}
         </div>
     }
 }
@@ -116,11 +136,12 @@ fn password_field(
     show: RwSignal<bool>,
     autocomplete: &'static str,
 ) -> impl IntoView {
+    let id = field_id(label);
     view! {
         <div class="field">
-            <label class="field__label">{label}</label>
+            <label class="field__label" for=id.clone()>{label}</label>
             <div class="input-wrap">
-                <input class="input" aria-label=label
+                <input id=id class="input"
                     type=move || if show.get() { "text" } else { "password" }
                     autocomplete=autocomplete
                     prop:value=move || value.get()
@@ -214,7 +235,12 @@ impl CreationState {
         leptos::task::spawn_local(async move {
             let name = self.name.get_value();
             let body = json!({ "botConfig": self.config.get_value() });
-            let result = api::post(&format!("bot/{}", api::encode(&name)), body).await;
+            let result = api::post_long(
+                &format!("bot/{}", api::encode(&name)),
+                body,
+                api::CREATION_TIMEOUT_MS,
+            )
+            .await;
             if self.run_generation.get_untracked() != run {
                 return;
             }
@@ -258,7 +284,7 @@ impl CreationState {
     /// Fetch the pending bot. Returns (bot, definitively_absent).
     async fn fetch_pending(self) -> (Option<Bot>, bool) {
         let name = self.name.get_value();
-        match api::get(&format!("bot/{}", api::encode(&name))).await {
+        match api::get_with_timeout(&format!("bot/{}", api::encode(&name)), 15_000).await {
             Ok(value) => match value.get(&name) {
                 Some(entry) => match Bot::from_value(entry) {
                     Some(bot) => (Some(bot), false),
@@ -303,7 +329,13 @@ impl CreationState {
             }
             if pending_bot.is_some() {
                 self.seen_pending.set(true);
-                self.pending.set(pending_bot.clone());
+                let changed = match (self.pending.get_untracked(), &pending_bot) {
+                    (Some(old), Some(new)) => !old.exact_eq(new),
+                    _ => true,
+                };
+                if changed {
+                    self.pending.set(pending_bot.clone());
+                }
             } else if absent {
                 self.pending.set(None);
             }
@@ -393,7 +425,7 @@ impl CreationState {
         self.app.refresh_bots().await;
         let name = self.name.get_value();
         self.app.ok(format!("Bot {name} created"));
-        self.app.navigate(Route::Bot(name));
+        self.app.navigate_replace(Route::Bot(name));
     }
 
     fn fail(self, message: String) {
@@ -421,7 +453,8 @@ impl CreationState {
         let name = self.name.get_value();
         leptos::task::spawn_local(async move {
             let path = format!("bot/{}/input", api::encode(&name));
-            let result = api::post(&path, json!({ "type": kind, "value": code })).await;
+            let result =
+                api::post_with_timeout(&path, json!({ "type": kind, "value": code }), 30_000).await;
             self.code_submitting.set(false);
             match result {
                 Ok(_) => {
@@ -531,37 +564,59 @@ fn ConnectBot(
         }
     });
 
+    // Narrow memos: the pending bot is replaced on every 2s poll,
+    // and subscribing the form subtree to it remounted the Guard
+    // input each poll (losing focus/caret mid-code). The form DOM
+    // below is static; only status/notice text react.
+    let status = Memo::new(move |_| {
+        if !state.connect {
+            "Creating bot…".to_string()
+        } else {
+            match state.pending.get() {
+                Some(bot) if bot.awaiting_device_confirmation => {
+                    "Waiting for approval in the Steam app. Approve \
+                     the sign-in there — or enter the code from the \
+                     app below instead."
+                        .to_string()
+                }
+                Some(bot) if bot.required_input == 3 || bot.required_input == 5 => {
+                    "Steam Guard is waiting for a code. Enter it below.".to_string()
+                }
+                _ => "Connecting to Steam…".to_string(),
+            }
+        }
+    });
+    // 0 none, 1 cancel error, 2 code rejected, 3 code sent, 4 device hint
+    let notice = Memo::new(move |_| {
+        if state.cancel_error.get().is_some() {
+            1
+        } else if state.code_rejected.get() {
+            2
+        } else if state.code_sent.get() {
+            3
+        } else if state
+            .pending
+            .get()
+            .map(|bot| bot.awaiting_device_confirmation)
+            .unwrap_or(false)
+        {
+            4
+        } else {
+            0
+        }
+    });
+
     view! {
-        <ui::Modal wide=false on_close=close>
+        <ui::Modal wide=false label=title on_close=close>
             <div class="modal-form">
                 <h3>{title}</h3>
                 {move || {
                     if state.creating.get() {
-                        let status = if !state.connect {
-                            "Creating bot…".to_string()
-                        } else {
-                            match state.pending.get() {
-                                Some(bot) if bot.awaiting_device_confirmation => {
-                                    "Waiting for approval in the Steam app. Approve \
-                                     the sign-in there — or enter the code from the \
-                                     app below instead."
-                                        .to_string()
-                                }
-                                Some(bot)
-                                    if bot.required_input == 3
-                                        || bot.required_input == 5 =>
-                                {
-                                    "Steam Guard is waiting for a code. Enter it below."
-                                        .to_string()
-                                }
-                                _ => "Connecting to Steam…".to_string(),
-                            }
-                        };
                         view! {
                             <div class="guard-wait">
                                 {ui::icon("spinner")}
                                 <p class="modal-form__sub" role="status" aria-live="polite">
-                                    {status}
+                                    {move || status.get()}
                                 </p>
                             </div>
                             {state.connect.then(|| view! {
@@ -570,10 +625,12 @@ fn ConnectBot(
                                     state.submit_code();
                                 }>
                                     <div class="field">
-                                        <label class="field__label">"Steam Guard code"</label>
-                                        <input class="input" type="text"
-                                            aria-label="Steam Guard code"
+                                        <label class="field__label" for="guard-code">
+                                            "Steam Guard code"
+                                        </label>
+                                        <input id="guard-code" class="input" type="text"
                                             autocomplete="one-time-code" autofocus=true
+                                            inputmode="numeric"
                                             prop:value=move || state.guard_code.get()
                                             on:input=move |ev| {
                                                 state.guard_code.set(event_target_value(&ev))
@@ -617,39 +674,32 @@ fn ConnectBot(
                                     </button>
                                 </div>
                             })}
-                            {move || {
-                                if let Some(message) = state.cancel_error.get() {
-                                    Some(view! {
-                                        <p class="field__error" role="alert">{message}</p>
-                                    }.into_any())
-                                } else if state.code_rejected.get() {
-                                    Some(view! {
-                                        <p class="field__error" role="alert">
-                                            "That code was incorrect — Steam rejected it. \
-                                             Enter the current code and try again."
-                                        </p>
-                                    }.into_any())
-                                } else if state.code_sent.get() {
-                                    Some(view! {
-                                        <p class="field__help">
-                                            "Code submitted — waiting for Steam…"
-                                        </p>
-                                    }.into_any())
-                                } else if state.pending.get()
-                                    .map(|bot| bot.awaiting_device_confirmation)
-                                    .unwrap_or(false)
-                                {
-                                    Some(view! {
-                                        <p class="field__help">
-                                            "Approve the sign-in in the Steam app, or enter \
-                                             the Steam Guard code from the app here instead \
-                                             — entering a code restarts the sign-in so the \
-                                             code is used."
-                                        </p>
-                                    }.into_any())
-                                } else {
-                                    None
-                                }
+                            {move || match notice.get() {
+                                1 => view! {
+                                    <p class="field__error" role="alert">
+                                        {move || state.cancel_error.get().unwrap_or_default()}
+                                    </p>
+                                }.into_any(),
+                                2 => view! {
+                                    <p class="field__error" role="alert">
+                                        "That code was incorrect — Steam rejected it. \
+                                         Enter the current code and try again."
+                                    </p>
+                                }.into_any(),
+                                3 => view! {
+                                    <p class="field__help">
+                                        "Code submitted — waiting for Steam…"
+                                    </p>
+                                }.into_any(),
+                                4 => view! {
+                                    <p class="field__help">
+                                        "Approve the sign-in in the Steam app, or enter \
+                                         the Steam Guard code from the app here instead \
+                                         — entering a code restarts the sign-in so the \
+                                         code is used."
+                                    </p>
+                                }.into_any(),
+                                _ => view! { <span></span> }.into_any(),
                             }}
                         }.into_any()
                     } else if let Some(message) = state.error.get() {
@@ -707,6 +757,12 @@ pub fn CreateBot() -> impl IntoView {
     let password = RwSignal::new(String::new());
     let show_password = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    register_dirty(
+        app,
+        Memo::new(move |_| {
+            !name.get().is_empty() || !login.get().is_empty() || !password.get().is_empty()
+        }),
+    );
 
     let close = Callback::new(move |_| {
         let dirty = !name.get_untracked().is_empty()
@@ -727,7 +783,7 @@ pub fn CreateBot() -> impl IntoView {
                     on_back=Callback::new(move |_| phase.set(Phase::Form))/>
             }.into_any(),
             Phase::Form => view! {
-                <ui::Modal wide=false on_close=close>
+                <ui::Modal wide=false label="Create new bot" on_close=close>
                     <div class="modal-form">
                         <h3>"Create new bot"</h3>
                         <p class="modal-form__sub">
@@ -821,6 +877,12 @@ pub fn CopyBot(name: String) -> impl IntoView {
     let password = RwSignal::new(String::new());
     let show_password = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    register_dirty(
+        app,
+        Memo::new(move |_| {
+            !new_name.get().is_empty() || !login.get().is_empty() || !password.get().is_empty()
+        }),
+    );
 
     let close = Callback::new(move |_| {
         let dirty = !new_name.get_untracked().is_empty()
@@ -862,7 +924,7 @@ pub fn CopyBot(name: String) -> impl IntoView {
                     on_back=Callback::new(move |_| phase.set(Phase::Form))/>
             }.into_any(),
             Phase::Form => view! {
-                <ui::Modal wide=false on_close=close>
+                <ui::Modal wide=false label="Copy bot" on_close=close>
                     <div class="modal-form">
                         <h3>"Create new bot"</h3>
                         <p class="modal-form__sub">
@@ -926,6 +988,28 @@ pub fn CopyBot(name: String) -> impl IntoView {
                                     config.remove(field);
                                 }
                             }
+                            // Masked secrets in the cloned config
+                            // only restore server-side for the SAME
+                            // account; for a different/no login they
+                            // must be stripped, never carried over
+                            // (or posted as a mask with no source).
+                            let source_login = config
+                                .get("SteamLogin")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .trim()
+                                .to_lowercase();
+                            let same_account = has_login
+                                && source_login == steam_login.trim().to_lowercase();
+                            if !same_account {
+                                for secret in [
+                                    "SteamParentalCode",
+                                    "SteamTradeToken",
+                                    "WebProxyPassword",
+                                ] {
+                                    config.remove(secret);
+                                }
+                            }
                             if has_login {
                                 config.insert(
                                     "SteamLogin".to_string(),
@@ -942,6 +1026,9 @@ pub fn CopyBot(name: String) -> impl IntoView {
                             } else {
                                 config.remove("SteamLogin");
                                 config.remove("SteamPassword");
+                                config.remove("SteamParentalCode");
+                                config.remove("SteamTradeToken");
+                                config.remove("WebProxyPassword");
                                 config.insert("PasswordFormat".to_string(), json!(0));
                                 // No login yet: created disabled, set
                                 // credentials later in bot config.
@@ -1013,7 +1100,7 @@ pub fn DeleteBot(name: String) -> impl IntoView {
     });
 
     view! {
-        <ui::Modal wide=false on_close=close>
+        <ui::Modal wide=false label=format!("Delete bot {name}") on_close=close>
             <div class="modal-form">
                 <h3>"Are you absolutely sure?"</h3>
                 <p class="modal-form__sub">
@@ -1046,7 +1133,7 @@ pub fn DeleteBot(name: String) -> impl IntoView {
                                 app.refresh_bots().await;
                                 deleting.set(false);
                                 app.ok(format!("Bot {bot_name} deleted"));
-                                app.navigate(Route::Bots);
+                                app.navigate_replace(Route::Bots);
                             }
                             Err(err) => {
                                 deleting.set(false);
@@ -1056,13 +1143,13 @@ pub fn DeleteBot(name: String) -> impl IntoView {
                     });
                 }>
                     <div class="field">
-                        <label class="field__label">
+                        <label class="field__label" for="delete-confirmation">
                             "Please type "
                             <b>{name.clone()}</b>
                             " to confirm."
                         </label>
-                        <input class="input" type="text" autocomplete="off"
-                            aria-label="Delete confirmation" autofocus=true
+                        <input id="delete-confirmation" class="input" type="text"
+                            autocomplete="off" autofocus=true
                             prop:value=move || confirmation.get()
                             on:input=move |ev| {
                                 confirmation.set(event_target_value(&ev))
@@ -1141,7 +1228,7 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
     });
 
     view! {
-        <ui::Modal wide=false on_close=close>
+        <ui::Modal wide=false label=format!("Input for {name}") on_close=close>
             <div class="modal-form">
                 <h3 title=name.clone()>{move || title.get()}</h3>
                 <p class="modal-form__sub">{input_info(kind)}</p>
@@ -1176,11 +1263,13 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
                     let bot_name = name_store.get_value();
                     leptos::task::spawn_local(async move {
                         let path = format!("bot/{}/input", api::encode(&bot_name));
-                        let result = api::post(
+                        let result = api::post_with_timeout(
                             &path,
                             json!({ "type": kind, "value": value }),
+                            30_000,
                         )
                         .await;
+                        code.set(String::new());
                         match result {
                             Ok(_) => {
                                 match api::bot_action(&bot_name, "start", Some(json!({})))
@@ -1213,9 +1302,9 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
                     });
                 }>
                     <div class="field">
-                        <label class="field__label">{input_label(kind)}</label>
+                        <label class="field__label" for="bot-input">{input_label(kind)}</label>
                         <div class="input-wrap">
-                            <input class="input" aria-label=input_label(kind)
+                            <input id="bot-input" class="input"
                                 type=move || if show_code.get() { "text" } else { "password" }
                                 autocomplete=if kind == 3 || kind == 5 {
                                     "one-time-code"
@@ -1328,6 +1417,12 @@ fn trim_separators(text: &str) -> String {
 /// the neighbouring line; a bare key names itself. First wins on
 /// duplicates.
 fn parse_keys(input: &str) -> KeyEntries {
+    // Bound pasted input so a huge paste cannot wedge parsing.
+    let mut cap = input.len().min(200_000);
+    while cap > 0 && !input.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let input = &input[..cap];
     let lines: Vec<&str> = input
         .lines()
         .map(str::trim)
@@ -1387,6 +1482,20 @@ fn entries_from_map(value: Option<&Value>) -> KeyEntries {
     entries
 }
 
+fn mask_key(key: &str) -> String {
+    // Game keys are secrets: lists show enough to recognise a
+    // key, never the whole redeemable string.
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 8 {
+        return "••••".to_string();
+    }
+    format!(
+        "{}…{}",
+        chars[..5].iter().collect::<String>(),
+        chars[chars.len() - 2..].iter().collect::<String>()
+    )
+}
+
 fn key_list(title: String, entries: KeyEntries) -> impl IntoView {
     let total = entries.len();
     let shown: KeyEntries = entries.into_iter().take(100).collect();
@@ -1396,7 +1505,7 @@ fn key_list(title: String, entries: KeyEntries) -> impl IntoView {
             <dl class="kv">
                 {shown.into_iter().map(|(key, name)| view! {
                     <dt>{name}</dt>
-                    <dd>{key}</dd>
+                    <dd>{mask_key(&key)}</dd>
                 }).collect_view()}
             </dl>
             {(total > 100).then(|| view! {
@@ -1419,16 +1528,30 @@ struct BgrState {
     busy: RwSignal<bool>,
     confirm_clear: RwSignal<bool>,
     activated: RwSignal<KeyEntries>,
+    load_generation: StoredValue<u64>,
 }
 
 impl BgrState {
     fn load(self) {
+        if api::mock_mode() {
+            self.unused.set(Vec::new());
+            self.used.set(Vec::new());
+            self.loaded.set(true);
+            self.loading.set(false);
+            return;
+        }
+        let generation = self.load_generation.get_value() + 1;
+        self.load_generation.set_value(generation);
         self.loading.set(true);
         self.load_error.set(None);
         leptos::task::spawn_local(async move {
             let name = self.name.get_value();
             let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
-            match api::get(&path).await {
+            let outcome = api::get_with_timeout(&path, 30_000).await;
+            if self.load_generation.get_value() != generation {
+                return; // a newer load superseded this one
+            }
+            match outcome {
                 Ok(value) => {
                     // { <name>: { UnusedKeys: {key: name}, UsedKeys: {...} } }
                     let entry = value.get(&name).cloned().unwrap_or(value);
@@ -1471,9 +1594,10 @@ impl BgrState {
         leptos::task::spawn_local(async move {
             let name = self.name.get_value();
             let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
-            let result = api::post(
+            let result = api::post_with_timeout(
                 &path,
                 json!({ "gamesToRedeemInBackground": Value::Object(map) }),
+                api::ACTION_TIMEOUT_MS,
             )
             .await;
             self.busy.set(false);
@@ -1513,7 +1637,7 @@ impl BgrState {
         leptos::task::spawn_local(async move {
             let name = self.name.get_value();
             let path = format!("bot/{}/gamesToRedeemInBackground", api::encode(&name));
-            let result = api::del(&path).await;
+            let result = api::del_with_timeout(&path, api::ACTION_TIMEOUT_MS).await;
             self.busy.set(false);
             self.confirm_clear.set(false);
             match result {
@@ -1548,6 +1672,7 @@ pub fn BgrPage(name: String) -> impl IntoView {
         busy: RwSignal::new(false),
         confirm_clear: RwSignal::new(false),
         activated: RwSignal::new(Vec::new()),
+        load_generation: StoredValue::new(0),
     };
     state.load();
 
@@ -1586,7 +1711,7 @@ pub fn BgrPage(name: String) -> impl IntoView {
     });
 
     view! {
-        <ui::Modal wide=false on_close=close>
+        <ui::Modal wide=false label=format!("Background redeemer for {name}") on_close=close>
             <div class="modal-form">
                 <h3 title=name.clone()>{move || title.get()}</h3>
                 <p class="modal-form__sub">"Background redeemer"</p>
@@ -1640,9 +1765,9 @@ pub fn BgrPage(name: String) -> impl IntoView {
                 }}
 
                 <div class="field">
-                    <label class="field__label">"Add keys"</label>
-                    <textarea class="textarea" spellcheck="false" autofocus=true
-                        aria-label="Background redeemer keys"
+                    <label class="field__label" for="bgr-keys">"Add keys"</label>
+                    <textarea id="bgr-keys" class="textarea" spellcheck="false" autofocus=true
+                        disabled=move || state.busy.get()
                         placeholder="Insert your keys here\n\nExample:\nAAAAA-BBBBB-CCCC0\nAAAAA-BBBBB-CCCC1\n\nYou can tag the keys with game names:\nAAAAA-BBBBB-CCCC2\tTurbo Pug\nAAAAA-BBBBB-CCCC3\tBad Rats"
                         prop:value=move || state.input.get()
                         on:input=move |ev| state.input.set(event_target_value(&ev))>
@@ -1705,6 +1830,7 @@ pub fn BgrPage(name: String) -> impl IntoView {
                         "Reset keys"
                     </button>
                     <button type="button" class="button button--ghost"
+                        disabled=move || state.busy.get()
                         on:click=move |_| close.run(())>
                         "Back"
                     </button>
@@ -1725,5 +1851,27 @@ pub fn BgrPage(name: String) -> impl IntoView {
                 </div>
             </div>
         </ui::Modal>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_parse_and_mask() {
+        let keys = parse_keys("AAAAA-BBBBB-CCCC0 Turbo Pug\nAAAAA-BBBBB-CCCC0\n");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].1, "Turbo Pug");
+        assert_eq!(mask_key("AAAAA-BBBBB-CCCC0"), "AAAAA…C0");
+        assert!(!mask_key("AAAAA-BBBBB-CCCC0").contains("BBBBB"));
+    }
+
+    #[test]
+    fn bot_name_rules() {
+        assert!(bot_name_error("Friday").is_none());
+        assert!(bot_name_error("xrf").is_some());
+        assert!(bot_name_error("a/b").is_some());
+        assert!(bot_name_error("").is_some());
     }
 }

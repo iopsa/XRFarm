@@ -11,6 +11,7 @@
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#242424"/>
 <title>XRFarm</title>
 <link rel="icon" href="logo.png"/>
+<link rel="preload" as="image" href="logo.png"/>
 <link data-trunk rel="css" href="style.css"/>
 <link data-trunk rel="copy-file" href="logo.png"/>
 <link data-trunk rel="rust" data-wasm-opt="z"/>
@@ -50,6 +51,12 @@
     border-radius: 50%; border-top-color: var(--boot-accent, #e86a2c); height: 34px; width: 34px;
   }
   .boot-shell__text { font-size: 1rem; font-weight: 600; letter-spacing: -.01em; margin: 0; }
+  .boot-shell__retry {
+    background: #0a0a0a; border: 0; border-radius: 999px; color: #fff; cursor: pointer;
+    display: none; font: inherit; font-weight: 600; min-height: 44px; padding: .7rem 1.6rem;
+  }
+  html.boot-dark .boot-shell__retry { background: #fff; color: #0a0a0a; }
+  .boot-shell__retry:focus-visible { outline: 3px solid var(--boot-accent, #e86a2c); outline-offset: 3px; }
   .boot-shell__noscript {
     font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
     padding: 2rem 1.5rem; position: relative; text-align: center; z-index: 10000;
@@ -65,6 +72,7 @@
   <img class="boot-shell__logo" src="logo.png" alt="" width="72" height="72"/>
   <div class="boot-shell__spinner" aria-hidden="true"></div>
   <p class="boot-shell__text" id="boot-shell-text">Loading XRFarm…</p>
+  <button class="boot-shell__retry" id="boot-shell-retry" type="button">Reload</button>
 </div>
 <noscript><p class="boot-shell__noscript">XRFarm needs JavaScript and WebAssembly enabled.</p></noscript>
 <script>
@@ -79,11 +87,21 @@
     if (done()) return;
     var obs = new MutationObserver(function () { if (done()) obs.disconnect(); });
     obs.observe(document.body, { childList: true });
-    setTimeout(function () {
+    var retry = document.getElementById('boot-shell-retry');
+    function stuck(message) {
+      if (!document.body.contains(shell)) return;
       var t = document.getElementById('boot-shell-text');
-      if (t && document.body.contains(shell)) {
-        t.textContent = 'Still loading — check your connection, then reload if this persists.';
-      }
+      if (t) t.textContent = message;
+      if (retry) retry.style.display = 'inline-block';
+    }
+    if (retry) retry.addEventListener('click', function () { location.reload(); });
+    // A failed WASM/JS fetch surfaces as a window error before the
+    // app mounts: offer the reload immediately instead of spinning.
+    window.addEventListener('error', function () {
+      stuck('XRFarm failed to load — check your connection, then reload.');
+    }, true);
+    setTimeout(function () {
+      stuck('Still loading — check your connection, then reload if this persists.');
     }, 15000);
   })();
 </script>

@@ -376,8 +376,18 @@ pub fn order_games(
         // non-tied keys are already decided, so shuffle only exact ties by
         // shuffling wholesale when Random is the sole effective order —
         // simplest faithful approximation: full deterministic shuffle.
-        let mut seed = (games.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ games.iter().map(|g| u64::from(g.app_id)).sum::<u64>();
+        // Seed from the OS RNG: a game-set-derived seed produced
+        // the identical "random" order at every discovery.
+        let mut seed = xrf_config::crypto::os_random_bytes(8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            })
+            ^ (games.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         for i in (1..games.len()).rev() {
             seed ^= seed << 13;
             seed ^= seed >> 7;

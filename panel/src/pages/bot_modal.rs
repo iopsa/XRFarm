@@ -5,7 +5,7 @@
 //! token and copy/BGR rows the panel adds here.
 
 use crate::api;
-use crate::model::{humanize_remaining, timespan_seconds, BotStatus, Game};
+use crate::model::{humanize_remaining, timespan_seconds, wallet_is_positive, BotStatus, Game};
 use crate::pages::bots::{display_name, input_label, setting_bool, BotAvatar};
 use crate::state::{use_app, AppState, Route};
 use crate::ui;
@@ -23,6 +23,7 @@ struct ModalState {
     /// timeout), so a stale poll cannot flash the old icon.
     pending_target: RwSignal<Option<&'static str>>,
     token: RwSignal<Option<String>>,
+    token_expires_ms: RwSignal<f64>,
 }
 
 impl ModalState {
@@ -106,10 +107,13 @@ impl ModalState {
             return;
         }
         self.token_busy.set(true);
+        // A fresh fetch replaces (and re-arms expiry for) any
+        // code already on screen.
+        self.token.set(None);
         let name = self.name.get_value();
         leptos::task::spawn_local(async move {
             let path = format!("bot/{}/twoFactorAuthentication/token", api::encode(&name));
-            let result = api::get(&path).await;
+            let result = api::get_with_timeout(&path, 15_000).await;
             self.token_busy.set(false);
             match result {
                 Ok(value) => {
@@ -137,7 +141,25 @@ impl ModalState {
                         .or_else(|| value.get("Result").and_then(|v| v.as_str()))
                         .map(str::to_string);
                     match code {
-                        Some(code) if !code.is_empty() => self.token.set(Some(code)),
+                        Some(code) if !code.is_empty() => {
+                            // Steam codes roll every 30s; the exact
+                            // phase is unknown here, so show the code
+                            // for at most 25s and then clear it
+                            // instead of leaving a stale code up.
+                            let expires = js_sys::Date::now() + 25_000.0;
+                            self.token_expires_ms.set(expires);
+                            self.token.set(Some(code));
+                            let token = self.token;
+                            let expires_signal = self.token_expires_ms;
+                            set_timeout(
+                                move || {
+                                    if expires_signal.get_untracked() == expires {
+                                        token.set(None);
+                                    }
+                                },
+                                std::time::Duration::from_millis(25_000),
+                            );
+                        }
                         _ => self
                             .app
                             .err("No 2FA token available for this bot".to_string()),
@@ -149,8 +171,10 @@ impl ModalState {
     }
 }
 
-fn wallet_text(balance: i64, currency: i64) -> Option<String> {
-    if balance <= 0 {
+fn wallet_text(balance: &str, currency: i64) -> Option<String> {
+    // WalletBalance is an exact decimal amount (12.34), not
+    // minor units; display it as sent, never via f64 division.
+    if !wallet_is_positive(balance) {
         return None;
     }
     // Steam ECurrencyCode for the common cases; the foundation has
@@ -179,10 +203,9 @@ fn wallet_text(balance: i64, currency: i64) -> Option<String> {
         30 => Some("TWD"),
         _ => None,
     };
-    let amount = balance as f64 / 100.0;
     Some(match code {
-        Some(code) => format!("Wallet: {amount:.2} {code}"),
-        None => format!("Wallet: {amount:.2}"),
+        Some(code) => format!("Wallet: {balance} {code}"),
+        None => format!("Wallet: {balance}"),
     })
 }
 
@@ -199,7 +222,12 @@ fn GameTile(game: Game) -> impl IntoView {
     } else {
         label.clone()
     };
-    let header = game.header_image.clone();
+    // Mock mode is fully offline: no Steam CDN header images.
+    let header = if api::mock_mode() {
+        None
+    } else {
+        game.header_image.clone()
+    };
     let tile = view! {
         <div class="bot-game__background">
             {match header {
@@ -225,7 +253,7 @@ fn GameTile(game: Game) -> impl IntoView {
             <span class="bot-game__name">{label}</span>
         </div>
     };
-    if game.app_id != 0 {
+    if game.app_id != 0 && !api::mock_mode() {
         view! {
             <div class="bot-game" title=title>
                 <a href=format!("https://store.steampowered.com/app/{}/", game.app_id)
@@ -250,6 +278,7 @@ pub fn BotModal(name: String) -> impl IntoView {
         token_busy: RwSignal::new(false),
         pending_target: RwSignal::new(None),
         token: RwSignal::new(None),
+        token_expires_ms: RwSignal::new(0.0),
     };
     let name_store = state.name;
 
@@ -277,7 +306,7 @@ pub fn BotModal(name: String) -> impl IntoView {
             (
                 display_name(app, &bot),
                 bot.status_text(),
-                wallet_text(bot.wallet_balance, bot.wallet_currency),
+                wallet_text(&bot.wallet_balance, bot.wallet_currency),
                 bot.badge_text(),
                 bot.status().class(),
             )
@@ -329,21 +358,21 @@ pub fn BotModal(name: String) -> impl IntoView {
     let close = Callback::new(move |_| app.navigate(Route::Bots));
 
     view! {
-        <ui::Modal wide=false on_close=close>
+        <ui::Modal wide=false label=format!("Bot {name}") on_close=close>
             <div class="modal-form">
                 <div class=move || format!(
                         "bot-profile {}",
                         profile.get().map(|p| p.4).unwrap_or("status--offline"),
                     )>
                     {move || match steam_id.get() {
-                        Some(id) => view! {
+                        Some(id) if !api::mock_mode() => view! {
                             <a href=format!("https://steamcommunity.com/profiles/{id}")
                                 target="_blank" rel="noreferrer noopener"
                                 aria-label="Steam profile">
                                 <BotAvatar name=name_store.get_value() class="bot-profile__avatar"/>
                             </a>
                         }.into_any(),
-                        None => view! {
+                        _ => view! {
                             <BotAvatar name=name_store.get_value() class="bot-profile__avatar"/>
                         }.into_any(),
                     }}
@@ -489,19 +518,38 @@ pub fn BotModal(name: String) -> impl IntoView {
                                 {code}
                             </b>
                         </span>
-                        <span class="field__help">"Valid for a few seconds."</span>
+                        <span class="field__help">
+                            {move || {
+                                let left = ((state.token_expires_ms.get()
+                                    - app.now_ms.get())
+                                    / 1000.0)
+                                    .ceil()
+                                    .max(0.0) as i64;
+                                format!("Clears in {left}s — codes roll every 30s.")
+                            }}
+                        </span>
+                        <button type="button" class="button button--ghost button--small"
+                            on:click=move |_| state.token.set(None)>
+                            "Hide"
+                        </button>
                     </div>
                 })}
 
                 {move || farming.get().map(|(is_farming, games_count, seconds, cards)| {
-                    let (games_text, time_text, cards_text) = if is_farming {
+                    let (games_text, time_text, time_compact, cards_text) = if is_farming {
                         (
                             games_count.to_string(),
                             humanize_remaining(seconds, false),
+                            humanize_remaining(seconds, true),
                             cards.to_string(),
                         )
                     } else {
-                        ("-".to_string(), "-".to_string(), "-".to_string())
+                        (
+                            "-".to_string(),
+                            "-".to_string(),
+                            "-".to_string(),
+                            "-".to_string(),
+                        )
                     };
                     view! {
                         <div class="bot-farming-info">
@@ -511,7 +559,10 @@ pub fn BotModal(name: String) -> impl IntoView {
                             </span>
                             <span class="farming-info" title="time remaining">
                                 <span class="farming-info__icon">{ui::icon("clock")}</span>
-                                <p class="farming-info__value">{time_text}</p>
+                                <p class="farming-info__value">
+                                    <span class="time-remaining--desktop">{time_text}</span>
+                                    <span class="time-remaining--compact">{time_compact}</span>
+                                </p>
                             </span>
                             <span class="farming-info" title="cards remaining">
                                 <span class="farming-info__icon">{ui::icon("clone")}</span>
@@ -535,7 +586,7 @@ pub fn BotModal(name: String) -> impl IntoView {
                                     } else {
                                         game.name.clone()
                                     };
-                                    if game.app_id != 0 {
+                                    if game.app_id != 0 && !api::mock_mode() {
                                         view! {
                                             <a class="chip" target="_blank" rel="noreferrer noopener"
                                                 href=format!(

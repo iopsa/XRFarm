@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # --locked: CI must test exactly the committed Cargo.lock.
+      - run: cargo test --workspace --locked
+      # The production feature set (real Steam protocol) must also pass;
+      # the default build uses the fake client and can hide breakage.
+      - run: cargo test -p xrfarm --features steamkit --locked
+
+  panel:
+    name: Panel (WASM) check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: panel
+      # Compile-check only; the release workflow builds panel/dist with
+      # Trunk. The panel is a standalone crate (not a workspace member).
+      - run: cargo check --locked --target wasm32-unknown-unknown
+        working-directory: panel
+
+  scripts:
+    name: Shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck scripts/*.sh
+      - name: script tests (dummy dirs, no network)
+        run: scripts/test-scripts.sh

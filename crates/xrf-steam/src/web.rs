@@ -1038,6 +1038,9 @@ impl WebSession {
         let Some(response) = value.get("response") else {
             return Ok(None);
         };
+        if !response.is_object() {
+            return Err("Invalid response: missing response object.".into());
+        }
         let descriptions = collect_descriptions(response);
         Ok(response
             .get("trade_offer")
@@ -1060,15 +1063,7 @@ impl WebSession {
         if status != 200 {
             return Err(format!("AcceptTradeOffer failed with HTTP {status}"));
         }
-        let value: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| format!("Invalid response: {e}"))?;
-        if let Some(error) = value.get("strError").and_then(|v| v.as_str()) {
-            return Err(format!("Steam refused the trade accept: {error}"));
-        }
-        Ok(value
-            .get("needs_mobile_confirmation")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false))
+        parse_accept_trade_response(&body)
     }
 
     /// The app's currently-free purchase package, if any. The
@@ -1112,16 +1107,7 @@ impl WebSession {
         if status != 200 {
             return false;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
-            return false;
-        };
-        if value.get("error").is_some() {
-            return false;
-        }
-        match value.get("purchaseresultdetail").and_then(|d| d.as_u64()) {
-            Some(detail) => detail == 1,
-            None => true,
-        }
+        parse_add_free_license_response(&body)
     }
 
     /// ASF's `ArchiWebHandler.DeclineTradeOffer` (received offers).
@@ -1140,7 +1126,14 @@ impl WebSession {
 
     fn post_session_only(&self, url: &str) -> bool {
         let params = vec![("sessionid".to_owned(), self.inner.session_id.clone())];
-        matches!(self.post_form(url, &params), Ok((200, _)))
+        // HTTP 200 alone is not success: Steam reports refusals in
+        // the body (strError / success:false) with a 200, and
+        // trusting the status marked declined offers handled while
+        // they stayed active.
+        match self.post_form(url, &params) {
+            Ok((200, body)) => parse_session_only_response(&body),
+            _ => false,
+        }
     }
 
     /// Every page of the account's Steam Community inventory
@@ -1154,7 +1147,7 @@ impl WebSession {
     /// envelope deep-clone. Cursor/cap semantics unchanged.
     fn for_each_inventory_page(
         &self,
-        mut process: impl FnMut(serde_json::Value),
+        mut process: impl FnMut(serde_json::Value) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut start: Option<String> = None;
         for page in 0..40 {
@@ -1191,12 +1184,17 @@ impl WebSession {
             }
             let value: serde_json::Value =
                 serde_json::from_str(&body).map_err(|e| format!("Invalid response: {e}"))?;
+            // success:false (private inventory, expired session,
+            // rate limit page) used to parse as an empty inventory:
+            // loot saw nothing and neutrality checks decided on a
+            // phantom empty set. It is an error, never emptiness.
+            validate_inventory_page(&value)?;
             let more = value.get("more_items").and_then(|v| v.as_i64()) == Some(1);
             let next = value
                 .get("last_assetid")
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
-            process(value);
+            process(value)?;
             if !more {
                 return Ok(());
             }
@@ -1226,13 +1224,18 @@ impl WebSession {
             let descriptions = collect_descriptions_owned(&mut page);
             if let Some(assets) = take_array(&mut page, "assets") {
                 for asset in &assets {
-                    if let Some(item) =
+                    // A malformed asset is an error, not a silently
+                    // smaller inventory (trading neutrality and loot
+                    // decide on this list).
+                    let item =
                         trade_item_from_json(asset, owned_description_for(&descriptions, asset))
-                    {
-                        items.push(item);
-                    }
+                            .ok_or_else(|| {
+                                "Invalid inventory item in Steam response.".to_string()
+                            })?;
+                    items.push(item);
                 }
             }
+            Ok(())
         })?;
         Ok(items)
     }
@@ -1245,12 +1248,18 @@ impl WebSession {
                 for asset in &assets {
                     let description = owned_description_for(&descriptions, asset);
                     // Audit-8: an overflowing amount is invalid
-                    // data, not u32::MAX items.
-                    let Ok(amount) = u32::try_from(json_u64(asset.get("amount"))) else {
-                        continue;
-                    };
+                    // data, not u32::MAX items; a malformed asset
+                    // fails the fetch instead of vanishing from it.
+                    let amount = u32::try_from(json_u64(asset.get("amount")))
+                        .ok()
+                        .filter(|amount| *amount > 0)
+                        .ok_or_else(|| "Invalid inventory item in Steam response.".to_string())?;
+                    let asset_id = json_u64(asset.get("assetid"));
+                    if asset_id == 0 {
+                        return Err("Invalid inventory item in Steam response.".into());
+                    }
                     items.push(DetailedItem {
-                        asset_id: json_u64(asset.get("assetid")).to_string(),
+                        asset_id: asset_id.to_string(),
                         amount,
                         market_fee_app: description.and_then(|d| {
                             let raw = json_u64(d.get("market_fee_app"));
@@ -1270,6 +1279,7 @@ impl WebSession {
                     });
                 }
             }
+            Ok(())
         })?;
         Ok(items)
     }
@@ -1786,6 +1796,12 @@ pub struct TradeOfferData {
     pub escrow_end_date: u64,
     pub items_to_give: Vec<TradeItem>,
     pub items_to_receive: Vec<TradeItem>,
+    /// Any part of the offer failed strict parsing (a malformed
+    /// item, a non-array item list, a zero/wrapping partner, a
+    /// non-boolean is_our_offer). A malformed offer must never be
+    /// decided: dropping a malformed items_to_give entry made a
+    /// real exchange look like a donation and auto-accept it.
+    pub malformed: bool,
 }
 
 fn json_u64(value: Option<&serde_json::Value>) -> u64 {
@@ -1986,7 +2002,12 @@ fn trade_item_from_json(
     let app_id = u32::try_from(json_u64(asset.get("appid")))
         .ok()
         .filter(|id| *id != 0)?;
-    let amount = u32::try_from(json_u64(asset.get("amount"))).ok()?;
+    let amount = u32::try_from(json_u64(asset.get("amount")))
+        .ok()
+        .filter(|amount| *amount > 0)?;
+    if json_u64(asset.get("assetid")) == 0 || class_id == 0 {
+        return None;
+    }
     Some(TradeItem {
         app_id,
         context_id: json_u64(asset.get("contextid")),
@@ -2010,33 +2031,55 @@ fn trade_offer_from_json(
     offer: &serde_json::Value,
     descriptions: &DescriptionMap<'_>,
 ) -> TradeOfferData {
-    let items = |key: &str| -> Vec<TradeItem> {
-        offer
-            .get(key)
-            .and_then(|v| v.as_array())
-            .map(|list| {
-                list.iter()
-                    .filter_map(|a| trade_item_from_json(a, description_for(descriptions, a)))
-                    .collect()
-            })
-            .unwrap_or_default()
+    let mut malformed = !offer.is_object();
+    let mut items = |key: &str| -> Vec<TradeItem> {
+        match offer.get(key) {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(list)) => {
+                let mut parsed = Vec::with_capacity(list.len());
+                for asset in list {
+                    match trade_item_from_json(asset, description_for(descriptions, asset)) {
+                        Some(item) => parsed.push(item),
+                        None => malformed = true,
+                    }
+                }
+                parsed
+            }
+            Some(_) => {
+                malformed = true;
+                Vec::new()
+            }
+        }
     };
+    let items_to_give = items("items_to_give");
+    let items_to_receive = items("items_to_receive");
+    let id = json_u64(offer.get("tradeofferid"));
+    // Checked: a wrapping accountid could alias a trusted
+    // SteamID; overflow/zero resolves to 0 (nobody trusted).
+    let other_id = json_u64(offer.get("accountid_other"))
+        .checked_add(76_561_197_960_265_728)
+        .filter(|id| *id != 76_561_197_960_265_728)
+        .unwrap_or(0);
+    let is_our_offer = match offer.get("is_our_offer") {
+        None => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => {
+            malformed = true;
+            false
+        }
+    };
+    if id == 0 || other_id == 0 {
+        malformed = true;
+    }
     TradeOfferData {
-        id: json_u64(offer.get("tradeofferid")),
-        // Checked: a wrapping accountid could alias a trusted
-        // SteamID; overflow/zero resolves to 0 (nobody trusted).
-        other_id: json_u64(offer.get("accountid_other"))
-            .checked_add(76_561_197_960_265_728)
-            .filter(|id| *id != 76_561_197_960_265_728)
-            .unwrap_or(0),
+        id,
+        other_id,
         state: u32::try_from(json_u64(offer.get("trade_offer_state"))).unwrap_or(0),
-        is_our_offer: offer
-            .get("is_our_offer")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+        is_our_offer,
         escrow_end_date: json_u64(offer.get("escrow_end_date")),
-        items_to_give: items("items_to_give"),
-        items_to_receive: items("items_to_receive"),
+        items_to_give,
+        items_to_receive,
+        malformed,
     }
 }
 
@@ -2049,17 +2092,141 @@ pub fn parse_trade_offers(body: &str) -> Result<Vec<TradeOfferData>, String> {
         .as_object_mut()
         .and_then(|obj| obj.remove("response"))
         .unwrap_or(serde_json::Value::Null);
+    if !response.is_object() {
+        return Err("Invalid response: missing response object.".into());
+    }
+    if let Some(descriptions) = response.get("descriptions") {
+        if !descriptions.is_array() {
+            return Err("Invalid response: descriptions is not a list.".into());
+        }
+    }
     let descriptions = collect_descriptions(&response);
-    let offers = response
-        .get("trade_offers_received")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .map(|o| trade_offer_from_json(o, &descriptions))
-                .collect()
-        })
-        .unwrap_or_default();
+    let offers = match response.get("trade_offers_received") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(list)) => list
+            .iter()
+            .map(|o| trade_offer_from_json(o, &descriptions))
+            .collect(),
+        Some(_) => {
+            return Err("Invalid response: trade_offers_received is not a list.".into());
+        }
+    };
     Ok(offers)
+}
+
+/// Steam's `strError` refusal text, when present and meaningful.
+/// An empty string is not a refusal; a non-string value is a
+/// malformed response and counts as one.
+fn steam_str_error(value: &serde_json::Value) -> Option<String> {
+    match value.get("strError") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(error)) if error.trim().is_empty() => None,
+        Some(serde_json::Value::String(error)) => Some(error.clone()),
+        Some(_) => Some("malformed strError in Steam response".into()),
+    }
+}
+
+/// Parse a trade-accept response: Ok carries the mobile
+/// confirmation flag. A non-boolean flag is an error, never a
+/// silent "no confirmation needed" (the trade would sit
+/// unconfirmed while reported accepted).
+fn parse_accept_trade_response(body: &str) -> Result<bool, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid response: {e}"))?;
+    if !value.is_object() {
+        return Err("Invalid response: not an object.".into());
+    }
+    if let Some(error) = steam_str_error(&value) {
+        return Err(format!("Steam refused the trade accept: {error}"));
+    }
+    if value.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return Err("Steam refused the trade accept.".into());
+    }
+    match value.get("needs_mobile_confirmation") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err("Invalid response: needs_mobile_confirmation is not a boolean.".into()),
+    }
+}
+
+/// Parse a decline/cancel response body (HTTP 200 already
+/// established): only an explicit success shape counts.
+fn parse_session_only_response(body: &str) -> bool {
+    let body = body.trim();
+    if body.is_empty() {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    if !value.is_object() || steam_str_error(&value).is_some() {
+        return false;
+    }
+    match value.get("success") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(success)) => *success,
+        Some(serde_json::Value::Number(n)) => n.as_i64() == Some(1),
+        Some(_) => false,
+    }
+}
+
+/// Parse an addfreelicense response. The purchaseresultdetail,
+/// when present, must be Steam's Success value (1) in numeric
+/// form: a non-numeric detail used to fall through to success.
+fn parse_add_free_license_response(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    if let Some(list) = value.as_array() {
+        return list.is_empty();
+    }
+    if !value.is_object() {
+        return false;
+    }
+    match value.get("error") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(error)) if error.trim().is_empty() => {}
+        Some(_) => return false,
+    }
+    if value.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
+    match value.get("purchaseresultdetail") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
+        Some(serde_json::Value::String(text)) => text.trim().parse::<u64>() == Ok(1),
+        Some(_) => false,
+    }
+}
+
+/// Validate one inventory page envelope before its assets are
+/// read: an explicit failure is an error, and the asset /
+/// description lists must be lists when present.
+fn validate_inventory_page(value: &serde_json::Value) -> Result<(), String> {
+    if !value.is_object() {
+        return Err("Invalid inventory response: not an object.".into());
+    }
+    match value.get("success") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Bool(true)) => {}
+        Some(serde_json::Value::Number(n)) if n.as_i64() == Some(1) => {}
+        Some(_) => {
+            let message = value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or("Steam refused the inventory request.");
+            return Err(format!("Inventory fetch failed: {message}"));
+        }
+    }
+    for key in ["assets", "descriptions"] {
+        if let Some(list) = value.get(key) {
+            if !list.is_array() && !list.is_null() {
+                return Err(format!("Invalid inventory response: {key} is not a list."));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2330,12 +2497,72 @@ mod tests {
         let offer = &offers[0];
         assert_eq!(offer.other_id, 0);
         assert_eq!(offer.items_to_give.len(), 2, "overflow items dropped");
+        assert!(offer.malformed, "dropped items poison the offer");
         assert_eq!(offer.items_to_give[0].real_app_id, 730);
         assert_eq!(offer.items_to_give[0].asset_type, 5);
         assert!(offer.items_to_give[0].tradable);
         assert_eq!(offer.items_to_give[1].real_app_id, 440);
         assert_eq!(offer.items_to_give[1].asset_type, 4);
         assert!(!offer.items_to_give[1].tradable);
+    }
+
+    #[test]
+    fn malformed_trade_item_poisons_offer_not_donation() {
+        // A malformed items_to_give entry used to vanish, making
+        // an exchange look like a donation (auto-accept risk).
+        for give in [
+            r#"[{"appid":753,"contextid":"6","assetid":"0","classid":"100","amount":1}]"#,
+            r#"[{"appid":753,"contextid":"6","assetid":"1","classid":"100","amount":0}]"#,
+            r#"{"appid":753}"#,
+            r#"[42]"#,
+        ] {
+            let body = format!(
+                r#"{{"response":{{"trade_offers_received":[{{"tradeofferid":"9","accountid_other":22202,"trade_offer_state":2,"is_our_offer":false,"items_to_give":{give},"items_to_receive":[{{"appid":753,"contextid":"6","assetid":"2","classid":"200","amount":1}}]}}]}}}}"#
+            );
+            let offers = parse_trade_offers(&body).unwrap();
+            assert!(offers[0].malformed, "{give}");
+        }
+        // Malformed envelopes are errors, not empty offer lists.
+        assert!(parse_trade_offers(r#"{"response":[]}"#).is_err());
+        assert!(parse_trade_offers(r#"{"response":{"trade_offers_received":{}}}"#).is_err());
+        assert!(parse_trade_offers(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn steam_web_responses_are_not_trusted_on_status_alone() {
+        // Decline/cancel: strError / success:false under HTTP 200.
+        assert!(parse_session_only_response(r#"{"success":true}"#));
+        assert!(parse_session_only_response(""));
+        assert!(!parse_session_only_response(r#"{"strError":"nope"}"#));
+        assert!(!parse_session_only_response(r#"{"success":false}"#));
+        assert!(!parse_session_only_response("<html>login</html>"));
+        // Accept: non-boolean confirmation flag is an error.
+        assert_eq!(
+            parse_accept_trade_response(r#"{"needs_mobile_confirmation":true}"#),
+            Ok(true)
+        );
+        assert!(parse_accept_trade_response(r#"{"needs_mobile_confirmation":"yes"}"#).is_err());
+        assert!(parse_accept_trade_response(r#"{"strError":"refused"}"#).is_err());
+        assert_eq!(parse_accept_trade_response(r#"{"strError":""}"#), Ok(false));
+        // AddFreeLicense: non-numeric detail is not success.
+        assert!(parse_add_free_license_response("[]"));
+        assert!(parse_add_free_license_response(
+            r#"{"purchaseresultdetail":1}"#
+        ));
+        assert!(!parse_add_free_license_response(
+            r#"{"purchaseresultdetail":"success"}"#
+        ));
+        assert!(!parse_add_free_license_response(
+            r#"{"purchaseresultdetail":2}"#
+        ));
+        assert!(!parse_add_free_license_response(r#"{"success":false}"#));
+        // Inventory success:false is an error, not an empty page.
+        let page: serde_json::Value =
+            serde_json::from_str(r#"{"success":false,"error":"private"}"#).unwrap();
+        assert!(validate_inventory_page(&page).is_err());
+        let page: serde_json::Value =
+            serde_json::from_str(r#"{"success":1,"assets":[],"descriptions":[]}"#).unwrap();
+        assert!(validate_inventory_page(&page).is_ok());
     }
 
     #[test]

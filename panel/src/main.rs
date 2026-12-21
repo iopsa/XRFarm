@@ -26,8 +26,7 @@ fn query_param(key: &str) -> Option<String> {
 /// and duplicates like `?mock=0&mock=1` (first occurrence wins, and
 /// it is not `1`) do NOT enable mock mode.
 fn mock_requested() -> bool {
-    let Some(search) = web_sys::window().and_then(|w| w.location().search().ok())
-    else {
+    let Some(search) = web_sys::window().and_then(|w| w.location().search().ok()) else {
         return false;
     };
     for pair in search.trim_start_matches('?').split('&') {
@@ -235,76 +234,157 @@ fn App() -> impl IntoView {
                 return;
             }
             popstate_started.set_value(true);
-            let Some(window) = web_sys::window() else { return };
+            let Some(window) = web_sys::window() else {
+                return;
+            };
             let on_pop = Closure::wrap(Box::new(move |_: web_sys::Event| {
-                if let Some(path) =
-                    web_sys::window().and_then(|w| w.location().pathname().ok())
-                {
-                    app.route.set(Route::parse(&path));
+                if let Some(path) = web_sys::window().and_then(|w| w.location().pathname().ok()) {
+                    app.handle_popstate(&path);
                 }
             }) as Box<dyn FnMut(web_sys::Event)>);
-            let _ = window.add_event_listener_with_callback(
-                "popstate",
-                on_pop.as_ref().unchecked_ref(),
-            );
+            let _ = window
+                .add_event_listener_with_callback("popstate", on_pop.as_ref().unchecked_ref());
             on_pop.forget();
         });
     }
 
-    let page = move || {
-        let route = app.route.get();
-        let auth = app.auth.get();
-        match auth {
-            None => view! { <div class="content"><main class="main-container"><ui::Skeleton/></main></div> }.into_any(),
-            Some(AuthStatus::Authenticated) => match route {
-                Route::Bots => view! { <pages::bots::BotsPage/> }.into_any(),
-                Route::Bot(name) => view! {
-                    <pages::bots::BotsPage/>
-                    <pages::bot_modal::BotModal name=name/>
-                }.into_any(),
-                Route::BotConfig(name) => view! {
-                    <pages::bots::BotsPage/>
-                    <pages::bot_config::BotConfigPage name=name/>
-                }.into_any(),
-                Route::BotCreate => view! {
-                    <pages::bots::BotsPage/>
-                    <pages::bot_forms::CreateBot/>
-                }.into_any(),
-                Route::BotCopy(name) => view! {
-                    <pages::bots::BotsPage/>
-                    <pages::bot_forms::CopyBot name=name/>
-                }.into_any(),
-                Route::BotDelete(name) => view! {
-                    <pages::bots::BotsPage/>
-                    <pages::bot_forms::DeleteBot name=name/>
-                }.into_any(),
-                Route::BotInput(name, kind) => view! {
-                    <pages::bots::BotsPage/>
-                    <pages::bot_forms::BotInput name=name kind=kind/>
-                }.into_any(),
-                Route::BotBgr(name) => view! {
-                    <pages::bots::BotsPage/>
-                    <pages::bot_forms::BgrPage name=name/>
-                }.into_any(),
-                Route::Commands => view! { <pages::commands::CommandsPage/> }.into_any(),
-                Route::Log => view! { <pages::log::LogPage/> }.into_any(),
-                Route::Config => view! { <pages::config_page::ConfigPage/> }.into_any(),
-                Route::MassEditor => view! { <pages::mass::MassPage/> }.into_any(),
-                Route::Welcome => view! { <pages::setup::WelcomePage/> }.into_any(),
-                Route::Setup => view! { <pages::bots::BotsPage/> }.into_any(),
-            },
-            Some(_) => match route {
-                Route::Welcome => view! { <pages::setup::WelcomePage/> }.into_any(),
-                _ => view! { <pages::setup::SetupPage/> }.into_any(),
-            },
+    // Browser-level unsaved guard (tab close / reload).
+    {
+        let started = StoredValue::new(false);
+        Effect::new(move |_| {
+            if started.get_value() {
+                return;
+            }
+            started.set_value(true);
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let on_before_unload = Closure::wrap(Box::new(move |ev: web_sys::Event| {
+                if app.unsaved.get_untracked() {
+                    ev.prevent_default();
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>);
+            let _ = window.add_event_listener_with_callback(
+                "beforeunload",
+                on_before_unload.as_ref().unchecked_ref(),
+            );
+            on_before_unload.forget();
+        });
+    }
+
+    // Page kind memo: Bots and every bot overlay share one kind,
+    // so opening/closing a modal never remounts BotsPage (cards,
+    // avatars, count-ups and scroll stay put). The overlay itself
+    // is a separate subtree below.
+    #[derive(Clone, Copy, PartialEq)]
+    enum PageKind {
+        Loading,
+        Setup,
+        Welcome,
+        Bots,
+        Commands,
+        Log,
+        Config,
+        MassEditor,
+        PasswordEncrypt,
+        IpcHash,
+        NotFound,
+    }
+    let page_kind = Memo::new(move |_| match app.auth.get() {
+        None => PageKind::Loading,
+        Some(AuthStatus::Authenticated) => match app.route.get() {
+            Route::Commands => PageKind::Commands,
+            Route::Log => PageKind::Log,
+            Route::Config => PageKind::Config,
+            Route::MassEditor => PageKind::MassEditor,
+            Route::PasswordEncrypt => PageKind::PasswordEncrypt,
+            Route::IpcHash => PageKind::IpcHash,
+            Route::Welcome => PageKind::Welcome,
+            Route::NotFound(_) => PageKind::NotFound,
+            _ => PageKind::Bots,
+        },
+        Some(_) => match app.route.get() {
+            Route::Welcome => PageKind::Welcome,
+            _ => PageKind::Setup,
+        },
+    });
+    let page = move || match page_kind.get() {
+        PageKind::Loading => view! {
+            <div class="content"><main class="main-container"><ui::Skeleton/></main></div>
+        }
+        .into_any(),
+        PageKind::Setup => view! { <pages::setup::SetupPage/> }.into_any(),
+        PageKind::Welcome => view! { <pages::setup::WelcomePage/> }.into_any(),
+        PageKind::Bots => view! { <pages::bots::BotsPage/> }.into_any(),
+        PageKind::Commands => view! { <pages::commands::CommandsPage/> }.into_any(),
+        PageKind::Log => view! { <pages::log::LogPage/> }.into_any(),
+        PageKind::Config => view! { <pages::config_page::ConfigPage/> }.into_any(),
+        PageKind::MassEditor => view! { <pages::mass::MassPage/> }.into_any(),
+        PageKind::PasswordEncrypt => view! { <pages::tools::PasswordEncryptPage/> }.into_any(),
+        PageKind::IpcHash => view! { <pages::tools::IpcHashPage/> }.into_any(),
+        PageKind::NotFound => view! {
+            <div class="content">
+                <main class="main-container">
+                    <div class="page">
+                        <h1 class="page__title">"Page not found"</h1>
+                        <p class="page__subtitle">
+                            {move || match app.route.get() {
+                                Route::NotFound(path) => {
+                                    format!("There is no page at {path}.")
+                                }
+                                _ => "There is no page here.".to_string(),
+                            }}
+                        </p>
+                        <button type="button" class="button"
+                            on:click=move |_| app.navigate(Route::Bots)>
+                            "Go to Bots"
+                        </button>
+                    </div>
+                </main>
+            </div>
+        }
+        .into_any(),
+    };
+    let overlay = move || {
+        if !app.authenticated() {
+            return view! { <span></span> }.into_any();
+        }
+        match app.route.get() {
+            Route::Bot(name) => view! { <pages::bot_modal::BotModal name=name/> }.into_any(),
+            Route::BotConfig(name) => {
+                view! { <pages::bot_config::BotConfigPage name=name/> }.into_any()
+            }
+            Route::BotCreate => view! { <pages::bot_forms::CreateBot/> }.into_any(),
+            Route::BotCopy(name) => view! { <pages::bot_forms::CopyBot name=name/> }.into_any(),
+            Route::BotDelete(name) => view! { <pages::bot_forms::DeleteBot name=name/> }.into_any(),
+            Route::BotInput(name, kind) => {
+                view! { <pages::bot_forms::BotInput name=name kind=kind/> }.into_any()
+            }
+            Route::BotBgr(name) => view! { <pages::bot_forms::BgrPage name=name/> }.into_any(),
+            _ => view! { <span></span> }.into_any(),
         }
     };
 
     view! {
         <div class=move || if app.dark.get() { "app app--dark-mode" } else { "app" }
+            data-tooltips=move || {
+                let delay = app
+                    .setting("tooltipDelay", serde_json::json!(800))
+                    .as_i64()
+                    .unwrap_or(800);
+                if delay >= 600_000 { "hide" } else { "show" }
+            }
             style=move || {
                 let (r, g, b) = state::accent_rgb(&app.accent.get());
-                format!("--accent:{};--accent-rgb:{r},{g},{b}", app.accent.get())
+                let delay = app
+                    .setting("tooltipDelay", serde_json::json!(800))
+                    .as_i64()
+                    .unwrap_or(800)
+                    .clamp(0, 10_000);
+                format!(
+                    "--accent:{};--accent-rgb:{r},{g},{b};--tooltip-delay:{delay}ms",
+                    app.accent.get()
+                )
             }>
             <div class="dot-halo"></div>
             <div class="dot-glow"></div>
@@ -312,8 +392,10 @@ fn App() -> impl IntoView {
             <div class="edge-blur edge-blur--bottom"></div>
             {move || app.authenticated().then(|| view! { <ui::Header/> })}
             {page}
+            {overlay}
             {move || app.authenticated().then(|| view! { <ui::Footer/> })}
             <ui::Toasts/>
+            <ui::UnsavedGuard/>
         </div>
     }
 }

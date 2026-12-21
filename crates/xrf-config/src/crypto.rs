@@ -106,7 +106,7 @@ pub fn encrypt(method: ECryptoMethod, text: &str) -> Option<String> {
         // ASF returns the reference itself for these two on encrypt:
         // the stored value *is* the variable name / file path.
         e_crypto_method::ENVIRONMENT_VARIABLE | e_crypto_method::FILE => Some(text.to_owned()),
-        // ProtectedData is Windows-only in ASF (DPAPI); elsewhere null.
+        e_crypto_method::PROTECTED_DATA_FOR_CURRENT_USER => dpapi_protect(text),
         _ => None,
     }
 }
@@ -120,7 +120,112 @@ pub fn decrypt(method: ECryptoMethod, text: &str) -> Option<String> {
         e_crypto_method::FILE => crate::read_string_capped(std::path::Path::new(text), 64 * 1024)
             .ok()
             .map(|v| v.trim().to_owned()),
+        e_crypto_method::PROTECTED_DATA_FOR_CURRENT_USER => dpapi_unprotect(text),
         _ => None,
+    }
+}
+
+/// Windows DPAPI (ProtectedDataForCurrentUser): ASF stores the
+/// DPAPI blob base64-encoded, current-user scope. Off Windows
+/// this is `None`, exactly like ASF.
+#[cfg(windows)]
+fn dpapi_transform(input: &[u8], protect: bool) -> Option<Vec<u8>> {
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            description: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            description: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let input_blob = DataBlob {
+        cb_data: u32::try_from(input.len()).ok()?,
+        pb_data: input.as_ptr() as *mut u8,
+    };
+    let mut output_blob = DataBlob {
+        cb_data: 0,
+        pb_data: core::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        if protect {
+            CryptProtectData(
+                &input_blob,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output_blob,
+            )
+        } else {
+            CryptUnprotectData(
+                &input_blob,
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output_blob,
+            )
+        }
+    };
+    if ok == 0 || output_blob.pb_data.is_null() {
+        return None;
+    }
+    let out = unsafe {
+        std::slice::from_raw_parts(output_blob.pb_data, output_blob.cb_data as usize).to_vec()
+    };
+    unsafe {
+        LocalFree(output_blob.pb_data as *mut core::ffi::c_void);
+    }
+    Some(out)
+}
+
+fn dpapi_protect(text: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        dpapi_transform(text.as_bytes(), true).map(|blob| BASE64.encode(blob))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        None
+    }
+}
+
+fn dpapi_unprotect(text: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let blob = BASE64.decode(text).ok()?;
+        String::from_utf8(dpapi_transform(&blob, false)?).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        None
     }
 }
 
@@ -284,10 +389,7 @@ pub fn recover_parental_code(
     if password_hash.is_empty() || password_hash.len() > 255 {
         return None;
     }
-    type Slot = std::sync::Arc<(
-        Mutex<Option<Option<String>>>,
-        std::sync::Condvar,
-    )>;
+    type Slot = std::sync::Arc<(Mutex<Option<Option<String>>>, std::sync::Condvar)>;
     type Key = (Vec<u8>, Vec<u8>, EHashingMethod);
     static RECOVERIES: Mutex<Option<std::collections::HashMap<Key, Slot>>> = Mutex::new(None);
     let key: Key = (password_hash.to_vec(), salt.to_vec(), method);

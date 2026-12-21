@@ -1,0 +1,146 @@
+name: Release
+
+# Tag-driven release: push a vX.Y.Z tag (matching the workspace version in
+# Cargo.toml) and this builds backend + panel for each platform, packages
+# them with scripts/package-release.sh (MANIFEST + www provenance stamp +
+# SHA256SUMS inside every artifact), attests build provenance, and
+# publishes a GitHub Release with a combined SHA256SUMS.
+#
+# The panel is built once (it is platform-independent WASM) and reused by
+# every platform job, so all artifacts of a release carry the identical
+# www tree — check www_index_sha256 in each MANIFEST.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.3.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  panel:
+    name: Build panel (www)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: panel
+      - name: Install Trunk
+        run: cargo install trunk --locked
+      - name: Build panel
+        run: trunk build --release
+        working-directory: panel
+      - name: Bundle report (sizes + preload hints)
+        run: scripts/panel-bundle-report.sh panel/dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panel-dist
+          path: panel/dist
+          include-hidden-files: true
+          if-no-files-found: error
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: panel
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write # build provenance attestation
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            binary: target/release/xrfarm
+            format: tar.gz
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            binary: target/release/xrfarm
+            format: tar.gz
+          - name: windows-x64
+            os: windows-latest
+            binary: target/release/xrfarm.exe
+            format: zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Check tag matches Cargo.toml version
+        shell: bash
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          echo "tag=$tag version=$version"
+          [ "$tag" = "v$version" ] || { echo "tag $tag != v$version" >&2; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test backend (production feature set)
+        run: cargo test -p xrfarm --features steamkit --locked
+      - name: Build backend
+        run: cargo build --release --locked -p xrfarm --features steamkit
+      - uses: actions/download-artifact@v4
+        with:
+          name: panel-dist
+          path: panel/dist
+      - name: Package (provenance-stamped artifact)
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          scripts/package-release.sh \
+            --binary "${{ matrix.binary }}" \
+            --panel-dist panel/dist \
+            --out dist-release \
+            --name "XRFarm-$version-${{ matrix.name }}" \
+            --format "${{ matrix.format }}"
+          scripts/verify-release.sh "dist-release/XRFarm-$version-${{ matrix.name }}.${{ matrix.format }}"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist-release/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XRFarm-${{ matrix.name }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: XRFarm-*
+          path: artifacts
+          merge-multiple: true
+      - name: Combined checksums
+        working-directory: artifacts
+        run: |
+          ls -la
+          sha256sum XRFarm-*.tar.gz XRFarm-*.zip > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --title "XRFarm ${{ github.ref_name }}" \
+            --generate-notes \
+            artifacts/XRFarm-*.tar.gz artifacts/XRFarm-*.zip \
+            artifacts/SHA256SUMS

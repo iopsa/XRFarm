@@ -8,3 +8,4 @@ pub mod config_page;
 pub mod log;
 pub mod mass;
 pub mod setup;
+pub mod tools;

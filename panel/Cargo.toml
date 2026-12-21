@@ -26,7 +26,7 @@ web-sys = { version = "0.3", features = [
     "Request", "RequestInit", "RequestMode", "Response", "Headers",
     "AbortController", "AbortSignal", "WebSocket", "MessageEvent",
     "CloseEvent", "Blob", "Url", "HtmlAnchorElement", "Navigator",
-    "MediaQueryList", "DomRect", "ScrollBehavior", "ScrollIntoViewOptions",
+    "MediaQueryList", "DomRect", "NodeList", "DomTokenList", "Clipboard", "DomRectList", "ScrollBehavior", "ScrollIntoViewOptions",
 ] }
 
 [profile.release]

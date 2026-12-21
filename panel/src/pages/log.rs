@@ -150,6 +150,7 @@ enum Conn {
     Connected,
     Disconnected,
     AuthError,
+    Mock,
 }
 
 impl Conn {
@@ -159,6 +160,7 @@ impl Conn {
             Conn::Connected => "Live",
             Conn::Disconnected => "Disconnected — reconnecting…",
             Conn::AuthError => "Log connection rejected (authentication)",
+            Conn::Mock => "Mock mode — live log is offline",
         }
     }
     fn color(self) -> &'static str {
@@ -166,6 +168,7 @@ impl Conn {
             Conn::Connecting => "#f59e0b",
             Conn::Connected => "#22c55e",
             Conn::Disconnected | Conn::AuthError => "#ef4444",
+            Conn::Mock => "#f59e0b",
         }
     }
 }
@@ -333,6 +336,11 @@ fn handle_close(ctx: Ctx, shared: &Shared, generation: u64, code: u16) {
 }
 
 fn connect(ctx: Ctx, shared: &Shared) {
+    // Mock mode is truly offline: no WebSocket is ever opened.
+    if api::mock_mode() {
+        ctx.conn.set(Conn::Mock);
+        return;
+    }
     let generation = {
         let mut inner = shared.borrow_mut();
         if inner.destroyed {
@@ -538,7 +546,6 @@ fn start_heartbeat(ctx: Ctx, shared: &Shared, generation: u64, ws: &web_sys::Web
     inner.closures.push(Box::new(watchdog));
 }
 
-
 thread_local! {
     static CLEANUPS: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<std::cell::RefCell<WsInner>>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -601,7 +608,48 @@ pub fn LogPage() -> impl IntoView {
     let downloading = RwSignal::new(false);
     let levels = RwSignal::new(vec!["Info", "Warn", "Error", "Debug", "Other"]);
     let search = RwSignal::new(String::new());
+    let visible_count = RwSignal::new(400usize);
     let log_ref = NodeRef::<leptos::html::Div>::new();
+    let level_counts = Memo::new(move |_| {
+        ctx.lines.with(|list| {
+            let mut counts = [0usize; 5];
+            for entry in list {
+                let index = match level_category(&entry.level) {
+                    "Info" => 0,
+                    "Warn" => 1,
+                    "Error" => 2,
+                    "Debug" => 3,
+                    _ => 4,
+                };
+                counts[index] += 1;
+            }
+            counts
+        })
+    });
+    let filtered = Memo::new(move |_| {
+        let selected = levels.get();
+        let query = search.get().to_lowercase();
+        ctx.lines.with(|list| {
+            list.iter()
+                .filter(|entry| {
+                    selected.contains(&level_category(&entry.level))
+                        && (query.is_empty() || entry.raw.to_lowercase().contains(&query))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let layout_format = Memo::new(move |_| {
+        (
+            app.setting("logInformation", json!(13))
+                .as_i64()
+                .unwrap_or(13),
+            app.setting("logTimestamp", json!("timeOnlyEu"))
+                .as_str()
+                .unwrap_or("timeOnlyEu")
+                .to_string(),
+        )
+    });
 
     let page_count = move || {
         app.setting("previousAmount", json!(50))
@@ -614,7 +662,7 @@ pub fn LogPage() -> impl IntoView {
     // dedupes against live lines that arrived meanwhile; later
     // calls page backwards with lastAt.
     let load_previous: Rc<dyn Fn(bool)> = Rc::new(move |auto: bool| {
-        if loading.get_untracked() {
+        if api::mock_mode() || loading.get_untracked() {
             return;
         }
         let initialized = last_at.get_untracked();
@@ -631,7 +679,7 @@ pub fn LogPage() -> impl IntoView {
                 None => format!("nlog/file?count={count}"),
                 Some(at) => format!("nlog/file?count={count}&lastAt={at}"),
             };
-            match api::get(&path).await {
+            match api::get_with_timeout(&path, 30_000).await {
                 Ok(response) => {
                     let content: Vec<String> = response
                         .get("Content")
@@ -674,8 +722,21 @@ pub fn LogPage() -> impl IntoView {
         });
     });
 
-    connect(ctx, &shared);
-    load_previous(true);
+    if api::mock_mode() {
+        ctx.conn.set(Conn::Mock);
+        last_at.set(Some(0));
+        for line in [
+            "Mock mode: this log is fake and no connection was made.",
+            "Friday is farming Banishers: Ghosts of New Eden.",
+            "Tuesday is farming Yakuza Kiwami 3.",
+            "Main is occupied — playing Enlisted on your PC.",
+        ] {
+            ctx.append(line.to_string());
+        }
+    } else {
+        connect(ctx, &shared);
+        load_previous(true);
+    }
 
     {
         // on_cleanup closures must be Send; Rc<WsInner> is not.
@@ -717,35 +778,83 @@ pub fn LogPage() -> impl IntoView {
         if downloading.get_untracked() {
             return;
         }
+        if api::mock_mode() {
+            let text = ctx.lines.with_untracked(|list| {
+                list.iter()
+                    .map(|entry| entry.raw.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            save_text_file("xrfarm-mock.log", &text);
+            return;
+        }
         downloading.set(true);
         leptos::task::spawn_local(async move {
-            match api::get("nlog/file?count=500").await {
-                Ok(response) => {
-                    let content: Vec<String> = response
-                        .get("Content")
-                        .and_then(Value::as_array)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|item| item.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let total = response
-                        .get("TotalLines")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(content.len() as u64);
-                    let downloaded = content.len() as u64;
-                    save_text_file("xrfarm.log", &content.join("\n"));
-                    if total > downloaded {
-                        app.ok(format!(
-                            "Downloaded the latest {downloaded} of {total} log lines."
-                        ));
+            // Page backwards through the whole retained log
+            // (500-line pages) instead of only the latest page,
+            // capped so a huge buffer cannot wedge the tab.
+            const MAX_DOWNLOAD_LINES: usize = 10_000;
+            let mut pages: Vec<Vec<String>> = Vec::new();
+            let mut collected = 0usize;
+            let mut last_at: Option<u64> = None;
+            let mut total = 0u64;
+            let mut failure: Option<String> = None;
+            loop {
+                let path = match last_at {
+                    None => "nlog/file?count=500".to_string(),
+                    Some(at) => format!("nlog/file?count=500&lastAt={at}"),
+                };
+                match api::get_with_timeout(&path, 30_000).await {
+                    Ok(response) => {
+                        let content: Vec<String> = response
+                            .get("Content")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| item.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        total = response
+                            .get("TotalLines")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(total);
+                        let fetched = content.len() as u64;
+                        if fetched == 0 {
+                            break;
+                        }
+                        collected += content.len();
+                        let cursor = match last_at {
+                            None => total.saturating_sub(fetched),
+                            Some(at) => at.saturating_sub(fetched),
+                        };
+                        pages.push(content);
+                        if cursor == 0 || fetched < 500 || collected >= MAX_DOWNLOAD_LINES {
+                            break;
+                        }
+                        last_at = Some(cursor);
+                    }
+                    Err(err) => {
+                        failure = Some(err.message);
+                        break;
                     }
                 }
-                Err(err) => app.err(err.message),
             }
             downloading.set(false);
+            if pages.is_empty() {
+                app.err(failure.unwrap_or_else(|| "Log is empty.".to_string()));
+                return;
+            }
+            pages.reverse();
+            let lines: Vec<String> = pages.into_iter().flatten().collect();
+            save_text_file("xrfarm.log", &lines.join("\n"));
+            if failure.is_some() || (total as usize) > lines.len() {
+                app.ok(format!(
+                    "Downloaded {} log lines (the retained log may hold more).",
+                    lines.len()
+                ));
+            }
         });
     };
 
@@ -763,7 +872,9 @@ pub fn LogPage() -> impl IntoView {
                         <button type="button" class="button button--small button--ghost"
                             disabled=move || loading.get() || last_at.get() == Some(0)
                             on:click=move |_| load_button(false)>
-                            {move || if loading.get() {
+                            {move || if api::mock_mode() {
+                                view! { "Mock log" }.into_any()
+                            } else if loading.get() {
                                 view! { {ui::icon("spinner")} " Loading…" }.into_any()
                             } else if last_at.get() == Some(0) {
                                 view! { "Full log loaded" }.into_any()
@@ -813,6 +924,12 @@ pub fn LogPage() -> impl IntoView {
                                 on:click=move |_| {
                                     ctx.lines.set(Vec::new());
                                     ctx.new_count.set(0);
+                                    visible_count.set(400);
+                                    if !api::mock_mode() {
+                                        // Next Load previous fetches
+                                        // the newest page again.
+                                        last_at.set(None);
+                                    }
                                 }>
                                 "Clear view"
                             </button>
@@ -838,6 +955,7 @@ pub fn LogPage() -> impl IntoView {
                                     }
                                     aria-pressed=move || levels.get().contains(&level).to_string()
                                     on:click=move |_| {
+                                        visible_count.set(400);
                                         levels.update(|selected| {
                                             if let Some(pos) =
                                                 selected.iter().position(|item| *item == level)
@@ -850,13 +968,16 @@ pub fn LogPage() -> impl IntoView {
                                     }>
                                     {level}
                                     " "
-                                    {move || ctx.lines.with(|list| {
-                                        list.iter()
-                                            .filter(|entry| {
-                                                level_category(&entry.level) == level
-                                            })
-                                            .count()
-                                    })}
+                                    {move || {
+                                        let index = match level {
+                                            "Info" => 0,
+                                            "Warn" => 1,
+                                            "Error" => 2,
+                                            "Debug" => 3,
+                                            _ => 4,
+                                        };
+                                        level_counts.get()[index]
+                                    }}
                                 </button>
                             }
                         }).collect_view()}
@@ -868,6 +989,7 @@ pub fn LogPage() -> impl IntoView {
                                     if let Ok(element) =
                                         target.dyn_into::<web_sys::HtmlInputElement>()
                                     {
+                                        visible_count.set(400);
                                         search.set(element.value());
                                     }
                                 }
@@ -885,21 +1007,33 @@ pub fn LogPage() -> impl IntoView {
                                 }
                             }
                         }>
+                        {move || {
+                            let hidden = filtered
+                                .get()
+                                .len()
+                                .saturating_sub(visible_count.get());
+                            (hidden > 0).then(|| view! {
+                                <div style="margin-bottom:.6em">
+                                    <button type="button"
+                                        class="button button--small button--ghost"
+                                        on:click=move |_| {
+                                            visible_count.update(|count| *count += 400)
+                                        }>
+                                        {format!(
+                                            "Show earlier loaded lines ({hidden} hidden)"
+                                        )}
+                                    </button>
+                                </div>
+                            })
+                        }}
                         <For
                             each=move || {
-                                let selected = levels.get();
-                                let query = search.get().to_lowercase();
-                                ctx.lines.with(|list| {
-                                    list.iter()
-                                        .filter(|entry| {
-                                            selected.contains(
-                                                &level_category(&entry.level),
-                                            ) && (query.is_empty()
-                                                || entry.raw.to_lowercase().contains(&query))
-                                        })
-                                        .cloned()
-                                        .collect::<Vec<_>>()
-                                })
+                                // Render window: only the latest
+                                // visible_count filtered lines get
+                                // DOM nodes, however long the log.
+                                let all = filtered.get();
+                                let start = all.len().saturating_sub(visible_count.get());
+                                all[start..].to_vec()
                             }
                             key=|entry| entry.id
                             children=move |entry| {
@@ -915,18 +1049,8 @@ pub fn LogPage() -> impl IntoView {
                                             // logInformation is a layout
                                             // bitmask: time 1, process 2,
                                             // level 4, logger 8.
-                                            let layout = app
-                                                .setting("logInformation", json!(13))
-                                                .as_i64()
-                                                .unwrap_or(13);
-                                            let timestamp_format = app
-                                                .setting(
-                                                    "logTimestamp",
-                                                    json!("timeOnlyEu"),
-                                                )
-                                                .as_str()
-                                                .unwrap_or("timeOnlyEu")
-                                                .to_string();
+                                            let (layout, timestamp_format) =
+                                                layout_format.get();
                                             let mut parts: Vec<String> = Vec::new();
                                             if layout & 1 != 0 {
                                                 if let Some(time) = &entry.time {

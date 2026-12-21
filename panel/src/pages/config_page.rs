@@ -35,7 +35,7 @@ fn setting_defs() -> Vec<(&'static str, &'static str, Value)> {
             json!(true),
         ),
         ("timestamps", "settings:timestamps", json!(false)),
-        ("tooltipDelay", "settings:tooltip-delay", json!(0)),
+        ("tooltipDelay", "settings:tooltip-delay", json!(800)),
         (
             "orderDisabledBotsLast",
             "settings:orderDisabledBotsLast",
@@ -229,10 +229,47 @@ fn initial_ui_model(app: crate::state::AppState) -> Value {
                 // Only trust a stored value of the default's type.
                 std::mem::discriminant(value) == std::mem::discriminant(&default)
             })
-            .unwrap_or(default);
+            .unwrap_or_else(|| default.clone());
         if key == "defaultView" && matches!(value.as_str(), Some("xrf-config") | Some("ui-config"))
         {
             value = json!("config");
+        }
+        // Malformed stored values (unknown enum option) fall back
+        // to the default instead of being re-saved forever.
+        let valid = match key {
+            "defaultView" => matches!(
+                value.as_str(),
+                Some("bots" | "commands" | "log" | "config" | "mass-editor" | "_last-visited-page")
+            ),
+            "notificationPosition" => matches!(
+                value.as_str(),
+                Some(
+                    "leftTop"
+                        | "leftBottom"
+                        | "rightTop"
+                        | "rightBottom"
+                        | "centerTop"
+                        | "centerBottom"
+                )
+            ),
+            "tooltipDelay" => matches!(value.as_i64(), Some(0 | 800 | 600_000)),
+            "previousAmount" => matches!(value.as_i64(), Some(25 | 50 | 75 | 100)),
+            "logInformation" => value.as_i64().is_some_and(|n| (0..=15).contains(&n)),
+            "logTimestamp" => matches!(
+                value.as_str(),
+                Some(
+                    "timeOnlyEu"
+                        | "timeOnlyLocale"
+                        | "timeOnlyUs"
+                        | "timeDateEu"
+                        | "timeDateLocale"
+                        | "timeDateUs"
+                )
+            ),
+            _ => true,
+        };
+        if !valid {
+            value = default;
         }
         object.insert(key.to_string(), value);
     }
@@ -269,12 +306,6 @@ pub fn ConfigPage() -> impl IntoView {
     // UI settings section.
     let ui_model = RwSignal::new(initial_ui_model(app));
     let ui_snapshot = RwSignal::new(ui_model.get_untracked());
-    let display_categories = ui_model
-        .get_untracked()
-        .get("displayCategories")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-
     // IP bans section.
     let bans = RwSignal::new(Vec::<String>::new());
     let bans_loading = RwSignal::new(true);
@@ -285,29 +316,53 @@ pub fn ConfigPage() -> impl IntoView {
     let saving = RwSignal::new(false);
     let active_tab = RwSignal::new("config-section-xrf".to_string());
 
-    let dirty = move || {
+    let dirty_memo = Memo::new(move |_| {
         (xrf_loaded.get() && xrf_model.get() != xrf_snapshot.get())
             || ui_model.get() != ui_snapshot.get()
-    };
+    });
+    let dirty = move || dirty_memo.get();
+    Effect::new(move |_| app.set_unsaved(dirty_memo.get()));
+    on_cleanup(move || app.set_unsaved(false));
+    let display_categories_memo = Memo::new(move |_| {
+        ui_model
+            .get()
+            .get("displayCategories")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    });
 
+    let xrf_load_generation = StoredValue::new(0u64);
     Effect::new(move |_| {
         let _ = xrf_load_key.get();
+        let generation = xrf_load_generation.get_value() + 1;
+        xrf_load_generation.set_value(generation);
         xrf_loading.set(true);
         xrf_loaded.set(false);
         xrf_error.set(String::new());
         xrf_conflict.set(false);
         leptos::task::spawn_local(async move {
             let schema_result = load_schema(SchemaKind::Global).await;
-            let config_result = api::get("xrf").await;
+            let config_result = api::get_with_timeout("xrf", 30_000).await;
+            if xrf_load_generation.get_value() != generation {
+                return;
+            }
             match (schema_result, config_result) {
                 (Ok(mut fields), Ok(response)) => {
-                    let mut config = response
+                    // Malformed payload must not become an empty
+                    // model whose save overwrites the real config.
+                    let Some(mut config) = response
                         .get("GlobalConfig")
                         .filter(|config| config.is_object())
                         .cloned()
-                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    else {
+                        let message = "The XRF config response was malformed.".to_string();
+                        xrf_error.set(message.clone());
+                        app.err(message);
+                        xrf_loading.set(false);
+                        return;
+                    };
                     normalize_model(&mut config, &fields);
-                    if display_categories {
+                    if display_categories_memo.get_untracked() {
                         xrf_categories.set(global_categories());
                     } else {
                         fields.sort_by(|a, b| a.param_name.cmp(&b.param_name));
@@ -335,19 +390,18 @@ pub fn ConfigPage() -> impl IntoView {
     let refresh_bans = move || {
         bans_loading.set(true);
         leptos::task::spawn_local(async move {
-            match api::get("ipc/bans").await {
-                Ok(response) => {
-                    let list = response
-                        .as_array()
-                        .map(|items| {
+            match api::get_with_timeout("ipc/bans", 30_000).await {
+                Ok(response) => match response.as_array() {
+                    Some(items) if items.iter().all(|item| item.is_string()) => {
+                        bans.set(
                             items
                                 .iter()
                                 .filter_map(|item| item.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    bans.set(list);
-                }
+                                .collect(),
+                        );
+                    }
+                    _ => app.err("The IP ban list response was malformed."),
+                },
                 Err(err) => app.err(err.message),
             }
             bans_loading.set(false);
@@ -365,7 +419,7 @@ pub fn ConfigPage() -> impl IntoView {
                 Some(ip) => format!("ipc/bans/{}", api::encode(ip)),
                 None => "ipc/bans".to_string(),
             };
-            match api::del(&path).await {
+            match api::del_with_timeout(&path, 30_000).await {
                 Ok(_) => {
                     app.ok(match &ip {
                         Some(ip) => format!("Removed banned IP: {ip}"),
@@ -413,8 +467,30 @@ pub fn ConfigPage() -> impl IntoView {
         if saving.get_untracked() {
             return;
         }
-        // UI settings first (silent, local); the XRF save below may
-        // restart the app, which then also picks the UI settings up.
+        // Validate everything before applying anything: a bad
+        // XRF value must not leave UI settings half-saved behind
+        // an error toast.
+        let ui_errors = validate_model(&ui_model.get_untracked(), &ui_schema());
+        if !ui_errors.is_empty() {
+            app.err(format!(
+                "Some UI settings are invalid. ({})",
+                ui_errors.join("; ")
+            ));
+            return;
+        }
+        if xrf_loaded.get_untracked() {
+            let ours = xrf_model.get_untracked();
+            if ours != xrf_snapshot.get_untracked() {
+                let errors = validate_model(&ours, &xrf_schema.get_untracked());
+                if !errors.is_empty() {
+                    app.err(format!(
+                        "Some values are invalid. Fix the highlighted fields and try again. ({})",
+                        errors.join("; ")
+                    ));
+                    return;
+                }
+            }
+        }
         apply_ui_settings();
 
         if !xrf_loaded.get_untracked() {
@@ -429,15 +505,6 @@ pub fn ConfigPage() -> impl IntoView {
             app.ok("Settings saved!");
             return;
         }
-        let errors = validate_model(&ours, &xrf_schema.get_untracked());
-        if !errors.is_empty() {
-            app.err(format!(
-                "Some values are invalid. Fix the highlighted fields and try again. ({})",
-                errors.join("; ")
-            ));
-            return;
-        }
-
         saving.set(true);
         leptos::task::spawn_local(async move {
             let outcome = save_global(
@@ -451,7 +518,12 @@ pub fn ConfigPage() -> impl IntoView {
             .await;
             saving.set(false);
             match outcome {
-                GlobalOutcome::NoChanges => app.ok("Settings saved!"),
+                GlobalOutcome::NoChanges => {
+                    // Rebase so the dirty marker clears: the
+                    // server already holds exactly these values.
+                    xrf_snapshot.set(xrf_model.get_untracked());
+                    app.ok("Settings saved!");
+                }
                 GlobalOutcome::Conflict(fields) => {
                     app.err(format!(
                         "XRF config was changed elsewhere ({}). Reload it to see the current values; your XRF edits will be discarded. UI settings were saved.",
@@ -582,11 +654,16 @@ pub fn ConfigPage() -> impl IntoView {
                                 })}
                                 {move || {
                                     let _key = xrf_editor_key.get();
+                                    let categorized = display_categories_memo.get();
                                     view! {
                                         <ConfigEditor
                                             model=xrf_model
                                             schema=xrf_schema.get_untracked()
-                                            categories=xrf_categories.get_untracked()
+                                            categories=if categorized {
+                                                global_categories()
+                                            } else {
+                                                Vec::new()
+                                            }
                                             id_prefix="xrf"
                                             on_change=None
                                         />
@@ -798,17 +875,22 @@ pub fn ConfigPage() -> impl IntoView {
                             </div>
                         </div>
 
-                        <ConfigEditor
-                            model=ui_model
-                            schema=ui_schema()
-                            categories=if display_categories {
-                                ui_categories()
-                            } else {
-                                Vec::new()
+                        {move || {
+                            let categorized = display_categories_memo.get();
+                            view! {
+                                <ConfigEditor
+                                    model=ui_model
+                                    schema=ui_schema()
+                                    categories=if categorized {
+                                        ui_categories()
+                                    } else {
+                                        Vec::new()
+                                    }
+                                    id_prefix="ui"
+                                    on_change=None
+                                />
                             }
-                            id_prefix="ui"
-                            on_change=None
-                        />
+                        }}
                     </section>
                 </div>
             </main>
@@ -851,15 +933,19 @@ async fn save_global(
     schema: RwSignal<Vec<FieldSchema>>,
     editor_key: RwSignal<u64>,
 ) -> GlobalOutcome {
-    let current_response = match api::get("xrf").await {
+    let current_response = match api::get_with_timeout("xrf", 30_000).await {
         Ok(response) => response,
         Err(err) => return GlobalOutcome::Failed(err.message),
     };
-    let mut current = current_response
+    let Some(mut current) = current_response
         .get("GlobalConfig")
         .filter(|config| config.is_object())
         .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
+    else {
+        return GlobalOutcome::Failed(
+            "The XRF config response was malformed; nothing was saved.".to_string(),
+        );
+    };
     normalize_model(&mut current, &schema.get_untracked());
 
     if *ours == current {
@@ -912,7 +998,13 @@ async fn save_global(
         .filter(|password| Some(*password) != base.get("IPCPassword").and_then(Value::as_str))
         .map(str::to_string);
 
-    if let Err(err) = api::post("xrf", json!({ "globalConfig": posted })).await {
+    if let Err(err) = api::post_with_timeout(
+        "xrf",
+        json!({ "globalConfig": posted }),
+        api::ACTION_TIMEOUT_MS,
+    )
+    .await
+    {
         return GlobalOutcome::Failed(err.message);
     }
     let password_changed = new_password.is_some();

@@ -118,7 +118,17 @@ pub fn atomic_write(path: &std::path::Path, contents: &str) -> std::io::Result<(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_name = format!(".{file_name}.tmp.{}.{seq}.{nanos}", std::process::id());
+    // Unpredictable suffix: pid+counter+timestamp alone let a
+    // local attacker pre-create/symlink the expected temp name
+    // (create_new already refuses to follow it, but the save
+    // then fails — a cheap local DoS on config writes).
+    let random_suffix = crate::crypto::os_random_bytes(8)
+        .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .unwrap_or_else(|| format!("{nanos:x}"));
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{seq}.{random_suffix}",
+        std::process::id()
+    );
     let tmp = match dir {
         Some(dir) => dir.join(&tmp_name),
         None => std::path::PathBuf::from(&tmp_name),

@@ -22,6 +22,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("balance [<Bots>]", "Master", "Shows the Steam wallet balance of the bot's account."),
     ("bgr [<Bots>]", "Master", "Shows game keys that are waiting to be redeemed in the background."),
     ("bgrclear [<Bots>]", "Master", "Clears the list of game keys waiting to be redeemed in the background."),
+    ("encrypt <Method> <Text>", "Owner", "Encrypts text with a PasswordFormat method (PlainText, AES, ProtectedDataForCurrentUser, EnvironmentVariable or File), for a bot config's SteamPassword. See also the Password Encrypt page."),
+    ("hash <Method> <Text>", "Owner", "Hashes text with an IPCPasswordFormat method (PlainText, SCrypt or Pbkdf2), for the global config's IPCPassword. See also the IPC Hash page."),
     ("exit", "Owner", "Shuts XRFarm down. Only works from the server console, not from this panel or Steam chat."),
     ("help", "FamilySharing", "Shows the list of available commands."),
     ("farm [<Bots>]", "Master", "Shows which games the bot still has to farm for trading cards, and how many card drops are left."),
@@ -109,6 +111,25 @@ fn mask_command(command: &str) -> String {
     format!("{first} ••••••")
 }
 
+/// UTF-16 code-unit length (what DOM selection APIs count).
+fn utf16_len(text: &str) -> u32 {
+    text.chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+/// Byte index for a UTF-16 code-unit offset. Treating the DOM
+/// offset as a char index breaks Ctrl+U/K after non-BMP text
+/// (emoji are 2 UTF-16 units but 1 char).
+fn utf16_offset_to_byte(text: &str, offset: usize) -> usize {
+    let mut units = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if units >= offset {
+            return byte;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+
 fn all_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = COMMANDS
         .iter()
@@ -185,6 +206,10 @@ pub fn CommandsPage() -> impl IntoView {
     let history_index = RwSignal::new(-1i32);
     let draft = RwSignal::new(String::new());
     let search = RwSignal::new(String::new());
+    let busy_count = RwSignal::new(0usize);
+    let queue: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<String>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+    let queue_running = std::rc::Rc::new(std::cell::Cell::new(false));
     let last_tab_ms = StoredValue::new(0.0f64);
     let input_ref = NodeRef::<leptos::html::Input>::new();
     let output_ref = NodeRef::<leptos::html::Div>::new();
@@ -227,84 +252,112 @@ pub fn CommandsPage() -> impl IntoView {
         id
     };
 
-    let execute = move |raw: String| {
+    let execute: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |raw: String| {
         let command = raw.trim().to_string();
         if command.is_empty() {
             return;
         }
-        history_index.set(-1);
-        if !is_sensitive(&command) {
-            history.update(|list| {
-                if list.first() != Some(&command) {
-                    list.insert(0, command.clone());
-                    list.truncate(20);
-                }
-            });
+        // Sequential queue: commands run one at a time in the
+        // order typed, so responses never interleave or land
+        // out of order, and busy state is visible.
+        queue.borrow_mut().push_back(command);
+        busy_count.update(|count| *count += 1);
+        if queue_running.get() {
+            return;
         }
-        push_line(true, mask_command(&command));
-        let response_id = push_line(false, "…".to_string());
-        let finish = move |text: String| {
-            lines.update(|list| {
-                if let Some(line) = list.iter_mut().find(|line| line.id == response_id) {
-                    line.text = text.trim().to_string();
-                    line.time = now_time();
+        queue_running.set(true);
+        let queue = queue.clone();
+        let queue_running = queue_running.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            loop {
+                let Some(command) = queue.borrow_mut().pop_front() else {
+                    break;
+                };
+                // History/echo at run time, so terminal order
+                // matches execution order.
+                history_index.set(-1);
+                if !is_sensitive(&command) {
+                    history.update(|list| {
+                        if list.first() != Some(&command) {
+                            list.insert(0, command.clone());
+                            list.truncate(20);
+                        }
+                    });
                 }
-            });
-        };
+                push_line(true, mask_command(&command));
+                let response_id = push_line(false, "…".to_string());
+                let finish = move |text: String| {
+                    lines.update(|list| {
+                        if let Some(line) = list.iter_mut().find(|line| line.id == response_id) {
+                            line.text = text.trim().to_string();
+                            line.time = now_time();
+                        }
+                    });
+                };
 
-        let mut parts = command.split_whitespace();
-        let name = parts.next().unwrap_or_default().to_lowercase();
-        match name.as_str() {
-            "commands" => {
-                let server: Vec<&str> = COMMANDS
-                    .iter()
-                    .map(|(command, _, _)| command.split_whitespace().next().unwrap_or_default())
-                    .collect();
-                let ui: Vec<&str> = UI_COMMANDS
-                    .iter()
-                    .map(|(command, _)| command.split_whitespace().next().unwrap_or_default())
-                    .collect();
-                finish(format!(
-                    "Available XRF commands: {}\n\nAvailable UI commands: {}",
-                    server.join(", "),
-                    ui.join(", ")
-                ));
-            }
-            "help" => match parts.next() {
-                Some(topic) => {
-                    let found = COMMANDS
-                        .iter()
-                        .find(|(command, _, _)| command.split_whitespace().next() == Some(topic))
-                        .map(|(_, _, description)| description.to_string())
-                        .or_else(|| {
-                            UI_COMMANDS
+                let mut parts = command.split_whitespace();
+                let name = parts
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start_matches('!')
+                    .to_lowercase();
+                match name.as_str() {
+                    "commands" => {
+                        let server: Vec<&str> = COMMANDS
+                            .iter()
+                            .map(|(command, _, _)| {
+                                command.split_whitespace().next().unwrap_or_default()
+                            })
+                            .collect();
+                        let ui: Vec<&str> = UI_COMMANDS
+                            .iter()
+                            .map(|(command, _)| {
+                                command.split_whitespace().next().unwrap_or_default()
+                            })
+                            .collect();
+                        finish(format!(
+                            "Available XRF commands: {}\n\nAvailable UI commands: {}",
+                            server.join(", "),
+                            ui.join(", ")
+                        ));
+                    }
+                    "help" => match parts.next() {
+                        Some(topic) => {
+                            let topic = topic.trim_start_matches('!').to_lowercase();
+                            let topic = topic.as_str();
+                            let found = COMMANDS
                                 .iter()
-                                .find(|(command, _)| {
+                                .find(|(command, _, _)| {
                                     command.split_whitespace().next() == Some(topic)
                                 })
-                                .map(|(_, description)| description.to_string())
-                        });
-                    finish(found.unwrap_or_else(|| {
+                                .map(|(_, _, description)| description.to_string())
+                                .or_else(|| {
+                                    UI_COMMANDS
+                                        .iter()
+                                        .find(|(command, _)| {
+                                            command.split_whitespace().next() == Some(topic)
+                                        })
+                                        .map(|(_, description)| description.to_string())
+                                });
+                            finish(found.unwrap_or_else(|| {
                         format!("No help available for '{topic}'. Type 'commands' for the list.")
                     }));
-                }
-                None => finish(
-                    "Type 'commands' for the list of available commands, \
+                        }
+                        None => finish(
+                            "Type 'commands' for the list of available commands, \
                      or 'help <command>' for a short description of one command. \
                      <Bots> is a bot name, or XRF for all bots at once."
-                        .to_string(),
-                ),
-            },
-            "clear" => {
-                lines.set(Vec::new());
-            }
-            "clearhistory" => {
-                history.set(Vec::new());
-                finish("Terminal history has been cleared.".to_string());
-            }
-            _ => {
-                wasm_bindgen_futures::spawn_local(async move {
-                    match api::command(&command).await {
+                                .to_string(),
+                        ),
+                    },
+                    "clear" => {
+                        lines.set(Vec::new());
+                    }
+                    "clearhistory" => {
+                        history.set(Vec::new());
+                        finish("Terminal history has been cleared.".to_string());
+                    }
+                    _ => match api::command(&command).await {
                         Ok(Value::String(text)) => finish(text),
                         Ok(Value::Null) => finish(String::new()),
                         Ok(other) => finish(
@@ -312,17 +365,24 @@ pub fn CommandsPage() -> impl IntoView {
                                 .unwrap_or_else(|_| other.to_string()),
                         ),
                         Err(err) => finish(format!("Error: {}", err.message)),
-                    }
-                });
+                    },
+                }
+                busy_count.update(|count| *count = count.saturating_sub(1));
             }
-        }
-    };
+            queue_running.set(false);
+        });
+    });
 
-    let submit = move || {
-        let command = input.get_untracked();
-        input.set(String::new());
-        execute(command);
-    };
+    let submit: std::rc::Rc<dyn Fn()> = std::rc::Rc::new({
+        let execute = execute.clone();
+        move || {
+            let command = input.get_untracked();
+            input.set(String::new());
+            execute(command);
+        }
+    });
+    let submit_click = submit.clone();
+    let submit_key = submit.clone();
 
     // Tab completion: command names first, then parameter values
     // (bot names/groups, help topics, modes, input types, privacy
@@ -446,7 +506,7 @@ pub fn CommandsPage() -> impl IntoView {
             input.set(draft.get_untracked());
         }
         if let Some(element) = input_ref.get() {
-            let len = input.get_untracked().len() as u32;
+            let len = utf16_len(&input.get_untracked());
             let _ = element.set_selection_range(len, len);
         }
     };
@@ -461,9 +521,12 @@ pub fn CommandsPage() -> impl IntoView {
                     .find(['>', ']'])
                     .map(|pos| start + pos + 1)
                     .unwrap_or(template.len());
-                let _ = element.set_selection_range(start as u32, end as u32);
+                let _ = element.set_selection_range(
+                    utf16_len(&template[..start]),
+                    utf16_len(&template[..end]),
+                );
             } else {
-                let len = template.len() as u32;
+                let len = utf16_len(template);
                 let _ = element.set_selection_range(len, len);
             }
         }
@@ -471,6 +534,23 @@ pub fn CommandsPage() -> impl IntoView {
             element.scroll_into_view();
         }
     };
+
+    // Keyed grid: searching re-diffs indices instead of
+    // remounting every command card per keystroke.
+    let filtered = Memo::new(move |_| {
+        let query = search.get().to_lowercase();
+        COMMANDS
+            .iter()
+            .enumerate()
+            .filter(|(_, (command, access, description))| {
+                query.is_empty()
+                    || command.to_lowercase().contains(&query)
+                    || access.to_lowercase().contains(&query)
+                    || description.to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+    });
 
     view! {
         <div class="content">
@@ -506,11 +586,16 @@ pub fn CommandsPage() -> impl IntoView {
                                 }/>
                         </div>
                         <div class="terminal__input">
+                            {move || (busy_count.get() > 0).then(|| view! {
+                                <span role="status" style="font-size:.85em">
+                                    {format!("Running… ({} queued)", busy_count.get())}
+                                </span>
+                            })}
                             <span title="Click here to send your command"
                                 style="cursor:pointer"
                                 on:click=move |ev| {
                                     ev.stop_propagation();
-                                    submit();
+                                    submit_click();
                                 }>{">"}</span>
                             <input node_ref=input_ref type="text" spellcheck="false"
                                 enterkeyhint="enter" aria-label="Console"
@@ -527,7 +612,7 @@ pub fn CommandsPage() -> impl IntoView {
                                 }
                                 on:keydown=move |ev: web_sys::KeyboardEvent| {
                                     match ev.key().as_str() {
-                                        "Enter" => submit(),
+                                        "Enter" => submit_key(),
                                         "Tab" => {
                                             ev.prevent_default();
                                             autocomplete();
@@ -550,6 +635,46 @@ pub fn CommandsPage() -> impl IntoView {
                                                 let _ = element.set_selection_range(0, 0);
                                             }
                                         }
+                                        "e" | "E" if ev.ctrl_key() => {
+                                            ev.prevent_default();
+                                            if let Some(element) = input_ref.get() {
+                                                let len =
+                                                    utf16_len(&input.get_untracked());
+                                                let _ = element
+                                                    .set_selection_range(len, len);
+                                            }
+                                        }
+                                        "w" | "W" if ev.ctrl_key() => {
+                                            ev.prevent_default();
+                                            if let Some(element) = input_ref.get() {
+                                                let pos = element
+                                                    .selection_start()
+                                                    .ok()
+                                                    .flatten()
+                                                    .unwrap_or(0)
+                                                    as usize;
+                                                let value = input.get_untracked();
+                                                let cut =
+                                                    utf16_offset_to_byte(&value, pos);
+                                                let head = value[..cut]
+                                                    .trim_end_matches(' ');
+                                                let word_start = head
+                                                    .rfind(' ')
+                                                    .map(|i| i + 1)
+                                                    .unwrap_or(0);
+                                                let next = format!(
+                                                    "{}{}",
+                                                    &value[..word_start],
+                                                    &value[cut..]
+                                                );
+                                                input.set(next);
+                                                let caret = utf16_len(
+                                                    &value[..word_start],
+                                                );
+                                                let _ = element
+                                                    .set_selection_range(caret, caret);
+                                            }
+                                        }
                                         "u" | "U" if ev.ctrl_key() => {
                                             ev.prevent_default();
                                             if let Some(element) = input_ref.get() {
@@ -560,11 +685,8 @@ pub fn CommandsPage() -> impl IntoView {
                                                     .unwrap_or(0)
                                                     as usize;
                                                 let value = input.get_untracked();
-                                                let cut = value
-                                                    .char_indices()
-                                                    .nth(pos)
-                                                    .map(|(i, _)| i)
-                                                    .unwrap_or(value.len());
+                                                let cut =
+                                                    utf16_offset_to_byte(&value, pos);
                                                 input.set(value[cut..].to_string());
                                                 let _ = element.set_selection_range(0, 0);
                                             }
@@ -579,11 +701,8 @@ pub fn CommandsPage() -> impl IntoView {
                                                     .unwrap_or(0)
                                                     as usize;
                                                 let value = input.get_untracked();
-                                                let cut = value
-                                                    .char_indices()
-                                                    .nth(pos)
-                                                    .map(|(i, _)| i)
-                                                    .unwrap_or(value.len());
+                                                let cut =
+                                                    utf16_offset_to_byte(&value, pos);
                                                 input.set(value[..cut].to_string());
                                             }
                                         }
@@ -596,19 +715,7 @@ pub fn CommandsPage() -> impl IntoView {
                     <div style="display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin-top:1.4rem">
                         <h2 style="font-size:1.15rem;margin:0">"Commands"</h2>
                         <span style="color:var(--color-text-secondary);font-size:.9em">
-                            {move || {
-                                let query = search.get().to_lowercase();
-                                let count = COMMANDS
-                                    .iter()
-                                    .filter(|(command, access, description)| {
-                                        query.is_empty()
-                                            || command.to_lowercase().contains(&query)
-                                            || access.to_lowercase().contains(&query)
-                                            || description.to_lowercase().contains(&query)
-                                    })
-                                    .count();
-                                format!("{count} of {}", COMMANDS.len())
-                            }}
+                            {move || format!("{} of {}", filtered.get().len(), COMMANDS.len())}
                         </span>
                         <input class="search" type="search" placeholder="Search commands…"
                             aria-label="Search commands" style="margin-left:auto"
@@ -624,46 +731,52 @@ pub fn CommandsPage() -> impl IntoView {
                             }/>
                     </div>
                     <div class="commands-list">
-                        {move || {
-                            let query = search.get().to_lowercase();
-                            COMMANDS
-                                .iter()
-                                .filter(|(command, access, description)| {
-                                    query.is_empty()
-                                        || command.to_lowercase().contains(&query)
-                                        || access.to_lowercase().contains(&query)
-                                        || description.to_lowercase().contains(&query)
-                                })
-                                .map(|(command, access, description)| {
-                                    let template = *command;
-                                    view! {
-                                        <button type="button" class="command-card"
-                                            on:click=move |_| fill_input(template)>
-                                            <div style="display:flex;justify-content:space-between;gap:.6em;align-items:baseline">
-                                                <span class="command-card__name">{*command}</span>
-                                                <span class="command-card__access">{*access}</span>
-                                            </div>
-                                            <p class="command-card__desc">{*description}</p>
-                                        </button>
-                                    }
-                                })
-                                .collect_view()
-                        }}
+                        <For each=move || filtered.get() key=|index| *index
+                            children=move |index| {
+                                let (command, access, description) = COMMANDS[index];
+                                view! {
+                                    <button type="button" class="command-card"
+                                        on:click=move |_| fill_input(command)>
+                                        <div style="display:flex;justify-content:space-between;gap:.6em;align-items:baseline">
+                                            <span class="command-card__name">{command}</span>
+                                            <span class="command-card__access">{access}</span>
+                                        </div>
+                                        <p class="command-card__desc">{description}</p>
+                                    </button>
+                                }
+                            }/>
                     </div>
-                    {move || {
-                        let query = search.get().to_lowercase();
-                        let any = COMMANDS.iter().any(|(command, access, description)| {
-                            query.is_empty()
-                                || command.to_lowercase().contains(&query)
-                                || access.to_lowercase().contains(&query)
-                                || description.to_lowercase().contains(&query)
-                        });
-                        (!any).then(|| view! {
-                            <p class="empty-note">"No command matches your search."</p>
-                        })
-                    }}
+                    {move || filtered.get().is_empty().then(|| view! {
+                        <p class="empty-note">"No command matches your search."</p>
+                    })}
                 </div>
             </main>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_masking() {
+        assert_eq!(
+            mask_command("input Friday SteamGuard 12345"),
+            "input ••••••"
+        );
+        assert_eq!(mask_command("!redeem Friday AAAAA-BBBBB"), "!redeem ••••••");
+        assert_eq!(mask_command("encrypt AES secret"), "encrypt ••••••");
+        assert_eq!(mask_command("status Friday"), "status Friday");
+        assert!(COMMANDS.iter().any(|(c, _, _)| c.starts_with("encrypt ")));
+        assert!(COMMANDS.iter().any(|(c, _, _)| c.starts_with("hash ")));
+    }
+
+    #[test]
+    fn utf16_offsets_non_bmp() {
+        let text = "a\u{1F600}b";
+        assert_eq!(utf16_len(text), 4);
+        assert_eq!(utf16_offset_to_byte(text, 3), 5);
+        assert_eq!(&text[utf16_offset_to_byte(text, 3)..], "b");
     }
 }

@@ -1,0 +1,32 @@
+name: Dependency audit
+
+# cargo-audit against the RustSec advisory database, for both lockfiles
+# (backend workspace and the standalone panel crate). Runs weekly so new
+# advisories surface even without code changes, and whenever a lockfile
+# changes. A finding fails the job; triage in docs/operations.md.
+on:
+  schedule:
+    - cron: "17 5 * * 1" # Mondays 05:17 UTC
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - panel/Cargo.lock
+      - .github/workflows/audit.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit backend workspace
+        run: cargo audit
+      - name: Audit panel crate
+        run: cargo audit --file panel/Cargo.lock
