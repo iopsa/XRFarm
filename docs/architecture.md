@@ -8,7 +8,7 @@ specification; no ASF code is copied.
 ## Layout
 
 ```
-app/xrfarm/        binary entry point, bot lifecycle, farming loop
+app/        binary entry point, bot lifecycle, farming loop
 crates/xrf-core/   farming, trading, card/badge logic
 crates/xrf-config/ config and database JSON (ASF-compatible shapes)
 crates/xrf-commands/ command parsing and dispatch
@@ -40,3 +40,28 @@ run the test suite.
   with restrictive permissions and must never be logged.
 - The panel is served with a strict CSP; the only relaxation is
   `'wasm-unsafe-eval'`, required for WebAssembly compilation.
+
+## Panel notes
+
+The panel (`panel/`, Leptos compiled to WebAssembly) is deliberately not a
+member of the backend Cargo workspace, so backend builds never pull in the
+WASM toolchain. Build it with `trunk build --release` in `panel/`; the
+resulting `panel/dist/` is a static site. The backend serves `$XRF_WWW_DIR`
+if set, else `www/` next to the executable, else `./www` — the first one
+containing an `index.html` wins. Extensionless paths fall back to
+`index.html` (SPA routing); unknown `/Api/*` paths stay JSON 404. Static
+files are public by design; the panel prompts for the IPC password when the
+API answers 401. For design work, `?mock=1` seeds fake data (polling
+disabled) and `?theme=light`/`?theme=dark` forces a theme.
+
+Known panel gaps: the password-encrypt and IPC-password-hash detour pages
+are not implemented yet; Mass Editor enum fields render as numeric inputs
+without schema option labels and apply runs sequentially; the panel is
+English-only and has no automated UI tests yet.
+
+Serving notes: `.wasm` must be served as `application/wasm`, and the CSP
+`script-src` includes `'wasm-unsafe-eval'` (WASM compilation only, not
+JavaScript `eval()`). Hashed Trunk bundles are cached immutably;
+`index.html` revalidates every load. The backend serves static files
+uncompressed, so a reverse proxy should gzip/brotli `application/wasm` if
+first-load time matters.

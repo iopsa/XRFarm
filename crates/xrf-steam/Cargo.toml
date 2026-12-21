@@ -13,9 +13,9 @@ steamkit = ["dep:xrf-protocol", "dep:xrf-protocol-protos", "dep:tokio", "dep:asy
 xrf-config = { path = "../xrf-config" }
 xrf-protocol = { path = "../protocol", optional = true }
 xrf-protocol-protos = { path = "../protocol-protos", optional = true, default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
-async-trait = { version = "0.1", optional = true }
-tokio-util = { version = "0.7", optional = true }
-prost = { version = "0.14", optional = true }
-ureq = { version = "3", features = ["rustls"] }
-serde_json = "1"
+tokio = { workspace = true, features = ["rt-multi-thread", "time"], optional = true }
+async-trait = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+ureq = { workspace = true }
+serde_json = { workspace = true }

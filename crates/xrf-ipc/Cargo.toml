@@ -8,7 +8,7 @@ license.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 axum = { version = "0.8", features = ["ws"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
-ureq = { version = "3", features = ["rustls"] }
+ureq = { workspace = true }
 xrf-config = { path = "../xrf-config" }

@@ -1,4 +1,6 @@
-#![doc = include_str!("../README.md")]
+//! Steam protobuf message and enum types used by XRFarm, generated
+//! with prost from Valve's `.proto` files, based on steamkit-rs-protos
+//! v1.1.1; see the repository README for provenance and license credits.
 
 #[cfg(feature = "csgo")]
 pub mod csgo {

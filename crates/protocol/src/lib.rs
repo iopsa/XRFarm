@@ -1,4 +1,6 @@
-#![doc = include_str!("../README.md")]
+//! Steam network protocol implementation used by XRFarm, based on
+//! steamkit-rs v1.1.1 (itself a Rust port of SteamKit2); see the
+//! repository README for provenance and license credits.
 //!
 //! # Modules
 //!
