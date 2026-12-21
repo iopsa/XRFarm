@@ -6244,6 +6244,16 @@ static BOT_NAME_LOCKS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+/// Config-dir JSON stems that are app files, never bots: the
+/// global config, the app-name cache, and the legacy panel
+/// settings file (storage.json — BotConfig is all-defaults serde,
+/// so it otherwise loads as a phantom disabled "storage" bot).
+fn is_reserved_config_stem(stem: &str) -> bool {
+    stem.eq_ignore_ascii_case("XRF")
+        || stem.eq_ignore_ascii_case("AppID")
+        || stem.eq_ignore_ascii_case("storage")
+}
+
 /// Bot names become a panel route segment (/bot/:bot), a
 /// comma-joined API path segment, a command target and a config
 /// file name (<name>.json). Reserve anything that breaks one of
@@ -6265,7 +6275,7 @@ fn valid_bot_name_inner(name: &str, allow_route_chars: bool) -> bool {
     if name.is_empty() || name.len() > 64 || name.trim() != name {
         return false;
     }
-    if name.eq_ignore_ascii_case("XRF") || name.eq_ignore_ascii_case("new") {
+    if is_reserved_config_stem(name) || name.eq_ignore_ascii_case("new") {
         return false;
     }
     // Windows-reserved device names (minor): <name>.json for a bot
@@ -6374,8 +6384,7 @@ fn duplicate_steam_login_owner(config_dir: &Path, self_name: &str, login: &str) 
             continue;
         };
         if stem.eq_ignore_ascii_case(self_name)
-            || stem.eq_ignore_ascii_case("XRF")
-            || stem.eq_ignore_ascii_case("AppID")
+            || is_reserved_config_stem(stem)
             || stem.ends_with(".tokens")
         {
             continue;
@@ -6513,10 +6522,7 @@ fn stored_bot_config_by_login(config_dir: &Path, login: &str) -> Option<xrf_conf
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if stem.eq_ignore_ascii_case("XRF")
-            || stem.eq_ignore_ascii_case("AppID")
-            || stem.ends_with(".tokens")
-        {
+        if is_reserved_config_stem(stem) || stem.ends_with(".tokens") {
             continue;
         }
         if let Some(cfg) = stored_bot_config(config_dir, stem) {
@@ -8582,6 +8588,30 @@ fn ensure_config_dir(config_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir)
 }
 
+/// Panel settings live under `panel/storage.json`, outside the
+/// bot config namespace: at the config root, storage.json was
+/// loaded as a phantom disabled "storage" bot. A legacy root
+/// file is migrated (renamed) on first start so theme/accent
+/// settings survive; when the new file already exists it wins
+/// and the legacy orphan is removed.
+fn panel_storage_path(config_dir: &Path) -> PathBuf {
+    let dir = config_dir.join("panel");
+    let _ = ensure_config_dir(&dir);
+    let new_path = dir.join("storage.json");
+    let legacy = config_dir.join("storage.json");
+    if legacy.exists() {
+        if new_path.exists() {
+            let _ = std::fs::remove_file(&legacy);
+        } else if std::fs::rename(&legacy, &new_path).is_err() {
+            // Rename failed (permissions?): keep using the legacy
+            // file this run — the loader ignores it as a bot, so
+            // settings still work and nothing is lost.
+            return legacy;
+        }
+    }
+    new_path
+}
+
 fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(config_dir) {
@@ -8606,14 +8636,13 @@ fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
             .unwrap_or_default()
             .to_owned();
         if name.is_empty()
-            || name.eq_ignore_ascii_case("XRF")
-            || name.eq_ignore_ascii_case("AppID")
+            || is_reserved_config_stem(&name)
             || name.ends_with(".tokens")
             || name.ends_with(".db")
         {
-            // "AppID" is the shared app-name cache (AppID.json),
-            // not a bot: BotConfig is all-defaults serde, so the
-            // cache would otherwise load as a phantom disabled bot.
+            // App files (XRF/AppID/storage), not bots: BotConfig
+            // is all-defaults serde, so they would otherwise load
+            // as phantom disabled bots.
             continue;
         }
         if !seen_names.insert(name.to_ascii_lowercase()) {
@@ -8841,7 +8870,7 @@ async fn main() {
         };
         let mut state = AppState::new(Arc::new(ipc))
             .with_version(VERSION)
-            .with_storage_path(config_dir.join("storage.json"));
+            .with_storage_path(panel_storage_path(&config_dir));
         // No IPC password = loopback only (audit 2026-12-19, severe):
         // a fresh install must never expose an unauthenticated panel
         // on all interfaces. The beginner flow is unaffected — an SSH
@@ -9878,6 +9907,12 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("Broken.json"), "{ not json").unwrap();
         std::fs::write(dir.join("XRF.json"), r#"{ "IPCPassword": "placeholder" }"#).unwrap();
+        std::fs::write(dir.join("AppID.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("storage.json"),
+            r#"{ "xrfui-settings": { "darkMode": true } }"#,
+        )
+        .unwrap();
         let bots = crate::load_bots(&dir);
         assert_eq!(bots.len(), 1);
         assert_eq!(bots[0].0, "Good");
@@ -9886,6 +9921,29 @@ mod tests {
             std::fs::read_to_string(dir.join("Broken.json")).unwrap(),
             "{ not json"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_storage_migrates_out_of_bot_namespace() {
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-panel-storage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("storage.json"),
+            r##"{ "xrfui-settings": { "accent": "#3b82f6" } }"##,
+        )
+        .unwrap();
+        let path = crate::panel_storage_path(&dir);
+        assert_eq!(path, dir.join("panel").join("storage.json"));
+        assert!(!dir.join("storage.json").exists());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("#3b82f6"));
+        // Second start: new file wins, legacy orphan removed.
+        std::fs::write(dir.join("storage.json"), "{}").unwrap();
+        assert_eq!(crate::panel_storage_path(&dir), path);
+        assert!(!dir.join("storage.json").exists());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("#3b82f6"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
