@@ -97,10 +97,24 @@
       if (retry) retry.style.display = 'inline-block';
     }
     if (retry) retry.addEventListener('click', function () { location.reload(); });
-    // A failed WASM/JS fetch surfaces as a window error before the
-    // app mounts: offer the reload immediately instead of spinning.
-    window.addEventListener('error', function () {
-      stuck('XRFarm failed to load — check your connection, then reload.');
+    // Only a failed fetch of the app bundle itself (panel JS/WASM/CSS)
+    // counts as a load failure. Unrelated resource errors (images,
+    // avatars, favicon) also surface as window errors before the app
+    // mounts and must not flash a false "failed to load" alarm.
+    // Even for the bundle, wait a few seconds and only complain if
+    // the app still has not mounted by then.
+    var appAsset = /(?:^|\/)(?:xrfarm-panel-[^/]+\.(?:js|wasm)|style-[^/]+\.css)(?:[?#]|$)/;
+    var failureTimer = null;
+    window.addEventListener('error', function (event) {
+      var target = event && event.target;
+      var url = target && (target.src || target.href);
+      if (!url || !appAsset.test(url)) return;
+      if (failureTimer) return;
+      failureTimer = setTimeout(function () {
+        if (!done()) {
+          stuck('XRFarm failed to load — check your connection, then reload.');
+        }
+      }, 3000);
     }, true);
     setTimeout(function () {
       stuck('Still loading — check your connection, then reload if this persists.');
