@@ -804,13 +804,10 @@ pub fn CreateBot() -> impl IntoView {
         }),
     );
 
+    // The global unsaved guard (register_dirty above) shows the
+    // panel's own Unsaved changes dialog on navigate; no native
+    // confirm here, or the user gets asked twice.
     let close = Callback::new(move |_| {
-        let dirty = !name.get_untracked().is_empty()
-            || !login.get_untracked().is_empty()
-            || !password.get_untracked().is_empty();
-        if dirty && !confirm_dialog("Discard the new bot details you entered?") {
-            return;
-        }
         app.navigate(Route::Bots);
     });
 
@@ -924,13 +921,9 @@ pub fn CopyBot(name: String) -> impl IntoView {
         }),
     );
 
+    // Same as Create: the global unsaved guard owns the discard
+    // dialog, so no native confirm here.
     let close = Callback::new(move |_| {
-        let dirty = !new_name.get_untracked().is_empty()
-            || !login.get_untracked().is_empty()
-            || !password.get_untracked().is_empty();
-        if dirty && !confirm_dialog("Discard the copy details you entered?") {
-            return;
-        }
         app.navigate(Route::Bot(source.get_value()));
     });
 
