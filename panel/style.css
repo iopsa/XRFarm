@@ -154,6 +154,14 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .search{background:var(--color-input);border:0;border-radius:999px;box-sizing:border-box;color:inherit;
   font:inherit;font-size:.9375em;height:2.66667em;padding:0 1.2em;outline:none;min-width:200px}
 /* Focus ring: single 1px line, user choice D 2026-12-21 */
+/* Autofill guard (ui.rs use_autofill_guard): the animation lets JS
+   detect a Chrome autofill landing in a non-login field and restore
+   the real value; the inset shadow keeps the field colors meanwhile
+   instead of Chrome's white autofill background. */
+@keyframes xrf-autofill-start{from{opacity:.99}to{opacity:1}}
+input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .01s;
+  -webkit-box-shadow:inset 0 0 0 100px var(--color-input);
+  -webkit-text-fill-color:var(--color-text-dark);caret-color:var(--color-text-dark)}
 .search:focus{box-shadow:0 0 0 1px color-mix(in srgb,var(--accent-text) 80%,transparent);transition:box-shadow .25s}
 .button{align-items:center;background:var(--color-button-default);border:0 solid transparent;border-radius:999px;
   box-sizing:border-box;color:var(--color-button-text);font:inherit;font-weight:600;gap:.6em;

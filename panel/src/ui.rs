@@ -297,6 +297,300 @@ pub fn use_live_favicon() {
     });
 }
 
+/// Browser-autofill guard for every non-login text field.
+///
+/// `autocomplete="off"` alone does not stop Chrome from filling a
+/// saved username into a panel search box (observed live
+/// 2026-12-22: "admin" in the Mass Editor property search, white
+/// autofill background, every field filtered out). Three layers:
+/// 1. Fields mount `readonly` — Chrome never autofills a readonly
+///    field — and become editable on focus/pointerdown, so keyboard
+///    tabbing, clicking, paste and autofocus all still work.
+/// 2. A `:-webkit-autofill` animation (style.css) plus non-user
+///    `input` events detect a fill that still lands; the value is
+///    restored to the pre-fill snapshot and an `input` event is
+///    dispatched so Leptos signals resync. Genuine typing/paste
+///    (beforeinput/paste/drop/cut) marks the field user-edited and
+///    is never touched.
+/// 3. Search boxes always start empty, so a value present before
+///    any interaction is autofill and is cleared on guard install.
+/// The login page (`.setup`, `current-password`) is excluded:
+/// password managers keep working there. Fields that are readonly
+/// in markup (crypto result) are left alone entirely.
+pub fn use_autofill_guard() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct GuardState {
+        snapshot: String,
+        user_edited: bool,
+        restoring: bool,
+    }
+
+    fn field_value(el: &web_sys::Element) -> Option<String> {
+        if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+            Some(input.value())
+        } else {
+            el.dyn_ref::<web_sys::HtmlTextAreaElement>()
+                .map(|area| area.value())
+        }
+    }
+
+    fn set_field_value(el: &web_sys::Element, value: &str) {
+        if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+            input.set_value(value);
+        } else if let Some(area) = el.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+            area.set_value(value);
+        }
+    }
+
+    fn set_field_read_only(el: &web_sys::Element, read_only: bool) {
+        if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+            input.set_read_only(read_only);
+        } else if let Some(area) = el.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+            area.set_read_only(read_only);
+        }
+    }
+
+    fn field_read_only(el: &web_sys::Element) -> bool {
+        if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+            input.read_only()
+        } else if let Some(area) = el.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+            area.read_only()
+        } else {
+            false
+        }
+    }
+
+    fn is_autofilled(el: &web_sys::Element) -> bool {
+        el.matches(":-webkit-autofill").unwrap_or(false)
+    }
+
+    fn restore(el: &web_sys::Element, state: &Rc<RefCell<GuardState>>) {
+        let snapshot = {
+            let guard = state.borrow();
+            if guard.user_edited || guard.restoring {
+                return;
+            }
+            guard.snapshot.clone()
+        };
+        if field_value(el).as_deref() == Some(snapshot.as_str()) {
+            return;
+        }
+        state.borrow_mut().restoring = true;
+        set_field_value(el, &snapshot);
+        if let Ok(event) = web_sys::Event::new("input") {
+            let _ = el.dispatch_event(&event);
+        }
+        state.borrow_mut().restoring = false;
+    }
+
+    fn guard_element(el: web_sys::Element) {
+        if el.get_attribute("data-xrf-autofill-guard").is_some() {
+            return;
+        }
+        let tag = el.tag_name();
+        if tag != "INPUT" && tag != "TEXTAREA" {
+            return;
+        }
+        if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+            if !matches!(
+                input.type_().as_str(),
+                "" | "text" | "search" | "password" | "email" | "url" | "tel" | "number"
+            ) {
+                return;
+            }
+        }
+        // Login page stays autofillable; markup-readonly fields
+        // (crypto result) must stay readonly and untouched.
+        let autocomplete = el.get_attribute("autocomplete").unwrap_or_default();
+        if autocomplete.contains("current-password")
+            || autocomplete.contains("username")
+            || el.closest(".setup").ok().flatten().is_some()
+            || field_read_only(&el)
+        {
+            return;
+        }
+        let _ = el.set_attribute("data-xrf-autofill-guard", "1");
+        let _ = el.set_attribute("autocomplete", "off");
+        let _ = el.set_attribute("data-form-type", "other");
+        let _ = el.set_attribute("data-lpignore", "true");
+        let _ = el.set_attribute("data-1p-ignore", "true");
+        if el.get_attribute("name").is_none() {
+            thread_local! {
+                static COUNTER: Cell<u32> = const { Cell::new(0) };
+            }
+            let n = COUNTER.with(|c| {
+                c.set(c.get() + 1);
+                c.get()
+            });
+            let _ = el.set_attribute("name", &format!("xrf-field-{n}"));
+        }
+
+        let is_search = el
+            .get_attribute("class")
+            .is_some_and(|class| class.split_whitespace().any(|c| c == "search"));
+        let state = Rc::new(RefCell::new(GuardState {
+            snapshot: if is_search {
+                String::new()
+            } else {
+                field_value(&el).unwrap_or_default()
+            },
+            ..GuardState::default()
+        }));
+        // A search box holding a value before any interaction was
+        // autofilled before the guard saw it: clear + resync.
+        if is_search {
+            restore(&el, &state);
+        }
+        let focused = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .is_some_and(|active| active == el);
+        if !focused {
+            set_field_read_only(&el, true);
+        }
+
+        fn listen<F>(el: &web_sys::Element, event: &str, handler: F)
+        where
+            F: FnMut(web_sys::Event) + 'static,
+        {
+            let closure = Closure::wrap(Box::new(handler) as Box<dyn FnMut(web_sys::Event)>);
+            let _ = el.add_event_listener_with_callback(event, closure.as_ref().unchecked_ref());
+            closure.forget();
+        }
+
+        {
+            let el = el.clone();
+            let state = state.clone();
+            listen(&el.clone(), "focus", move |_| {
+                set_field_read_only(&el, false);
+                if is_autofilled(&el) {
+                    restore(&el, &state);
+                } else if !state.borrow().user_edited {
+                    // Sync programmatic value changes (async config
+                    // load, history recall) into the snapshot.
+                    state.borrow_mut().snapshot = field_value(&el).unwrap_or_default();
+                }
+            });
+        }
+        {
+            let el = el.clone();
+            listen(&el.clone(), "pointerdown", move |_| set_field_read_only(&el, false));
+        }
+        for event in ["beforeinput", "paste", "drop", "cut"] {
+            let el = el.clone();
+            let state = state.clone();
+            listen(&el.clone(), event, move |_| {
+                state.borrow_mut().user_edited = true;
+                set_field_read_only(&el, false);
+            });
+        }
+        {
+            let el = el.clone();
+            let state = state.clone();
+            listen(&el.clone(), "input", move |_| {
+                let (user_edited, restoring) = {
+                    let guard = state.borrow();
+                    (guard.user_edited, guard.restoring)
+                };
+                if restoring {
+                    return;
+                }
+                if user_edited {
+                    state.borrow_mut().snapshot = field_value(&el).unwrap_or_default();
+                } else {
+                    // An input event with no preceding user edit is
+                    // autofill (Chrome/extension), never app code:
+                    // the panel sets values via properties, which
+                    // fire no input event.
+                    restore(&el, &state);
+                }
+            });
+        }
+        {
+            let el = el.clone();
+            let state = state.clone();
+            listen(&el.clone(), "animationstart", move |ev| {
+                let name = js_sys::Reflect::get(&ev, &"animationName".into())
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default();
+                if name == "xrf-autofill-start" {
+                    restore(&el, &state);
+                }
+            });
+        }
+        {
+            let el = el.clone();
+            let state = state.clone();
+            listen(&el.clone(), "blur", move |_| {
+                if is_autofilled(&el) {
+                    restore(&el, &state);
+                }
+                let mut guard = state.borrow_mut();
+                guard.snapshot = field_value(&el).unwrap_or_default();
+                guard.user_edited = false;
+                drop(guard);
+                set_field_read_only(&el, true);
+            });
+        }
+    }
+
+    fn guard_tree(root: &web_sys::Element) {
+        guard_element(root.clone());
+        if let Ok(list) = root.query_selector_all("input, textarea") {
+            for i in 0..list.length() {
+                if let Some(node) = list.item(i) {
+                    if let Ok(el) = node.dyn_into::<web_sys::Element>() {
+                        guard_element(el);
+                    }
+                }
+            }
+        }
+    }
+
+    let started = StoredValue::new(false);
+    Effect::new(move |_| {
+        if started.get_value() {
+            return;
+        }
+        started.set_value(true);
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let Some(body) = document.body() else {
+            return;
+        };
+        guard_tree(body.unchecked_ref::<web_sys::Element>());
+        let callback = Closure::wrap(Box::new(
+            move |records: js_sys::Array, _observer: web_sys::MutationObserver| {
+                for record in records.iter() {
+                    let Ok(added) = js_sys::Reflect::get(&record, &"addedNodes".into()) else {
+                        continue;
+                    };
+                    for node in js_sys::Array::from(&added).iter() {
+                        if let Ok(el) = node.dyn_into::<web_sys::Element>() {
+                            guard_tree(&el);
+                        }
+                    }
+                }
+            },
+        )
+            as Box<dyn FnMut(js_sys::Array, web_sys::MutationObserver)>);
+        if let Ok(observer) = web_sys::MutationObserver::new(callback.as_ref().unchecked_ref()) {
+            let init = web_sys::MutationObserverInit::new();
+            init.set_child_list(true);
+            init.set_subtree(true);
+            let _ = observer.observe_with_options(&body, &init);
+            // App-lifetime observer; intentionally leaked.
+            std::mem::forget(observer);
+        }
+        callback.forget();
+    });
+}
+
 /// Count-up ease-out cubic over 1.1s toward a reactive target.
 ///
 /// Cleanup/correctness: retargeting mid-animation cancels the
