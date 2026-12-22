@@ -29,6 +29,7 @@ button{color:inherit}
   --color-theme:#0a0a0a;--color-theme-light:#2b2b2b;
   --color-text-dark:#0a0a0a;--color-text-secondary:#6f675a;
   --accent-text:#9a4416;--color-border:#e3dac8;--color-error:#b91c1c;
+  --color-toast-error-bg:#fef2f2;--color-toast-error-text:#7f1d1d;
   --color-background:#f4efe6;--color-background-modal:#fffdf8;
   --color-background-light:#fffdf8;--color-background-dark:#f4efe6;
   --color-button-default:#0a0a0a;--color-button-text:#fff;
@@ -45,6 +46,7 @@ button{color:inherit}
   --color-background:#242424;--color-background-light:#2e2e2e;
   --color-background-modal:#2b2b2b;--color-text-dark:#fff;
   --accent-text:#f0a06a;--color-border:rgba(255,255,255,.1);--color-error:#f87171;
+  --color-toast-error-bg:#2b1a1a;--color-toast-error-text:#fecaca;
   --color-text-secondary:#a8a29a;--color-button-default:#fff;
   --color-button-text:#0a0a0a;--color-input:#383838;
   --color-theme:#fff;--color-theme-light:#e6e6e6;
@@ -372,12 +374,24 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 .confirm h3{margin:0 0 .5em;font-size:1.15em;letter-spacing:-.02em}
 .confirm p{color:var(--color-text-secondary);margin:0 0 1.3em;line-height:1.5}
 .confirm__actions{display:flex;gap:.6rem;justify-content:flex-end}
-.toasts{bottom:calc(4.6rem + var(--safe-bottom));display:flex;flex-direction:column;gap:.5rem;position:fixed;right:calc(1.2rem + var(--safe-right));z-index:1100;max-width:min(92vw,420px)}
-.toast{animation:toast-in .35s cubic-bezier(.22,1.4,.36,1);background:var(--color-button-default);
-  border-radius:14px;box-shadow:0 14px 34px rgba(0,0,0,.22);color:var(--color-button-text);
-  font-size:.9em;font-weight:600;padding:.85em 1.1em}
-.toast--error{background:#b91c1c;color:#fff}
-@keyframes toast-in{from{opacity:0;transform:translateY(12px) scale(.96)}to{opacity:1;transform:none}}
+/* Toast pill (preview A 2026-12-22): compact status pill,
+   desktop bottom-right (or the notificationPosition setting),
+   mobile always top-center below the header. */
+.toasts{align-items:flex-end;bottom:calc(4.6rem + var(--safe-bottom));display:flex;flex-direction:column;gap:.5rem;position:fixed;right:calc(1.2rem + var(--safe-right));z-index:1100;max-width:min(92vw,420px)}
+.toast{animation:toast-in .38s cubic-bezier(.22,1,.36,1);background:var(--color-button-default);
+  border-radius:999px;box-shadow:0 14px 34px rgba(0,0,0,.28);color:var(--color-button-text);
+  font-size:.88em;font-weight:600;padding:.42em .55em .42em .65em}
+.toast--error{background:var(--color-toast-error-bg);color:var(--color-toast-error-text);
+  box-shadow:0 14px 34px rgba(0,0,0,.28),inset 0 0 0 1px color-mix(in srgb,var(--color-error) 35%,transparent)}
+.toast__icon{align-items:center;border-radius:50%;display:grid;flex:none;font-size:.72em;
+  font-weight:800;height:20px;justify-items:center;line-height:1;width:20px}
+.toast--success .toast__icon{background:#22c55e;color:#06280f}
+.toast--info .toast__icon{background:var(--accent);color:#1c0d02}
+.toast--error .toast__icon{background:#f87171;color:#2b0a0a}
+.toast__text{flex:1;min-width:0}
+@keyframes toast-in{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@keyframes toast-in-top{from{opacity:0;transform:translateY(-14px)}to{opacity:1;transform:none}}
+.toasts--left-top .toast,.toasts--right-top .toast,.toasts--center-top .toast{animation-name:toast-in-top}
 .skeleton-wrap{display:grid;gap:.85rem}
 .skeleton{animation:shimmer 1.4s ease-in-out infinite;background:linear-gradient(100deg,var(--color-background-light) 40%,var(--color-input) 50%,var(--color-background-light) 60%);
   background-size:200% 100%;border-radius:20px}
@@ -446,7 +460,6 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 .floating-pair .button{box-shadow:0 10px 28px rgba(0,0,0,.22);padding:.95em 2.2em}
 @media screen and (max-width:700px){
   .floating-save,.floating-pair{bottom:calc(8.6rem + var(--safe-bottom))}
-  .toasts{bottom:calc(9.5rem + var(--safe-bottom));right:calc(.7rem + var(--safe-right))}
 }
 .terminal{background:#141414;border-radius:20px;color:#e8e8e8;display:flex;flex-direction:column;
   height:min(62vh,640px);height:min(62svh,640px);height:min(62dvh,640px);overflow:hidden}
@@ -561,15 +574,17 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
   .time-remaining--compact{display:inline}
 }
 /* Toast positions (notificationPosition setting) */
-.toast{align-items:center;display:flex;gap:.8em;justify-content:space-between}
-.toast__dismiss{background:transparent;border:0;color:inherit;cursor:pointer;
-  flex:none;min-height:44px;min-width:44px;padding:.4em}
-.toasts--left-bottom{left:calc(1.2rem + var(--safe-left));right:auto}
-.toasts--left-top{bottom:auto;left:calc(1.2rem + var(--safe-left));right:auto;
+.toast{align-items:center;display:flex;gap:.6em}
+.toast__dismiss{align-items:center;background:transparent;border:0;color:inherit;cursor:pointer;
+  display:grid;flex:none;height:36px;justify-items:center;margin:-.25em -.15em -.25em 0;
+  opacity:.55;padding:0;width:36px}
+.toast__dismiss:hover{opacity:1}
+.toasts--left-bottom{align-items:flex-start;left:calc(1.2rem + var(--safe-left));right:auto}
+.toasts--left-top{align-items:flex-start;bottom:auto;left:calc(1.2rem + var(--safe-left));right:auto;
   top:calc(5.2rem + var(--safe-top))}
 .toasts--right-top{bottom:auto;top:calc(5.2rem + var(--safe-top))}
-.toasts--center-bottom{left:50%;right:auto;transform:translateX(-50%)}
-.toasts--center-top{bottom:auto;left:50%;right:auto;top:calc(5.2rem + var(--safe-top));
+.toasts--center-bottom{align-items:center;left:50%;right:auto;transform:translateX(-50%)}
+.toasts--center-top{align-items:center;bottom:auto;left:50%;right:auto;top:calc(5.2rem + var(--safe-top));
   transform:translateX(-50%)}
 /* Keyboard inset where the platform exposes it */
 .floating-save,.floating-pair{
@@ -577,8 +592,15 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 @media screen and (max-width:700px){
   .floating-save,.floating-pair{
     bottom:calc(8.6rem + var(--safe-bottom) + env(keyboard-inset-height,0px))}
-  .toasts{bottom:calc(9.5rem + var(--safe-bottom) + env(keyboard-inset-height,0px))}
-  .toasts--left-top,.toasts--right-top,.toasts--center-top{bottom:auto}
+  /* Mobile: toast pill always top-center below the header,
+     whatever the desktop notificationPosition setting says, so
+     it never covers the bottom nav or the floating Save. */
+  .toasts,.toasts--left-top,.toasts--left-bottom,.toasts--right-top,
+  .toasts--center-top,.toasts--center-bottom{align-items:center;bottom:auto;
+    left:50%;max-width:calc(100vw - var(--safe-left) - var(--safe-right) - 1.4rem);
+    right:auto;top:calc(4.8rem + var(--safe-top));transform:translateX(-50%);
+    width:max-content}
+  .toasts .toast{animation-name:toast-in-top;max-width:100%}
   /* 44px minimum touch targets */
   .toggle{height:44px;width:72px}
   .toggle__knob{height:36px;width:36px;left:4px;top:4px}

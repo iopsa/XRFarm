@@ -598,7 +598,7 @@ pub fn ConfigPage() -> impl IntoView {
         }
         apply_ui_settings();
         if api::mock_mode() {
-            app.ok("Mock mode — UI settings applied locally, nothing was sent.");
+            app.info("Mock mode — UI settings applied locally, nothing was sent.");
             return;
         }
 
@@ -1147,7 +1147,7 @@ async fn save_global(
         *ours = merged;
         let _ = model.try_set(ours.clone());
         let _ = editor_key.try_update(|key| *key += 1);
-        app.ok("XRF config changed elsewhere; your edits were merged in.");
+        app.info("XRF config changed elsewhere; your edits were merged in.");
         if models_semantically_equal(ours, &current, &schema) {
             return GlobalOutcome::NoChanges;
         }

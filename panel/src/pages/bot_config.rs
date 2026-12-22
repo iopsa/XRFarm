@@ -312,7 +312,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                     // are still unsaved and must stay dirty.
                     let _ = snapshot.try_set(ours.clone());
                     let _ = pending_reload.try_set(false);
-                    app.ok("You did not make any changes!");
+                    app.info("You did not make any changes!");
                 }
                 SaveOutcome::Conflict(fields) => {
                     let _ = rename_lock.try_set(false);
@@ -612,7 +612,7 @@ async fn save_bot(
         *ours = merged;
         let _ = model.try_set(ours.clone());
         let _ = editor_key.try_update(|key| *key += 1);
-        app.ok("Config changed elsewhere; your edits were merged in.");
+        app.info("Config changed elsewhere; your edits were merged in.");
         if !renaming && models_semantically_equal(ours, &current, &schema) {
             return SaveOutcome::NoChanges;
         }

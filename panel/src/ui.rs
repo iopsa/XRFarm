@@ -4,7 +4,7 @@
 //! current panel.
 
 use crate::model::{avatar_fallback_url, humanize_uptime};
-use crate::state::{use_app, Route};
+use crate::state::{use_app, Route, ToastKind};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 
@@ -1082,9 +1082,15 @@ pub fn Toasts() -> impl IntoView {
         <div class=position_class aria-live="polite">
             <For each=move || app.toasts.get() key=|toast| toast.id children=move |toast| {
                 let id = toast.id;
+                let (class, glyph) = match toast.kind {
+                    ToastKind::Success => ("toast toast--success", "✓"),
+                    ToastKind::Info => ("toast toast--info", "i"),
+                    ToastKind::Error => ("toast toast--error", "!"),
+                };
                 view! {
-                    <div class=if toast.error { "toast toast--error" } else { "toast" }>
-                        <span>{toast.text}</span>
+                    <div class=class>
+                        <span class="toast__icon" aria-hidden="true">{glyph}</span>
+                        <span class="toast__text">{toast.text}</span>
                         <button type="button" class="toast__dismiss"
                             aria-label="Dismiss notification"
                             on:click=move |_| app.dismiss_toast(id)>

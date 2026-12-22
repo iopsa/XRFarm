@@ -133,11 +133,18 @@ impl Route {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Info,
+    Error,
+}
+
 #[derive(Debug, Clone)]
 pub struct Toast {
     pub id: u64,
     pub text: String,
-    pub error: bool,
+    pub kind: ToastKind,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -631,20 +638,20 @@ impl AppState {
         }
     }
 
-    pub fn toast(&self, text: impl Into<String>, error: bool) {
+    pub fn toast(&self, text: impl Into<String>, kind: ToastKind) {
         let text = text.into();
         // Identical repeats (a poll error every cycle, a double
         // click) collapse into the toast already on screen.
         if self
             .toasts
-            .with_untracked(|list| list.iter().any(|t| t.text == text && t.error == error))
+            .with_untracked(|list| list.iter().any(|t| t.text == text && t.kind == kind))
         {
             return;
         }
         let id = self.toast_seq.get_value().wrapping_add(1);
         self.toast_seq.set_value(id);
         self.toasts.update(|list| {
-            list.push(Toast { id, text, error });
+            list.push(Toast { id, text, kind });
             if list.len() > 5 {
                 list.remove(0);
             }
@@ -654,7 +661,11 @@ impl AppState {
             move || {
                 let _ = toasts.try_update(|list| list.retain(|t| t.id != id));
             },
-            std::time::Duration::from_millis(if error { 7000 } else { 4000 }),
+            std::time::Duration::from_millis(if kind == ToastKind::Error {
+                7000
+            } else {
+                4000
+            }),
         );
     }
 
@@ -663,10 +674,13 @@ impl AppState {
     }
 
     pub fn ok(&self, text: impl Into<String>) {
-        self.toast(text, false);
+        self.toast(text, ToastKind::Success);
+    }
+    pub fn info(&self, text: impl Into<String>) {
+        self.toast(text, ToastKind::Info);
     }
     pub fn err(&self, text: impl Into<String>) {
-        self.toast(text, true);
+        self.toast(text, ToastKind::Error);
     }
 
     pub fn authenticated(&self) -> bool {
