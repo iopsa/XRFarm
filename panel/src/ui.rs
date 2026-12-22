@@ -67,6 +67,8 @@ pub fn icon(name: &str) -> impl IntoView {
         "download" => r#"<path d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4 19h16"/>"#,
         "ban" => r#"<circle cx="12" cy="12" r="9"/><path d="M5.5 5.5l13 13"/>"#,
         "info" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>"#,
+        "restart" => r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/>"#,
+        "power" => r#"<path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/>"#,
         _ => r#"<path d="M5 5l14 14M19 5L5 19"/>"#,
     };
     let class = if name == "spinner" {
@@ -919,7 +921,7 @@ pub fn Header() -> impl IntoView {
                     <div style="position:fixed;inset:0;z-index:1002" aria-hidden="true"
                         on:click=move |_| set_menu_open.set(false)></div>
                     <div class="brand-menu" role="menu" aria-label="XRFarm actions">
-                        <button type="button" role="menuitem"
+                        <button type="button" role="menuitem" class="brand-menu__item"
                             disabled=move || action_busy.get()
                             on:click=move |_| {
                                 set_menu_open.set(false);
@@ -929,9 +931,13 @@ pub fn Header() -> impl IntoView {
                                     set_confirm.set(Some("restart"));
                                 }
                             }>
-                            {move || if action_busy.get() { "Working…" } else { "Restart XRFarm" }}
+                            <span class="brand-menu__icon">{icon("restart")}</span>
+                            <span class="brand-menu__text">
+                                <span class="brand-menu__label">{move || if action_busy.get() { "Working…" } else { "Restart" }}</span>
+                                <span class="brand-menu__hint">"Start XRFarm again"</span>
+                            </span>
                         </button>
-                        <button type="button" role="menuitem" class="brand-menu__danger"
+                        <button type="button" role="menuitem" class="brand-menu__item brand-menu__danger"
                             disabled=move || action_busy.get()
                             on:click=move |_| {
                                 set_menu_open.set(false);
@@ -940,7 +946,16 @@ pub fn Header() -> impl IntoView {
                                 } else {
                                     set_confirm.set(Some("exit"));
                                 }
-                            }>"Shutdown XRFarm"</button>
+                            }>
+                            <span class="brand-menu__icon">{icon("power")}</span>
+                            <span class="brand-menu__text">
+                                <span class="brand-menu__label">"Shutdown"</span>
+                                <span class="brand-menu__hint">"Stop until started manually"</span>
+                            </span>
+                        </button>
+                        <div class="brand-menu__footer">
+                            {format!("XinuRustyFarm · XRF v{}", env!("CARGO_PKG_VERSION"))}
+                        </div>
                     </div>
                 })}
             </div>
@@ -1006,11 +1021,14 @@ pub fn Header() -> impl IntoView {
                 }
                 on_close=Callback::new(move |_| set_confirm.set(None))>
                 <div class="confirm">
+                    <span class=if action == "restart" { "confirm__icon" } else { "confirm__icon confirm__icon--danger" }>
+                        {icon(if action == "restart" { "restart" } else { "power" })}
+                    </span>
                     <h3>{if action == "restart" { "Restart XRFarm?" } else { "Shutdown XRFarm?" }}</h3>
                     <p>{if action == "restart" {
-                        "All bots log out and back in. The panel reconnects when XRFarm is back."
+                        "Bots will reconnect automatically. Main stays stopped."
                     } else {
-                        "XRFarm stops completely and every bot logs out. You will need to start it again on the server."
+                        "All bots will go offline until XRFarm is started again on the server."
                     }}</p>
                     <div class="confirm__actions">
                         <button type="button" class="button button--ghost" autofocus=true
@@ -1018,7 +1036,9 @@ pub fn Header() -> impl IntoView {
                         <button type="button"
                             class=if action == "restart" { "button" } else { "button button--danger" }
                             disabled=move || action_busy.get()
-                            on:click=move |_| do_action(action)>"Yes"</button>
+                            on:click=move |_| do_action(action)>
+                            {if action == "restart" { "Restart" } else { "Shutdown" }}
+                        </button>
                     </div>
                 </div>
             </Modal>
