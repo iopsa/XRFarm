@@ -198,14 +198,14 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
    (bug d888e40). */
 @media (min-width:701px) and (hover:hover) and (pointer:fine){
 .info-cards,.card,.mass-bot,.setup__card,.tabs button{position:relative}
-.bot{transition:background-color .6s cubic-bezier(.22,1,.36,1)}
+.bot{transition:background-color .55s cubic-bezier(.4,0,.2,1)}
 .bot:hover{background:color-mix(in srgb,var(--accent) 6%,var(--color-background-light));transition-duration:.25s}
 .bot::after,.info-cards::after,.card::after,.mass-bot::after,
 .setup__card::after,.modal__main::after,.tabs button::after{
   background:radial-gradient(circle 160px at var(--edge-x,50%) var(--edge-y,50%),rgba(var(--accent-rgb),.5),transparent 75%);
   border-radius:inherit;content:'';inset:0;opacity:0;
   padding:1px;pointer-events:none;position:absolute;
-  transition:opacity .6s cubic-bezier(.22,1,.36,1);
+  transition:opacity .55s cubic-bezier(.4,0,.2,1);
   -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
   -webkit-mask-composite:xor;
   mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
