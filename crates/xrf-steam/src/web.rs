@@ -1014,8 +1014,8 @@ impl WebSession {
             let (continue_walk, truncated) =
                 craftable_next_page(page, stated_pages, rows.len(), all_seen);
             if truncated {
-                crate::log_line!(
-                    "Completed-sets badge scrape truncated at 40 pages (Steam states {stated_pages} pages): some craftable badges may be missed this round."
+                crate::log_warn!(
+                    "Completed-sets badge scan truncated at 40 pages (Steam states {stated_pages} pages); some craftable badges may be missed this round."
                 );
             }
             if !continue_walk {
@@ -1252,18 +1252,14 @@ impl WebSession {
                     start = Some(next);
                 }
                 _ => {
-                    crate::log_line!(
-                        "inventory for {} truncated: Steam reported more items but no advancing cursor",
-                        self.inner.steam_id
+                    crate::log_warn!(
+                        "Inventory truncated: Steam reported more items but no advancing cursor."
                     );
                     return Ok(());
                 }
             }
         }
-        crate::log_line!(
-            "inventory for {} truncated at the 40-page cap (200000 items)",
-            self.inner.steam_id
-        );
+        crate::log_warn!("Inventory truncated at the 40-page cap (200000 items).");
         Ok(())
     }
 

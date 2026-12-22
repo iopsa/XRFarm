@@ -2740,6 +2740,15 @@ fn format_nlog_line(epoch_secs: u64, line: &str) -> String {
     }
     let (time, message) = line.split_at(8);
     let message = message.trim_start();
+    // Stored lines carry an explicit level ("HH:MM:SS LEVEL text");
+    // legacy lines without one stay Info with the text untouched.
+    let (level, message) = match message.split_once(' ') {
+        Some(("INFO", rest)) => ("Info", rest),
+        Some(("WARN", rest)) => ("Warn", rest),
+        Some(("ERROR", rest)) => ("Error", rest),
+        Some(("DEBUG", rest)) => ("Debug", rest),
+        _ => ("Info", message),
+    };
     // UTC calendar date of the moment the line was logged
     // (civil-from-days, no chrono dependency).
     let days = (epoch_secs / 86_400) as i64;
@@ -2753,7 +2762,7 @@ fn format_nlog_line(epoch_secs: u64, line: &str) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{day:02} {time}|XRFarm|Info|XRFarm|{message}")
+    format!("{year:04}-{month:02}-{day:02} {time}|XRFarm|{level}|XRFarm|{message}")
 }
 
 /// RAII release of one pending-WS-auth slot (see the auth
@@ -4900,6 +4909,41 @@ mod tests {
         // that date even when it is formatted days later.
         let line = format_nlog_line(1_767_225_600, "00:00:05 hello");
         assert!(line.starts_with("2026-01-01 00:00:05|"), "{line}");
+    }
+
+    #[test]
+    fn nlog_line_carries_each_stored_level() {
+        for (stored, rendered) in [
+            ("INFO", "Info"),
+            ("WARN", "Warn"),
+            ("ERROR", "Error"),
+            ("DEBUG", "Debug"),
+        ] {
+            let line = format_nlog_line(
+                1_767_225_600,
+                &format!("00:00:05 {stored} Sunday: Trade offer check failed."),
+            );
+            assert_eq!(
+                line,
+                format!(
+                    "2026-01-01 00:00:05|XRFarm|{rendered}|XRFarm|Sunday: Trade offer check failed."
+                ),
+                "{stored}"
+            );
+        }
+    }
+
+    #[test]
+    fn nlog_legacy_line_without_level_stays_info() {
+        // Lines stored before levels existed: level Info,
+        // text untouched.
+        let line = format_nlog_line(1_767_225_600, "00:00:05 Sunday: Started.");
+        assert_eq!(
+            line,
+            "2026-01-01 00:00:05|XRFarm|Info|XRFarm|Sunday: Started."
+        );
+        let line = format_nlog_line(1_767_225_600, "plain legacy line");
+        assert_eq!(line, "plain legacy line");
     }
 
     #[test]

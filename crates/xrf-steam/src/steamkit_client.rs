@@ -1326,8 +1326,8 @@ fn pics_owned_inner(
                     pending,
                     call_ok,
                 ) {
-                    crate::log_line!(
-                        "PICS package expansion incomplete ({} of {} packages answered); keeping the last known library",
+                    crate::log_warn!(
+                        "PICS package expansion incomplete ({} of {} packages answered); keeping the last known library.",
                         returned.len(),
                         chunk.len()
                     );
@@ -1449,8 +1449,8 @@ fn pics_owned_inner(
                         .collect(),
                     None => std::collections::HashMap::new(),
                 };
-            crate::log_line!(
-                "AppID names: {} from cache, {} requested from Steam",
+            crate::log_debug!(
+                "AppID names: {} from cache, {} requested from Steam.",
                 snapshot.len(),
                 to_fetch.len()
             );
@@ -1474,8 +1474,8 @@ fn pics_owned_inner(
                     .map(|(_, ty)| ty.is_empty() || ty.eq_ignore_ascii_case("game"))
                     .unwrap_or(true)
             });
-            crate::log_line!(
-                "owned games list: {} games kept, {} non-game entries (DLC/tool/etc.) filtered out",
+            crate::log_debug!(
+                "Owned games list: {} games kept, {} non-game entries (DLC/tool/etc.) filtered out.",
                 named.len(),
                 before - named.len()
             );
@@ -2474,9 +2474,8 @@ impl SteamClient for SteamKitClient {
                                         .and_then(|held| held.clone())
                                         .is_some()
                                 {
-                                    crate::log_line!(
-                                        "auth session for {}: logon completed with the Guard code submitted during the approval wait (session restarted to use it)",
-                                        login_owned
+                                    crate::log_debug!(
+                                        "Logon completed with the Guard code submitted during the approval wait; the auth session was restarted to use it."
                                     );
                                 }
                                 break (poll.account_name, poll.refresh_token);
@@ -2505,9 +2504,8 @@ impl SteamClient for SteamKitClient {
                                 }
                                 if cancel.is_cancelled() && session_restarts < 3 {
                                     session_restarts += 1;
-                                    crate::log_line!(
-                                        "auth session for {}: a Guard code was submitted during the device-confirmation wait; restarting the auth session so the code is used",
-                                        login_owned
+                                    crate::log_debug!(
+                                        "Guard code submitted during the device-confirmation wait; restarting the auth session so the code is used."
                                     );
                                     continue;
                                 }
@@ -3128,7 +3126,7 @@ impl SteamClient for SteamKitClient {
                 Some((true, _))
             )
         {
-            crate::log_line!("games-played send suppressed: account occupied on another device");
+            crate::log_debug!("Games-played send suppressed: account occupied on another device.");
             return;
         }
         self.send_games_played(app_ids);

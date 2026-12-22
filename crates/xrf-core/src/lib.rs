@@ -24,7 +24,7 @@ fn sanitize_persona_status(status: i32) -> i32 {
     if (0..=7).contains(&status) {
         status
     } else {
-        xrf_steam::log_line!(
+        xrf_steam::log_warn!(
             "Invalid OnlineStatus {status}; using Online (1). Valid values are 0-7."
         );
         1
@@ -35,7 +35,7 @@ fn sanitize_persona_flags(flags: i32) -> i32 {
     if flags >= 0 {
         flags
     } else {
-        xrf_steam::log_line!("Invalid OnlineFlags {flags}; using 0.");
+        xrf_steam::log_warn!("Invalid OnlineFlags {flags}; using 0.");
         0
     }
 }
@@ -458,15 +458,15 @@ impl WebSessionJob {
         let session = match xrf_steam::web::WebSession::pooled(steam_id, token, self.proxy.as_ref())
         {
             Ok(session) => session,
-            Err(e) => {
+            Err(_e) => {
                 if !self
                     .proxy_error_logged
                     .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
-                    xrf_steam::log_line!(
-                            "bot {}: {e} Web session refused; fix WebProxy in the bot config (traffic is NOT sent direct).",
-                            self.name
-                        );
+                    xrf_steam::log_error!(
+                        "{}: Web session refused: invalid WebProxy. Fix WebProxy in the bot config; traffic was not sent direct.",
+                        self.name
+                    );
                 }
                 return None;
             }
@@ -496,7 +496,8 @@ fn deferred_reason(until: std::time::Instant) -> String {
         .as_secs()
         .div_ceil(60)
         .max(1);
-    format!("badge scrape deferred by the account 429 backoff latch; retry in ~{minutes} minute(s)")
+    let minute_word = if minutes == 1 { "minute" } else { "minutes" };
+    format!("account rate-limited (HTTP 429); retry in ~{minutes} {minute_word}")
 }
 
 /// Snapshot taken under the bot mutex for a lock-free badge scrape
@@ -803,8 +804,8 @@ impl<C: SteamClient> Bot<C> {
                 Some(true) => self.invite_backoff.note_success(&key),
                 Some(false) => {
                     if self.invite_backoff.note_failure(key, now) >= MAX_ITEM_ATTEMPTS {
-                        xrf_steam::log_line!(
-                            "bot {}: friend invite from {steam_id} still refused after {MAX_ITEM_ATTEMPTS} attempts; leaving it pending until it disappears",
+                        xrf_steam::log_warn!(
+                            "{}: Friend invite from {steam_id} refused after {MAX_ITEM_ATTEMPTS} attempts; leaving it pending.",
                             self.name
                         );
                     }
@@ -821,8 +822,8 @@ impl<C: SteamClient> Bot<C> {
                 if self.client.decline_group_invite(clan_id) {
                     self.invite_backoff.note_success(&key);
                 } else if self.invite_backoff.note_failure(key, now) >= MAX_ITEM_ATTEMPTS {
-                    xrf_steam::log_line!(
-                        "bot {}: group invite from {clan_id} still refused after {MAX_ITEM_ATTEMPTS} attempts; leaving it pending until it disappears",
+                    xrf_steam::log_warn!(
+                        "{}: Group invite from {clan_id} refused after {MAX_ITEM_ATTEMPTS} attempts; leaving it pending.",
                         self.name
                     );
                 }
@@ -1053,19 +1054,19 @@ impl<C: SteamClient> Bot<C> {
         let threshold = ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD;
         match kind {
             BadgeFailureKind::Other if !self.farming.badge_data && streak < threshold => {
-                xrf_steam::log_line!(
-                    "badge discovery for {} failed: {reason} (ordinary failure {streak}/{threshold}: idling on GamesPlayedWhileIdle and retrying badge discovery sooner; owned-games fallback only after {threshold} consecutive ordinary failures)",
+                xrf_steam::log_warn!(
+                    "{}: Badge scan failed: {reason}. Idling; will retry sooner (failure {streak}/{threshold}).",
                     self.name
                 );
             }
             BadgeFailureKind::Other if !self.farming.badge_data => {
-                xrf_steam::log_line!(
-                    "badge discovery for {} failed: {reason} (ordinary failure {streak}/{threshold}: sustained failure, owned-games fallback engages)",
+                xrf_steam::log_error!(
+                    "{}: Badge scan failed: {reason}. Owned-games fallback engaged (failure {streak}/{threshold}).",
                     self.name
                 );
             }
             _ => {
-                xrf_steam::log_line!("badge discovery for {} failed: {reason}", self.name);
+                xrf_steam::log_warn!("{}: Badge scan failed: {reason}.", self.name);
             }
         }
         if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
@@ -1077,7 +1078,7 @@ impl<C: SteamClient> Bot<C> {
     /// rate-limited posture applies, but no scrape ran and no new
     /// 429 arrived, so the streak must not advance (audit-6).
     fn note_badge_deferred(&mut self, until: std::time::Instant, reason: &str) {
-        xrf_steam::log_line!("badge discovery for {} deferred: {reason}", self.name);
+        xrf_steam::log_warn!("{}: Badge scan deferred: {reason}.", self.name);
         self.discovery_deferred_until = Some(until);
         self.farming.note_discovery_deferred();
         if matches!(self.state, BotState::Online | BotState::Farming) && !self.paused {
@@ -1124,8 +1125,8 @@ impl<C: SteamClient> Bot<C> {
                         ));
                     }
                     *wait_budget_secs -= wait;
-                    xrf_steam::log_line!(
-                        "badge discovery for {name}: page {page} rate-limited (HTTP 429), retry {retries}/{BADGE_429_MAX_RETRIES} in {wait}s"
+                    xrf_steam::log_debug!(
+                        "{name}: Badge scan page {page} rate-limited (HTTP 429); retry {retries}/{BADGE_429_MAX_RETRIES} in {wait}s."
                     );
                     // Sliced so a Stop during the 429 wait ends
                     // the walk promptly (audit-8).
@@ -1180,8 +1181,8 @@ impl<C: SteamClient> Bot<C> {
         {
             Ok(outcome) => outcome,
             Err(_) => {
-                xrf_steam::log_line!(
-                    "badge discovery for {} panicked; treating it as a failed discovery",
+                xrf_steam::log_debug!(
+                    "{}: Badge scan panicked; treating it as a failed scan.",
                     job.name
                 );
                 DiscoveryOutcome {
@@ -1533,8 +1534,8 @@ impl<C: SteamClient> Bot<C> {
             return false;
         }
         if outcome.generation != self.discovery_generation {
-            xrf_steam::log_line!(
-                "badge discovery for {} discarded: stale generation {} (current {})",
+            xrf_steam::log_debug!(
+                "{}: Badge scan result discarded: stale generation {} (current {}).",
                 self.name,
                 outcome.generation,
                 self.discovery_generation
@@ -1576,14 +1577,18 @@ impl<C: SteamClient> Bot<C> {
                 return false;
             }
         };
-        xrf_steam::log_line!(
-            "badge discovery for {}: {} game(s) with card drops remaining ({pages_scanned} page(s), {rows_scanned} badge row(s) scanned, {scan_stats})",
-            self.name,
-            games.len()
+        let remaining = games.len();
+        let game_word = if remaining == 1 { "game" } else { "games" };
+        let badge_word = if rows_scanned == 1 { "badge" } else { "badges" };
+        let page_word = if pages_scanned == 1 { "page" } else { "pages" };
+        xrf_steam::log_info!(
+            "{}: Badge scan completed. {remaining} {game_word} remaining ({rows_scanned} {badge_word} scanned, {pages_scanned} {page_word}).",
+            self.name
         );
+        xrf_steam::log_debug!("{}: Badge scan parser stats: {scan_stats}.", self.name);
         if capped {
-            xrf_steam::log_line!(
-                "badge discovery for {}: WARNING hit the {BADGE_PAGE_CAP}-page cap with more badges still listed; games past page {BADGE_PAGE_CAP} were NOT scanned and will not farm until the library shrinks below the cap.",
+            xrf_steam::log_warn!(
+                "{}: Badge scan hit the {BADGE_PAGE_CAP}-page cap with more badges still listed; games past page {BADGE_PAGE_CAP} were not scanned and will not farm until the library shrinks below the cap.",
                 self.name
             );
         }
@@ -1655,8 +1660,8 @@ impl<C: SteamClient> Bot<C> {
         // Blind-fallback rotation: move the 32-game window on
         // schedule so games past the first window farm too.
         if self.farming.advance_fallback(elapsed) {
-            xrf_steam::log_line!(
-                "fallback farming for {}: rotating to the next owned-games window",
+            xrf_steam::log_debug!(
+                "{}: Fallback farming rotating to the next owned-games window.",
                 self.name
             );
         }
@@ -1757,8 +1762,8 @@ impl<C: SteamClient> Bot<C> {
                 // may latch the terminal state. The app layer
                 // clears the token from disk via
                 // refresh_token_rejected().
-                xrf_steam::log_line!(
-                    "bot {}: stored refresh token rejected; falling back to credentials logon",
+                xrf_steam::log_warn!(
+                    "{}: Stored refresh token rejected; falling back to credentials logon.",
                     self.name
                 );
                 self.client.set_refresh_token(None);
@@ -1883,8 +1888,8 @@ impl<C: SteamClient> Bot<C> {
                     // later discovery succeeds. The posture change
                     // is announced once per transition into it.
                     if self.farming.enter_rate_limit_idle() {
-                        xrf_steam::log_line!(
-                            "badge discovery rate-limited for {}; idling until a later discovery succeeds",
+                        xrf_steam::log_debug!(
+                            "{}: Badge scan rate-limited; idling until a later scan succeeds.",
                             self.name
                         );
                     }
@@ -1935,8 +1940,8 @@ impl<C: SteamClient> Bot<C> {
                         let games_only = self.client.game_app_ids(&owned);
                         self.farming.begin_fallback(&games_only);
                     } else {
-                        xrf_steam::log_line!(
-                            "bot {}: owned-games fallback not resolved yet; idling until the next discovery",
+                        xrf_steam::log_debug!(
+                            "{}: Owned-games fallback not resolved yet; idling until the next badge scan.",
                             self.name
                         );
                     }
@@ -2034,17 +2039,15 @@ impl<C: SteamClient> Bot<C> {
             }
             Some((true, app_id)) => {
                 if !self.playing_blocked {
-                    if app_id != 0 {
-                        xrf_steam::log_line!(
-                            "bot {}: account occupied, playing app {app_id} on another device; pausing play until it is free",
-                            self.name
-                        );
+                    let playing = if app_id != 0 {
+                        format!(", playing app {app_id}")
                     } else {
-                        xrf_steam::log_line!(
-                            "bot {}: account occupied, playing on another device; pausing play until it is free",
-                            self.name
-                        );
-                    }
+                        String::new()
+                    };
+                    xrf_steam::log_info!(
+                        "{}: Account occupied{playing} on another device; pausing play until it is free.",
+                        self.name
+                    );
                 }
                 self.playing_blocked = true;
                 self.playing_blocked_app_id = app_id;
@@ -2069,8 +2072,8 @@ impl<C: SteamClient> Bot<C> {
                 let now = std::time::Instant::now();
                 match self.playing_resume_at {
                     None => {
-                        xrf_steam::log_line!(
-                            "bot {}: account free again; resuming play in {}s",
+                        xrf_steam::log_info!(
+                            "{}: Account free again; resuming play in {}s.",
                             self.name,
                             PLAYING_UNBLOCK_COOLDOWN.as_secs()
                         );
@@ -2081,7 +2084,7 @@ impl<C: SteamClient> Bot<C> {
                         self.playing_blocked = false;
                         self.playing_blocked_app_id = 0;
                         self.playing_resume_at = None;
-                        xrf_steam::log_line!("bot {}: resuming play after occupation", self.name);
+                        xrf_steam::log_debug!("{}: Resuming play after occupation.", self.name);
                         true
                     }
                     Some(_) => false,

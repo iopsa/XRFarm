@@ -1135,7 +1135,12 @@ impl BotHandle {
                         if offer_ids.is_empty() {
                             String::new()
                         } else {
-                            format!(" Earlier offer(s) {} were sent.", offer_ids.join(", "))
+                            format!(
+                                " Earlier {} {} {} sent.",
+                                plural(offer_ids.len() as u64, "offer", "offers"),
+                                offer_ids.join(", "),
+                                plural(offer_ids.len() as u64, "was", "were")
+                            )
                         }
                     ));
                 }
@@ -1149,8 +1154,10 @@ impl BotHandle {
             session.mark_inventory();
         }
         Ok(format!(
-            "Sent trade offer(s) {} with {total} item(s) to {dest_id}.",
-            offer_ids.join(", ")
+            "Sent {} {} with {total} {} to {dest_id}.",
+            plural(offer_ids.len() as u64, "trade offer", "trade offers"),
+            offer_ids.join(", "),
+            plural(total, "item", "items")
         ))
     }
 
@@ -1199,8 +1206,18 @@ impl BotHandle {
             return;
         }
         match self.send_loot(&cfg.lootable_types) {
-            Ok(msg) => elog(&format!("Bot {}: scheduled loot: {msg}", self.name)),
-            Err(e) => elog(&format!("Bot {}: scheduled loot failed: {e}", self.name)),
+            Ok(msg) if msg == "There is nothing to send." => elog(
+                xrf_steam::LogLevel::Debug,
+                &format!("{}: Scheduled loot: nothing to send.", self.name),
+            ),
+            Ok(msg) => elog(
+                xrf_steam::LogLevel::Info,
+                &format!("{}: Scheduled loot sent. {msg}", self.name),
+            ),
+            Err(e) => elog(
+                xrf_steam::LogLevel::Error,
+                &format!("{}: Scheduled loot failed: {e}", self.name),
+            ),
         }
     }
 
@@ -1245,8 +1262,9 @@ impl BotHandle {
             match xrf_config::database::GlobalDatabase::load(&gdb_path) {
                 Ok(gdb) => gdb.card_counts_per_game,
                 Err(e) => {
-                    elog(&format!(
-                        "Global database {} is corrupt or unreadable ({e}); completed-sets round skipped.",
+                    elog(xrf_steam::LogLevel::Error, &format!(
+                        "{}: Global database {} is corrupt or unreadable ({e}); completed-sets round skipped.",
+                        self.name,
                         gdb_path.display()
                     ));
                     return;
@@ -1290,8 +1308,9 @@ impl BotHandle {
                     let _ = gdb.save(&gdb_path);
                 }
                 Err(e) => {
-                    elog(&format!(
-                        "Global database {} is corrupt or unreadable ({e}); completed-sets round skipped.",
+                    elog(xrf_steam::LogLevel::Error, &format!(
+                        "{}: Global database {} is corrupt or unreadable ({e}); completed-sets round skipped.",
+                        self.name,
                         gdb_path.display()
                     ));
                     return;
@@ -1311,11 +1330,18 @@ impl BotHandle {
         }
         let send_items: Vec<(u64, u32)> = selected.iter().map(|a| (a.asset_id, a.amount)).collect();
         match self.send_items_to_id(master, peer_trade_token(master), &send_items) {
-            Ok(msg) => elog(&format!("Bot {}: completed sets: {msg}", self.name)),
-            Err(e) => elog(&format!(
-                "Bot {}: completed sets send failed: {e}",
-                self.name
-            )),
+            Ok(msg) if msg == "There is nothing to send." => elog(
+                xrf_steam::LogLevel::Debug,
+                &format!("{}: Completed sets: nothing to send.", self.name),
+            ),
+            Ok(msg) => elog(
+                xrf_steam::LogLevel::Info,
+                &format!("{}: Completed sets sent. {msg}", self.name),
+            ),
+            Err(e) => elog(
+                xrf_steam::LogLevel::Error,
+                &format!("{}: Completed sets send failed: {e}", self.name),
+            ),
         }
     }
 
@@ -1362,11 +1388,11 @@ impl BotHandle {
                 #[cfg(feature = "steamkit")]
                 Inner::Live(bot) => bot.lock_recover().redeem_guest_pass(gid),
             };
-            elog(&format!(
-                "Bot {}: accepting guest pass {gid}: {ok}.",
-                self.name
-            ));
             if ok {
+                elog(
+                    xrf_steam::LogLevel::Info,
+                    &format!("{}: Guest pass {gid} accepted.", self.name),
+                );
                 self.guest_pass_retries.lock_recover().remove(&gid);
                 self.guest_pass_backoff.lock_recover().note_success(&gid);
             } else {
@@ -1379,12 +1405,20 @@ impl BotHandle {
                     // attempt across the full escalating schedule.
                     // Keep it handled (no more retries) until it
                     // disappears from Steam list, which evicts it.
-                    elog(&format!(
-                        "Bot {}: guest pass {gid} refused {failures} times; giving up until it disappears from the guest pass list.",
-                        self.name
+                    elog(xrf_steam::LogLevel::Error, &format!(
+                        "{}: Guest pass {gid} refused {failures} {}; giving up until it disappears from the guest pass list.",
+                        self.name,
+                        plural(u64::from(failures), "time", "times")
                     ));
                     self.guest_pass_retries.lock_recover().remove(&gid);
                 } else {
+                    elog(
+                        xrf_steam::LogLevel::Warn,
+                        &format!(
+                            "{}: Guest pass {gid} could not be accepted; will retry.",
+                            self.name
+                        ),
+                    );
                     self.handled_gifts.lock_recover().remove(&gid);
                     self.guest_pass_retries.lock_recover().insert(gid);
                 }
@@ -1450,7 +1484,14 @@ impl BotHandle {
         let offers = match session.get_trade_offers() {
             Ok(offers) => offers,
             Err(e) => {
-                elog(&format!("Bot {}: trade check failed: {e}", self.name));
+                elog(
+                    xrf_steam::LogLevel::Error,
+                    &format!("{}: Trade offer check failed.", self.name),
+                );
+                elog(
+                    xrf_steam::LogLevel::Debug,
+                    &format!("{}: Trade offer check failed: {e}", self.name),
+                );
                 return;
             }
         };
@@ -1458,11 +1499,27 @@ impl BotHandle {
             .into_iter()
             .filter(|offer| offer.state == 2 && !offer.is_our_offer)
             .collect();
-        elog(&format!(
-            "Bot {}: trade check: {} active received offer(s).",
-            self.name,
-            active.len()
-        ));
+        // "New" for the log line: active, not decided in an
+        // earlier round, and not an accepted offer still waiting
+        // on its mobile confirmation.
+        let new_offers = {
+            let handled = self.handled_trades.lock_recover();
+            let pending = self.pending_trade_confirmations.lock_recover();
+            active
+                .iter()
+                .filter(|offer| {
+                    !handled.contains_key(&offer.id) && !pending.contains_key(&offer.id)
+                })
+                .count()
+        };
+        elog(
+            xrf_steam::LogLevel::Info,
+            &match new_offers {
+                0 => format!("{}: No new trade offers.", self.name),
+                1 => format!("{}: 1 new trade offer received.", self.name),
+                n => format!("{}: {n} new trade offers received.", self.name),
+            },
+        );
         // Evict handled-trade records for offers Steam no longer
         // lists as active (accepted, declined, cancelled, expired),
         // plus a 7-day catch-all: an ignored/rejected-not-declined
@@ -1492,10 +1549,13 @@ impl BotHandle {
                 // items_to_give entry once made an exchange look
                 // like a donation. Leave it for a later round
                 // (Steam may answer cleanly then) / manual handling.
-                elog(&format!(
-                    "Bot {}: trade offer {} skipped: Steam's response was malformed.",
-                    self.name, offer_data.id
-                ));
+                elog(
+                    xrf_steam::LogLevel::Warn,
+                    &format!(
+                        "{}: Trade offer {} skipped because Steam's response was malformed.",
+                        self.name, offer_data.id
+                    ),
+                );
                 continue;
             }
             let pending_snapshot = self
@@ -1517,8 +1577,8 @@ impl BotHandle {
                     &current_snapshot,
                     offer_data.other_id,
                 ) {
-                    elog(&format!(
-                        "Bot {}: trade {} mobile confirmation deferred: trading security settings changed since the accept; confirm it manually if it should still complete.",
+                    elog(xrf_steam::LogLevel::Warn, &format!(
+                        "{}: Trade offer {} mobile confirmation deferred: trading security settings changed since the accept; confirm it manually if it should still complete.",
                         self.name, offer_data.id
                     ));
                     continue;
@@ -1528,15 +1588,21 @@ impl BotHandle {
                         self.pending_trade_confirmations
                             .lock_recover()
                             .remove(&offer_data.id);
-                        elog(&format!(
-                            "Bot {}: trade {} mobile-confirmed.",
-                            self.name, offer_data.id
-                        ));
+                        elog(
+                            xrf_steam::LogLevel::Info,
+                            &format!(
+                                "{}: Trade offer {} mobile-confirmed.",
+                                self.name, offer_data.id
+                            ),
+                        );
                     }
-                    Err(e) => elog(&format!(
-                        "Bot {}: trade {} mobile confirmation still failing ({e}).",
-                        self.name, offer_data.id
-                    )),
+                    Err(e) => elog(
+                        xrf_steam::LogLevel::Warn,
+                        &format!(
+                            "{}: Trade offer {} mobile confirmation failed ({e}); will retry.",
+                            self.name, offer_data.id
+                        ),
+                    ),
                 }
                 continue;
             }
@@ -1618,10 +1684,13 @@ impl BotHandle {
                 hold_duration,
                 &mut handled_sets,
             );
-            elog(&format!(
-                "Bot {}: trade offer {} from {}: {result:?}.",
-                self.name, view.id, view.other_id
-            ));
+            elog(
+                xrf_steam::LogLevel::Debug,
+                &format!(
+                    "{}: Trade offer {} from {}: {result:?}.",
+                    self.name, view.id, view.other_id
+                ),
+            );
             // Audit-8: recheck the security snapshot immediately
             // before acting on a consequential decision. If
             // access/blacklist/preferences changed while this
@@ -1634,8 +1703,8 @@ impl BotHandle {
             ) {
                 let (now_snapshot, _) = self.trade_security_snapshot(view.other_id);
                 if now_snapshot != snapshot {
-                    elog(&format!(
-                        "Bot {}: trade offer {} deferred: trading security settings changed mid-round; it will be re-decided next round.",
+                    elog(xrf_steam::LogLevel::Warn, &format!(
+                        "{}: Trade offer {} deferred: trading security settings changed mid-round; it will be re-decided next round.",
                         self.name, view.id
                     ));
                     self.handled_trades.lock_recover().remove(&view.id);
@@ -1669,28 +1738,37 @@ impl BotHandle {
                                 self.pending_trade_confirmations
                                     .lock_recover()
                                     .insert(view.id, snapshot.clone());
-                                elog(&format!(
-                                    "Bot {}: trade {} accepted but mobile confirmation deferred: trading security settings changed during the accept.",
+                                elog(xrf_steam::LogLevel::Warn, &format!(
+                                    "{}: Trade offer {} accepted but mobile confirmation deferred: trading security settings changed during the accept.",
                                     self.name, view.id
                                 ));
                             } else {
                                 match self.handle_confirmations(true, Some(vec![view.id]), Some(2))
                                 {
-                                    Ok(_) => elog(&format!(
-                                        "Bot {}: trade {} accepted and mobile-confirmed.",
-                                        self.name, view.id
-                                    )),
+                                    Ok(_) => elog(
+                                        xrf_steam::LogLevel::Info,
+                                        &format!(
+                                            "{}: Trade offer {} accepted and mobile-confirmed.",
+                                            self.name, view.id
+                                        ),
+                                    ),
                                     Err(e) => {
                                         self.pending_trade_confirmations
                                             .lock_recover()
                                             .insert(view.id, snapshot.clone());
-                                        elog(&format!(
-                                            "Bot {}: trade {} accepted but mobile confirmation FAILED ({e}); confirmation will be retried, the accept will not be repeated.",
+                                        elog(xrf_steam::LogLevel::Warn, &format!(
+                                            "{}: Trade offer {} accepted but mobile confirmation failed ({e}); confirmation will be retried, the accept will not be repeated.",
                                             self.name, view.id
                                         ));
                                     }
                                 }
                             }
+                        }
+                        if !needs_confirmation {
+                            elog(
+                                xrf_steam::LogLevel::Info,
+                                &format!("{}: Trade offer {} accepted.", self.name, view.id),
+                            );
                         }
                         if cfg_bot_behaviour
                             & xrf_config::e_bot_behaviour::DISMISS_INVENTORY_NOTIFICATIONS
@@ -1701,10 +1779,13 @@ impl BotHandle {
                     }
                     Err(e) => {
                         self.handled_trades.lock_recover().remove(&view.id);
-                        elog(&format!(
-                            "Bot {}: accepting trade {} failed: {e}",
-                            self.name, view.id
-                        ));
+                        elog(
+                            xrf_steam::LogLevel::Error,
+                            &format!(
+                                "{}: Accepting trade offer {} failed: {e}",
+                                self.name, view.id
+                            ),
+                        );
                     }
                 },
                 TradeResult::Blacklisted => {
@@ -1712,10 +1793,13 @@ impl BotHandle {
                     // successful one keeps its handled record so a
                     // lagging active listing is not declined again.
                     if !session.decline_trade_offer(view.id) {
-                        elog(&format!(
-                            "Bot {}: declining trade {} failed, will retry.",
-                            self.name, view.id
-                        ));
+                        elog(
+                            xrf_steam::LogLevel::Warn,
+                            &format!(
+                                "{}: Declining trade offer {} failed; will retry.",
+                                self.name, view.id
+                            ),
+                        );
                         self.handled_trades.lock_recover().remove(&view.id);
                     }
                 }
@@ -1725,10 +1809,13 @@ impl BotHandle {
                 {
                     // Same handling as the Blacklisted arm.
                     if !session.decline_trade_offer(view.id) {
-                        elog(&format!(
-                            "Bot {}: declining trade {} failed, will retry.",
-                            self.name, view.id
-                        ));
+                        elog(
+                            xrf_steam::LogLevel::Warn,
+                            &format!(
+                                "{}: Declining trade offer {} failed; will retry.",
+                                self.name, view.id
+                            ),
+                        );
                         self.handled_trades.lock_recover().remove(&view.id);
                     }
                 }
@@ -1845,10 +1932,13 @@ impl BotHandle {
                 if outcome.is_ok() || !handle.loop_alive.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                elog(&format!(
-                    "Bot {}: farming loop panicked; restarting it in 60 seconds.",
-                    handle.name
-                ));
+                elog(
+                    xrf_steam::LogLevel::Error,
+                    &format!(
+                        "{}: Farming loop panicked; restarting it in 1 minute.",
+                        handle.name
+                    ),
+                );
                 std::thread::sleep(std::time::Duration::from_secs(60));
                 if !handle.loop_alive.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
@@ -1873,19 +1963,15 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
         // block delay when the logon-time discovery was
         // rate-limited, plus this bot offset in the window.
         let (discovery_offset, discovery_next) = handle.ensure_discovery_schedule();
-        elog(&format!(
-            "Bot {}: badge discovery offset {}s within the {}m window; next discovery in {}s.",
+        elog(xrf_steam::LogLevel::Debug, &format!(
+            "{}: Badge discovery offset {discovery_offset} {} within a {}-minute window; next discovery in {discovery_next} {}.",
             handle.name,
-            discovery_offset,
+            plural(discovery_offset, "second", "seconds"),
             handle.farming_delay_minutes().max(1),
-            discovery_next
+            plural(discovery_next, "second", "seconds")
         ));
         if handle.badge_rate_limited() {
-            elog(&format!(
-                    "Bot {}: badge discovery rate-limited; next discovery in {} minute(s) (429 backoff).",
-                    handle.name,
-                    handle.next_discovery_delay_minutes()
-                ));
+            log_badge_rate_limited(&handle.name, handle.next_discovery_delay_minutes());
         }
         let mut last_tick = std::time::Instant::now();
         loop {
@@ -1923,15 +2009,26 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
                 && !handle.is_stopped_by_user()
                 && !handle.auth_terminal()
             {
-                elog(&format!(
-                    "Bot {}: connection lost, reconnect attempt {}...",
-                    handle.name,
-                    reconnect_failures + 1
-                ));
+                elog(
+                    xrf_steam::LogLevel::Warn,
+                    &format!(
+                        "{}: {}; reconnect attempt {}.",
+                        handle.name,
+                        if lost {
+                            "Connection lost"
+                        } else {
+                            "Bot is down"
+                        },
+                        reconnect_failures + 1
+                    ),
+                );
                 let _ = handle.stop_inner();
                 match handle.start_inner() {
                     Ok(_) => {
-                        elog(&format!("Bot {}: reconnected.", handle.name));
+                        elog(
+                            xrf_steam::LogLevel::Info,
+                            &format!("{}: Reconnected.", handle.name),
+                        );
                         reconnect_failures = 0;
                         next_reconnect_at = 0;
                         // The reconnect logon already ran a
@@ -1939,19 +2036,23 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
                         // its outcome (block delay if it 429ed).
                         let interval = handle.discovery_note_result();
                         if handle.badge_rate_limited() {
-                            elog(&format!(
-                                    "Bot {}: badge discovery rate-limited; next discovery in {interval} minute(s) (429 backoff).",
-                                    handle.name
-                                ));
+                            log_badge_rate_limited(&handle.name, interval);
                         }
                     }
                     Err(e) => {
-                        elog(&format!("Bot {}: reconnect failed: {e}", handle.name));
                         reconnect_failures += 1;
                         let backoff = [1u32, 2, 5, 15, 30]
                             .get((reconnect_failures - 1) as usize)
                             .copied()
                             .unwrap_or(30);
+                        elog(
+                            xrf_steam::LogLevel::Warn,
+                            &format!(
+                                "{}: Reconnect failed: {e}. Retrying in {backoff} {}.",
+                                handle.name,
+                                plural(u64::from(backoff), "minute", "minutes")
+                            ),
+                        );
                         next_reconnect_at = minutes + backoff;
                     }
                 }
@@ -1997,10 +2098,7 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
                 handle.refresh_farming();
                 let interval = handle.discovery_note_result();
                 if handle.badge_rate_limited() {
-                    elog(&format!(
-                            "Bot {}: badge discovery rate-limited; next discovery in {interval} minute(s) (429 backoff).",
-                            handle.name
-                        ));
+                    log_badge_rate_limited(&handle.name, interval);
                 }
             }
         }
@@ -2576,8 +2674,8 @@ impl BotHandle {
         let secret = secret.filter(|secret| {
             let valid = mafile_secret_valid(secret);
             if !valid {
-                elog(&format!(
-                    "Bot {}: stored maFile secret cannot generate a code; ignoring it for logon (Steam app approval remains available).",
+                elog(xrf_steam::LogLevel::Warn, &format!(
+                    "{}: Stored maFile cannot generate a code and will be ignored for logon; Steam app approval remains available.",
                     self.name
                 ));
             }
@@ -2728,8 +2826,8 @@ impl BotHandle {
                     .db_corrupt_logged
                     .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
-                    elog(&format!(
-                        "Bot {}: database {} is corrupt or unreadable ({e}); it will not be overwritten. Fix or remove the file manually.",
+                    elog(xrf_steam::LogLevel::Error, &format!(
+                        "{}: Database {} is corrupt or unreadable ({e}); it will not be overwritten. Fix or remove the file manually.",
                         self.name,
                         path.display()
                     ));
@@ -2906,7 +3004,8 @@ impl BotHandle {
                 // a retry after Steam lists the rest can still
                 // complete the whole request exactly once.
                 return Err(format!(
-                    "No pending mobile confirmation for creator(s) {} — Steam has not listed it (or it was already handled); no confirmations were handled.",
+                    "No pending mobile confirmation for {} {} — Steam has not listed it (or it was already handled); no confirmations were handled.",
+                    plural(missing.len() as u64, "creator", "creators"),
                     missing
                         .iter()
                         .map(u64::to_string)
@@ -3131,10 +3230,10 @@ impl BotHandle {
             }
             if self.save_db(&db).is_ok() {
                 *self.persisted_tokens.lock_recover() = Some(pair);
-                elog(&format!(
-                    "Bot {}: session tokens rotated; persisted the new pair.",
-                    self.name
-                ));
+                elog(
+                    xrf_steam::LogLevel::Debug,
+                    &format!("{}: Session tokens rotated and saved.", self.name),
+                );
             }
         }
     }
@@ -3226,10 +3325,13 @@ impl BotHandle {
             db.access_token = None;
             db.refresh_token_account = None;
             if let Err(e) = self.save_db(&db) {
-                elog(&format!(
-                    "Bot {}: couldn't clear the rejected refresh token: {e}",
-                    self.name
-                ));
+                elog(
+                    xrf_steam::LogLevel::Warn,
+                    &format!(
+                        "{}: Could not clear the rejected refresh token: {e}",
+                        self.name
+                    ),
+                );
             }
         }
         if let Some(path) = &self.tokens_path {
@@ -3303,10 +3405,7 @@ impl BotHandle {
         let handle = self.clone();
         std::thread::spawn(move || {
             if let Err(e) = handle.start_inner_checked(Some(epoch)) {
-                elog(&format!(
-                    "Bot {}: background start did not run: {e}",
-                    handle.name
-                ));
+                log_start_failure(&handle.name, &e);
             }
         });
     }
@@ -3418,8 +3517,8 @@ impl BotHandle {
                 if refresh_token_bound_to(db.refresh_token_account.as_deref(), login.as_deref()) {
                     bot.lock_recover().set_refresh_token(Some(token));
                 } else {
-                    elog(&format!(
-                        "Bot {}: stored refresh token belongs to a different account than the configured SteamLogin; discarding it.",
+                    elog(xrf_steam::LogLevel::Warn, &format!(
+                        "{}: Stored refresh token belongs to a different account than the configured SteamLogin; discarding it.",
                         self.name
                     ));
                     self.clear_stored_refresh_token();
@@ -3434,8 +3533,8 @@ impl BotHandle {
                             if refresh_token_bound_to(bound, login.as_deref()) {
                                 bot.lock_recover().set_refresh_token(Some(token.to_owned()));
                             } else {
-                                elog(&format!(
-                                    "Bot {}: stored refresh token belongs to a different account than the configured SteamLogin; discarding it.",
+                                elog(xrf_steam::LogLevel::Warn, &format!(
+                                    "{}: Stored refresh token belongs to a different account than the configured SteamLogin; discarding it.",
                                     self.name
                                 ));
                                 self.clear_stored_refresh_token();
@@ -3483,8 +3582,8 @@ impl BotHandle {
                 // credentials logon first, and only that rejection
                 // latches.
                 if !self.auth_terminal.swap(true, Ordering::SeqCst) {
-                    elog(&format!(
-                        "Bot {}: Steam rejected the password (InvalidPassword); automatic reconnect retries are stopped until the config is fixed or the bot is started manually.",
+                    elog(xrf_steam::LogLevel::Error, &format!(
+                        "{}: Steam rejected the password (InvalidPassword); automatic reconnect retries are stopped until the config is fixed or the bot is started manually.",
                         self.name
                     ));
                 }
@@ -3494,10 +3593,10 @@ impl BotHandle {
         if self.refresh_token_rejected() {
             // The stored token was dead: clear it from disk before
             // persisting any fresh tokens from the fallback logon.
-            elog(&format!(
-                "Bot {}: clearing the rejected refresh token from storage.",
-                self.name
-            ));
+            elog(
+                xrf_steam::LogLevel::Warn,
+                &format!("{}: Rejected refresh token discarded.", self.name),
+            );
             self.clear_stored_refresh_token();
         }
         if result.is_ok() && !self.is_retired() {
@@ -3850,8 +3949,8 @@ impl BotHandle {
             db.stopped_by_user = stopped;
             if let Err(e) = self.save_db(&db) {
                 *self.stopped_by_user_memory.lock_recover() = Some(stopped);
-                elog(&format!(
-                    "Bot {}: couldn't persist the stopped-by-user marker: {e}",
+                elog(xrf_steam::LogLevel::Warn, &format!(
+                    "{}: Could not save the stopped-by-user marker: {e}. It applies until the process restarts.",
                     self.name
                 ));
                 return;
@@ -4013,14 +4112,16 @@ fn start_bots_sequentially_with_cap(
     for (name, handle) in starters {
         let start_handle = handle.clone();
         let start_name = name.clone();
-        let thread = std::thread::spawn(move || {
-            match start_handle.start_background() {
-            Some(Ok(msg)) => elog(&msg),
-            Some(Err(e)) => elog(&format!("Bot {start_name}: start failed: {e}")),
-            None => elog(&format!(
-                "Bot {start_name}: stopped by the user, not starting (it stays stopped until Start)."
-            )),
-        }
+        let thread = std::thread::spawn(move || match start_handle.start_background() {
+            Some(Ok(_msg)) => elog(
+                xrf_steam::LogLevel::Info,
+                &format!("{start_name}: Started."),
+            ),
+            Some(Err(e)) => log_start_failure(&start_name, &e),
+            None => elog(
+                xrf_steam::LogLevel::Info,
+                &format!("{start_name}: Stopped by the user; not starting until Start."),
+            ),
         });
         let wait_started = std::time::Instant::now();
         loop {
@@ -4029,16 +4130,20 @@ fn start_bots_sequentially_with_cap(
                 break;
             }
             if handle.awaiting_input_probe() != 0 {
-                elog(&format!(
-                    "Bot {name}: start is waiting for Steam Guard input; it counts as started and keeps waiting in the background while the next bot starts."
-                ));
+                elog(
+                    xrf_steam::LogLevel::Info,
+                    &format!(
+                        "{name}: Waiting for Steam Guard input; the next bot will start meanwhile."
+                    ),
+                );
                 // Dropping the JoinHandle detaches the start thread.
                 break;
             }
             if start_wait_expired(wait_started, wait_cap) {
-                elog(&format!(
-                    "Bot {name}: start has not concluded after {} seconds; leaving it to continue in the background while the next bot starts.",
-                    wait_cap.as_secs()
+                elog(xrf_steam::LogLevel::Warn, &format!(
+                    "{name}: Start has not finished after {} {}; it will continue in the background while the next bot starts.",
+                    wait_cap.as_secs(),
+                    plural(wait_cap.as_secs(), "second", "seconds")
                 ));
                 // Dropping the JoinHandle detaches the start thread;
                 // it is deliberately NOT killed.
@@ -4520,8 +4625,9 @@ impl BotHandle {
             }
             self.save_db(&db)?;
             return Ok(format!(
-                "Bot is offline; {} key(s) queued for background redemption.",
-                keys.len()
+                "Bot is offline; {} {} queued for background redemption.",
+                keys.len(),
+                plural(keys.len() as u64, "key", "keys")
             ));
         }
         let session = self
@@ -4540,8 +4646,9 @@ impl BotHandle {
                 let unattempted = &keys[index + 1..];
                 if !unattempted.is_empty() {
                     lines.push(format!(
-                        "Stopped after rate limit (result 53); {} key(s) not attempted: {}",
+                        "Stopped after rate limit (result 53); {} {} not attempted: {}",
                         unattempted.len(),
+                        plural(unattempted.len() as u64, "key", "keys"),
                         unattempted
                             .iter()
                             .map(|k| mask_product_key(k))
@@ -4612,11 +4719,15 @@ impl BotHandle {
         };
         let assume_wallet =
             redeem_switches(&[], self.config_snapshot().redeeming_preferences).assume_wallet;
-        elog(&format!(
-            "Bot {}: background redeemer processing {} queued key(s).",
-            self.name,
-            queue.len()
-        ));
+        elog(
+            xrf_steam::LogLevel::Info,
+            &format!(
+                "{}: Background redeemer processing {} queued {}.",
+                self.name,
+                queue.len(),
+                plural(queue.len() as u64, "key", "keys")
+            ),
+        );
         let mut redeemed: Vec<String> = Vec::new();
         let mut seen_keys = std::collections::HashSet::new();
         let batch: Vec<&(String, String)> = queue
@@ -4632,8 +4743,17 @@ impl BotHandle {
                 std::thread::sleep(std::time::Duration::from_millis(400));
             }
             let (details, text, wallet) = redeem_one_key(&session, key, assume_wallet);
-            // Never log the key itself.
-            elog(&format!("Bot {}: background redeem: {text}", self.name));
+            // Never log the key itself. Activated is a result;
+            // a kept key (rate limit/transport) and a terminal
+            // refusal (already owned, duplicate, invalid) warn.
+            elog(
+                if details == Some(0) {
+                    xrf_steam::LogLevel::Info
+                } else {
+                    xrf_steam::LogLevel::Warn
+                },
+                &format!("{}: Background key {text}.", self.name),
+            );
             match bgr_outcome(details, wallet) {
                 BgrOutcome::Remove => redeemed.push(key.clone()),
                 BgrOutcome::KeepAndStop => break,
@@ -4651,10 +4771,13 @@ impl BotHandle {
         let mut db = self.load_db();
         bgr_remove_redeemed(&mut db.games_to_redeem_in_background, &redeemed);
         if let Err(e) = self.save_db(&db) {
-            elog(&format!(
-                "Bot {}: couldn't save the background redeemer queue: {e}",
-                self.name
-            ));
+            elog(
+                xrf_steam::LogLevel::Error,
+                &format!(
+                    "{}: Could not save the background redeemer queue: {e}",
+                    self.name
+                ),
+            );
         }
     }
 
@@ -5119,16 +5242,21 @@ impl CmdBotApi for BotHandle {
                         && handle.pause_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
                     {
                         let _ = CmdBotApi::resume(handle.as_ref());
-                        elog(&format!(
-                            "Bot {} automatically resumed after {secs}s (PAUSE&).",
-                            handle.name
-                        ));
+                        elog(
+                            xrf_steam::LogLevel::Info,
+                            &format!(
+                                "{}: Pause ended; automatically resumed after {secs} {}.",
+                                handle.name,
+                                plural(secs, "second", "seconds")
+                            ),
+                        );
                     }
                 });
             }
             return Ok(format!(
-                "Bot {} paused, will resume in {secs} second(s).",
-                self.name
+                "Bot {} paused, will resume in {secs} {}.",
+                self.name,
+                plural(secs, "second", "seconds")
             ));
         }
         Ok(format!("Bot {} paused.", self.name))
@@ -5284,9 +5412,11 @@ impl CmdBotApi for BotHandle {
                 };
                 let cards: u32 = games.iter().map(|g| u32::from(g.cards_remaining)).sum();
                 Ok(format!(
-                    "Farming queue: {} game(s), {} card(s) remaining. State: {}.",
+                    "Farming queue: {} {}, {} {} remaining. State: {}.",
                     games.len(),
+                    plural(games.len() as u64, "game", "games"),
                     cards,
+                    plural(u64::from(cards), "card", "cards"),
                     self.state_text()
                 ))
             }
@@ -5346,7 +5476,8 @@ impl CmdBotApi for BotHandle {
                     }
                 }
                 Ok(format!(
-                    "Unpacked {unpacked} booster pack(s), {failed} failed."
+                    "Unpacked {unpacked} booster {}, {failed} failed.",
+                    plural(unpacked as u64, "pack", "packs")
                 ))
             }
             xrf_commands::Command::Play { app_ids, .. } => {
@@ -5481,8 +5612,9 @@ impl CmdBotApi for BotHandle {
                         .map(|(_, name)| name.as_str())
                         .collect();
                     Ok(format!(
-                        "{} game(s) to redeem in background: {}",
+                        "{} {} to redeem in background: {}",
                         names.len(),
+                        plural(names.len() as u64, "game", "games"),
                         names.join(", ")
                     ))
                 }
@@ -5494,7 +5626,8 @@ impl CmdBotApi for BotHandle {
                 db.games_to_redeem_in_background.clear();
                 self.save_db(&db)?;
                 Ok(format!(
-                    "Cleared {count} game(s) from the background redeemer."
+                    "Cleared {count} {} from the background redeemer.",
+                    plural(count as u64, "game", "games")
                 ))
             }
             xrf_commands::Command::Redeem {
@@ -5512,9 +5645,10 @@ impl CmdBotApi for BotHandle {
     fn two_factor_auth_confirm(&self, accept: bool) -> Result<String, String> {
         let handled = self.handle_confirmations(accept, None, None)?;
         Ok(format!(
-            "{} {} confirmation(s).",
+            "{} {} {}.",
             if accept { "Accepted" } else { "Declined" },
-            handled.len()
+            handled.len(),
+            plural(handled.len() as u64, "confirmation", "confirmations")
         ))
     }
     fn add_license(&self, app_ids: &[u32]) -> Result<String, String> {
@@ -6194,22 +6328,79 @@ fn epoch_secs_now() -> Result<u64, String> {
         .ok_or_else(|| "System clock is set before the Unix epoch.".to_string())
 }
 
-fn elog(message: &str) {
+/// Correct singular/plural noun for a counted log message
+/// ("1 minute", "3 minutes") instead of "minute(s)".
+fn plural(count: u64, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+/// One wording/level for every badge-discovery 429 notice
+/// (loop start, reconnect, periodic discovery).
+fn log_badge_rate_limited(name: &str, minutes: u64) {
+    elog(
+        xrf_steam::LogLevel::Warn,
+        &format!(
+            "{name}: Badge discovery rate-limited; next discovery in {minutes} {}.",
+            plural(minutes, "minute", "minutes")
+        ),
+    );
+}
+
+/// Classify a failed (background/sequential) start for the log:
+/// a user Stop or a replaced handle is not a failure, an
+/// InvalidPassword rejection already logged its own ERROR line
+/// at the latch transition (detail only here, no duplicate),
+/// anything else is a start failure.
+fn log_start_failure(name: &str, error: &str) {
+    if error.contains("InvalidPassword") {
+        elog(
+            xrf_steam::LogLevel::Debug,
+            &format!("{name}: Start failed: {error}"),
+        );
+    } else if error.contains("stopped by the user")
+        || error.contains("superseded by an explicit Stop")
+        || error.contains("cancelled by an explicit Stop")
+    {
+        elog(
+            xrf_steam::LogLevel::Info,
+            &format!("{name}: Stopped by the user; not starting until Start."),
+        );
+    } else if error.contains("replaced or deleted") {
+        elog(
+            xrf_steam::LogLevel::Debug,
+            &format!("{name}: Start skipped; the bot was replaced or deleted."),
+        );
+    } else {
+        elog(
+            xrf_steam::LogLevel::Error,
+            &format!("{name}: Start failed: {error}"),
+        );
+    }
+}
+
+fn elog(level: xrf_steam::LogLevel, message: &str) {
     // writeln! not println!: a closed stdout (broken pipe under
-    // a supervisor) must not panic the logging path.
+    // a supervisor) must not panic the logging path. Journal and
+    // panel ring carry the identical "HH:MM:SS LEVEL message"
+    // line (UTC; the panel converts for display).
     use std::io::Write as _;
-    let _ = writeln!(std::io::stdout().lock(), "{message}");
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let tod = secs % 86_400;
     let line = format!(
-        "{:02}:{:02}:{:02} {message}",
+        "{:02}:{:02}:{:02} {} {message}",
         tod / 3600,
         (tod % 3600) / 60,
-        tod % 60
+        tod % 60,
+        level.label()
     );
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
     // Audit-5: cap stored line length. Log messages can embed
     // unbounded input (command replies, Steam errors); the ring
     // and every WS frame must stay bounded.
@@ -6779,7 +6970,10 @@ impl IpcBots {
         let ma = load_ma_data(&self.config_dir, name).filter(|ma| {
             match ma_binding_error(ma, cfg.steam_login.as_deref(), None) {
                 Some(error) => {
-                    elog(&format!("Bot {name}: ignoring stored maFile: {error}"));
+                    elog(
+                        xrf_steam::LogLevel::Warn,
+                        &format!("{name}: Stored maFile ignored: {error}"),
+                    );
                     false
                 }
                 None => true,
@@ -6919,8 +7113,8 @@ fn rollback_new_bot(
         return RollbackOutcome::Superseded;
     }
     if !handle.claim_rollback() {
-        elog(&format!(
-            "Bot {name} creation rollback skipped: the bot was started, stopped or edited manually meanwhile; it is kept."
+        elog(xrf_steam::LogLevel::Info, &format!(
+            "{name}: Creation rollback skipped because the bot was started, stopped or edited manually meanwhile; it is kept."
         ));
         return RollbackOutcome::Kept;
     }
@@ -6928,9 +7122,12 @@ fn rollback_new_bot(
         // The gate start (or a manual one) connected after all:
         // a logged-on bot's files are never rollback fodder.
         handle.keep_after_rollback_claim();
-        elog(&format!(
-            "Bot {name} creation rollback skipped: the bot connected meanwhile; it is kept."
-        ));
+        elog(
+            xrf_steam::LogLevel::Info,
+            &format!(
+            "{name}: Creation rollback skipped because the bot connected meanwhile; it is kept."
+        ),
+        );
         return RollbackOutcome::Kept;
     }
     // Retire first: a start still in flight for this bot must not
@@ -6957,8 +7154,8 @@ fn rollback_new_bot(
             hs.remove(pos);
         }
         if hs.iter().any(|h| h.name.eq_ignore_ascii_case(name)) {
-            elog(&format!(
-                "Bot {name} creation rolled back, but a new bot already owns the name; its files were left untouched."
+            elog(xrf_steam::LogLevel::Warn, &format!(
+                "{name}: Creation rolled back, but a new bot already owns the name; its files were left untouched."
             ));
             return RollbackOutcome::RolledBack;
         }
@@ -6968,16 +7165,22 @@ fn rollback_new_bot(
         let path = config_dir.join(format!("{name}.{suffix}"));
         if path.exists() {
             if let Err(e) = std::fs::remove_file(&path) {
-                elog(&format!(
-                    "Bot {name} creation rollback: couldn't remove {}: {e}",
-                    path.display()
-                ));
+                elog(
+                    xrf_steam::LogLevel::Error,
+                    &format!(
+                        "{name}: Creation rollback could not remove {}: {e}",
+                        path.display()
+                    ),
+                );
             }
         }
     }
-    elog(&format!(
-        "Bot {name} creation rolled back: it could not connect, so it was not added."
-    ));
+    elog(
+        xrf_steam::LogLevel::Warn,
+        &format!(
+            "{name}: Creation rolled back because it could not connect; the bot was not added."
+        ),
+    );
     RollbackOutcome::RolledBack
 }
 
@@ -7024,7 +7227,7 @@ impl IpcBotApi for IpcBots {
         // marker (see BotHandle::start_by_user).
         let result = h.start_by_user().map(|_| true);
         if result.is_ok() {
-            elog(&format!("Bot {} started.", h.name));
+            elog(xrf_steam::LogLevel::Info, &format!("{}: Started.", h.name));
         }
         result
     }
@@ -7036,7 +7239,7 @@ impl IpcBotApi for IpcBots {
         // process restarts until an explicit Start.
         let result = h.stop_by_user().map(|_| true);
         if result.is_ok() {
-            elog(&format!("Bot {} stopped.", h.name));
+            elog(xrf_steam::LogLevel::Info, &format!("{}: Stopped.", h.name));
         }
         result
     }
@@ -7397,23 +7600,23 @@ impl IpcBotApi for IpcBots {
                         // Enabled switched off: an internal stop (not the
                         // persistent user stop); the bot stays registered.
                         let _ = existing.stop_inner();
-                        elog(&format!(
-                            "Bot {name} config saved; disabled in place and stopped (no session restart)."
-                        ));
+                        elog(
+                            xrf_steam::LogLevel::Info,
+                            &format!("{name}: Config saved; bot disabled and stopped."),
+                        );
                         in_place_outcome = Some(UpsertOutcome::Done);
                     } else if !was_enabled && enabled && !existing.is_stopped_by_user() {
                         existing.mark_queued();
                         let epoch = existing
                             .start_epoch
                             .load(std::sync::atomic::Ordering::SeqCst);
-                        elog(&format!(
-                            "Bot {name} config saved; enabled in place and started."
-                        ));
+                        elog(
+                            xrf_steam::LogLevel::Info,
+                            &format!("{name}: Config saved; bot enabled and starting."),
+                        );
                         in_place_outcome = Some(UpsertOutcome::Background(existing.clone(), epoch));
                     } else {
-                        elog(&format!(
-                            "Bot {name} config saved; applied in place, session kept (no restart)."
-                        ));
+                        elog(xrf_steam::LogLevel::Info, &format!("{name}: Config saved."));
                         in_place_outcome = Some(UpsertOutcome::Done);
                     }
                 }
@@ -7472,7 +7675,13 @@ impl IpcBotApi for IpcBots {
                     // instead of silently resuming the bot.
                     let _ = CmdBotApi::pause(handle.as_ref(), false);
                 }
-                elog(&format!("Bot {name} config saved (created or updated)."));
+                elog(
+                    xrf_steam::LogLevel::Info,
+                    &format!(
+                        "{name}: Config {}.",
+                        if is_new { "created" } else { "saved" }
+                    ),
+                );
                 if enabled && is_new && !handle.is_stopped_by_user() {
                     UpsertOutcome::Gate(handle)
                 } else if enabled && !handle.is_stopped_by_user() {
@@ -7480,9 +7689,10 @@ impl IpcBotApi for IpcBots {
                     UpsertOutcome::Background(handle, epoch)
                 } else {
                     if enabled {
-                        elog(&format!(
-                            "Bot {name} config saved; not started: it was stopped by the user and stays stopped until Start."
-                        ));
+                        elog(
+                            xrf_steam::LogLevel::Info,
+                            &format!("{name}: Stopped by the user; not starting until Start."),
+                        );
                     }
                     UpsertOutcome::Done
                 }
@@ -7571,8 +7781,8 @@ impl IpcBotApi for IpcBots {
                             let probe = handle.awaiting_input_probe();
                             let now = std::time::Instant::now();
                             if probe == 3 || probe == 5 {
-                                elog(&format!(
-                                "Bot {name} is waiting for Steam Guard input: credentials accepted, creation approved."
+                                elog(xrf_steam::LogLevel::Info, &format!(
+                                "{name}: Waiting for Steam Guard input; credentials accepted and creation approved."
                             ));
                                 gate_via_guard_wait = true;
                                 gate_outcome = Some(Ok(String::new()));
@@ -7601,13 +7811,13 @@ impl IpcBotApi for IpcBots {
                     }
                 }
                 if gate_removed {
-                    elog(&format!(
-                    "Bot {name} creation gate ended: the bot was removed while its first logon was still being awaited."
+                    elog(xrf_steam::LogLevel::Info, &format!(
+                    "{name}: Creation check ended because the bot was removed while its first logon was still being awaited."
                 ));
                 }
                 if gate_replaced {
-                    elog(&format!(
-                    "Bot {name} creation gate ended: the bot was replaced by a newer config save, so the gate no longer applies."
+                    elog(xrf_steam::LogLevel::Info, &format!(
+                    "{name}: Creation check ended because the bot was replaced by a newer config save."
                 ));
                 }
                 match gate_outcome.unwrap() {
@@ -7637,8 +7847,8 @@ impl IpcBotApi for IpcBots {
                                             if handle.is_retired() || handle.is_stopped_by_user() {
                                                 return;
                                             }
-                                            elog(&format!(
-                                            "Bot {name} first logon failed after the Steam Guard wait ({reason}); rolling the creation back."
+                                            elog(xrf_steam::LogLevel::Error, &format!(
+                                            "{name}: First logon failed after the Steam Guard wait ({reason}); rolling the creation back."
                                         ));
                                             let _ = rollback_new_bot(
                                                 &handles,
@@ -7670,8 +7880,8 @@ impl IpcBotApi for IpcBots {
                                                 return;
                                             }
                                             if std::time::Instant::now() >= deadline {
-                                                elog(&format!(
-                                                "Bot {name} Steam Guard wait abandoned; rolling the creation back."
+                                                elog(xrf_steam::LogLevel::Warn, &format!(
+                                                "{name}: Steam Guard wait abandoned; rolling the creation back."
                                             ));
                                                 let _ = rollback_new_bot(
                                                     &handles,
@@ -7736,7 +7946,10 @@ impl IpcBotApi for IpcBots {
                 .map(|pos| handles.remove(pos))
         };
         let handle = removed.ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        elog(&format!("Bot {} deleted.", handle.name));
+        elog(
+            xrf_steam::LogLevel::Info,
+            &format!("{}: Deleted.", handle.name),
+        );
         handle.retire();
         // The files go FIRST: they are what a restart would resurrect,
         // and stopping a bot that is parked at a Steam Guard wait can
@@ -8153,9 +8366,15 @@ impl IpcBotApi for IpcBots {
         if password_changed {
             // The IPC layer hot-swaps the live password from
             // stored_ipc_password() right after this save returns.
-            elog("IPC password updated via config save, effective immediately.");
+            elog(
+                xrf_steam::LogLevel::Info,
+                "IPC password updated; effective immediately.",
+            );
         }
-        elog("Global config updated via IPC (owner, trade hold limit, blacklist and farming limits applied live; some settings apply after restart).");
+        elog(
+            xrf_steam::LogLevel::Info,
+            "Global config saved; some settings apply after restart.",
+        );
         Ok(true)
     }
     fn stored_ipc_password(&self) -> Option<(Option<String>, u8)> {
@@ -8404,7 +8623,10 @@ impl IpcBotApi for IpcBots {
             // instead of silently resuming the bot.
             let _ = CmdBotApi::pause(handle.as_ref(), false);
         }
-        elog(&format!("Bot {canonical} renamed to {new_name}."));
+        elog(
+            xrf_steam::LogLevel::Info,
+            &format!("{canonical}: Renamed to {new_name}."),
+        );
         if enabled && !handle.is_stopped_by_user() {
             // Background start: honors the persistent stopped-by-user
             // marker (it travels with the renamed bot database) and
@@ -8627,10 +8849,13 @@ fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
     let entries = match std::fs::read_dir(config_dir) {
         Ok(entries) => entries,
         Err(e) => {
-            elog(&format!(
-                "Couldn't read the config dir {}: {e}; no bots loaded.",
-                config_dir.display()
-            ));
+            elog(
+                xrf_steam::LogLevel::Error,
+                &format!(
+                    "Could not read the config directory {}: {e}; no bots loaded.",
+                    config_dir.display()
+                ),
+            );
             return out;
         }
     };
@@ -8656,10 +8881,13 @@ fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
             continue;
         }
         if !seen_names.insert(name.to_ascii_lowercase()) {
-            elog(&format!(
-                "Bot config {} duplicates an earlier bot name (case-insensitive); skipped.",
+            elog(
+                xrf_steam::LogLevel::Warn,
+                &format!(
+                "Bot config {} duplicates an earlier bot name (case-insensitive) and was skipped.",
                 p.display()
-            ));
+            ),
+            );
             continue;
         }
         // One corrupt bot config fails that bot closed, loudly, and
@@ -8670,8 +8898,8 @@ fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
             Ok(Some(cfg)) => out.push((name, cfg)),
             Ok(None) => {}
             Err(err) => {
-                elog(&format!(
-                    "Bot {name}: config {} is corrupt or unreadable ({err}); this bot will not start. Fix or remove the file manually; other bots are unaffected.",
+                elog(xrf_steam::LogLevel::Error, &format!(
+                    "{name}: Config {} is corrupt or unreadable ({err}); this bot will not start. Fix or remove the file manually; other bots are unaffected.",
                     p.display()
                 ));
             }
@@ -8722,8 +8950,9 @@ async fn main() {
     if guard_code.is_some() {
         // Audit-6: argv is world-readable via ps//proc on Linux.
         // The code-file alternative already exists; point at it.
-        eprintln!(
-            "WARNING: --guard-code puts the Steam Guard code in the process argument list, visible to other local users (ps). Prefer XRF_GUARD_CODE_FILE=<path> (the file may contain {{login}}) or entering the code in the panel."
+        elog(
+            xrf_steam::LogLevel::Warn,
+            "--guard-code puts the Steam Guard code in the process argument list, visible to other local users (ps). Prefer XRF_GUARD_CODE_FILE=<path> (the file may contain {login}) or entering the code in the panel.",
         );
     }
 
@@ -8733,15 +8962,18 @@ async fn main() {
         // this directory. Continuing used to start an open IPC
         // panel that could persist nothing.
         eprintln!(
-            "FATAL: couldn't create the config dir {}: {e}. Refusing to start.",
+            "ERROR: Could not create the config directory {}: {e}. Refusing to start.",
             config_dir.display()
         );
         std::process::exit(1);
     }
-    elog(&format!(
-        "XinuRustyFarm {VERSION} — config dir: {}",
-        config_dir.display()
-    ));
+    elog(
+        xrf_steam::LogLevel::Info,
+        &format!(
+            "XinuRustyFarm {VERSION} starting (config directory: {}).",
+            config_dir.display()
+        ),
+    );
     // Owner-only enforcement for secret files already on disk
     // (configs, databases, tokens, maFiles and their backups):
     // saves write 0600, but a file copied in by hand or left by an
@@ -8750,16 +8982,20 @@ async fn main() {
     {
         let report = xrf_config::tighten_config_permissions(&config_dir);
         if report.tightened > 0 {
-            elog(&format!(
-                "Tightened permissions to owner-only on {} config file(s).",
-                report.tightened
-            ));
+            elog(
+                xrf_steam::LogLevel::Info,
+                &format!(
+                    "Tightened permissions to owner-only on {} config {}.",
+                    report.tightened,
+                    plural(report.tightened as u64, "file", "files")
+                ),
+            );
         }
         for path in &report.failed {
-            eprintln!(
-                "WARNING: couldn't tighten permissions on {}; check it manually (it may hold secrets).",
+            elog(xrf_steam::LogLevel::Warn, &format!(
+                "Could not tighten permissions on {}; check it manually because it may hold secrets.",
                 path.display()
-            );
+            ));
         }
     }
     // AppID cache lives in the configured dir for every mode
@@ -8775,18 +9011,24 @@ async fn main() {
     let global = match xrf_config::GlobalConfig::load(&config_dir.join("XRF.json")) {
         Ok(Some(global)) => global,
         Ok(None) => {
-            elog("No XRF.json found; first run, using default global config for setup.");
+            elog(
+                xrf_steam::LogLevel::Info,
+                "No XRF.json found; using the default global config for first-run setup.",
+            );
             xrf_config::GlobalConfig::default()
         }
         Err(e) => {
             eprintln!(
-                "FATAL: global config {} is corrupt or unreadable ({e}). Refusing to start: falling back to defaults would discard the IPC password and expose the panel. Fix or remove the file manually.",
+                "ERROR: Global config {} is corrupt or unreadable ({e}). Refusing to start: falling back to defaults would discard the IPC password and expose the panel. Fix or remove the file manually.",
                 config_dir.join("XRF.json").display()
             );
             std::process::exit(1);
         }
     };
-    println!("Global config: headless={}", global.headless);
+    elog(
+        xrf_steam::LogLevel::Debug,
+        &format!("Global config: headless={}.", global.headless),
+    );
     // Self-update is fully disabled (user decision, 2026-12-06):
     // GlobalConfig.UpdatePeriod is still parsed for ASF config
     // compatibility but never acted on.
@@ -8803,9 +9045,12 @@ async fn main() {
             Err(e) => {
                 // Never overwrite a corrupt global database with a
                 // defaulted one; the file stays for manual repair.
-                eprintln!(
-                    "Global database {} is corrupt or unreadable ({e}); leaving it untouched.",
-                    db_path.display()
+                elog(
+                    xrf_steam::LogLevel::Error,
+                    &format!(
+                        "Global database {} is corrupt or unreadable ({e}); leaving it untouched.",
+                        db_path.display()
+                    ),
                 );
                 xrf_config::database::GlobalDatabase::default()
             }
@@ -8836,11 +9081,20 @@ async fn main() {
             ));
         }
         if gdb_corrupt {
-            eprintln!("Global database not saved: the existing file is corrupt.");
+            // Already logged above; do not overwrite the file.
         } else {
             match gdb.save(&db_path) {
-                Ok(()) => elog(&format!("Global database ready ({}).", db_path.display())),
-                Err(e) => eprintln!("Couldn't save XRF.db: {e}"),
+                Ok(()) => elog(
+                    xrf_steam::LogLevel::Debug,
+                    &format!("Global database ready ({}).", db_path.display()),
+                ),
+                Err(e) => elog(
+                    xrf_steam::LogLevel::Error,
+                    &format!(
+                        "Could not save the global database {}: {e}",
+                        db_path.display()
+                    ),
+                ),
             }
         }
     }
@@ -8898,7 +9152,9 @@ async fn main() {
             state = state
                 .with_ipc_password(Some(pw))
                 .with_ipc_password_format(global.ipc_password_format);
-            println!("IPC password protection: on");
+            if has_password {
+                elog(xrf_steam::LogLevel::Info, "IPC password protection is on.");
+            }
         }
         // XRF_IPC_BIND_ADDR pins the bind (audit-7): a proxy-only
         // deployment can stay on loopback even with a password
@@ -8910,17 +9166,22 @@ async fn main() {
         {
             Ok(addr) => addr,
             Err(e) => {
-                eprintln!("FATAL: {e}");
+                eprintln!("ERROR: {e}");
                 std::process::exit(1);
             }
         };
-        if has_password {
-            println!("IPC listening on {bind_addr}");
-        } else {
-            println!(
-                "IPC listening on {bind_addr} (loopback only: no IPC password set). Set an IPC password in the panel and restart XRFarm to allow remote access."
-            );
-        }
+        let log_ipc_listening = |bind_addr: &str| {
+            if has_password {
+                elog(
+                    xrf_steam::LogLevel::Info,
+                    &format!("IPC listening on {bind_addr}."),
+                );
+            } else {
+                elog(xrf_steam::LogLevel::Info, &format!(
+                    "IPC listening on {bind_addr} (loopback only: no IPC password set). Set an IPC password in the panel and restart XRFarm to allow remote access."
+                ));
+            }
+        };
         // Audit-6: bind BEFORE any bot starts and exit nonzero
         // on failure. The old spawn-and-log shape left a
         // panel-less process that systemd saw as healthy, so
@@ -8929,9 +9190,13 @@ async fn main() {
         // must not wait out the bind retry or die because a
         // real instance already holds the port.
         if once {
+            log_ipc_listening(&bind_addr);
             Some(tokio::spawn(async move {
                 if let Err(e) = xrf_ipc::serve(&bind_addr, state).await {
-                    eprintln!("IPC server error: {e}");
+                    elog(
+                        xrf_steam::LogLevel::Error,
+                        &format!("IPC server failed: {e}"),
+                    );
                 }
             }))
         } else {
@@ -8939,15 +9204,19 @@ async fn main() {
                 Ok(listener) => listener,
                 Err(e) => {
                     eprintln!(
-                        "FATAL: couldn't bind the IPC panel on {bind_addr}: {e}. Refusing to start panel-less; is another XRFarm already running?"
+                        "ERROR: Could not bind the IPC panel on {bind_addr}: {e}. Refusing to start without the panel; is another XRFarm already running?"
                     );
                     std::process::exit(1);
                 }
             };
+            log_ipc_listening(&bind_addr);
             spawn_service_watchdog();
             Some(tokio::spawn(async move {
                 if let Err(e) = xrf_ipc::serve_listener(listener, state).await {
-                    eprintln!("IPC server error: {e}");
+                    elog(
+                        xrf_steam::LogLevel::Error,
+                        &format!("IPC server failed: {e}"),
+                    );
                     // A dead panel is a dead service: shut down
                     // (bots stopped cleanly) and exit nonzero so
                     // the supervisor restarts us.
@@ -8966,7 +9235,10 @@ async fn main() {
         let ma = load_ma_data(&config_dir, &name).filter(|ma| {
             match ma_binding_error(ma, cfg.steam_login.as_deref(), None) {
                 Some(error) => {
-                    eprintln!("Bot {name}: ignoring stored maFile: {error}");
+                    elog(
+                        xrf_steam::LogLevel::Warn,
+                        &format!("{name}: Stored maFile ignored: {error}"),
+                    );
                     false
                 }
                 None => true,
@@ -8986,8 +9258,9 @@ async fn main() {
             }
             #[cfg(not(feature = "steamkit"))]
             {
-                println!(
-                    "--live needs the `steamkit` cargo feature; bot {name} uses the fake client."
+                elog(
+                    xrf_steam::LogLevel::Warn,
+                    &format!("{name}: --live needs the steamkit feature; using the fake client."),
                 );
                 BotHandle::fake_in(name.clone(), cfg.clone(), ma, config_dir.clone())
             }
@@ -9021,14 +9294,20 @@ async fn main() {
             }
             starters.push((name.clone(), handle.clone()));
         } else {
-            println!("Bot {name}: disabled in config.");
+            elog(
+                xrf_steam::LogLevel::Info,
+                &format!("{name}: Disabled in config."),
+            );
         }
     }
     if !starters.is_empty() {
         std::thread::spawn(move || start_bots_sequentially(starters));
     }
     if handles.lock_recover().is_empty() {
-        println!("No bot configs found in {}.", config_dir.display());
+        elog(
+            xrf_steam::LogLevel::Warn,
+            &format!("No bot configs found in {}.", config_dir.display()),
+        );
     }
 
     // A one-off command from the CLI: asf --config config --command "status ASF"
@@ -9046,8 +9325,8 @@ async fn main() {
                 Some(session) => {
                     let url = "https://steamcommunity.com/my/badges/?l=english&p=1";
                     match session.get_with_retry_after_final(url) {
-                        Ok(got) => elog(&format!(
-                            "Web check {}: HTTP {}, final: {}, logged-in page: {}, badge rows: {}, progress markers: {}",
+                        Ok(got) => elog(xrf_steam::LogLevel::Debug, &format!(
+                            "{}: Web check: HTTP {}, final: {}, logged-in page: {}, badge rows: {}, progress markers: {}.",
                             h.name,
                             got.status,
                             xrf_steam::web::redacted_url_for_log(&got.final_url),
@@ -9055,13 +9334,16 @@ async fn main() {
                             got.body.matches("badge_row_inner").count(),
                             got.body.matches("progress_info_bold").count()
                         )),
-                        Err(e) => elog(&format!("Web check {}: {e}", h.name)),
+                        Err(e) => elog(xrf_steam::LogLevel::Debug, &format!("{}: Web check failed: {e}", h.name)),
                     }
                 }
-                None => elog(&format!(
-                    "Web check {}: no web session (not logged on with a token).",
-                    h.name
-                )),
+                None => elog(
+                    xrf_steam::LogLevel::Debug,
+                    &format!(
+                        "{}: Web check skipped: no web session (not logged on with a token).",
+                        h.name
+                    ),
+                ),
             }
         }
     }
@@ -9075,7 +9357,7 @@ async fn main() {
 
     let process_action = wait_for_shutdown().await;
     if let Some(server) = ipc_server {
-        println!("Shutting down…");
+        elog(xrf_steam::LogLevel::Info, "Shutting down.");
         server.abort();
     }
 
@@ -9085,7 +9367,10 @@ async fn main() {
     let shutdown_handles = handles.lock_recover().clone();
     stop_all_bounded(&shutdown_handles, std::time::Duration::from_secs(25));
     if process_action == 3 {
-        elog("IPC server failed; exiting nonzero for the supervisor to restart the service.");
+        elog(
+            xrf_steam::LogLevel::Error,
+            "Exiting so the supervisor can restart the service after the IPC server failure.",
+        );
         std::process::exit(1);
     }
     if process_action == 2 {
@@ -9094,7 +9379,10 @@ async fn main() {
         // app for good. Exit non-zero instead and let systemd's
         // Restart=on-failure bring up the new process.
         if std::env::var_os("INVOCATION_ID").is_some() {
-            elog("Restart: exiting for systemd to restart the service.");
+            elog(
+                xrf_steam::LogLevel::Info,
+                "Restarting; exiting for systemd to restart the service.",
+            );
             std::process::exit(75);
         }
         // ASF's Restart: re-exec ourselves with the original arguments;
@@ -9103,11 +9391,14 @@ async fn main() {
             Ok(exe) => {
                 let argv: Vec<String> = std::env::args().skip(1).collect();
                 match std::process::Command::new(exe).args(&argv).spawn() {
-                    Ok(_) => elog("Restart: new XinuRustyFarm process spawned."),
-                    Err(e) => eprintln!("Restart failed: {e}"),
+                    Ok(_) => elog(
+                        xrf_steam::LogLevel::Info,
+                        "Restarting; a new XinuRustyFarm process was spawned.",
+                    ),
+                    Err(e) => elog(xrf_steam::LogLevel::Error, &format!("Restart failed: {e}")),
                 }
             }
-            Err(e) => eprintln!("Restart failed: {e}"),
+            Err(e) => elog(xrf_steam::LogLevel::Error, &format!("Restart failed: {e}")),
         }
     }
     let _ = BTreeMap::<String, String>::new(); // keep imports stable across feature sets
@@ -9195,10 +9486,14 @@ fn stop_all_bounded(handles: &[Arc<BotHandle>], budget: std::time::Duration) {
         }
     }
     if done < handles.len() {
-        elog(&format!(
-            "Shutdown deadline reached with {} bot(s) still stopping; exiting anyway.",
-            handles.len() - done
-        ));
+        elog(
+            xrf_steam::LogLevel::Warn,
+            &format!(
+                "Shutdown deadline reached with {} {} still stopping; exiting anyway.",
+                handles.len() - done,
+                plural((handles.len() - done) as u64, "bot", "bots")
+            ),
+        );
     }
 }
 
@@ -11220,7 +11515,7 @@ mod tests {
                 let marker = marker.clone();
                 std::thread::spawn(move || {
                     for i in 0..50 {
-                        crate::elog(&format!("{marker} {t} {i}"));
+                        crate::elog(xrf_steam::LogLevel::Info, &format!("{marker} {t} {i}"));
                     }
                 })
             })

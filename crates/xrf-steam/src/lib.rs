@@ -54,29 +54,71 @@ pub mod web;
 /// in the panel exactly when the owner needed them. The embedding
 /// app registers its ring logger once at startup; without a sink
 /// (tests, library use) lines fall back to stderr as before.
-static LOG_SINK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+/// Severity of one log line. INFO is a meaningful result, WARN a
+/// recoverable problem, ERROR a failed operation, DEBUG internal
+/// diagnostics (parser statistics, scheduling offsets) that stay
+/// available without cluttering the normal log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+    Debug,
+}
+
+impl LogLevel {
+    /// Uppercase label stored with the line and shown in the panel.
+    pub fn label(self) -> &'static str {
+        match self {
+            LogLevel::Info => "INFO",
+            LogLevel::Warn => "WARN",
+            LogLevel::Error => "ERROR",
+            LogLevel::Debug => "DEBUG",
+        }
+    }
+}
+
+static LOG_SINK: std::sync::OnceLock<fn(LogLevel, &str)> = std::sync::OnceLock::new();
 
 /// Register the process log sink. Returns false when one was
 /// already registered (the first registration wins for the whole
 /// process, so a later caller cannot silently reroute logs).
-pub fn set_log_sink(sink: fn(&str)) -> bool {
+pub fn set_log_sink(sink: fn(LogLevel, &str)) -> bool {
     LOG_SINK.set(sink).is_ok()
 }
 
-/// Emit one diagnostic line to the registered sink, or stderr.
-pub fn emit_log_line(message: String) {
+/// Emit one log line to the registered sink, or stderr.
+pub fn emit_log_line(level: LogLevel, message: String) {
     match LOG_SINK.get() {
-        Some(sink) => sink(&message),
-        None => eprintln!("{message}"),
+        Some(sink) => sink(level, &message),
+        None => eprintln!("{} {message}", level.label()),
     }
 }
 
-/// `eprintln!`-shaped diagnostic that reaches the panel log ring
-/// when the app registered a sink (see [`set_log_sink`]).
+/// Leveled log macros that reach the panel log ring when the app
+/// registered a sink (see [`set_log_sink`]).
 #[macro_export]
-macro_rules! log_line {
+macro_rules! log_info {
     ($($arg:tt)*) => {
-        $crate::emit_log_line(format!($($arg)*))
+        $crate::emit_log_line($crate::LogLevel::Info, format!($($arg)*))
+    };
+}
+#[macro_export]
+macro_rules! log_warn {
+    ($($arg:tt)*) => {
+        $crate::emit_log_line($crate::LogLevel::Warn, format!($($arg)*))
+    };
+}
+#[macro_export]
+macro_rules! log_error {
+    ($($arg:tt)*) => {
+        $crate::emit_log_line($crate::LogLevel::Error, format!($($arg)*))
+    };
+}
+#[macro_export]
+macro_rules! log_debug {
+    ($($arg:tt)*) => {
+        $crate::emit_log_line($crate::LogLevel::Debug, format!($($arg)*))
     };
 }
 
@@ -686,21 +728,22 @@ mod tests {
         // The sink is process-global and first-registration-wins;
         // this is the only test that registers one, and lines from
         // other tests landing in the capture are harmless.
-        static CAPTURED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        fn capture(message: &str) {
+        static CAPTURED: std::sync::Mutex<Vec<(LogLevel, String)>> =
+            std::sync::Mutex::new(Vec::new());
+        fn capture(level: LogLevel, message: &str) {
             CAPTURED
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(message.to_owned());
+                .push((level, message.to_owned()));
         }
         assert!(set_log_sink(capture));
         assert!(!set_log_sink(capture), "second registration must lose");
-        crate::log_line!("badge discovery for {} failed: {}", "bot1", "HTTP 429");
+        crate::log_warn!("bot1: Badge scan failed: {}.", "HTTP 429");
         let captured = CAPTURED.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             captured
                 .iter()
-                .any(|line| line == "badge discovery for bot1 failed: HTTP 429"),
+                .any(|(level, line)| *level == LogLevel::Warn && line == "bot1: Badge scan failed: HTTP 429."),
             "{captured:?}"
         );
     }

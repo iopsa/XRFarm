@@ -54,9 +54,9 @@ fn level_category(level: &str) -> &'static str {
     }
 }
 
-/// The backend wraps timestamped lines as level Info, so a line
-/// that is really about an error would render plain. Promote the
-/// level when an early token says so.
+/// Fallback for plain-text lines only (no NLog level field):
+/// guess the level from an early token. NLog lines carry the
+/// backend's authoritative level and are never promoted.
 fn detect_level(text: &str) -> Option<&'static str> {
     for token in text
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -93,11 +93,6 @@ fn parse_entry(id: u64, raw: String) -> LogEntry {
             (process, level, logger, text)
         {
             if !process.is_empty() && !level.is_empty() && !logger.is_empty() {
-                let level = if level_category(level) == "Info" {
-                    detect_level(text).unwrap_or(level)
-                } else {
-                    level
-                };
                 return LogEntry {
                     id,
                     raw: raw.clone(),
@@ -1348,7 +1343,7 @@ pub fn LogPage() -> impl IntoView {
                                                 }
                                             }
                                             if layout & 4 != 0 && entry.time.is_some() {
-                                                parts.push(entry.level.clone());
+                                                parts.push(entry.level.to_uppercase());
                                             }
                                             if layout & 8 != 0 {
                                                 if let Some(logger) = &entry.logger {
@@ -1655,6 +1650,30 @@ mod tests {
             format_time("2026-12-22 13:02:03", "timeDateUs"),
             "12/22/26 1:02:03 PM"
         );
+    }
+
+    #[test]
+    fn nlog_level_is_authoritative_not_promoted() {
+        // An INFO line whose text mentions an error stays Info:
+        // the backend level wins over detect_level promotion.
+        let entry = parse_entry(
+            1,
+            "2026-12-22 01:02:03|XRFarm|Info|XRFarm|Sunday: Trade offer check failed.".to_string(),
+        );
+        assert_eq!(entry.level, "Info");
+        assert_eq!(entry.category, "Info");
+        let entry = parse_entry(
+            2,
+            "2026-12-22 01:02:03|XRFarm|Warn|XRFarm|Sunday: Connection lost.".to_string(),
+        );
+        assert_eq!(entry.level, "Warn");
+        assert_eq!(entry.category, "Warn");
+        // Plain-text lines keep the detect_level fallback.
+        let entry = parse_entry(3, "ERROR: something broke".to_string());
+        assert_eq!(entry.level, "Error");
+        assert_eq!(entry.category, "Error");
+        let entry = parse_entry(4, "just a plain line".to_string());
+        assert_eq!(entry.level, "Info");
     }
 
     #[test]

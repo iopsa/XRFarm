@@ -271,8 +271,8 @@ impl WebSocketContext {
                 }
                 WebSocketMessageType::Text => {
                     tracing::debug!(
-                        "WebSocketContext: Received websocket text message: \"{}\"",
-                        String::from_utf8_lossy(&received.data)
+                        "WebSocketContext: Received websocket text message ({} bytes); disconnecting.",
+                        received.data.len()
                     );
                     self.notify_disconnected(false);
                     return;
