@@ -165,6 +165,34 @@ pub fn use_dot_tracking() {
         let running_move = running.clone();
         let on_move = Closure::wrap(Box::new(move |ev: web_sys::PointerEvent| {
             target_move.set((ev.client_x() as f64, ev.client_y() as f64));
+            // Card edge highlight: store the cursor position LOCAL to
+            // the hovered card (--edge-x/--edge-y). The vars stay on
+            // the element after the pointer leaves, so the outline
+            // gradient is frozen at the exit point and the opacity
+            // fade-out is actually visible. With the old global
+            // --dot-x/--dot-y + background-attachment:fixed the
+            // gradient centre followed the cursor away, so the edge
+            // vanished instantly and the fade never showed.
+            if let Some(target) = ev.target() {
+                if let Ok(el) = target.dyn_into::<web_sys::Element>() {
+                    if let Ok(Some(card)) = el.closest(
+                        ".bot,.info-cards,.card,.mass-bot,.setup__card,.modal__main,.tabs button",
+                    ) {
+                        let rect = card.get_bounding_client_rect();
+                        if let Ok(html) = card.dyn_into::<web_sys::HtmlElement>() {
+                            let style = html.style();
+                            let _ = style.set_property(
+                                "--edge-x",
+                                &format!("{}px", ev.client_x() as f64 - rect.left()),
+                            );
+                            let _ = style.set_property(
+                                "--edge-y",
+                                &format!("{}px", ev.client_y() as f64 - rect.top()),
+                            );
+                        }
+                    }
+                }
+            }
             if running_move.get() {
                 return;
             }
