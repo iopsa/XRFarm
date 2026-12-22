@@ -19,6 +19,11 @@ use wasm_bindgen::prelude::*;
 /// Live lines are capped so a long-lived tab cannot grow without
 /// bound; older history stays available via Load previous.
 const MAX_LINES: usize = 2000;
+/// The live view shows at most this many newest lines; each
+/// Load previous click adds one more page of this size.
+/// DEBUG lines never reach the view (the backend journal and
+/// the retained-log download still carry them).
+const PAGE_LINES: usize = 50;
 /// Automatic reconnects are bounded; after this many failed
 /// attempts the page stays disconnected with a Retry button.
 const MAX_RECONNECT_ATTEMPTS: u32 = 8;
@@ -42,6 +47,11 @@ struct LogEntry {
     category: &'static str,
     logger: Option<String>,
     text: String,
+}
+
+/// DEBUG/TRACE lines are hidden in the panel Log view only.
+fn is_debug_line(raw: &str) -> bool {
+    parse_entry(0, raw.to_string()).category == "Debug"
 }
 
 fn level_category(level: &str) -> &'static str {
@@ -356,6 +366,10 @@ struct Ctx {
     conn: RwSignal<Conn>,
     follow: RwSignal<bool>,
     new_count: RwSignal<u64>,
+    /// Rendered tail window: PAGE_LINES while live, widened by
+    /// Load previous and by live lines arriving while the user
+    /// reads older history (so their position never shifts).
+    visible_count: RwSignal<usize>,
     next_id: StoredValue<u64>,
     /// Live lines waiting for the coalesced flush: a burst used
     /// to re-filter/re-render the whole list per line (O(n^2)).
@@ -398,8 +412,15 @@ impl Ctx {
         if batch.is_empty() {
             return;
         }
-        let count = batch.len() as u64;
-        let entries: Vec<LogEntry> = batch.into_iter().map(|raw| self.make_entry(raw)).collect();
+        let entries: Vec<LogEntry> = batch
+            .into_iter()
+            .filter(|raw| !is_debug_line(raw))
+            .map(|raw| self.make_entry(raw))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let count = entries.len() as u64;
         let _ = self.lines.try_update(|list| {
             list.extend(entries);
             // Drain in chunks so the front-shift is amortised
@@ -411,6 +432,11 @@ impl Ctx {
         });
         if self.follow.try_get_untracked() == Some(false) {
             let _ = self.new_count.try_update(|total| *total += count);
+            // Widen the window by the new rows so the rows being
+            // read stay put instead of sliding out of the tail.
+            let _ = self
+                .visible_count
+                .try_update(|visible| *visible += count as usize);
         }
     }
 
@@ -850,12 +876,14 @@ fn run_cleanup(id: u64) {
 #[component]
 pub fn LogPage() -> impl IntoView {
     let app = use_app();
+    let visible_count = RwSignal::new(PAGE_LINES);
     let ctx = Ctx {
         app,
         lines: RwSignal::new(Vec::new()),
         conn: RwSignal::new(Conn::Connecting),
         follow: RwSignal::new(true),
         new_count: RwSignal::new(0),
+        visible_count,
         next_id: StoredValue::new(1),
         pending: StoredValue::new(Vec::new()),
         flush_scheduled: StoredValue::new(false),
@@ -884,7 +912,6 @@ pub fn LogPage() -> impl IntoView {
     // download completions land nowhere.
     let history_generation = Generation::new();
     let download_generation = Generation::new();
-    let visible_count = RwSignal::new(400usize);
     let log_ref = NodeRef::<leptos::html::Div>::new();
     // (total loaded, latest visible window): clone only the
     // rendered window instead of every entry on every append.
@@ -908,13 +935,6 @@ pub fn LogPage() -> impl IntoView {
         )
     });
 
-    let page_count = move || {
-        app.setting("previousAmount", json!(50))
-            .as_u64()
-            .unwrap_or(50)
-            .clamp(1, 500)
-    };
-
     // History page load: first call fetches the newest page and
     // dedupes against live lines that arrived meanwhile; later
     // calls page backwards with lastAt.
@@ -934,13 +954,74 @@ pub fn LogPage() -> impl IntoView {
             loading.set(true);
             let token = history_generation.begin();
             let generation = history_generation.clone();
-            let count = page_count();
             leptos::task::spawn_local(async move {
-                let path = match initialized {
-                    None => format!("nlog/file?count={count}"),
-                    Some(at) => format!("nlog/file?count={count}&lastAt={at}"),
-                };
-                let outcome = api::get_with_timeout(&path, 30_000).await;
+                // Collect one page of PAGE_LINES visible lines.
+                // The history API pages raw lines (DEBUG included),
+                // so keep fetching older raw pages — each sized to
+                // the visible lines still missing, so a page can
+                // never overshoot — until the page is full or the
+                // retained log runs out (cursor 0).
+                let mut collected: Vec<String> = Vec::new();
+                let mut cursor_state = initialized;
+                let mut failure: Option<String> = None;
+                for _ in 0..64 {
+                    if collected.len() >= PAGE_LINES || cursor_state == Some(0) {
+                        break;
+                    }
+                    if !generation.is_current(token) {
+                        return;
+                    }
+                    let want = (PAGE_LINES - collected.len()) as u64;
+                    let path = match cursor_state {
+                        None => format!("nlog/file?count={want}"),
+                        Some(at) => format!("nlog/file?count={want}&lastAt={at}"),
+                    };
+                    match api::get_with_timeout(&path, 30_000).await {
+                        Ok(response) => match parse_page(&response, want) {
+                            Some((content, total)) => {
+                                let fetched = content.len() as u64;
+                                match next_cursor(cursor_state, fetched, total, want) {
+                                    Some(cursor) => {
+                                        cursor_state = Some(cursor);
+                                        // Pages arrive newest-first in
+                                        // this loop; older pages go in
+                                        // front of what is collected.
+                                        let mut page: Vec<String> = content
+                                            .into_iter()
+                                            .filter(|line| !is_debug_line(line))
+                                            .collect();
+                                        page.extend(collected);
+                                        collected = page;
+                                    }
+                                    None => {
+                                        failure = Some(
+                                            "Log history response was inconsistent; \
+                                                 cursor left unchanged."
+                                                .to_string(),
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            None => {
+                                failure = Some(
+                                    "Log history response was malformed; \
+                                         cursor left unchanged."
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                        },
+                        Err(err) => {
+                            if err.message.to_lowercase().contains("log is empty") {
+                                cursor_state = Some(0);
+                            } else {
+                                failure = Some(err.message);
+                            }
+                            break;
+                        }
+                    }
+                }
                 // Clear/unmount (or a newer load) cancelled this
                 // one: no cursor move, no prepend, no toast, and
                 // do not clear a busy flag a newer load owns.
@@ -948,52 +1029,33 @@ pub fn LogPage() -> impl IntoView {
                     return;
                 }
                 let _ = loading.try_set(false);
-                match outcome {
-                    Ok(response) => match parse_page(&response, count) {
-                        Some((content, total)) => {
-                            let fetched = content.len() as u64;
-                            match next_cursor(initialized, fetched, total, count) {
-                                Some(cursor) => {
-                                    let _ = last_at.try_set(Some(cursor));
-                                    prepend(
-                                        ctx,
-                                        content,
-                                        initialized.is_none(),
-                                        auto,
-                                        visible_count,
-                                        log_ref,
-                                    );
-                                }
-                                None => {
-                                    if !auto {
-                                        app.err(
-                                            "Log history response was inconsistent; \
-                                                 cursor left unchanged."
-                                                .to_string(),
-                                        );
-                                    }
-                                }
-                            }
+                if collected.is_empty() {
+                    if cursor_state == Some(0) {
+                        let _ = last_at.try_set(Some(0));
+                    } else if !auto {
+                        // The automatic first load failing must not
+                        // toast over a working live stream; the
+                        // button remains the manual retry.
+                        if let Some(message) = failure {
+                            app.err(message);
                         }
-                        None => {
-                            if !auto {
-                                app.err(
-                                    "Log history response was malformed; \
-                                         cursor left unchanged."
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    },
-                    Err(err) => {
-                        if err.message.to_lowercase().contains("log is empty") {
-                            let _ = last_at.try_set(Some(0));
-                        } else if !auto {
-                            // The automatic first load failing must not
-                            // toast over a working live stream; the
-                            // button remains the manual retry.
-                            app.err(err.message);
-                        }
+                    }
+                    return;
+                }
+                if let Some(cursor) = cursor_state {
+                    let _ = last_at.try_set(Some(cursor));
+                }
+                prepend(
+                    ctx,
+                    collected,
+                    initialized.is_none(),
+                    auto,
+                    visible_count,
+                    log_ref,
+                );
+                if !auto {
+                    if let Some(message) = failure {
+                        app.err(message);
                     }
                 }
             });
@@ -1008,6 +1070,7 @@ pub fn LogPage() -> impl IntoView {
             "Friday is farming Banishers: Ghosts of New Eden.",
             "Tuesday is farming Yakuza Kiwami 3.",
             "Main is occupied — playing Enlisted on your PC.",
+            "DEBUG Friday: Badge scan parser stats: badge_ids=19.",
         ] {
             ctx.append(line.to_string());
         }
@@ -1181,7 +1244,7 @@ pub fn LogPage() -> impl IntoView {
                 <div class="page">
                     <h1 class="page__title">"Log"</h1>
                     <p class="page__subtitle">
-                        "Live XRFarm log. Scroll up to pause following the tail."
+                        "Live XRFarm log — latest 50 lines. Load previous to see older lines."
                     </p>
                     <div style="display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin-bottom:.8rem">
                         <button type="button" class="button button--small button--ghost"
@@ -1195,7 +1258,7 @@ pub fn LogPage() -> impl IntoView {
                                 view! { "Full log loaded" }.into_any()
                             } else {
                                 view! {
-                                    {format!("Load {} previous lines", page_count())}
+                                    {format!("Load {PAGE_LINES} previous lines")}
                                 }.into_any()
                             }}
                         </button>
@@ -1224,6 +1287,9 @@ pub fn LogPage() -> impl IntoView {
                                     let next = !ctx.follow.get_untracked();
                                     ctx.follow.set(next);
                                     if next {
+                                        // Back to live: only the
+                                        // newest page stays shown.
+                                        visible_count.set(PAGE_LINES);
                                         ctx.new_count.set(0);
                                         if let Some(element) = log_ref.get() {
                                             element.set_scroll_top(element.scroll_height());
@@ -1238,6 +1304,19 @@ pub fn LogPage() -> impl IntoView {
                                     "Resume autoscroll".to_string()
                                 }}
                             </button>
+                            {move || (visible_count.get() > PAGE_LINES).then(|| view! {
+                                <button type="button" class="button button--small"
+                                    on:click=move |_| {
+                                        visible_count.set(PAGE_LINES);
+                                        ctx.follow.set(true);
+                                        ctx.new_count.set(0);
+                                        if let Some(element) = log_ref.get() {
+                                            element.set_scroll_top(element.scroll_height());
+                                        }
+                                    }>
+                                    "Back to live"
+                                </button>
+                            })}
                             <button type="button" class="button button--small button--ghost"
                                 on:click=move |_| {
                                     // Cancel in-flight history/download
@@ -1250,7 +1329,7 @@ pub fn LogPage() -> impl IntoView {
                                     ctx.clear_pending();
                                     ctx.lines.set(Vec::new());
                                     ctx.new_count.set(0);
-                                    visible_count.set(400);
+                                    visible_count.set(PAGE_LINES);
                                     if !api::mock_mode() {
                                         // Next Load previous fetches
                                         // the newest page again.
@@ -1288,25 +1367,6 @@ pub fn LogPage() -> impl IntoView {
                                 }
                             }
                         }>
-                        {move || {
-                            let hidden = filtered
-                                .get()
-                                .0
-                                .saturating_sub(visible_count.get());
-                            (hidden > 0).then(|| view! {
-                                <div style="margin-bottom:.6em">
-                                    <button type="button"
-                                        class="button button--small button--ghost"
-                                        on:click=move |_| {
-                                            visible_count.update(|count| *count += 400)
-                                        }>
-                                        {format!(
-                                            "Show earlier loaded lines ({hidden} hidden)"
-                                        )}
-                                    </button>
-                                </div>
-                            })
-                        }}
                         <For
                             each=move || filtered.get().1
                             key=|entry| entry.id
@@ -1437,7 +1497,10 @@ fn prepend(
     // live tail: flush first or dedupe compares against a
     // truncated tail and duplicates them.
     ctx.flush_pending();
-    let mut lines = content;
+    let mut lines: Vec<String> = content
+        .into_iter()
+        .filter(|line| !is_debug_line(line))
+        .collect();
     if dedupe_tail {
         let live: Vec<String> = ctx
             .lines
@@ -1674,6 +1737,21 @@ mod tests {
         assert_eq!(entry.category, "Error");
         let entry = parse_entry(4, "just a plain line".to_string());
         assert_eq!(entry.level, "Info");
+    }
+
+    #[test]
+    fn debug_lines_are_hidden() {
+        assert!(is_debug_line(
+            "2026-12-22 01:02:03|XRFarm|Debug|XRFarm|Friday: parser stats"
+        ));
+        assert!(is_debug_line("DEBUG plain diagnostic"));
+        assert!(!is_debug_line(
+            "2026-12-22 01:02:03|XRFarm|Info|XRFarm|Friday: Badge scan completed."
+        ));
+        assert!(!is_debug_line(
+            "2026-12-22 01:02:03|XRFarm|Warn|XRFarm|Sunday: Connection lost."
+        ));
+        assert!(!is_debug_line("just a plain line"));
     }
 
     #[test]
