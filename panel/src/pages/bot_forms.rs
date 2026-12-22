@@ -933,10 +933,7 @@ fn ConnectBot(
                                 }.into_any(),
                                 4 => view! {
                                     <p class="field__help">
-                                        "Approve the sign-in in the Steam app, or enter \
-                                         the Steam Guard code from the app here instead \
-                                         — entering a code restarts the sign-in so the \
-                                         code is used."
+                                        "Approve in the Steam app, or enter the Guard code here."
                                     </p>
                                 }.into_any(),
                                 _ => view! { <span></span> }.into_any(),

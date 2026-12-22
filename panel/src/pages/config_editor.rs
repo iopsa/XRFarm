@@ -182,7 +182,7 @@ impl FieldSchema {
 pub fn name_field() -> FieldSchema {
     let mut field = FieldSchema::blank("Name", FieldKind::Text);
     field.help = Some(
-        "The bot's name in this panel and its config file name. Changing it renames the bot when you save."
+        "Bot name in the panel and config file. Changing it renames the bot on save."
             .to_string(),
     );
     field
@@ -209,7 +209,7 @@ pub fn bot_categories() -> Vec<Category> {
     vec![
         category(
             "Account",
-            "How this bot signs in, and how friends see it.",
+            "Sign-in and profile status.",
             &[
                 "Name",
                 "SteamLogin",
@@ -222,17 +222,17 @@ pub fn bot_categories() -> Vec<Category> {
         ),
         category(
             "Idle games",
-            "Played when no card drops remain. Any playable game may be added.",
+            "Played when no card drops remain.",
             &["GamesPlayedWhileIdle"],
         ),
         category(
             "Farming",
-            "How this bot hunts trading-card drops.",
+            "Card farming settings.",
             &["FarmingPreferences", "FarmingOrders", "HoursUntilCardDrops"],
         ),
         category(
             "Trading",
-            "What may leave this inventory without asking you.",
+            "Automatic trading settings.",
             &[
                 "SteamTradeToken",
                 "AcceptGifts",
@@ -247,17 +247,17 @@ pub fn bot_categories() -> Vec<Category> {
         ),
         category(
             "Access & safety",
-            "Who may command this bot, and Family View.",
+            "Command access and Family View.",
             &["SteamUserPermissions", "SteamParentalCode"],
         ),
         category(
             "Connection",
-            "Optional web proxy for this bot's Steam web requests.",
+            "Optional proxy for Steam web requests.",
             &["WebProxy", "WebProxyUsername", "WebProxyPassword"],
         ),
         category(
             "Customization",
-            "How the login looks to Steam, and leftover preferences.",
+            "Login appearance and preferences.",
             &[
                 "GamingDeviceType",
                 "MachineName",
@@ -272,12 +272,12 @@ pub fn global_categories() -> Vec<Category> {
     vec![
         category(
             "Owner & access",
-            "Who commands the bots, and who may open this panel.",
+            "Owner and panel access.",
             &["SteamOwnerID", "IPCPassword", "IPCPasswordFormat"],
         ),
         category(
             "Farming rhythm",
-            "How often bots look for card drops, and how patiently they retry.",
+            "Card check timing and retries.",
             &[
                 "FarmingDelay",
                 "MaxFarmingTime",
@@ -286,17 +286,17 @@ pub fn global_categories() -> Vec<Category> {
         ),
         category(
             "Trading",
-            "Limits that apply to trade offers across the farm.",
+            "Trade limits for all bots.",
             &["MaxTradeHoldDuration"],
         ),
         category(
             "Connection",
-            "Optional web proxy for Steam web requests.",
+            "Optional proxy for Steam web requests.",
             &["WebProxy", "WebProxyUsername", "WebProxyPassword"],
         ),
         category(
             "Customization",
-            "Accounts the farm should keep at arm's length.",
+            "Games bots must never farm.",
             &["Blacklist"],
         ),
     ]
@@ -353,44 +353,44 @@ pub fn scroll_to_id(id: &str) {
 fn parameter_help(param: &str) -> Option<&'static str> {
     Some(match param {
         // Bot config
-        "AcceptGifts" => "Automatically accept games gifted to this bot. Off means you accept gifts yourself in Steam. Default: off.",
-        "BotBehaviour" => "Small automatic housekeeping: rejecting invalid friend/group invites and trade offers, marking messages as read. Leave all unticked to do none of it. Default: nothing ticked.",
-        "CompleteTypesToSend" => "When items are sent to the master account (loot), these types are only sent as complete sets, e.g. a full set of trading cards. Default: none.",
-        "Enabled" => "Turns this bot on or off. Enabled bots log in and farm; disabled bots stay offline. Default: off for a new bot.",
-        "FarmingOrders" => "The order games are farmed in, e.g. fewest card drops left first. Leave empty to let the bot decide. Default: empty.",
-        "FarmingPreferences" => "Extra farming behaviour: pause by default, skip refundable or unplayed games, send farmed items to the master when done. Default: nothing ticked.",
-        "GamesPlayedWhileIdle" => "Games the bot pretends to play when no cards remain, so playtime keeps growing. Type a name or AppID and pick from the list; owning the game is not required. Default: none.",
-        "GamingDeviceType" => "What device Steam thinks this bot is on, e.g. a normal PC or a Steam Deck. Only changes how the login looks. Default: StandardPC.",
-        "HoursUntilCardDrops" => "Playtime a game needs before Steam starts dropping its cards. Games below it are farmed together first; 0 if drops start right away. Default: 3.",
-        "LootableTypes" => "Item types the loot command may send to the master account. Default: booster packs, foil cards and trading cards.",
-        "MachineName" => "Computer name Steam sees at login. Empty uses this computer's real name. Changing it looks like a new device, so a Steam Guard check may follow.",
-        "MatchableTypes" => "Item types that may be traded when SteamTradeMatcher is on. Default: trading cards only.",
-        "OnlineFlags" => "Extra details shown with the bot's Steam status, e.g. appearing on mobile or in VR. Most people leave this empty. Default: nothing ticked.",
-        "OnlineStatus" => "Status shown on the bot's Steam profile after login: Online, Busy, Away, Snooze, LookingToTrade, LookingToPlay or Invisible. Default: Online.",
-        "PasswordFormat" => "How the Steam password is stored: plain text, encrypted (AES), or read from a file/environment variable. In this panel, pick the format, type the real password above and Save — XRFarm encrypts it for storage itself. Do NOT paste output from the Password Encrypt tool here; that output is only for editing the config file directly. With EnvironmentVariable, SteamPassword holds the variable name; with File, the file path. Default: PlainText.",
-        "RedeemingPreferences" => "What happens to game keys received in Steam chat: forward to the master, share with other bots, or keep keys for owned games. Default: nothing ticked, keys redeem on this bot.",
-        "SendTradePeriod" => "How often, in days, farmed items are automatically sent to the master account. 0 turns this off. Default: 0.",
-        "SteamLogin" => "The Steam account name this bot logs in with. Always fill it in here; empty only for bots that should ask at startup.",
-        "SteamParentalCode" => "Steam Family View PIN for this account, if Family View is on. Leave empty otherwise. An untouched field keeps the stored PIN.",
-        "SteamPassword" => "Password of the Steam account above. In this panel, type the real password and Save — XRFarm encrypts it for storage itself (see PasswordFormat). Do NOT paste an encrypted value from the Password Encrypt tool here; that tool's output is only for editing the config file directly. If PasswordFormat is EnvironmentVariable, enter the variable name here instead; if File, enter the file path. Leave the field untouched to keep the stored password.",
-        "SteamTradeToken" => "Trade token so other accounts can send trade offers without being friends (Steam trade offer privacy settings). Empty if the bot only trades with friends.",
-        "SteamUserPermissions" => "Steam accounts that may command this bot: FamilySharing (borrow the library), Operator (most commands) or Master (full control, receives loot). One SteamID per row.",
-        "TradeCheckPeriod" => "How often, in seconds, the bot checks for trade offers to accept automatically, e.g. donations. Default: 60.",
-        "TradingPreferences" => "Which offers the bot accepts by itself. AcceptDonations accepts give-only offers; offers asking for the bot's items always wait for you. SteamTradeMatcher enables fair card-for-card trades. Default: nothing ticked.",
-        "TransferableTypes" => "Item types the transfer command may move to another account. Default: booster packs, foil cards and trading cards.",
+        "AcceptGifts" => "Automatically accept gifted games. Default: off.",
+        "BotBehaviour" => "Automatic housekeeping, like rejecting invalid invites and marking messages read. Default: none.",
+        "CompleteTypesToSend" => "Item types sent to the master only as complete sets. Default: none.",
+        "Enabled" => "Turn this bot on or off. Default: off for a new bot.",
+        "FarmingOrders" => "Order games are farmed in. Leave empty to let the bot decide.",
+        "FarmingPreferences" => "Extra farming options, like skipping unplayed games. Default: none.",
+        "GamesPlayedWhileIdle" => "Games played when no cards remain. Owning the game is not required.",
+        "GamingDeviceType" => "Device Steam sees at login. Default: StandardPC.",
+        "HoursUntilCardDrops" => "Playtime needed before cards start dropping. Default: 3 hours.",
+        "LootableTypes" => "Item types loot may send to the master. Default: packs and cards.",
+        "MachineName" => "Computer name Steam sees at login. Changing it may trigger a Steam Guard check.",
+        "MatchableTypes" => "Item types SteamTradeMatcher may trade. Default: trading cards.",
+        "OnlineFlags" => "Extra status details, like mobile or VR. Default: none.",
+        "OnlineStatus" => "Steam profile status after login. Default: Online.",
+        "PasswordFormat" => "How the Steam password is stored. Enter the real password above and Save; never paste Password Encrypt output here (config file only). For EnvironmentVariable/File, SteamPassword holds the name/path.",
+        "RedeemingPreferences" => "What happens to game keys received in chat. Default: redeem on this bot.",
+        "SendTradePeriod" => "Days between automatic loot sends to the master. 0 = off.",
+        "SteamLogin" => "Steam account name for this bot.",
+        "SteamParentalCode" => "Family View PIN, if enabled. Leave empty otherwise.",
+        "SteamPassword" => "Steam account password. Type the real password and Save; never paste an encrypted value here (config file only). Leave untouched to keep the stored password.",
+        "SteamTradeToken" => "Trade token for offers from non-friends. Leave empty to trade with friends only.",
+        "SteamUserPermissions" => "Accounts that may command this bot, one SteamID per row. Master has full control and receives loot.",
+        "TradeCheckPeriod" => "Seconds between trade offer checks. Default: 60.",
+        "TradingPreferences" => "Offers accepted automatically. Offers asking for this bot's items always wait for you. Default: none.",
+        "TransferableTypes" => "Item types transfer may move. Default: packs and cards.",
         // Global config
-        "Blacklist" => "Games the bots must never farm, by AppID, e.g. a game you play yourself. Default: empty.",
-        "FarmingDelay" => "How often, in minutes, bots check for new games to farm. Lower reacts quicker but asks Steam more often. Default: 15.",
-        "IPCPassword" => "Password for this web panel. In this panel, type the real password and Save — XRFarm hashes it for storage itself (see IPCPasswordFormat). Do NOT paste a hash from the IPC Hash tool here; that tool's output is only for editing the config file directly. Empty means no password, and the panel then only listens on this computer (127.0.0.1). Always set one before exposing the panel. A new password takes effect as soon as you save; leave the field untouched to keep the current one.",
-        "IPCPasswordFormat" => "How the panel password is stored: plain text, or hashed (SCrypt/Pbkdf2) so it cannot be read back. In this panel, pick the format, type the real password above and Save — XRFarm hashes it itself. Do NOT paste output from the IPC Hash tool here; that output is only for editing the config file directly. Changing the format requires entering the actual password. Default: PlainText.",
-        "MaxFarmingTime" => "Longest time, in hours, a bot farms one game in a single session before moving on. Default: 10.",
-        "MaxTradeHoldDuration" => "Trade offers with a hold longer than this many days are not accepted automatically. Default: 15.",
-        "MinFarmingDelayAfterBlock" => "After Steam rate-limits a bot, wait at least this many minutes before checking for cards again. Default: 60.",
-        "SteamOwnerID" => "SteamID of the owner account. Bots accept its commands as master and send looted items to it. 0 means no owner is set.",
+        "Blacklist" => "Games bots must never farm, by AppID. Default: empty.",
+        "FarmingDelay" => "Minutes between checks for new games to farm. Default: 15.",
+        "IPCPassword" => "Password required to access the web panel. Leave empty to disable password protection (localhost only). Never paste an IPC Hash result here; type the real password and Save.",
+        "IPCPasswordFormat" => "How the panel password is stored. Enter the real password above and Save; never paste IPC Hash output here (config file only). Default: PlainText.",
+        "MaxFarmingTime" => "Max hours farming one game per session. Default: 10.",
+        "MaxTradeHoldDuration" => "Offers held longer than this many days are not auto-accepted. Default: 15.",
+        "MinFarmingDelayAfterBlock" => "Minutes to wait after Steam rate-limits a bot. Default: 60.",
+        "SteamOwnerID" => "Owner SteamID. Bots obey it as master and send loot there. 0 = none.",
         // Both
-        "WebProxy" => "Send Steam web traffic through a proxy, written as address:port (or a proxy URL). On a bot this overrides the global proxy. Empty means a direct connection; most people leave this empty.",
-        "WebProxyPassword" => "Password for the proxy above, if it needs one. Leave untouched to keep the stored password.",
-        "WebProxyUsername" => "Username for the proxy above, if it needs one. Leave empty otherwise.",
+        "WebProxy" => "Proxy for Steam web traffic, as address:port. Leave empty for a direct connection.",
+        "WebProxyPassword" => "Proxy password, if needed. Leave untouched to keep the stored one.",
+        "WebProxyUsername" => "Proxy username, if needed.",
         _ => return None,
     })
 }

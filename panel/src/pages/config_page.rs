@@ -63,7 +63,7 @@ fn ui_schema() -> Vec<FieldSchema> {
         FieldSchema::enumeration(
             "defaultView",
             "Default page",
-            "Decide which page XRF should open by default.",
+            "Page opened by default.",
             text(&[
                 ("Bots", "bots"),
                 ("Console", "console"),
@@ -77,7 +77,7 @@ fn ui_schema() -> Vec<FieldSchema> {
         FieldSchema::enumeration(
             "notificationPosition",
             "Notification position",
-            "Decide where you want notifications to be displayed.",
+            "Where notifications appear.",
             text(&[
                 ("Left top", "leftTop"),
                 ("Left bottom", "leftBottom"),
@@ -91,13 +91,13 @@ fn ui_schema() -> Vec<FieldSchema> {
         FieldSchema::boolean(
             "displayCategories",
             "Display categories",
-            "Decide if you want config properties to be categorized.",
+            "Group config fields into categories.",
             true,
         ),
         FieldSchema::enumeration(
             "tooltipDelay",
             "Tooltip delay",
-            "Select how fast you want tooltips to be shown.",
+            "How fast tooltips appear.",
             vec![
                 ("Instant".to_string(), json!(0)),
                 ("Delayed (800ms)".to_string(), json!(800)),
@@ -108,37 +108,37 @@ fn ui_schema() -> Vec<FieldSchema> {
         FieldSchema::boolean(
             "nicknames",
             "Nicknames",
-            "Display Steam nicknames (if available) instead of bot names.",
+            "Show Steam nicknames instead of bot names.",
             false,
         ),
         FieldSchema::boolean(
             "gameName",
             "Game names only",
-            "Only show game names (hide game banner).",
+            "Show game names only, without banners.",
             false,
         ),
         FieldSchema::boolean(
             "orderBotsNumeric",
             "Order bots numeric",
-            "Arrange bots numerically instead of alphabetically on the Bots page and in Mass Editor.",
+            "Sort bots by number instead of name.",
             false,
         ),
         FieldSchema::boolean(
             "orderDisabledBotsLast",
             "Order disabled bots last",
-            "Order disabled bots last on the Bots page and in Mass Editor.",
+            "Show disabled bots last.",
             false,
         ),
         FieldSchema::boolean(
             "timestamps",
             "Timestamps",
-            "Show timestamps in terminal.",
+            "Show timestamps in the Console.",
             false,
         ),
         FieldSchema::enumeration(
             "previousAmount",
             "Amount of previous lines",
-            "How many older log lines are loaded each time you open the Log page.",
+            "Older log lines loaded when the Log page opens.",
             vec![
                 ("25".to_string(), json!(25)),
                 ("50".to_string(), json!(50)),
@@ -150,7 +150,7 @@ fn ui_schema() -> Vec<FieldSchema> {
         FieldSchema::flag(
             "logInformation",
             "Log information",
-            "Select which logging information you want to be shown.",
+            "Information shown on each log line.",
             vec![
                 ("None".to_string(), 0),
                 ("Time".to_string(), 1),
@@ -164,7 +164,7 @@ fn ui_schema() -> Vec<FieldSchema> {
         FieldSchema::enumeration(
             "logTimestamp",
             "Timestamp format",
-            "Select how the timestamp should be formatted.",
+            "Log timestamp format.",
             text(&[
                 ("HH:MM:SS", "timeOnlyEu"),
                 ("Display time in your locale format", "timeOnlyLocale"),
@@ -187,7 +187,7 @@ fn ui_categories() -> Vec<Category> {
     vec![
         cat(
             "General",
-            "Panel-wide behaviour and tooltips.",
+            "General panel settings.",
             &[
                 "defaultView",
                 "notificationPosition",
@@ -197,7 +197,7 @@ fn ui_categories() -> Vec<Category> {
         ),
         cat(
             "Bots",
-            "How bot cards are labelled and ordered.",
+            "Bot card labels and order.",
             &[
                 "nicknames",
                 "gameName",
@@ -205,10 +205,10 @@ fn ui_categories() -> Vec<Category> {
                 "orderDisabledBotsLast",
             ],
         ),
-        cat("Console", "The console and its replies.", &["timestamps"]),
+        cat("Console", "Console settings.", &["timestamps"]),
         cat(
             "Log",
-            "What the log page shows.",
+            "Log page settings.",
             &["previousAmount", "logInformation", "logTimestamp"],
         ),
     ]
@@ -1006,8 +1006,7 @@ pub fn ConfigPage() -> impl IntoView {
                         <div class="card">
                             <h3 class="card__title">"Theme"</h3>
                             <p class="card__desc">
-                                "Accent color for glows, highlights and effects. "
-                                "The logo stays orange and the online status stays green."
+                                "Accent color for highlights and effects."
                             </p>
                             <div class="field">
                                 <span class="field__label">"Dark mode"</span>

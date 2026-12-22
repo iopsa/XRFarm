@@ -1327,7 +1327,7 @@ pub fn MassPage() -> impl IntoView {
                     <section class="card">
                         <h2 class="card__title">"Select bots"</h2>
                         <p class="card__desc">
-                            "Select the bots you want to edit config properties for."
+                            "Bots to edit."
                         </p>
                         <div style="display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin-bottom:1rem">
                             <span style="font-weight:600">
@@ -1520,9 +1520,7 @@ pub fn MassPage() -> impl IntoView {
                                     }/>
                             </div>
                             <p class="page__subtitle" style="margin-bottom:1rem">
-                                "Only ticked properties will be overwritten; everything \
-                                 else stays as each bot has it. Values start from the \
-                                 first selected bot"
+                                "Only ticked properties change. Values start from the first selected bot"
                                 {move || loaded_for.get()
                                     .map(|name| format!(" ({name})"))
                                     .unwrap_or_default()}

@@ -278,12 +278,7 @@ pub fn PasswordEncryptPage() -> impl IntoView {
     view! {
         <CryptoTool
             title="Password Encrypt"
-            subtitle="Encrypt a Steam password into its stored form. The result is only \
-                      for editing a bot's config file (<bot>.json) directly on the server: \
-                      paste it there as SteamPassword, set PasswordFormat to the same \
-                      method, and restart XRFarm. Do not paste the result into the panel — \
-                      in the panel's bot config, enter the actual Steam password, choose \
-                      PasswordFormat, and Save; the backend encrypts it for you."
+            subtitle="Encrypt a Steam password for editing <bot>.json on the server only. Never paste the result into the panel; there, enter the real password and Save."
             endpoint="xrf/encrypt"
             method_field="CryptoMethod"
             text_field="StringToEncrypt"
@@ -297,12 +292,7 @@ pub fn PasswordEncryptPage() -> impl IntoView {
             default_method=1
             input_label="Password"
             result_label="Encrypted password — for <bot>.json on the server only"
-            help="AES is the usual choice. ProtectedDataForCurrentUser only works on \
-                  the Windows account that encrypted it. EnvironmentVariable and File \
-                  store a reference instead of the password itself: enter the variable \
-                  name or file path here, and likewise in the panel the SteamPassword \
-                  field holds only that name or path (choose the matching \
-                  PasswordFormat and Save) — never the password or this result."
+            help="AES is the usual choice. For EnvironmentVariable or File, enter the variable name or file path instead of the password."
         />
     }
 }
@@ -312,13 +302,7 @@ pub fn IpcHashPage() -> impl IntoView {
     view! {
         <CryptoTool
             title="IPC Hash"
-            subtitle="Hash a panel password into its stored form. The result is only \
-                      for editing the global config file (XRF.json) directly on the \
-                      server: paste it there as IPCPassword, set IPCPasswordFormat to \
-                      the same method, and restart XRFarm. Do not paste the result into \
-                      the panel — in the panel's global config, enter the actual panel \
-                      password, choose IPCPasswordFormat, and Save; the backend hashes \
-                      it for you."
+            subtitle="Hash a panel password for editing XRF.json on the server only. Never paste the result into the panel; there, enter the real password and Save."
             endpoint="xrf/hash"
             method_field="HashingMethod"
             text_field="StringToHash"
@@ -326,10 +310,7 @@ pub fn IpcHashPage() -> impl IntoView {
             default_method=1
             input_label="IPC password"
             result_label="Hashed password — for XRF.json on the server only"
-            help="A hash cannot be read back: the panel checks logins against it, and \
-                  pasting a hash into the panel would hash the hash, so the real \
-                  password would stop working. Keep the plain password somewhere \
-                  safe — losing it means editing XRF.json on the server."
+            help="A hash cannot be read back. Keep the real password safe; losing it means editing XRF.json on the server."
         />
     }
 }

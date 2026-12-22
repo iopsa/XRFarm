@@ -25,8 +25,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("balance [<Bots>]", "Master", "Shows the Steam wallet balance of the bot's account."),
     ("bgr [<Bots>]", "Master", "Shows game keys that are waiting to be redeemed in the background."),
     ("bgrclear [<Bots>]", "Master", "Clears the list of game keys waiting to be redeemed in the background."),
-    ("encrypt <Method> <Text>", "Owner", "Encrypts text with a PasswordFormat method (PlainText, AES, ProtectedDataForCurrentUser, EnvironmentVariable or File). The result is only for editing a bot's config file (<bot>.json) directly on the server: paste it there as SteamPassword, set PasswordFormat to the same method, and restart XRFarm. Do not paste the result into the panel — in the panel's bot config, enter the actual Steam password, choose PasswordFormat, and Save; the backend encrypts it. For EnvironmentVariable/File, the panel's SteamPassword field holds only the variable name or file path. See also the Password Encrypt page."),
-    ("hash <Method> <Text>", "Owner", "Hashes text with an IPCPasswordFormat method (PlainText, SCrypt or Pbkdf2). The result is only for editing the global config file (XRF.json) directly on the server: paste it there as IPCPassword, set IPCPasswordFormat to the same method, and restart XRFarm. Do not paste the result into the panel — in the panel's global config, enter the actual panel password, choose IPCPasswordFormat, and Save; the backend hashes it. See also the IPC Hash page."),
+    ("encrypt <Method> <Text>", "Owner", "Encrypts a Steam password for <bot>.json on the server only. Never paste the result into the panel; there, enter the real password and Save."),
+    ("hash <Method> <Text>", "Owner", "Hashes a panel password for XRF.json on the server only. Never paste the result into the panel; there, enter the real password and Save."),
     ("exit", "Owner", "Shuts XRFarm down. Only works from the server console, not from this panel or Steam chat."),
     ("help", "FamilySharing", "Shows the list of available commands."),
     ("farm [<Bots>]", "Master", "Shows which games the bot still has to farm for trading cards, and how many card drops are left."),
@@ -950,9 +950,7 @@ pub fn ConsolePage() -> impl IntoView {
                 <div class="page">
                     <h1 class="page__title">"Console"</h1>
                     <p class="page__subtitle">
-                        "Run XRFarm commands. Tab completes, ↑/↓ walk the history, \
-                         Ctrl+L clears. The Help button lists every command — \
-                         click one to fill it in."
+                        "Run XRFarm commands. Tab completes; Help lists every command."
                     </p>
                     <div class="terminal" on:click=move |_| {
                         let selecting = web_sys::window()
