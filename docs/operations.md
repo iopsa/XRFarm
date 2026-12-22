@@ -135,8 +135,8 @@ same rules.
 ### Verifying before you deploy
 
 ```sh
-scripts/verify-release.sh XRFarm-0.3.0-linux-x64.tar.gz
-# VERIFY_OK mode=RELEASE version=0.3.0 git_head=<sha> binary=xrfarm
+scripts/verify-release.sh XRFarm-0.3.1-linux-x64.tar.gz
+# VERIFY_OK mode=RELEASE version=0.3.1 git_head=<sha> binary=xrfarm
 ```
 
 This checks the sidecar checksum, `SHA256SUMS`, MANIFEST ↔ www-manifest
@@ -165,9 +165,9 @@ or issue that touches it; do not silence the workflow.
 ```sh
 # 1. Back up config first (see Backups). Then stop the daemon if the
 #    binary changes; a panel-only swap may be done live.
-scripts/install-release.sh --artifact XRFarm-0.3.0-linux-x64.tar.gz \
+scripts/install-release.sh --artifact XRFarm-0.3.1-linux-x64.tar.gz \
     --dest /opt/xrfarm --dry-run
-scripts/install-release.sh --artifact XRFarm-0.3.0-linux-x64.tar.gz \
+scripts/install-release.sh --artifact XRFarm-0.3.1-linux-x64.tar.gz \
     --dest /opt/xrfarm
 # 2. Start the daemon again; check the panel and bot states.
 ```

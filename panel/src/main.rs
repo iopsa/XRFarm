@@ -102,7 +102,7 @@ fn seed_mock(app: AppState) {
     app.bots_last_success_ms.set(js_sys::Date::now());
     app.mark_bots_loaded();
     app.xrf.set(state::XrfInfo {
-        version: "0.3.0".into(),
+        version: "0.3.1".into(),
         build_variant: "Generic".into(),
         memory_kb: 62 * 1024,
         start_ms: js_sys::Date::now() - 3.0 * 86400_000.0,
