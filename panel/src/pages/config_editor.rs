@@ -322,16 +322,12 @@ pub fn scroll_to_id(id: &str) {
         .and_then(|w| w.document())
         .and_then(|d| d.get_element_by_id(id))
     {
-        // Respect reduced motion, and move focus to the section
-        // heading so keyboard/screen-reader users land where the
+        // Move focus to the section heading so
+        // keyboard/screen-reader users land where the
         // tab click scrolled to (tabindex=-1: focusable, not in
         // the tab order).
         let options = web_sys::ScrollIntoViewOptions::new();
-        options.set_behavior(if crate::ui::prefers_reduced_motion() {
-            web_sys::ScrollBehavior::Auto
-        } else {
-            web_sys::ScrollBehavior::Smooth
-        });
+        options.set_behavior(web_sys::ScrollBehavior::Smooth);
         options.set_block(web_sys::ScrollLogicalPosition::Start);
         element.scroll_into_view_with_scroll_into_view_options(&options);
         let heading = element

@@ -49,9 +49,8 @@ button,input,select,textarea{font:inherit;touch-action:manipulation}
 .status--farming{--color-status:var(--accent)}
 
 /* Spotlight dot grid: always lit above 700px for mouse pointers
-   (hover:hover + pointer:fine) and under prefers-reduced-motion
-   (user orders 2026-12-21); off at 700px and below and on touch
-   devices. Layering: z-index 0
+   (hover:hover + pointer:fine) (user orders 2026-12-21); off at
+   700px and below and on touch devices. Layering: z-index 0
    inside .app's isolated stacking context, with .content/.setup at
    z-index 1, so the lit dots only show on empty background and are
    fully covered by every card (user order 2026-12-21). */
@@ -495,7 +494,6 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
   border-radius:50%;border-top-color:var(--accent);height:34px;width:34px}
 .auth-loading__text{font-size:1rem;font-weight:600;letter-spacing:-.01em;margin:0}
 @keyframes auth-spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.auth-loading__spinner{animation-duration:2.4s}}
 .setup__card .field{text-align:left}
 .setup__card .button{width:100%}
 .swatches{display:flex;flex-wrap:wrap;gap:.6rem}
@@ -525,29 +523,6 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 .kv dd{margin:0;word-break:break-all}
 @media(prefers-reduced-transparency:reduce){
   .edge-blur{backdrop-filter:none;-webkit-backdrop-filter:none}
-}
-@media(prefers-reduced-motion:reduce){
-  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;
-    scroll-behavior:auto!important;transition-duration:.01ms!important}
-  .content,.first-mount .bot,.bot.bot-card-in,.bot.bot--enter,.toast,.modal__body,.dropdown__menu,.skeleton,
-  .status--online .bot__chip-dot::after,.status--farming .bot__chip-dot::after{animation:none}
-  /* Loading spinner: slowed, not frozen, so progress stays visible. */
-  .fa--spin{animation:fa-spin 2.4s linear infinite!important}
-  /* Card edge fade + bot tint stay animated even under reduced
-     motion (user report 2026-12-22: on a PC with Windows animation
-     effects off, the universal .01ms kill above made the outline
-     snap off instantly, while the preview without this block faded
-     correctly; same exemption spirit as the dot-glow). Only these
-     two opacity/background fades are restored; every other
-     transition/animation still honors reduced motion. */
-  .bot::after,.info-cards::after,.card::after,.mass-bot::after,
-  .setup__card::after,.modal__main::after,.tabs button::after{
-    transition-duration:.85s!important}
-  .bot:hover::after,.info-cards:hover::after,.card:hover::after,
-  .mass-bot:hover::after,.setup__card:hover::after,.modal__main:hover::after,
-  .tabs button:hover::after{transition-duration:.25s!important}
-  .bot{transition-duration:.85s!important}
-  .bot:hover{transition-duration:.25s!important}
 }
 /* iOS Safari zooms the page when a focused field is under 16px, and the
    root font-size scaling above puts .9375em fields at ~11px on phones.

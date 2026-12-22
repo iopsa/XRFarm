@@ -80,20 +80,6 @@ pub fn icon(name: &str) -> impl IntoView {
     }
 }
 
-/// True when the user asked the OS/browser for reduced motion.
-/// Animated effects (count-up, magnetic pull, dot spotlight) check
-/// this and jump straight to their end state instead.
-pub fn prefers_reduced_motion() -> bool {
-    web_sys::window()
-        .and_then(|w| {
-            w.match_media("(prefers-reduced-motion: reduce)")
-                .ok()
-                .flatten()
-        })
-        .map(|mq| mq.matches())
-        .unwrap_or(false)
-}
-
 /// `on:error` handler for avatar `<img>`s: swap in the fallback
 /// asset exactly once (guarded, so a missing fallback cannot loop).
 /// Pages rendering `bot.avatar_url()` should attach this — or render
@@ -116,12 +102,10 @@ pub fn avatar_fallback_on_error(ev: &web_sys::Event) {
 /// Always-on by design (user-locked): lit from first paint at the
 /// CSS default position (50%/40%) and never fades out on pointer
 /// leave / window blur. Registered once. Deliberately NOT gated
-/// by prefers-reduced-motion, hover, pointer type, or viewport
-/// width (user order 2026-12-21: the glow must always be lit,
-/// including on coarse-pointer / narrow / reduced-motion setups;
-/// it follows touch drags via pointermove and otherwise stays
-/// lit at the last position). Other effects still honor
-/// reduced-motion.
+/// by hover, pointer type, or viewport width (user order
+/// 2026-12-21: the glow must always be lit, including on
+/// coarse-pointer / narrow setups; it follows touch drags via
+/// pointermove and otherwise stays lit at the last position).
 pub fn use_dot_tracking() {
     let started = StoredValue::new(false);
     Effect::new(move |_| {
@@ -625,8 +609,8 @@ pub fn use_autofill_guard() {
 /// previous interval (generation guard + handle clear) and animates
 /// from the currently shown value, unmounting clears the interval
 /// via on_cleanup, ticks use try_set so racing disposal cannot
-/// panic, and reduced-motion (or a non-finite target) sets the
-/// value instantly with no interval at all.
+/// panic, and a non-finite target sets the value instantly with
+/// no interval at all.
 pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
     let (shown, set_shown) = signal(0.0);
     let primed = StoredValue::new(false);
@@ -661,7 +645,7 @@ pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
             set_shown.set(goal);
             return;
         }
-        if prefers_reduced_motion() || (goal - start_value).abs() < 0.5 {
+        if (goal - start_value).abs() < 0.5 {
             set_shown.set(goal);
             return;
         }
@@ -701,11 +685,10 @@ pub fn count_up(target: impl Fn() -> f64 + 'static) -> ReadSignal<f64> {
 }
 
 /// Magnetic pull toward the cursor for primary buttons (desktop).
-/// No-op under reduced-motion.
 pub fn magnetic(ev: &web_sys::PointerEvent) {
     // Mouse only, like the other hover effects: a touch drag
     // would leave the transform stuck (no pointerleave follows).
-    if prefers_reduced_motion() || ev.pointer_type() != "mouse" {
+    if ev.pointer_type() != "mouse" {
         return;
     }
     let Some(target) = ev.current_target() else {
