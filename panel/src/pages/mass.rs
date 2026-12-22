@@ -1352,7 +1352,7 @@ pub fn MassPage() -> impl IntoView {
                                 on:click=move |_| selected.set(Vec::new())>
                                 "Deselect all"
                             </button>
-                            <input class="search" type="search" name="xrf-search-bots" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="Search bots…"
+                            <input class="search" type="search" name="xrf-search-bots" autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="Search bots…"
                                 disabled=move || applying.get()
                                 aria-label="Search bots" style="margin-left:auto"
                                 prop:value=move || bot_search.get()
@@ -1501,7 +1501,7 @@ pub fn MassPage() -> impl IntoView {
                                 <span style="color:var(--color-text-secondary);font-size:.9em">
                                     {move || format!("{} chosen", applied_count.get())}
                                 </span>
-                                <input class="search" type="search" name="xrf-search-properties"
+                                <input class="search" type="search" name="xrf-search-properties" autocomplete="off"
                                     data-form-type="other"
                                     data-lpignore="true" data-1p-ignore="true"
                                     disabled=move || applying.get()

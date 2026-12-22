@@ -1083,7 +1083,7 @@ pub fn CommandsPage() -> impl IntoView {
                         <span style="color:var(--color-text-secondary);font-size:.9em">
                             {move || format!("{} of {}", filtered.get().len(), COMMANDS.len())}
                         </span>
-                        <input class="search" type="search" name="xrf-search-commands" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="Search commands…"
+                        <input class="search" type="search" name="xrf-search-commands" autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="Search commands…"
                             aria-label="Search commands" style="margin-left:auto"
                             prop:value=move || search.get()
                             on:input=move |ev| {
