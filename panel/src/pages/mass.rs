@@ -1792,7 +1792,7 @@ pub fn MassPage() -> impl IntoView {
                                         <For each=move || results.get()
                                             key=|(name, ok, message)| (name.clone(), *ok, message.clone())
                                             children=move |(name, ok, message)| view! {
-                                                <li style=if ok { "" } else { "color:#b91c1c" }>
+                                                <li style=if ok { "" } else { "color:var(--color-error)" }>
                                                     <b>{name}</b>
                                                     {format!(": {message}")}
                                                 </li>
