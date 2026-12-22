@@ -778,7 +778,7 @@ pub fn Header() -> impl IntoView {
     let brand_wrap_ref = NodeRef::<leptos::html::Div>::new();
 
     let nav_items: [(&str, &str, Route); 5] = [
-        ("Console", "console", Route::Commands),
+        ("Console", "console", Route::Console),
         ("Log", "log", Route::Log),
         ("Bots", "bots", Route::Bots),
         ("Config", "config", Route::Config),

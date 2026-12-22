@@ -66,7 +66,7 @@ fn ui_schema() -> Vec<FieldSchema> {
             "Decide which page XRF should open by default.",
             text(&[
                 ("Bots", "bots"),
-                ("Commands", "commands"),
+                ("Console", "console"),
                 ("Log", "log"),
                 ("Config", "config"),
                 ("Mass Editor", "mass-editor"),
@@ -205,7 +205,7 @@ fn ui_categories() -> Vec<Category> {
                 "orderDisabledBotsLast",
             ],
         ),
-        cat("Commands", "The console and its replies.", &["timestamps"]),
+        cat("Console", "The console and its replies.", &["timestamps"]),
         cat(
             "Log",
             "What the log page shows.",
@@ -234,12 +234,17 @@ fn initial_ui_model(app: crate::state::AppState) -> Value {
         {
             value = json!("config");
         }
+        // The Commands grid moved into the Console help drawer;
+        // stored defaultView=commands now means the Console.
+        if key == "defaultView" && value.as_str() == Some("commands") {
+            value = json!("console");
+        }
         // Malformed stored values (unknown enum option) fall back
         // to the default instead of being re-saved forever.
         let valid = match key {
             "defaultView" => matches!(
                 value.as_str(),
-                Some("bots" | "commands" | "log" | "config" | "mass-editor" | "_last-visited-page")
+                Some("bots" | "console" | "log" | "config" | "mass-editor" | "_last-visited-page")
             ),
             "notificationPosition" => matches!(
                 value.as_str(),

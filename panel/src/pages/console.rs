@@ -1,9 +1,12 @@
-//! Commands page: terminal (history, tab completion, sensitive
-//! command masking) over a searchable grid of every command
-//! XRFarm understands. The command list is the factual
-//! name/access/description table from the previous panel; the UI
-//! commands (commands/help/clear/clearhistory) are handled
-//! client-side exactly as there.
+//! Console page: terminal (history, tab completion, sensitive
+//! command masking) with a Help drawer listing every command
+//! XRFarm understands, searchable and grouped by category
+//! (user preview choice C, 2026-12-22 — the old Commands grid
+//! below the terminal is gone; /commands redirects here).
+//! The command list is the factual name/access/description
+//! table from the previous panel; the UI commands
+//! (commands/help/clear/clearhistory) are handled client-side
+//! exactly as there.
 
 use crate::api;
 use crate::state::{storage_remove, use_app};
@@ -76,6 +79,33 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("update", "Owner", "XRFarm does not update itself, so this command only explains that."),
     ("version", "FamilySharing", "Shows the XRFarm version."),
 ];
+
+/// Help-drawer categories, in display order (preview C).
+pub const COMMAND_CATEGORIES: &[&str] = &[
+    "Bots & status",
+    "Farming",
+    "Trading & items",
+    "Account, games & keys",
+    "System & security",
+];
+
+/// Category of a command by name, for the Help drawer grouping.
+fn command_category(name: &str) -> &'static str {
+    match name {
+        "balance" | "level" | "nickname" | "pause" | "pause&" | "pause~" | "play"
+        | "privacy" | "restart" | "resume" | "start" | "sa" | "status" | "stop"
+        | "version" => "Bots & status",
+        "farm" | "fb" | "fbadd" | "fbrm" | "fq" | "fqadd" | "fqrm" | "reset"
+        | "stats" => "Farming",
+        "inventory" | "loot" | "loot^" | "loot&" | "loot@" | "loot%" | "mab"
+        | "mabadd" | "mabrm" | "tb" | "tbadd" | "tbrm" | "transfer" | "transfer^"
+        | "transfer&" | "transfer@" | "transfer%" | "unpack" => "Trading & items",
+        "encrypt" | "hash" | "exit" | "help" | "update" => "System & security",
+        // 2fa family, addlicense family, bgr, input, owns/oa,
+        // redeem family.
+        _ => "Account, games & keys",
+    }
+}
 
 /// Client-side commands, not sent to the server.
 const UI_COMMANDS: &[(&str, &str)] = &[
@@ -476,7 +506,7 @@ fn clear_terminal_lines(lines: &[TermLine], in_flight: Option<&InFlight>) -> Vec
 }
 
 #[component]
-pub fn CommandsPage() -> impl IntoView {
+pub fn ConsolePage() -> impl IntoView {
     let app = use_app();
     // History is memory-only; clear the legacy persisted copy,
     // which may hold codes and keys.
@@ -506,6 +536,8 @@ pub fn CommandsPage() -> impl IntoView {
     let history_index = RwSignal::new(-1i32);
     let draft = RwSignal::new(String::new());
     let search = RwSignal::new(String::new());
+    let help_open = RwSignal::new(false);
+    let help_search_ref = NodeRef::<leptos::html::Input>::new();
     let busy_count = RwSignal::new(0usize);
     let queue: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<String>>> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
@@ -892,13 +924,24 @@ pub fn CommandsPage() -> impl IntoView {
             .iter()
             .enumerate()
             .filter(|(_, (command, access, description))| {
+                let name = command.split_whitespace().next().unwrap_or_default();
                 query.is_empty()
                     || command.to_lowercase().contains(&query)
                     || access.to_lowercase().contains(&query)
                     || description.to_lowercase().contains(&query)
+                    || command_category(name).to_lowercase().contains(&query)
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>()
+    });
+
+    // Opening Help focuses its search box.
+    Effect::new(move |_| {
+        if help_open.get() {
+            if let Some(element) = help_search_ref.get() {
+                let _ = element.focus();
+            }
+        }
     });
 
     view! {
@@ -908,7 +951,8 @@ pub fn CommandsPage() -> impl IntoView {
                     <h1 class="page__title">"Console"</h1>
                     <p class="page__subtitle">
                         "Run XRFarm commands. Tab completes, ↑/↓ walk the history, \
-                         Ctrl+L clears. Click a command below to fill it in."
+                         Ctrl+L clears. The Help button lists every command — \
+                         click one to fill it in."
                     </p>
                     <div class="terminal" on:click=move |_| {
                         let selecting = web_sys::window()
@@ -1075,45 +1119,120 @@ pub fn CommandsPage() -> impl IntoView {
                                         _ => {}
                                     }
                                 }/>
+                            <button type="button" class="terminal__help"
+                                aria-label="Command help" title="Command help"
+                                aria-haspopup="dialog"
+                                on:click=move |ev| {
+                                    ev.stop_propagation();
+                                    search.set(String::new());
+                                    help_open.set(true);
+                                }>"? Help"</button>
                         </div>
                     </div>
 
-                    <div style="display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin-top:1.4rem">
-                        <h2 style="font-size:1.15rem;margin:0">"Commands"</h2>
-                        <span style="color:var(--color-text-secondary);font-size:.9em">
-                            {move || format!("{} of {}", filtered.get().len(), COMMANDS.len())}
-                        </span>
-                        <input class="search" type="search" name="xrf-search-commands" autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="Search commands…"
-                            aria-label="Search commands" style="margin-left:auto"
-                            prop:value=move || search.get()
-                            on:input=move |ev| {
-                                if let Some(target) = ev.target() {
-                                    if let Ok(element) =
-                                        target.dyn_into::<web_sys::HtmlInputElement>()
-                                    {
-                                        search.set(element.value());
+                    {move || help_open.get().then(|| view! {
+                        <div class="cmd-help__backdrop"
+                            on:click=move |_| help_open.set(false)>
+                            <aside class="cmd-help" role="dialog" aria-modal="true"
+                                aria-label="Command help"
+                                on:click=move |ev| ev.stop_propagation()
+                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                    if ev.key() == "Escape" {
+                                        ev.prevent_default();
+                                        help_open.set(false);
+                                        if let Some(element) = input_ref.get() {
+                                            let _ = element.focus();
+                                        }
                                     }
-                                }
-                            }/>
-                    </div>
-                    <div class="commands-list">
-                        <For each=move || filtered.get() key=|index| *index
-                            children=move |index| {
-                                let (command, access, description) = COMMANDS[index];
-                                view! {
-                                    <button type="button" class="command-card"
-                                        on:click=move |_| fill_input(command)>
-                                        <div style="display:flex;justify-content:space-between;gap:.6em;align-items:baseline">
-                                            <span class="command-card__name">{command}</span>
-                                            <span class="command-card__access">{access}</span>
-                                        </div>
-                                        <p class="command-card__desc">{description}</p>
-                                    </button>
-                                }
-                            }/>
-                    </div>
-                    {move || filtered.get().is_empty().then(|| view! {
-                        <p class="empty-note">"No command matches your search."</p>
+                                }>
+                                <div class="cmd-help__head">
+                                    <div>
+                                        <h2 class="cmd-help__title">"Commands"</h2>
+                                        <p class="cmd-help__sub">
+                                            "Click a command to fill it in — \
+                                             it is not run until you press Enter. "
+                                            <span>{move || format!(
+                                                "{} of {}", filtered.get().len(), COMMANDS.len()
+                                            )}</span>
+                                        </p>
+                                    </div>
+                                    <button type="button" class="cmd-help__close"
+                                        aria-label="Close command help"
+                                        on:click=move |_| {
+                                            help_open.set(false);
+                                            if let Some(element) = input_ref.get() {
+                                                let _ = element.focus();
+                                            }
+                                        }>"✕"</button>
+                                </div>
+                                <input class="search cmd-help__search" type="search"
+                                    name="xrf-search-commands" autocomplete="off"
+                                    data-form-type="other" data-lpignore="true"
+                                    data-1p-ignore="true" placeholder="Search commands…"
+                                    aria-label="Search commands" node_ref=help_search_ref
+                                    prop:value=move || search.get()
+                                    on:input=move |ev| {
+                                        if let Some(target) = ev.target() {
+                                            if let Ok(element) =
+                                                target.dyn_into::<web_sys::HtmlInputElement>()
+                                            {
+                                                search.set(element.value());
+                                            }
+                                        }
+                                    }/>
+                                <div class="cmd-help__list">
+                                    {COMMAND_CATEGORIES.iter().map(|category| {
+                                        let category = *category;
+                                        view! {
+                                            {move || {
+                                                let rows: Vec<usize> = filtered.get()
+                                                    .into_iter()
+                                                    .filter(|index| {
+                                                        let name = COMMANDS[*index].0
+                                                            .split_whitespace()
+                                                            .next()
+                                                            .unwrap_or_default();
+                                                        command_category(name) == category
+                                                    })
+                                                    .collect();
+                                                (!rows.is_empty()).then(|| view! {
+                                                    <h3 class="cmd-help__cat">{category}</h3>
+                                                    {rows.into_iter().map(|index| {
+                                                        let (command, access, description) =
+                                                            COMMANDS[index];
+                                                        view! {
+                                                            <button type="button"
+                                                                class="cmd-help__row"
+                                                                on:click=move |_| {
+                                                                    help_open.set(false);
+                                                                    fill_input(command);
+                                                                }>
+                                                                <span class="cmd-help__row-top">
+                                                                    <span class="cmd-help__name">
+                                                                        {command}
+                                                                    </span>
+                                                                    <span class="cmd-help__access">
+                                                                        {access}
+                                                                    </span>
+                                                                </span>
+                                                                <span class="cmd-help__desc">
+                                                                    {description}
+                                                                </span>
+                                                            </button>
+                                                        }
+                                                    }).collect_view()}
+                                                })
+                                            }}
+                                        }
+                                    }).collect_view()}
+                                    {move || filtered.get().is_empty().then(|| view! {
+                                        <p class="empty-note">
+                                            "No command matches your search."
+                                        </p>
+                                    })}
+                                </div>
+                            </aside>
+                        </div>
                     })}
                 </div>
             </main>
@@ -1124,6 +1243,26 @@ pub fn CommandsPage() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_categories_cover_all_commands() {
+        assert_eq!(COMMANDS.len(), 63);
+        let counts: Vec<usize> = COMMAND_CATEGORIES
+            .iter()
+            .map(|category| {
+                COMMANDS
+                    .iter()
+                    .filter(|(command, _, _)| {
+                        command_category(
+                            command.split_whitespace().next().unwrap_or_default(),
+                        ) == *category
+                    })
+                    .count()
+            })
+            .collect();
+        // Preview C grouping: 15 / 9 / 18 / 16 / 5.
+        assert_eq!(counts, vec![15, 9, 18, 16, 5]);
+    }
 
     #[test]
     fn sensitive_masking() {

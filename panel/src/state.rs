@@ -19,7 +19,7 @@ pub enum Route {
     BotDelete(String),
     BotInput(String, i64),
     BotBgr(String),
-    Commands,
+    Console,
     Log,
     Config,
     MassEditor,
@@ -41,7 +41,7 @@ impl Route {
             .collect();
         match parts.as_slice() {
             [] | ["bots"] | ["home"] => Route::Bots,
-            ["commands"] => Route::Commands,
+            ["console"] | ["commands"] => Route::Console,
             ["log"] => Route::Log,
             ["config"] | ["ui-config"] | ["xrf-config"] | ["xrf-bans"] => Route::Config,
             ["mass-editor"] => Route::MassEditor,
@@ -81,7 +81,7 @@ impl Route {
         matches!(
             self,
             Route::Bots
-                | Route::Commands
+                | Route::Console
                 | Route::Log
                 | Route::Config
                 | Route::MassEditor
@@ -102,7 +102,7 @@ impl Route {
                 format!("/bot/{}/input/{}", api::encode(name), kind)
             }
             Route::BotBgr(name) => format!("/bot/{}/bgr", api::encode(name)),
-            Route::Commands => "/commands".into(),
+            Route::Console => "/console".into(),
             Route::Log => "/log".into(),
             Route::Config => "/config".into(),
             Route::MassEditor => "/mass-editor".into(),
@@ -123,7 +123,7 @@ impl Route {
     /// Which header nav item lights up.
     pub fn nav(&self) -> &'static str {
         match self {
-            Route::Commands => "Console",
+            Route::Console => "Console",
             Route::Log => "Log",
             Route::Config => "Config",
             Route::MassEditor => "Mass Editor",
@@ -450,7 +450,7 @@ impl AppState {
         // main page this browser visited.
         let initial_route = if path == "/" || path.is_empty() {
             match settings.get("defaultView").and_then(Value::as_str) {
-                Some("commands") => Route::Commands,
+                Some("console" | "commands") => Route::Console,
                 Some("log") => Route::Log,
                 Some("config") => Route::Config,
                 Some("mass-editor") => Route::MassEditor,
@@ -1203,6 +1203,10 @@ mod tests {
         assert_eq!(Route::Bot("a b".into()).path(), "/bot/a%20b");
         assert!(matches!(Route::parse("/nope/deep"), Route::NotFound(_)));
         assert!(Route::Bot("Friday".into()).is_overlay());
-        assert!(!Route::Commands.is_overlay());
+        assert!(!Route::Console.is_overlay());
+        assert_eq!(Route::parse("/console"), Route::Console);
+        // Legacy /commands deep links land on the Console.
+        assert_eq!(Route::parse("/commands"), Route::Console);
+        assert_eq!(Route::Console.path(), "/console");
     }
 }

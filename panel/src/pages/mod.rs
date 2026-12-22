@@ -2,7 +2,7 @@ pub mod bot_config;
 pub mod bot_forms;
 pub mod bot_modal;
 pub mod bots;
-pub mod commands;
+pub mod console;
 pub mod config_editor;
 pub mod config_page;
 pub mod log;

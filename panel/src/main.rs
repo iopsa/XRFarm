@@ -380,7 +380,7 @@ fn App() -> impl IntoView {
         Setup,
         Welcome,
         Bots,
-        Commands,
+        Console,
         Log,
         Config,
         MassEditor,
@@ -391,7 +391,7 @@ fn App() -> impl IntoView {
     let page_kind = Memo::new(move |_| match app.auth.get() {
         None => PageKind::Loading,
         Some(AuthStatus::Authenticated) => match app.route.get() {
-            Route::Commands => PageKind::Commands,
+            Route::Console => PageKind::Console,
             Route::Log => PageKind::Log,
             Route::Config => PageKind::Config,
             Route::MassEditor => PageKind::MassEditor,
@@ -424,7 +424,7 @@ fn App() -> impl IntoView {
         PageKind::Setup => view! { <pages::setup::SetupPage/> }.into_any(),
         PageKind::Welcome => view! { <pages::setup::WelcomePage/> }.into_any(),
         PageKind::Bots => view! { <pages::bots::BotsPage/> }.into_any(),
-        PageKind::Commands => view! { <pages::commands::CommandsPage/> }.into_any(),
+        PageKind::Console => view! { <pages::console::ConsolePage/> }.into_any(),
         PageKind::Log => view! { <pages::log::LogPage/> }.into_any(),
         PageKind::Config => view! { <pages::config_page::ConfigPage/> }.into_any(),
         PageKind::MassEditor => view! { <pages::mass::MassPage/> }.into_any(),
