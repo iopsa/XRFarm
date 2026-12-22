@@ -51,6 +51,14 @@ button{color:inherit}
   --color-button-text:#0a0a0a;--color-input:#383838;--logo-stroke:#f5f7fa;
   --color-theme:#fff;--color-theme-light:#e6e6e6;
 }
+/* Theme flip lands instantly: state.rs tags <html> for two frames
+   around a dark/light change. Without this, bot cards (0.85s
+   background transition for the hover-tint fade) cross-faded for
+   ~0.9s while everything else switched at once (user report
+   2026-12-22). The switch knob keeps its slide. */
+html.theme-switching .app *,html.theme-switching .app *::before,
+html.theme-switching .app *::after{transition:none!important}
+html.theme-switching .app .switch-knob{transition:transform .3s!important}
 .status--online{--color-status:#22c55e}
 .app--dark-mode .status--online{--color-status:#178a42}
 .status--farming{--color-status:var(--accent)}

@@ -294,6 +294,52 @@ pub fn storage_remove(key: &str) {
     }
 }
 
+/// Theme flips must land instantly. Bot cards carry a 0.85s
+/// background-color transition for the hover-tint fade-out, and a
+/// dark/light flip changes that same background, so the cards
+/// cross-faded for ~0.9s while the rest of the panel switched at
+/// once (user report 2026-12-22, measured 908ms to settle). Tag
+/// <html> for two frames around the change; style.css kills
+/// transitions under `.theme-switching` (the switch knob keeps
+/// its slide), then the class comes off and hover fades work as
+/// before. A generation counter keeps rapid toggles from having
+/// an earlier timer strip the class mid-flip.
+fn suppress_theme_transitions() {
+    thread_local! {
+        static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Some(root) = window.document().and_then(|d| d.document_element()) else {
+        return;
+    };
+    let _ = root.class_list().add_1("theme-switching");
+    let generation = GENERATION.with(|g| {
+        g.set(g.get() + 1);
+        g.get()
+    });
+    let remove = Closure::once_into_js(move || {
+        if GENERATION.with(|g| g.get()) != generation {
+            return;
+        }
+        if let Some(root) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.document_element())
+        {
+            let _ = root.class_list().remove_1("theme-switching");
+        }
+    });
+    // Double rAF: the first frame paints the new theme with
+    // transitions suppressed, removal lands after that paint.
+    let inner = Closure::once_into_js(move || {
+        if let Some(window) = web_sys::window() {
+            let _ = window.request_animation_frame(remove.unchecked_ref());
+        }
+    });
+    let _ = window.request_animation_frame(inner.unchecked_ref());
+}
+
 /// History URLs keep the mock/theme query: navigating inside
 /// `?mock=1` must not drop it, or a reload/deep link silently
 /// leaves mock mode (and a copied link stops being a mock link).
@@ -737,6 +783,9 @@ impl AppState {
     }
 
     pub fn set_dark(&self, dark: bool) {
+        if self.dark.get_untracked() != dark {
+            suppress_theme_transitions();
+        }
         self.dark.set(dark);
         storage_set("layout:dark-mode", &json!(dark));
         storage_set("layout:dark-mode-at", &json!(js_sys::Date::now()));
@@ -855,6 +904,9 @@ impl AppState {
             response.get("darkModeAt").and_then(Value::as_f64),
         ) {
             if server_at > local_dark_at {
+                if self.dark.get_untracked() != server_dark {
+                    suppress_theme_transitions();
+                }
                 self.dark.set(server_dark);
                 storage_set("layout:dark-mode", &json!(server_dark));
                 storage_set("layout:dark-mode-at", &json!(server_at));
