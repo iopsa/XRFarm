@@ -429,7 +429,7 @@ fn App() -> impl IntoView {
         PageKind::Loading => view! {
             <div class="setup">
                 <div class="auth-loading" role="status" aria-live="polite">
-                    <img class="setup__logo" src="/logo.png" alt=""/>
+                    {ui::logo("setup__logo")}
                     <div class="auth-loading__spinner" aria-hidden="true"></div>
                     <p class="auth-loading__text">"Loading XRFarm…"</p>
                 </div>

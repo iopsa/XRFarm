@@ -160,7 +160,7 @@ pub fn SetupPage() -> impl IntoView {
                     on:click=move |_| app.set_dark(!app.dark.get_untracked())>
                     {move || if app.dark.get() { ui::icon("sun") } else { ui::icon("moon") }}
                 </button>
-                <img class="setup__logo" src="/logo.png" alt="XinuRustyFarm"/>
+                {ui::logo("setup__logo")}
                 <h1 class="setup__title">"XinuRustyFarm"</h1>
                 <p class="setup__subtitle">
                     {move || match app.auth.get() {
@@ -274,7 +274,7 @@ pub fn WelcomePage() -> impl IntoView {
                     on:click=move |_| app.set_dark(!app.dark.get_untracked())>
                     {move || if app.dark.get() { ui::icon("sun") } else { ui::icon("moon") }}
                 </button>
-                <img class="setup__logo" src="/logo.png" alt="XinuRustyFarm"/>
+                {ui::logo("setup__logo")}
                 <h1 class="setup__title">"Welcome"</h1>
                 <p class="setup__subtitle">
                     "Welcome to XinuRustyFarm, the web interface for your Steam bot farm."

@@ -80,6 +80,20 @@ pub fn icon(name: &str) -> impl IntoView {
     }
 }
 
+/// Transparent panel logo (user choice B 2026-12-22): no tile,
+/// orange X stroke + theme stroke (white in dark, dark in light
+/// via --logo-stroke) + green leaf. Accent picker never recolors
+/// it. Favicon/PWA/README keep the boxed /logo.png variant.
+pub fn logo(class: &'static str) -> impl IntoView {
+    view! {
+        <svg class=class viewBox="0 0 100 100" role="img" aria-label="XinuRustyFarm logo">
+            <path d="M64 36 L28 72" stroke="var(--logo-stroke)" stroke-width="13" stroke-linecap="round" fill="none"/>
+            <path d="M28 36 L64 72" stroke="#e86a2c" stroke-width="13" stroke-linecap="round" fill="none"/>
+            <path d="M68 32 C68 21 75 14 86 14 C86 25 79 32 68 32Z" fill="#22c55e"/>
+        </svg>
+    }
+}
+
 /// `on:error` handler for avatar `<img>`s: swap in the fallback
 /// asset exactly once (guarded, so a missing fallback cannot loop).
 /// Pages rendering `bot.avatar_url()` should attach this — or render
@@ -897,7 +911,7 @@ pub fn Header() -> impl IntoView {
                     node_ref=brand_ref
                     aria-expanded=move || menu_open.get().to_string()
                     on:click=move |_| set_menu_open.update(|o| *o = !*o)>
-                    <img class="brand__logo" src="/logo.png" alt="XRF logo"/>
+                    {logo("brand__logo")}
                     <span class="brand__name"><b>"Xinu"</b>"RustyFarm"</span>
                     <span class="brand__icon">{icon("angle-down")}</span>
                 </button>
@@ -905,16 +919,6 @@ pub fn Header() -> impl IntoView {
                     <div style="position:fixed;inset:0;z-index:1002" aria-hidden="true"
                         on:click=move |_| set_menu_open.set(false)></div>
                     <div class="brand-menu" role="menu" aria-label="XRFarm actions">
-                        <button type="button" role="menuitem"
-                            on:click=move |_| {
-                                set_menu_open.set(false);
-                                app.navigate(Route::PasswordEncrypt);
-                            }>"Password Encrypt"</button>
-                        <button type="button" role="menuitem"
-                            on:click=move |_| {
-                                set_menu_open.set(false);
-                                app.navigate(Route::IpcHash);
-                            }>"IPC Hash"</button>
                         <button type="button" role="menuitem"
                             disabled=move || action_busy.get()
                             on:click=move |_| {

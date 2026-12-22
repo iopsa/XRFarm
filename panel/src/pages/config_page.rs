@@ -10,7 +10,7 @@ use crate::pages::config_editor::{
     models_semantically_equal, normalize_model, scroll_to_id, strip_for_post, validate_changed,
     Category, ConfigEditor, FieldSchema, PendingEntries, SchemaKind, Toggle,
 };
-use crate::state::{storage_get, storage_set, use_app};
+use crate::state::{storage_get, storage_set, use_app, Route};
 use crate::ui::{icon, magnetic, magnetic_reset};
 use leptos::prelude::*;
 use serde_json::{json, Map, Value};
@@ -1075,6 +1075,25 @@ pub fn ConfigPage() -> impl IntoView {
                                 />
                             }
                         }}
+                    </section>
+
+                    <section aria-label="Tools" style="margin-top:1.5rem">
+                        <div class="card">
+                            <h2 class="card__title">"Tools"</h2>
+                            <p class="page__subtitle">
+                                "For editing config files on the server only."
+                            </p>
+                            <div style="display:flex;flex-wrap:wrap;gap:.6rem;justify-content:center">
+                                <button type="button" class="button button--ghost"
+                                    on:click=move |_| app.navigate(Route::PasswordEncrypt)>
+                                    "Password Encrypt"
+                                </button>
+                                <button type="button" class="button button--ghost"
+                                    on:click=move |_| app.navigate(Route::IpcHash)>
+                                    "IPC Hash"
+                                </button>
+                            </div>
+                        </div>
                     </section>
                 </div>
             </main>
