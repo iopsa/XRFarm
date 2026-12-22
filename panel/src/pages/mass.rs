@@ -635,7 +635,7 @@ fn field_row(
                 _ => None,
             });
             view! {
-                <input id=control_id.clone() class="input" type="text" inputmode="decimal"
+                <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id=control_id.clone() class="input" type="text" inputmode="decimal"
                     aria-describedby=format!("{help_id} {error_id}")
                     disabled=move || locked.get()
                     prop:value=initial.to_string()
@@ -759,7 +759,7 @@ fn field_row(
                         }}
                     </div>
                     <div style="display:flex;gap:.5rem;margin-top:.55em">
-                        <input id=control_id.clone() class="input" type="text"
+                        <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id=control_id.clone() class="input" type="text"
                             disabled=move || locked.get()
                             placeholder=if NUMERIC_LIST.contains(&key.as_str()) {
                                 "Add AppID / number…"
@@ -798,7 +798,7 @@ fn field_row(
             let initial_json =
                 serde_json::to_string_pretty(&initial).unwrap_or_else(|_| "{}".to_string());
             view! {
-                <textarea id=control_id.clone() class="textarea" spellcheck="false"
+                <textarea autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id=control_id.clone() class="textarea" spellcheck="false"
                     aria-describedby=format!("{help_id} {error_id}")
                     disabled=move || locked.get()
                     prop:value=initial_json
@@ -859,11 +859,11 @@ fn field_row(
             let set_value_keep = set_value.clone();
             view! {
                 <div>
-                <input id=control_id.clone() class="input"
+                <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id=control_id.clone() class="input"
                     aria-describedby=format!("{help_id} {error_id}")
                     disabled=move || locked.get()
                     type=if is_secret { "password" } else { "text" }
-                    autocomplete="off"
+                   
                     placeholder=if KEEP_UNCHANGED.contains(&key.as_str()) {
                         "Keep unchanged"
                     } else if was_null {
@@ -1352,7 +1352,7 @@ pub fn MassPage() -> impl IntoView {
                                 on:click=move |_| selected.set(Vec::new())>
                                 "Deselect all"
                             </button>
-                            <input class="search" type="search" placeholder="Search bots…"
+                            <input class="search" type="search" name="xrf-search-bots" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="Search bots…"
                                 disabled=move || applying.get()
                                 aria-label="Search bots" style="margin-left:auto"
                                 prop:value=move || bot_search.get()
@@ -1501,7 +1501,9 @@ pub fn MassPage() -> impl IntoView {
                                 <span style="color:var(--color-text-secondary);font-size:.9em">
                                     {move || format!("{} chosen", applied_count.get())}
                                 </span>
-                                <input class="search" type="search"
+                                <input class="search" type="search" name="xrf-search-properties"
+                                    data-form-type="other"
+                                    data-lpignore="true" data-1p-ignore="true"
                                     disabled=move || applying.get()
                                     placeholder="Search properties…"
                                     aria-label="Search properties"

@@ -953,9 +953,9 @@ pub fn CommandsPage() -> impl IntoView {
                                     ev.stop_propagation();
                                     submit_click();
                                 }>{">"}</button>
-                            <input node_ref=input_ref type="text" spellcheck="false"
+                            <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" node_ref=input_ref type="text" spellcheck="false"
                                 enterkeyhint="enter" aria-label="Console"
-                                autocomplete="off"
+                               
                                 prop:value=move || input.get()
                                 on:input=move |ev| {
                                     if let Some(target) = ev.target() {
@@ -1083,7 +1083,7 @@ pub fn CommandsPage() -> impl IntoView {
                         <span style="color:var(--color-text-secondary);font-size:.9em">
                             {move || format!("{} of {}", filtered.get().len(), COMMANDS.len())}
                         </span>
-                        <input class="search" type="search" placeholder="Search commands…"
+                        <input class="search" type="search" name="xrf-search-commands" data-form-type="other" data-lpignore="true" data-1p-ignore="true" placeholder="Search commands…"
                             aria-label="Search commands" style="margin-left:auto"
                             prop:value=move || search.get()
                             on:input=move |ev| {

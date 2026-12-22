@@ -186,10 +186,10 @@ fn CryptoTool(
                             <div class="field">
                                 <label class="field__label" for="crypto-input">{input_label}</label>
                                 <div class="input-wrap">
-                                    <input id="crypto-input" class="input" node_ref=input_ref
+                                    <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id="crypto-input" class="input" node_ref=input_ref
                                         aria-describedby="crypto-help"
                                         type=move || if show_input.get() { "text" } else { "password" }
-                                        autocomplete="off"
+                                       
                                         prop:value=move || input.get()
                                         on:input={
                                             let generation = generation.clone();
@@ -254,7 +254,7 @@ fn CryptoTool(
                                     <label class="field__label" for="crypto-result">
                                         {result_label}
                                     </label>
-                                    <textarea id="crypto-result" class="textarea"
+                                    <textarea autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id="crypto-result" class="textarea"
                                         readonly=true spellcheck="false"
                                         prop:value=text.clone()></textarea>
                                     <div class="modal-form__actions">

@@ -1049,7 +1049,7 @@ pub fn ConfigPage() -> impl IntoView {
                                     <label
                                         style="align-items:center;cursor:pointer;display:flex;font-size:.9em;font-weight:600;gap:.6rem"
                                     >
-                                        <input
+                                        <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"
                                             type="color"
                                             style="background:none;border:0;cursor:pointer;height:40px;padding:0;width:40px"
                                             prop:value=move || app.accent.get()

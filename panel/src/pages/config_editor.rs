@@ -1875,12 +1875,12 @@ fn FieldControl(
             view! {
                 <div>
                 <div class="input-wrap">
-                    <input
+                    <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"
                         id=control_id.clone()
                         class="input"
                         aria-describedby=describedby.clone()
                         type=move || if visible.get() { "text" } else { "password" }
-                        autocomplete="off"
+                       
                         placeholder=move || if cleared.get() {
                             "<will be cleared on save>".to_string()
                         } else if has_stored.get() {
@@ -1974,7 +1974,7 @@ fn FieldControl(
             let placeholder = default_placeholder(&field.get_value());
             let nullable = field.get_value().nullable;
             view! {
-                <input
+                <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"
                     id=control_id.clone()
                     class="input"
                     aria-describedby=describedby.clone()
@@ -1997,7 +1997,7 @@ fn FieldControl(
             let buffer = RwSignal::new(value_text(&effective_value(model, &field.get_value())));
             let placeholder = default_placeholder(&field.get_value());
             view! {
-                <input
+                <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"
                     id=control_id.clone()
                     class="input"
                     aria-describedby=describedby.clone()
@@ -2032,7 +2032,7 @@ fn FieldControl(
                 .unwrap_or_else(|| max.to_string());
             let nullable = field.get_value().nullable;
             view! {
-                <input
+                <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"
                     id=control_id.clone()
                     class="input"
                     aria-describedby=describedby.clone()
@@ -2407,7 +2407,7 @@ fn scalar_list_control(
             }).collect_view()}
         </div>
         <div style="display:flex;gap:.6em">
-            <input
+            <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"
                 id=control_id
                 class="input"
                 type="text"
@@ -2535,7 +2535,7 @@ fn dictionary_control(
             .into_any()
         }
         _ => view! {
-            <input
+            <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"
                 class="input"
                 type="text"
                 style="flex:1;min-width:10em"
@@ -2554,7 +2554,7 @@ fn dictionary_control(
 
     view! {
         <div style="display:flex;gap:.6em;flex-wrap:wrap">
-            <input
+            <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"
                 id=control_id
                 class="input"
                 type="text"
@@ -3104,7 +3104,7 @@ fn GamesPicker(
             </p>
         })}
         <div class="dropdown">
-            <input
+            <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true"
                 id=control_id.clone()
                 class="input"
                 type="text"
@@ -3116,7 +3116,7 @@ fn GamesPicker(
                     active_index.get().map(|index| format!("{control_id}-option-{index}"))
                 }
                 aria-autocomplete="list"
-                autocomplete="off"
+                name="xrf-search-games"
                 placeholder="Search by name or AppID"
                 aria-describedby=describedby
                 prop:value=move || query.get()

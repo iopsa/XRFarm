@@ -113,7 +113,7 @@ fn text_field(
     label: &'static str,
     value: RwSignal<String>,
     placeholder: &'static str,
-    autocomplete: &'static str,
+    _autocomplete: &'static str,
     autofocus: bool,
     help: Option<&'static str>,
 ) -> impl IntoView {
@@ -122,9 +122,9 @@ fn text_field(
     view! {
         <div class="field">
             <label class="field__label" for=id.clone()>{label}</label>
-            <input id=id class="input" type="text" placeholder=placeholder
+            <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id=id class="input" type="text" placeholder=placeholder
                 aria-describedby=help.map(|_| help_id.clone())
-                autocomplete=autocomplete autofocus=autofocus
+                autofocus=autofocus
                 prop:value=move || value.get()
                 on:input=move |ev| value.set(event_target_value(&ev))/>
             {help.map(|text| view! { <p class="field__help" id=help_id>{text}</p> })}
@@ -136,16 +136,16 @@ fn password_field(
     label: &'static str,
     value: RwSignal<String>,
     show: RwSignal<bool>,
-    autocomplete: &'static str,
+    _autocomplete: &'static str,
 ) -> impl IntoView {
     let id = field_id(label);
     view! {
         <div class="field">
             <label class="field__label" for=id.clone()>{label}</label>
             <div class="input-wrap">
-                <input id=id class="input"
+                <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id=id class="input"
                     type=move || if show.get() { "text" } else { "password" }
-                    autocomplete=autocomplete
+                   
                     prop:value=move || value.get()
                     on:input=move |ev| value.set(event_target_value(&ev))/>
                 <button type="button" class="input-eye"
@@ -852,17 +852,13 @@ fn ConnectBot(
                                                 "Steam Guard code"
                                             }}
                                         </label>
-                                        <input id="guard-code" class="input"
+                                        <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id="guard-code" class="input"
                                             type=move || if input_kind.get() == 4 {
                                                 "password"
                                             } else {
                                                 "text"
                                             }
-                                            autocomplete=move || if input_kind.get() == 4 {
-                                                "off"
-                                            } else {
-                                                "one-time-code"
-                                            }
+                                           
                                             autofocus=true
                                             inputmode=move || if input_kind.get() == 4 {
                                                 "numeric"
@@ -1075,12 +1071,12 @@ pub fn CreateBot() -> impl IntoView {
                                 true,
                                 Some("Name of the bot, used in commands and the panel."),
                             )}
-                            {text_field("SteamLogin", login, "", "username", false, None)}
+                            {text_field("SteamLogin", login, "", "off", false, None)}
                             {password_field(
                                 "SteamPassword",
                                 password,
                                 show_password,
-                                "current-password",
+                                "off",
                             )}
                             {move || error.get().map(|message| view! {
                                 <p class="field__error" role="alert">{message}</p>
@@ -1289,7 +1285,7 @@ pub fn CopyBot(name: String) -> impl IntoView {
                                 "SteamLogin",
                                 login,
                                 "",
-                                "username",
+                                "off",
                                 false,
                                 Some(
                                     "Leave login and password empty to create a \
@@ -1300,7 +1296,7 @@ pub fn CopyBot(name: String) -> impl IntoView {
                                 "SteamPassword",
                                 password,
                                 show_password,
-                                "current-password",
+                                "off",
                             )}
                             {move || error.get().map(|message| view! {
                                 <p class="field__error" role="alert">{message}</p>
@@ -1394,8 +1390,8 @@ pub fn DeleteBot(name: String) -> impl IntoView {
                             <b>{name.clone()}</b>
                             " to confirm."
                         </label>
-                        <input id="delete-confirmation" class="input" type="text"
-                            autocomplete="off" autofocus=true
+                        <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id="delete-confirmation" class="input" type="text"
+                            autofocus=true
                             prop:value=move || confirmation.get()
                             on:input=move |ev| {
                                 confirmation.set(event_target_value(&ev))
@@ -1552,13 +1548,9 @@ pub fn BotInput(name: String, kind: i64) -> impl IntoView {
                     <div class="field">
                         <label class="field__label" for="bot-input">{input_label(kind)}</label>
                         <div class="input-wrap">
-                            <input id="bot-input" class="input"
+                            <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id="bot-input" class="input"
                                 type=move || if show_code.get() { "text" } else { "password" }
-                                autocomplete=if kind == 3 || kind == 5 {
-                                    "one-time-code"
-                                } else {
-                                    "off"
-                                }
+                               
                                 inputmode=if kind == 4 { "numeric" } else { "text" }
                                 autocapitalize=if kind == 3 || kind == 5 {
                                     "characters"
@@ -2047,7 +2039,7 @@ pub fn BgrPage(name: String) -> impl IntoView {
 
                 <div class="field">
                     <label class="field__label" for="bgr-keys">"Add keys"</label>
-                    <textarea id="bgr-keys" class="textarea" spellcheck="false" autofocus=true
+                    <textarea autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id="bgr-keys" class="textarea" spellcheck="false" autofocus=true
                         disabled=move || state.busy.get()
                         placeholder="Insert your keys here\n\nExample:\nAAAAA-BBBBB-CCCC0\nAAAAA-BBBBB-CCCC1\n\nYou can tag the keys with game names:\nAAAAA-BBBBB-CCCC2\tTurbo Pug\nAAAAA-BBBBB-CCCC3\tBad Rats"
                         prop:value=move || state.input.get()
