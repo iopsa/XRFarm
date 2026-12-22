@@ -559,9 +559,10 @@ fn handle_close(ctx: Ctx, shared: &Shared, generation: u64, code: u16) {
             let _ = ctx.conn.try_set(Conn::AuthError);
             let app = ctx.app;
             leptos::task::spawn_local(async move {
+                let generation = app.auth_generation();
                 let status = api::probe_status().await;
                 if status != AuthStatus::Authenticated {
-                    app.auth.set(Some(status));
+                    app.commit_auth_probe(generation, status);
                 }
             });
             return;
@@ -1418,7 +1419,7 @@ pub fn LogPage() -> impl IntoView {
                                 }
                             }/>
                         {move || ctx.lines.with(|list| list.is_empty()).then(|| view! {
-                            <div style="color:var(--text-secondary)">"No log lines yet."</div>
+                            <div style="color:var(--color-text-secondary)">"No log lines yet."</div>
                         })}
                     </div>
                 </div>
@@ -1485,6 +1486,21 @@ fn overlap_len(page: &[String], live: &[String]) -> usize {
 /// the new rows land above the rendered tail window and the
 /// button appears to do nothing — and scrolls to the boundary
 /// between the newly loaded rows and what was already shown.
+/// Merge a prepended history page with the live list under the
+/// cap, preserving the newest live tail: excess drains from the
+/// front (oldest history first), never truncates the tail away.
+/// Returns the merged list and how many prepended rows survived.
+fn merge_prepended<T>(entries: Vec<T>, old: Vec<T>, cap: usize) -> (Vec<T>, usize) {
+    let inserted = entries.len();
+    let mut next = entries;
+    next.extend(old);
+    let excess = next.len().saturating_sub(cap);
+    if excess > 0 {
+        next.drain(0..excess);
+    }
+    (next, inserted.saturating_sub(excess))
+}
+
 fn prepend(
     ctx: Ctx,
     content: Vec<String>,
@@ -1518,22 +1534,20 @@ fn prepend(
     if lines.is_empty() {
         return;
     }
-    let inserted = lines.len();
     let old_height = log_ref
         .get()
         .map(|element| element.scroll_height())
         .unwrap_or(0);
     let entries: Vec<LogEntry> = lines.into_iter().map(|raw| ctx.make_entry(raw)).collect();
+    let mut retained = 0usize;
     let _ = ctx.lines.try_update(|list| {
-        let mut next = entries;
-        next.extend(list.drain(..));
-        // Load-previous keeps the loaded (older) window; the
-        // newest tail beyond the cap remains in the file log.
-        next.truncate(MAX_LINES);
+        let old = std::mem::take(list);
+        let (next, kept) = merge_prepended(entries, old, MAX_LINES);
+        retained = kept;
         *list = next;
     });
     if !auto {
-        let _ = visible_count.try_update(|count| *count += inserted);
+        let _ = visible_count.try_update(|count| *count += retained);
     }
     let element = log_ref.get();
     set_timeout(
@@ -1661,6 +1675,18 @@ mod tests {
             overlap_len(&lines(&["A", "B", "A", "B"]), &lines(&["A", "B", "C"])),
             2
         );
+    }
+
+    #[test]
+    fn prepend_at_cap_keeps_live_tail() {
+        let old: Vec<i32> = (0..2000).collect();
+        let (merged, retained) = merge_prepended(vec![-2, -1], old, 2000);
+        assert_eq!(merged.len(), 2000);
+        assert_eq!(retained, 0);
+        assert_eq!(merged.last(), Some(&1999), "newest live line survives");
+        let (merged, retained) = merge_prepended(vec![-2, -1], vec![0, 1, 2], 4);
+        assert_eq!(merged, vec![-1, 0, 1, 2]);
+        assert_eq!(retained, 1);
     }
 
     #[test]

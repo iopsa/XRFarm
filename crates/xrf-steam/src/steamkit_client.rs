@@ -1359,6 +1359,11 @@ fn pics_owned_inner(
                     std::collections::HashMap::new();
                 let mut types: std::collections::HashMap<u32, String> =
                     std::collections::HashMap::new();
+                // Apps a COMPLETE answer did not describe:
+                // negative-cached so they are not refetched on
+                // every expansion. A failed/pending call proves
+                // nothing and negative-caches nothing.
+                let mut unanswered: Vec<u32> = Vec::new();
                 for chunk in pics_chunks(&to_fetch) {
                     let app_tokens = tokio::time::timeout(
                         CM_JOB_TIMEOUT,
@@ -1381,8 +1386,15 @@ fn pics_owned_inner(
                     )
                     .await
                     {
+                        let mut pending = false;
+                        let mut answered_ids: std::collections::BTreeSet<u32> =
+                            std::collections::BTreeSet::new();
                         for cb in set.results.unwrap_or_default() {
+                            pending |= cb.response_pending();
                             for (app_id, info) in cb.apps() {
+                                if !info.missing_token() {
+                                    answered_ids.insert(*app_id);
+                                }
                                 if info.missing_token() {
                                     continue;
                                 }
@@ -1416,19 +1428,29 @@ fn pics_owned_inner(
                                 }
                             }
                         }
+                        if !pending {
+                            unanswered.extend(
+                                chunk.iter().copied().filter(|id| !answered_ids.contains(id)),
+                            );
+                        }
                     }
                 }
                 {
                     let mut cache = crate::app_id_cache::shared().lock_recover();
                     let answered: std::collections::BTreeSet<u32> =
                         names.keys().chain(types.keys()).copied().collect();
-                    for id in answered {
+                    for id in &answered {
                         cache.put(
-                            id,
-                            names.get(&id).cloned().unwrap_or_default(),
-                            types.get(&id).cloned().unwrap_or_default(),
+                            *id,
+                            names.get(id).cloned().unwrap_or_default(),
+                            types.get(id).cloned().unwrap_or_default(),
                             now,
                         );
+                    }
+                    for id in unanswered {
+                        if !answered.contains(&id) {
+                            cache.put_pics_negative(id, now);
+                        }
                     }
                     drop(cache);
                     crate::app_id_cache::schedule_shared_save();
@@ -2548,6 +2570,26 @@ impl SteamClient for SteamKitClient {
                         .lock_some()
                         .and_then(|s| s.result.map(|r| (r, s.steam_id)));
                     if let Some((result, steam_id)) = got {
+                        // SteamID binding: a stored token whose JWT
+                        // subject is a different account must never
+                        // establish a session as that account, even
+                        // if the account-name binding let it through
+                        // (renamed/reused login). Reject like a dead
+                        // token so credentials fallback runs and the
+                        // stored token is cleared.
+                        if result == EResult::OK && used_stored_token {
+                            if let Some(subject) = crate::web::jwt_subject(&token_for_web) {
+                                if steam_id != Some(subject) {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(10),
+                                        client.disconnect(),
+                                    )
+                                    .await;
+                                    session_gate.invalidate();
+                                    return Err(LogOnError::TokenRejected);
+                                }
+                            }
+                        }
                         if result == EResult::OK {
                             // Web access token for the web session (ASF's
                             // Bot.AccessToken): minted from the refresh

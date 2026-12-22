@@ -1121,7 +1121,7 @@ pub fn UnsavedGuard() -> impl IntoView {
     }
 }
 
-fn focusable_elements(root: &web_sys::Element) -> Vec<web_sys::HtmlElement> {
+pub(crate) fn focusable_elements(root: &web_sys::Element) -> Vec<web_sys::HtmlElement> {
     let Ok(list) = root.query_selector_all(
         "a[href], button:not([disabled]), input:not([disabled]),          select:not([disabled]), textarea:not([disabled]),          [tabindex]:not([tabindex=\"-1\"])",
     ) else {
@@ -1164,7 +1164,7 @@ fn modal_is_top(id: u64) -> bool {
 /// elements changed with their previous inert state, so cleanup
 /// restores exactly what this modal changed — nested modals
 /// compose because an already-inert sibling is recorded as such.
-fn inert_outside(root: &web_sys::Element) -> Vec<(web_sys::HtmlElement, bool)> {
+pub(crate) fn inert_outside(root: &web_sys::Element) -> Vec<(web_sys::HtmlElement, bool)> {
     let mut changed = Vec::new();
     let mut node: web_sys::Element = root.clone();
     loop {

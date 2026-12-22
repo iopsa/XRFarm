@@ -1985,13 +1985,27 @@ impl<C: SteamClient> Bot<C> {
     /// ASF pause semantics: pausing stops farming and switches to the idle
     /// games; resuming re-evaluates farming.
     pub fn set_paused(&mut self, paused: bool) {
-        if self.paused == paused {
+        // Pausing also stops a manual PLAY selection: manual games
+        // outrank the pause gate in apply_play_selection, so leaving
+        // them set kept the bot playing after Pause. Clearing on
+        // every pause (even when already paused — PLAY may have been
+        // issued while paused) makes Pause mean stop playing.
+        if paused {
+            let had_manual = self.manual_games.take().is_some();
+            if self.paused {
+                if had_manual && matches!(self.state, BotState::Online | BotState::Farming) {
+                    self.apply_play_selection();
+                }
+                return;
+            }
+        } else if self.paused == paused {
             return;
         }
         self.paused = paused;
         if !paused {
             self.manual_games = None;
         }
+
         if matches!(self.state, BotState::Online | BotState::Farming) {
             self.apply_play_selection();
         }
@@ -3646,6 +3660,25 @@ mod tests {
                 "non-empty games-played sent while occupied: {sent:?}"
             );
         }
+    }
+
+    #[test]
+    fn pause_stops_manual_play() {
+        let mut bot = occupied_test_bot();
+        bot.set_paused(false);
+        bot.play_custom(vec![730]);
+        assert_eq!(bot.played_games(), &vec![730]);
+        bot.set_paused(true);
+        assert_eq!(
+            bot.played_games(),
+            &vec![440],
+            "pause returns to idle games"
+        );
+        // PLAY while paused, then Pause again: still stops.
+        bot.play_custom(vec![730]);
+        assert_eq!(bot.played_games(), &vec![730]);
+        bot.set_paused(true);
+        assert_eq!(bot.played_games(), &vec![440]);
     }
 
     #[test]

@@ -28,9 +28,15 @@ pub struct PackageData {
     pub app_ids: Option<BTreeSet<u32>>,
     #[serde(rename = "ChangeNumber")]
     pub change_number: u32,
-    #[serde(rename = "OnlyAllowRunInCountries", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "OnlyAllowRunInCountries",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub only_allow_run_in_countries: Option<BTreeSet<String>>,
-    #[serde(rename = "ProhibitRunInCountries", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "ProhibitRunInCountries",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub prohibit_run_in_countries: Option<BTreeSet<String>>,
     /// ASF `DateTime` — ISO 8601 string.
     #[serde(rename = "ValidUntil")]
@@ -55,7 +61,10 @@ pub struct ServerRecordEndPoint {
 #[serde(default)]
 pub struct ServerListProvider {
     /// ASF `DateTime`; `None` stands for `DateTime.MinValue` (never refreshed).
-    #[serde(rename = "LastServerListRefresh", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "LastServerListRefresh",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_server_list_refresh: Option<String>,
     #[serde(rename = "ServerRecords")]
     pub server_records: Vec<ServerRecordEndPoint>,
@@ -89,20 +98,17 @@ macro_rules! db_impl {
             /// database, mirroring ASF's `CreateOrLoad`.
             pub fn load(path: &Path) -> std::io::Result<Self> {
                 match crate::read_string_capped(path, crate::MAX_CONFIG_FILE_BYTES) {
-                    Ok(text) => Self::from_json(&text).map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                    }),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(Self::default())
-                    }
+                    Ok(text) => Self::from_json(&text)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
                     Err(e) => Err(e),
                 }
             }
 
             pub fn save(&self, path: &Path) -> std::io::Result<()> {
-                let text = self.to_json().map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                })?;
+                let text = self
+                    .to_json()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 // Atomic (unique temp file + rename, see
                 // crate::atomic_write): a crash mid-save must not
                 // leave a torn database behind — a torn bot db
@@ -124,10 +130,7 @@ macro_rules! db_impl {
 
             /// ASF's `LoadFromJsonStorage`; `None` when the key is absent
             /// (ASF returns a default `JsonElement`, which is null-like).
-            pub fn load_from_json_storage(
-                &self,
-                key: &str,
-            ) -> Option<&serde_json::Value> {
+            pub fn load_from_json_storage(&self, key: &str) -> Option<&serde_json::Value> {
                 self.key_value_json_storage.get(key)
             }
 
@@ -178,7 +181,10 @@ pub struct BotDatabase {
     /// Session secret — placeholder values only, never log.
     #[serde(rename = "BackingAccessToken", skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
-    #[serde(rename = "CachedSteamParentalCode", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "CachedSteamParentalCode",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cached_steam_parental_code: Option<String>,
     #[serde(rename = "ExtraStorePackages")]
     pub extra_store_packages: BTreeSet<u32>,
@@ -207,13 +213,22 @@ pub struct BotDatabase {
     pub games_to_redeem_in_background: Vec<(String, String)>,
     #[serde(rename = "MatchActivelyBlacklistAppIDs")]
     pub match_actively_blacklist_app_ids: BTreeSet<u32>,
-    #[serde(rename = "_MobileAuthenticator", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "_MobileAuthenticator",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mobile_authenticator: Option<MobileAuthenticatorData>,
     /// Session secret — placeholder values only, never log.
-    #[serde(rename = "BackingRefreshToken", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "BackingRefreshToken",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub refresh_token: Option<String>,
     /// Session secret — placeholder values only, never log.
-    #[serde(rename = "BackingSteamGuardData", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "BackingSteamGuardData",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub steam_guard_data: Option<String>,
     /// XinuRustyFarm extension (not an ASF field): the account name
     /// the stored refresh token was issued to. A token is only
@@ -228,6 +243,16 @@ pub struct BotDatabase {
         skip_serializing_if = "Option::is_none"
     )]
     pub refresh_token_account: Option<String>,
+    /// XinuRustyFarm extension: SteamID the stored refresh token
+    /// was issued to (its JWT `sub`). Verified before the token
+    /// is presented and after logon; absent on older databases,
+    /// bound on the next successful logon.
+    #[serde(
+        rename = "RefreshTokenSteamID",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub refresh_token_steam_id: Option<u64>,
     /// XinuRustyFarm extension (not an ASF field; ASF ignores the
     /// unknown property when loading): set when the user stops this
     /// bot explicitly. A marked bot must not auto-start — not on
@@ -236,11 +261,7 @@ pub struct BotDatabase {
     /// deliberate deviation from ASF, where Stop is runtime-only).
     /// Omitted from the file while `false`, so unmarked databases
     /// keep ASF's exact shape.
-    #[serde(
-        rename = "StoppedByUser",
-        default,
-        skip_serializing_if = "is_false"
-    )]
+    #[serde(rename = "StoppedByUser", default, skip_serializing_if = "is_false")]
     pub stopped_by_user: bool,
     #[serde(rename = "TradingBlacklistSteamIDs")]
     pub trading_blacklist_steam_ids: BTreeSet<u64>,
@@ -260,10 +281,7 @@ fn is_false(value: &bool) -> bool {
 
 /// Serialize an insertion-ordered pair list as a JSON object (ASF's
 /// `OrderedDictionary` shape).
-fn serialize_ordered_pairs<S>(
-    pairs: &[(String, String)],
-    serializer: S,
-) -> Result<S::Ok, S::Error>
+fn serialize_ordered_pairs<S>(pairs: &[(String, String)], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
@@ -271,9 +289,7 @@ where
 }
 
 /// Deserialize a JSON object into an insertion-ordered pair list.
-fn deserialize_ordered_pairs<'de, D>(
-    deserializer: D,
-) -> Result<Vec<(String, String)>, D::Error>
+fn deserialize_ordered_pairs<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -282,10 +298,7 @@ where
     impl<'de> serde::de::Visitor<'de> for OrderedPairsVisitor {
         type Value = Vec<(String, String)>;
 
-        fn expecting(
-            &self,
-            formatter: &mut std::fmt::Formatter,
-        ) -> std::fmt::Result {
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
             formatter.write_str("a JSON object of string -> string")
         }
 
@@ -343,10 +356,7 @@ mod tests {
         assert_eq!(db.cell_id, 42);
         assert_eq!(db.last_change_number, 123456);
         assert_eq!(db.card_counts_per_game.get(&730), Some(&5));
-        assert_eq!(
-            db.packages_access_tokens.get(&12345),
-            Some(&9876543210)
-        );
+        assert_eq!(db.packages_access_tokens.get(&12345), Some(&9876543210));
         let package = &db.packages_data[&12345];
         assert_eq!(package.change_number, 777);
         assert_eq!(package.app_ids, Some(BTreeSet::from([570, 730])));
@@ -361,7 +371,11 @@ mod tests {
         );
 
         let text = db.to_json().unwrap();
-        for name in ["\"_CellID\": 42", "\"_LastChangeNumber\": 123456", "\"KeyValueJsonStorage\""] {
+        for name in [
+            "\"_CellID\": 42",
+            "\"_LastChangeNumber\": 123456",
+            "\"KeyValueJsonStorage\"",
+        ] {
             assert!(text.contains(name), "missing {name} in:\n{text}");
         }
         let db2 = GlobalDatabase::from_json(&text).unwrap();
@@ -409,7 +423,9 @@ mod tests {
         let ma = db.mobile_authenticator.as_ref().unwrap();
         assert_eq!(ma.shared_secret, "placeholder-shared-secret");
         assert_eq!(
-            db.farming_risky_ignored_app_ids.get(&620).map(String::as_str),
+            db.farming_risky_ignored_app_ids
+                .get(&620)
+                .map(String::as_str),
             Some("2027-01-01T00:00:00.0000000Z")
         );
 
@@ -456,7 +472,10 @@ mod tests {
         let db = BotDatabase::from_json(r#"{ "StoppedByUser": true }"#).unwrap();
         assert!(db.stopped_by_user);
         let text = db.to_json().unwrap();
-        assert!(text.contains("\"StoppedByUser\": true"), "missing marker in:\n{text}");
+        assert!(
+            text.contains("\"StoppedByUser\": true"),
+            "missing marker in:\n{text}"
+        );
         assert_eq!(BotDatabase::from_json(&text).unwrap(), db);
     }
 
@@ -465,17 +484,17 @@ mod tests {
         let mut db = BotDatabase::default();
         assert!(db.load_from_json_storage("k").is_none());
         db.save_to_json_storage("k", serde_json::json!([1, 2]));
-        assert_eq!(db.load_from_json_storage("k"), Some(&serde_json::json!([1, 2])));
+        assert_eq!(
+            db.load_from_json_storage("k"),
+            Some(&serde_json::json!([1, 2]))
+        );
         db.delete_from_json_storage("k");
         assert!(db.load_from_json_storage("k").is_none());
     }
 
     #[test]
     fn database_load_save_to_disk() {
-        let dir = std::env::temp_dir().join(format!(
-            "xrf-config-db-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("xrf-config-db-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
         // Missing file → fresh default database, like ASF's CreateOrLoad.

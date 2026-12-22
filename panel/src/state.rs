@@ -244,6 +244,12 @@ pub struct AppState {
     pref_gen: StoredValue<u64>,
     pref_posting: StoredValue<bool>,
     pref_pending: StoredValue<bool>,
+    /// Bumped on every auth transition: a slow auth probe that
+    /// started before a fresh login must not commit its stale
+    /// Unauthorized over it.
+    auth_gen: StoredValue<u64>,
+    /// Monotonic toast ids (time+random collided within a ms).
+    toast_seq: StoredValue<u64>,
 }
 
 pub fn storage_get(key: &str) -> Option<Value> {
@@ -351,7 +357,6 @@ const SETTINGS_KEYS: &[(&str, &str)] = &[
     ("timestamps", "settings:timestamps"),
     ("tooltipDelay", "settings:tooltip-delay"),
     ("orderDisabledBotsLast", "settings:orderDisabledBotsLast"),
-    ("previousAmount", "settings:previousAmount"),
     ("logInformation", "settings:logInformation"),
     ("logTimestamp", "settings:logTimestamp"),
     ("orderBotsNumeric", "settings:orderBotsNumeric"),
@@ -497,6 +502,8 @@ impl AppState {
             pref_gen: StoredValue::new(0),
             pref_posting: StoredValue::new(false),
             pref_pending: StoredValue::new(false),
+            auth_gen: StoredValue::new(0),
+            toast_seq: StoredValue::new(0),
         }
     }
 
@@ -634,7 +641,8 @@ impl AppState {
         {
             return;
         }
-        let id = (js_sys::Date::now() * 1000.0) as u64 + (js_sys::Math::random() * 1000.0) as u64;
+        let id = self.toast_seq.get_value().wrapping_add(1);
+        self.toast_seq.set_value(id);
         self.toasts.update(|list| {
             list.push(Toast { id, text, error });
             if list.len() > 5 {
@@ -663,6 +671,37 @@ impl AppState {
 
     pub fn authenticated(&self) -> bool {
         self.auth.get() == Some(AuthStatus::Authenticated)
+    }
+
+    /// Current auth generation: capture before an async probe,
+    /// commit with `commit_auth_probe`.
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_gen.get_value()
+    }
+
+    /// The one auth-transition writer: bumps the generation (so
+    /// in-flight probes from before cannot commit over this) and,
+    /// on losing authentication, clears any pending Unsaved
+    /// navigation — the dialog must not outlive the session over
+    /// the login page.
+    pub fn set_auth(&self, status: AuthStatus) {
+        self.auth_gen.set_value(self.auth_gen.get_value().wrapping_add(1));
+        if status != AuthStatus::Authenticated {
+            self.pending_route.set(None);
+            self.unsaved.set(false);
+        }
+        let _ = self.auth.try_set(Some(status));
+    }
+
+    /// Commit an async probe result only if no auth transition
+    /// happened while it was in flight. Returns whether it
+    /// committed.
+    pub fn commit_auth_probe(&self, generation: u64, status: AuthStatus) -> bool {
+        if self.auth_gen.get_value() != generation {
+            return false;
+        }
+        self.set_auth(status);
+        true
     }
 
     /// Flip the `bots_loaded` latch. The only writer: it can go
@@ -920,7 +959,7 @@ impl AppState {
                 }
                 Err(err) => {
                     if err.is_unauthorized() {
-                        self.auth.set(Some(AuthStatus::Unauthorized));
+                        self.set_auth(AuthStatus::Unauthorized);
                     }
                     self.xrf_stale.set(true);
                 }
@@ -1054,7 +1093,7 @@ impl AppState {
                 }
                 Err(err) => {
                     if err.is_unauthorized() {
-                        self.auth.set(Some(AuthStatus::Unauthorized));
+                        self.set_auth(AuthStatus::Unauthorized);
                     }
                     self.bots_stale.set(true);
                 }
@@ -1172,7 +1211,7 @@ impl AppState {
             p.xrf_failures = 0;
             p.bots_last_ok = false;
         });
-        self.auth.set(Some(AuthStatus::Unauthorized));
+        self.set_auth(AuthStatus::Unauthorized);
         self.bots.set(Vec::new());
         self.bots_stale.set(false);
         self.xrf_stale.set(false);

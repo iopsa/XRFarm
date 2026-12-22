@@ -46,6 +46,11 @@ pub struct AppIdEntry {
     /// — one shared stamp kept the type fresh forever and its
     /// scheduled PICS refetch never ran. 0 = never / not PICS.
     pub pics_fetched: u64,
+    /// Epoch seconds until which PICS is known not to answer for
+    /// this app (unknown/missing-token in a complete answer):
+    /// negative cache so owned-library expansion does not
+    /// refetch it on every pass. 0 = none.
+    pub pics_negative_until: u64,
 }
 
 pub const MAX_APP_ID_ENTRIES: usize = 20_000;
@@ -394,6 +399,10 @@ impl AppIdCache {
                 image,
                 fetched,
                 pics_fetched,
+                pics_negative_until: entry
+                    .get("pics_negative_until")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
             };
             cap_entry(&mut entry);
             self.entries.insert(id, entry);
@@ -482,9 +491,18 @@ impl AppIdCache {
     pub fn missing_or_stale(&self, ids: &[u32], now: u64) -> Vec<u32> {
         ids.iter()
             .copied()
-            .filter(|id| match self.fresh_typed(*id, now) {
-                Some(entry) => entry.app_type.is_empty(),
-                None => true,
+            .filter(|id| {
+                if self
+                    .entries
+                    .get(id)
+                    .is_some_and(|e| e.pics_negative_until > now)
+                {
+                    return false;
+                }
+                match self.fresh_typed(*id, now) {
+                    Some(entry) => entry.app_type.is_empty(),
+                    None => true,
+                }
             })
             .collect()
     }
@@ -598,6 +616,13 @@ impl AppIdCache {
             image,
             fetched,
             pics_fetched,
+            // A complete answer clears any negative cache; a
+            // partial one keeps it.
+            pics_negative_until: if complete {
+                0
+            } else {
+                old_entry.map(|e| e.pics_negative_until).unwrap_or(0)
+            },
         };
         cap_entry(&mut entry);
         // The stamp is part of the entry, so a refetch that
@@ -611,6 +636,27 @@ impl AppIdCache {
             self.index_name(id, &old_name, &new_name);
             self.dirty = true;
             self.evict_if_needed();
+        }
+    }
+
+    /// Negative-cache an app PICS did not answer for in a
+    /// complete product-info response (unknown / missing token):
+    /// refetching it on every owned-library expansion is pure
+    /// Steam traffic for an answer that changes rarely. One day.
+    pub fn put_pics_negative(&mut self, id: u32, now: u64) {
+        let entry = self.entries.entry(id).or_insert_with(|| AppIdEntry {
+            name: String::new(),
+            app_type: String::new(),
+            type_from_pics: false,
+            image: String::new(),
+            fetched: 0,
+            pics_fetched: 0,
+            pics_negative_until: 0,
+        });
+        let until = now.saturating_add(24 * 60 * 60);
+        if entry.pics_negative_until < until {
+            entry.pics_negative_until = until;
+            self.dirty = true;
         }
     }
 
@@ -638,6 +684,7 @@ impl AppIdCache {
             image: String::new(),
             fetched: 0,
             pics_fetched: 0,
+            pics_negative_until: 0,
         });
         if entry.name != name {
             entry.name = name.to_owned();
@@ -693,6 +740,7 @@ impl AppIdCache {
             image: String::new(),
             fetched: 0,
             pics_fetched: 0,
+            pics_negative_until: 0,
         });
         let mut changed = false;
         if !name.is_empty() && entry.name != name {
@@ -779,6 +827,9 @@ fn write_cache_file(path: &std::path::Path, entries: &HashMap<u32, AppIdEntry>) 
         }
         if entry.pics_fetched != 0 {
             item["pics_fetched"] = serde_json::Value::from(entry.pics_fetched);
+        }
+        if entry.pics_negative_until != 0 {
+            item["pics_negative_until"] = serde_json::Value::from(entry.pics_negative_until);
         }
         object.insert(id.to_string(), item);
     }
@@ -1215,6 +1266,23 @@ mod tests {
         );
         // Clock skew: a future stamp counts as fresh, never as stale.
         assert!(cache.fresh(730, 500).is_some());
+    }
+
+    #[test]
+    fn pics_negative_cache_suppresses_refetch_for_a_day() {
+        let mut cache = AppIdCache::default();
+        cache.put_pics_negative(999, 1_000);
+        assert!(cache.missing_or_stale(&[999], 1_000).is_empty());
+        assert_eq!(
+            cache.missing_or_stale(&[999], 1_000 + 24 * 3600 + 1),
+            vec![999]
+        );
+        cache.put(999, "Game".into(), "Game".into(), 2_000);
+        assert!(cache.missing_or_stale(&[999], 2_000).is_empty());
+        assert_eq!(
+            cache.fresh_typed(999, 2_000).map(|e| e.app_type.as_str()),
+            Some("Game")
+        );
     }
 
     #[test]

@@ -119,7 +119,7 @@ fn seed_mock(app: AppState) {
             "defaultView": "bots", "notificationPosition": "rightBottom",
             "nicknames": false, "gameName": false, "displayCategories": true,
             "selectedBots": [], "timestamps": false, "tooltipDelay": 800,
-            "orderDisabledBotsLast": false, "previousAmount": 50,
+            "orderDisabledBotsLast": false,
             "logInformation": 13, "logTimestamp": "timeOnlyEu",
             "orderBotsNumeric": false
         })
@@ -127,7 +127,7 @@ fn seed_mock(app: AppState) {
         .cloned()
         .unwrap_or_default(),
     );
-    app.auth.set(Some(AuthStatus::Authenticated));
+    app.set_auth(AuthStatus::Authenticated);
 }
 
 #[component]
@@ -155,8 +155,11 @@ fn App() -> impl IntoView {
         // the password lives in memory only (same as the previous
         // panel).
         leptos::task::spawn_local(async move {
+            let generation = app.auth_generation();
             let status = api::probe_status().await;
-            let _ = app.auth.try_set(Some(status));
+            if !app.commit_auth_probe(generation, status) {
+                return;
+            }
             if status == AuthStatus::Authenticated {
                 // Preferences/xrf must not delay the bot grid
                 // (deep links render over it): fetch in parallel.
@@ -310,8 +313,11 @@ fn App() -> impl IntoView {
                         app.refresh_bots().await;
                         app.refresh_xrf().await;
                     } else if app.auth.get_untracked() != Some(AuthStatus::Unauthorized) {
+                        let generation = app.auth_generation();
                         let status = api::probe_status().await;
-                        let _ = app.auth.try_set(Some(status));
+                        if !app.commit_auth_probe(generation, status) {
+                            return;
+                        }
                         if status == AuthStatus::Authenticated {
                             app.refresh_bots().await;
                             app.refresh_xrf().await;
@@ -369,6 +375,15 @@ fn App() -> impl IntoView {
             on_before_unload.forget();
         });
     }
+
+    // An authenticated /setup URL is stale (login landing or a
+    // deep link after session restore): normalize it to Bots.
+    // Welcome stays reachable.
+    Effect::new(move |_| {
+        if app.authenticated() && app.route.get() == Route::Setup {
+            app.navigate_replace(Route::Bots);
+        }
+    });
 
     // Page kind memo: Bots and every bot overlay share one kind,
     // so opening/closing a modal never remounts BotsPage (cards,

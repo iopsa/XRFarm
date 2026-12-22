@@ -433,6 +433,18 @@ pub struct AppState {
     /// change (epoch bump + clear), and on process restart.
     pub sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], (u64, u64)>>>,
     pub session_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Boot readiness: the IPC server binds before `load_bots`
+    /// registers the boot handles, and a mutation in that window
+    /// could duplicate a bot, miss a delete, or race registration.
+    /// Mutating API calls answer 503 until the app marks ready.
+    /// Defaults ready (tests/library use); the app clears it
+    /// before serving and sets it after boot loading.
+    pub ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Bounds concurrent expensive blocking operations (bot
+    /// actions, commands, confirmations): each parks a blocking
+    /// thread for potentially minutes, so an authenticated flood
+    /// must shed instead of piling up unbounded threads.
+    pub expensive_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 /// Failed-auth counters kept at most (see note_failed_auth).
@@ -502,6 +514,8 @@ impl AppState {
             auth_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sessions: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             session_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            expensive_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
         }
     }
 
@@ -517,8 +531,16 @@ impl AppState {
                 serde_json::from_str::<serde_json::Value>(&text)
             {
                 let mut store = self.storage.lock_recover();
+                let mut total = 0usize;
                 for (key, value) in map.into_iter().take(MAX_STORAGE_ENTRIES) {
-                    if key.len() <= MAX_STORAGE_KEY_BYTES {
+                    let value_bytes = serde_json::to_string(&value)
+                        .map(|v| v.len())
+                        .unwrap_or(usize::MAX);
+                    if key.len() <= MAX_STORAGE_KEY_BYTES
+                        && value_bytes <= MAX_STORAGE_VALUE_BYTES
+                        && total.saturating_add(key.len() + value_bytes) <= MAX_STORAGE_TOTAL_BYTES
+                    {
+                        total += key.len() + value_bytes;
                         store.insert(key, value);
                     }
                 }
@@ -528,21 +550,23 @@ impl AppState {
         self
     }
 
-    fn persist_storage(&self) {
+    /// Persist the storage map; false when the write failed so
+    /// callers can roll back and answer honestly instead of
+    /// reporting a save that a restart would lose.
+    fn persist_storage(&self) -> bool {
         // Hold across snapshot AND write (see the field doc):
         // the last persist to run snapshots the newest map.
         let _persist_guard = self.storage_persist_lock.lock_recover();
         let Some(path) = self.storage_path.lock_recover().clone() else {
-            return;
+            return true;
         };
         let snapshot = {
             let store = self.storage.lock_recover();
             serde_json::Value::Object(store.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         };
-        if let Ok(text) = serde_json::to_string(&snapshot) {
-            // Best effort: a failed write keeps the in-memory
-            // value for this run; the next change retries.
-            let _ = xrf_config::atomic_write(&path, &text);
+        match serde_json::to_string(&snapshot) {
+            Ok(text) => xrf_config::atomic_write(&path, &text).is_ok(),
+            Err(_) => false,
         }
     }
 
@@ -597,6 +621,12 @@ impl AppState {
 
     fn auth_epoch(&self) -> u64 {
         self.auth_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Mark boot loading finished (or not): while not ready,
+    /// mutating API calls answer 503 (see the `ready` field).
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Client IP for ban bookkeeping: the LAST X-Forwarded-For entry
@@ -1154,6 +1184,9 @@ async fn bot_action_blocking(
     bot_names: &str,
     action: impl Fn(&dyn BotApi, &str) -> Result<bool, String> + Send + Sync + 'static,
 ) -> Envelope {
+    let Ok(_permit) = state.expensive_semaphore.clone().try_acquire_owned() else {
+        return fail("Too many operations in progress; retry shortly.".to_owned());
+    };
     let state = state.clone();
     let bot_names = bot_names.to_owned();
     tokio::task::spawn_blocking(move || bot_action(&state, &bot_names, action))
@@ -1177,6 +1210,9 @@ async fn command_post(
         // ASF: Strings.FormatErrorIsEmpty(nameof(Command))
         return fail("\"Command\" is empty!");
     }
+    let Ok(_permit) = state.expensive_semaphore.clone().try_acquire_owned() else {
+        return fail("Too many operations in progress; retry shortly.".to_owned());
+    };
     let state2 = state.clone();
     tokio::task::spawn_blocking(move || match state2.handler.execute_command(&command) {
         Ok(reply) => ok(reply),
@@ -1774,6 +1810,10 @@ async fn storage_get(State(state): State<AppState>, Path(key): Path<String>) -> 
 const MAX_STORAGE_ENTRIES: usize = 256;
 const MAX_STORAGE_KEY_BYTES: usize = 256;
 const MAX_STORAGE_VALUE_BYTES: usize = 256 * 1024;
+/// Whole-map cap, well under the 8 MiB load cap: per-entry caps
+/// alone allowed 64 MiB of storage that the next boot would
+/// refuse to load, silently emptying every panel setting.
+const MAX_STORAGE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 async fn storage_post(
     State(state): State<AppState>,
@@ -1790,27 +1830,50 @@ async fn storage_post(
     {
         return fail("Storage value is too large!");
     }
-    {
+    let previous = {
         let mut store = state.storage.lock_recover();
         if !store.contains_key(&key) && store.len() >= MAX_STORAGE_ENTRIES {
             return fail("Storage is full!");
         }
-        store.insert(key, value);
+        // Whole-map bound (see MAX_STORAGE_TOTAL_BYTES).
+        let total: usize = store
+            .iter()
+            .filter(|(k, _)| **k != key)
+            .map(|(k, v)| k.len() + serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        let value_bytes = serde_json::to_string(&value)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX);
+        if total.saturating_add(key.len() + value_bytes) > MAX_STORAGE_TOTAL_BYTES {
+            return fail("Storage is full!");
+        }
+        store.insert(key.clone(), value)
+    };
+    if !state.persist_storage() {
+        let mut store = state.storage.lock_recover();
+        match previous {
+            Some(old) => {
+                store.insert(key, old);
+            }
+            None => {
+                store.remove(&key);
+            }
+        }
+        return fail("Couldn't save the storage entry; try again.");
     }
-    state.persist_storage();
     ok(true)
 }
 
 async fn storage_delete(State(state): State<AppState>, Path(key): Path<String>) -> Envelope {
-    let removed = state
-        .storage
-        .lock_some()
-        .and_then(|mut s| s.remove(&key))
-        .is_some();
-    if removed {
-        state.persist_storage();
+    let removed_value = state.storage.lock_some().and_then(|mut s| s.remove(&key));
+    if let Some(value) = removed_value {
+        if !state.persist_storage() {
+            state.storage.lock_recover().insert(key, value);
+            return fail("Couldn't delete the storage entry; try again.");
+        }
+        return ok(true);
     }
-    ok(removed)
+    ok(false)
 }
 
 /// ASF's nested per-bot GenericResponse shape used by the
@@ -1884,6 +1947,9 @@ async fn nested_envelope_blocking(
     counted: bool,
     action: impl Fn(&dyn BotApi, &str) -> Result<serde_json::Value, String> + Send + Sync + 'static,
 ) -> Envelope {
+    let Ok(_permit) = state.expensive_semaphore.clone().try_acquire_owned() else {
+        return fail("Too many operations in progress; retry shortly.".to_owned());
+    };
     let state = state.clone();
     let bot_names = bot_names.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -3301,10 +3367,6 @@ fn is_loopback_host(host: &str) -> bool {
 /// `http://`/`https://` origins with no path (the serialized form
 /// browsers send) parse; `null`, file origins and anything malformed
 /// are `None` and fail the checks below.
-fn parse_origin(value: &str) -> Option<(String, Option<u16>)> {
-    parse_origin_scheme(value).map(|(_, host, port)| (host, port))
-}
-
 fn parse_origin_scheme(value: &str) -> Option<(&'static str, String, Option<u16>)> {
     let (scheme, rest) = if let Some(rest) = value.strip_prefix("https://") {
         ("https", rest)
@@ -3345,7 +3407,7 @@ fn open_mode_allowed(headers: &HeaderMap, remote: Option<std::net::SocketAddr>) 
     if headers.contains_key("x-forwarded-for") || headers.contains_key("x-forwarded-host") {
         return false;
     }
-    let Some((host, _)) = header_str(headers, "host").and_then(parse_authority) else {
+    let Some((host, host_port)) = header_str(headers, "host").and_then(parse_authority) else {
         return false;
     };
     if !is_loopback_host(&host) {
@@ -3353,8 +3415,17 @@ fn open_mode_allowed(headers: &HeaderMap, remote: Option<std::net::SocketAddr>) 
     }
     match header_str(headers, "origin") {
         None => !headers.contains_key("origin"),
-        Some(origin) => parse_origin(origin)
-            .map(|(origin_host, _)| is_loopback_host(&origin_host))
+        // The Origin must be this very origin: plain http (this
+        // server speaks nothing else directly) on the same
+        // effective port as Host. A page served from another
+        // loopback port is a different origin and must not CSRF
+        // the open-mode panel.
+        Some(origin) => parse_origin_scheme(origin)
+            .map(|(scheme, origin_host, origin_port)| {
+                scheme == "http"
+                    && is_loopback_host(&origin_host)
+                    && origin_port.unwrap_or(80) == host_port.unwrap_or(80)
+            })
             .unwrap_or(false),
     }
 }
@@ -3427,6 +3498,14 @@ fn origin_matches_host(headers: &HeaderMap, remote: Option<std::net::SocketAddr>
 /// (see [`open_mode_allowed`]): the bind address already enforces
 /// that at startup, and this guard covers the password being removed
 /// at runtime while the server still listens on all interfaces.
+/// Auth epoch captured when the middleware verified the
+/// request: session creation must bind to the epoch the
+/// password was verified under, not whatever epoch is current
+/// when the handler runs (a rotation in between would otherwise
+/// mint a new-epoch session from an old-password login).
+#[derive(Clone, Copy)]
+struct VerifiedEpoch(u64);
+
 #[derive(Clone)]
 struct PendingWsAuth {
     ip: String,
@@ -3731,7 +3810,12 @@ async fn session_create(
         let seq = state
             .session_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        sessions.insert(session_digest(&token), (state.auth_epoch(), seq));
+        let epoch = request
+            .extensions()
+            .get::<VerifiedEpoch>()
+            .map(|e| e.0)
+            .unwrap_or_else(|| state.auth_epoch());
+        sessions.insert(session_digest(&token), (epoch, seq));
     }
     let cookie = session_cookie_header(&token, &headers, remote);
     let mut response = ok(serde_json::json!({ "persistent": true })).into_response();
@@ -3929,6 +4013,32 @@ async fn require_authentication(
                 .into_response();
         }
         state.clear_failed_auth(&ip);
+    }
+    request
+        .extensions_mut()
+        .insert(VerifiedEpoch(epoch_at_start));
+    // Boot readiness gate: mutations wait for load_bots to finish
+    // registering handles. Reads, auth probes and session
+    // create/delete (login/logout) stay available.
+    if !state.ready.load(std::sync::atomic::Ordering::SeqCst)
+        && matches!(
+            *request.method(),
+            axum::http::Method::POST
+                | axum::http::Method::PUT
+                | axum::http::Method::PATCH
+                | axum::http::Method::DELETE
+        )
+        && !request.uri().path().eq_ignore_ascii_case("/api/session")
+    {
+        let body = ApiResponse::<serde_json::Value>::fail(
+            "Service unavailable: XRFarm is still starting; retry shortly.",
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "1")],
+            Json(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+        )
+            .into_response();
     }
     if is_log_ws {
         // Header-authenticated (or open-mode) log stream: hand
@@ -4422,6 +4532,11 @@ fn safe_static_relative(raw: &str) -> Option<std::path::PathBuf> {
         if segment == "." {
             continue;
         }
+        // Dotfiles/dot-directories are never panel assets
+        // (.git, .env, editor droppings in www stay unserved).
+        if segment.starts_with('.') {
+            return None;
+        }
         relative.push(segment);
     }
     if relative.as_os_str().is_empty() {
@@ -4619,7 +4734,7 @@ async fn static_fallback(
     let raw = uri.path().trim_start_matches('/');
     // Never serve anything outside the www directory.
     let Some(relative) = safe_static_relative(raw) else {
-        return fail("Bad path").into_response();
+        return not_found().into_response();
     };
     // Unknown API routes are a JSON 404, never the SPA: the fallback
     // below exists for client-side panel routes only. (A mistyped or
@@ -4645,7 +4760,7 @@ async fn static_fallback(
     // outside it either.
     if let (Ok(canonical_dir), Ok(canonical_file)) = (dir.canonicalize(), file.canonicalize()) {
         if !canonical_file.starts_with(&canonical_dir) {
-            return fail("Bad path").into_response();
+            return not_found().into_response();
         }
     }
     let Ok(_permit) = static_read_semaphore().try_acquire_owned() else {
@@ -5057,6 +5172,29 @@ mod tests {
         ));
         assert!(!open_mode_allowed(
             &headers(&[("host", "localhost:1242"), ("origin", "null")]),
+            loopback
+        ));
+        // A page on another loopback port is a different origin:
+        // it must not CSRF the open-mode panel. Same for https.
+        assert!(!open_mode_allowed(
+            &headers(&[
+                ("host", "localhost:1242"),
+                ("origin", "http://localhost:9999")
+            ]),
+            loopback
+        ));
+        assert!(!open_mode_allowed(
+            &headers(&[
+                ("host", "localhost:1242"),
+                ("origin", "https://localhost:1242")
+            ]),
+            loopback
+        ));
+        assert!(open_mode_allowed(
+            &headers(&[
+                ("host", "localhost:1242"),
+                ("origin", "http://localhost:1242")
+            ]),
             loopback
         ));
         // Malformed authorities never parse as loopback.
@@ -5950,6 +6088,48 @@ mod tests {
             .uri(uri)
             .body(Body::empty())
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mutations_503_until_ready_but_reads_and_session_pass() {
+        let state = test_state();
+        state.set_ready(false);
+        let app = router(state.clone());
+        let post = Request::builder()
+            .method("POST")
+            .uri("/Api/Storage/k")
+            .header("content-type", "application/json")
+            .body(Body::from("1"))
+            .unwrap();
+        let (status, _) = call(app.clone(), post).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = call(app.clone(), get("/Api/XRF")).await;
+        assert_eq!(status, StatusCode::OK);
+        let session = Request::builder()
+            .method("POST")
+            .uri("/Api/Session")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = call(app.clone(), session).await;
+        assert_eq!(status, StatusCode::OK);
+        state.set_ready(true);
+        let post = Request::builder()
+            .method("POST")
+            .uri("/Api/Storage/k")
+            .header("content-type", "application/json")
+            .body(Body::from("1"))
+            .unwrap();
+        let (status, json) = call(app, post).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["Success"], true);
+    }
+
+    #[test]
+    fn safe_static_relative_rejects_dotfiles() {
+        for bad in [".git/config", ".env", "assets/.hidden.js", "%2egit/config"] {
+            assert!(safe_static_relative(bad).is_none(), "{bad}");
+        }
+        assert!(safe_static_relative("assets/app.js").is_some());
     }
 
     #[test]

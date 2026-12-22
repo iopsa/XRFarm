@@ -41,7 +41,6 @@ fn setting_defs() -> Vec<(&'static str, &'static str, Value)> {
             "settings:orderDisabledBotsLast",
             json!(false),
         ),
-        ("previousAmount", "settings:previousAmount", json!(50)),
         ("logInformation", "settings:logInformation", json!(13)),
         ("logTimestamp", "settings:logTimestamp", json!("timeOnlyEu")),
         (
@@ -135,18 +134,6 @@ fn ui_schema() -> Vec<FieldSchema> {
             "Show timestamps in the Console.",
             false,
         ),
-        FieldSchema::enumeration(
-            "previousAmount",
-            "Amount of previous lines",
-            "Older log lines loaded when the Log page opens.",
-            vec![
-                ("25".to_string(), json!(25)),
-                ("50".to_string(), json!(50)),
-                ("75".to_string(), json!(75)),
-                ("100".to_string(), json!(100)),
-            ],
-            json!(50),
-        ),
         FieldSchema::flag(
             "logInformation",
             "Log information",
@@ -209,7 +196,7 @@ fn ui_categories() -> Vec<Category> {
         cat(
             "Log",
             "Log page settings.",
-            &["previousAmount", "logInformation", "logTimestamp"],
+            &["logInformation", "logTimestamp"],
         ),
     ]
 }
@@ -258,7 +245,6 @@ fn initial_ui_model(app: crate::state::AppState) -> Value {
                 )
             ),
             "tooltipDelay" => matches!(value.as_i64(), Some(0 | 800 | 600_000)),
-            "previousAmount" => matches!(value.as_i64(), Some(25 | 50 | 75 | 100)),
             "logInformation" => value.as_i64().is_some_and(|n| (0..=15).contains(&n)),
             "logTimestamp" => matches!(
                 value.as_str(),

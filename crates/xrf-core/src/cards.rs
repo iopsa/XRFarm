@@ -345,6 +345,34 @@ pub fn order_games(
 ) -> Vec<FarmGame> {
     use std::cmp::Ordering;
     use xrf_config::e_farming_order as o;
+    // Random is a ThenBy tiebreaker like every other order: each
+    // game draws one random key up front and the comparator only
+    // consults it where the orders before it tied. (The old code
+    // shuffled wholesale after sorting, destroying every other
+    // configured order whenever Random was present.)
+    let random_keys: std::collections::HashMap<u32, u64> = if farming_orders.contains(&o::RANDOM) {
+        let mut seed = xrf_config::crypto::os_random_bytes(8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            })
+            ^ (games.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        games
+            .iter()
+            .map(|g| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (g.app_id, seed)
+            })
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
     // ASF's SortGamesToFarm: OrderByDescending(IsPriorityIdling) first,
     // then every FarmingOrder as a ThenBy tiebreaker.
     games.sort_by(|a, b| {
@@ -366,38 +394,16 @@ pub fn order_games(
                 o::NAMES_DESCENDING => b.name.to_lowercase().cmp(&a.name.to_lowercase()),
                 o::BADGE_LEVELS_ASCENDING => a.badge_level.cmp(&b.badge_level),
                 o::BADGE_LEVELS_DESCENDING => b.badge_level.cmp(&a.badge_level),
+                o::RANDOM => random_keys
+                    .get(&a.app_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&random_keys.get(&b.app_id).copied().unwrap_or(0)),
                 _ => Ordering::Equal,
             };
         }
         result
     });
-    if farming_orders.contains(&o::RANDOM) {
-        // ASF applies random order to ties; with the comparator above all
-        // non-tied keys are already decided, so shuffle only exact ties by
-        // shuffling wholesale when Random is the sole effective order —
-        // simplest faithful approximation: full deterministic shuffle.
-        // Seed from the OS RNG: a game-set-derived seed produced
-        // the identical "random" order at every discovery.
-        let mut seed = xrf_config::crypto::os_random_bytes(8)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0x9E37_79B9_7F4A_7C15)
-            })
-            ^ (games.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        for i in (1..games.len()).rev() {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let j = (seed % (i as u64 + 1)) as usize;
-            games.swap(i, j);
-        }
-        // Priority still floats to the top after shuffling.
-        games.sort_by_key(|g| !priority.contains(&g.app_id));
-    }
     games
 }
 
@@ -670,6 +676,42 @@ mod tests {
             ordered.iter().map(|g| g.app_id).collect::<Vec<_>>(),
             vec![30, 20, 10]
         );
+    }
+
+    #[test]
+    fn random_order_only_breaks_ties() {
+        // NamesAscending decides every pair here, so adding
+        // Random (9) must not shuffle the decided order.
+        let games = vec![
+            FarmGame {
+                app_id: 10,
+                name: "B".into(),
+                hours_played: 1.0,
+                cards_remaining: 5,
+                badge_level: 0,
+            },
+            FarmGame {
+                app_id: 20,
+                name: "A".into(),
+                hours_played: 9.0,
+                cards_remaining: 1,
+                badge_level: 0,
+            },
+            FarmGame {
+                app_id: 30,
+                name: "C".into(),
+                hours_played: 0.0,
+                cards_remaining: 3,
+                badge_level: 0,
+            },
+        ];
+        for _ in 0..20 {
+            let ordered = order_games(games.clone(), &[7, 9], &BTreeSet::new());
+            assert_eq!(
+                ordered.iter().map(|g| g.app_id).collect::<Vec<_>>(),
+                vec![20, 10, 30]
+            );
+        }
     }
 
     #[test]

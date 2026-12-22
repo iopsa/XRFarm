@@ -743,10 +743,11 @@ impl BotHandle {
         try_only: bool,
     ) -> bool {
         *self.global_blacklist.lock_recover() = global_blacklist.clone();
-        let db = xrf_config::database::BotDatabase::load(
-            &self.config_dir.join(format!("{}.db", self.name)),
-        )
-        .unwrap_or_default();
+        // load_db (not a silent unwrap_or_default): a corrupt
+        // database must fail closed and be logged, not silently
+        // clear the farming blacklist/priority it held.
+        let db = self.load_db();
+        let db_corrupt = self.db_corrupt.load(std::sync::atomic::Ordering::SeqCst);
         let mut blacklist = global_blacklist.clone();
         blacklist.extend(db.farming_blacklist_app_ids.iter().copied());
         macro_rules! apply {
@@ -754,8 +755,10 @@ impl BotHandle {
                 if try_only {
                     match $bot.try_lock() {
                         Ok(mut b) => {
-                            b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
-                            b.set_idling_blacklist(blacklist);
+                            if !db_corrupt {
+                                b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
+                                b.set_idling_blacklist(blacklist);
+                            }
                             b.set_farming_limits(
                                 max_farming_time_hours,
                                 farming_delay_minutes,
@@ -767,8 +770,10 @@ impl BotHandle {
                     }
                 } else {
                     let mut b = $bot.lock_recover();
-                    b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
-                    b.set_idling_blacklist(blacklist);
+                    if !db_corrupt {
+                        b.set_farming_priority(db.farming_priority_queue_app_ids.clone());
+                        b.set_idling_blacklist(blacklist);
+                    }
                     b.set_farming_limits(
                         max_farming_time_hours,
                         farming_delay_minutes,
@@ -2118,6 +2123,11 @@ fn claim_image_fetches(
     ids: impl IntoIterator<Item = u32>,
     limit: usize,
 ) -> Vec<u32> {
+    // Global cap across concurrent details calls, not just per
+    // call: many bots polling at once each claimed a full batch
+    // of distinct ids and spawned unbounded store fetches.
+    const MAX_IMAGE_FETCHES_GLOBAL: usize = 16;
+    let limit = limit.min(MAX_IMAGE_FETCHES_GLOBAL.saturating_sub(inflight.len()));
     let mut claimed = Vec::new();
     for id in ids {
         if claimed.len() >= limit {
@@ -3171,8 +3181,8 @@ impl BotHandle {
             let Inner::Live(bot) = &self.inner else {
                 return;
             };
-            let (tokens, account) = match bot.try_lock() {
-                Ok(bot) => (bot.session_tokens(), bot.account_name()),
+            let (tokens, account, steam_id) = match bot.try_lock() {
+                Ok(bot) => (bot.session_tokens(), bot.account_name(), bot.steam_id()),
                 Err(_) => return,
             };
             let Some(tokens) = tokens else { return };
@@ -3220,6 +3230,7 @@ impl BotHandle {
                     "access_token": tokens.access_token,
                     "new_guard_data": tokens.new_guard_data,
                     "account": account,
+                    "steam_id": steam_id,
                 });
                 let _ = xrf_config::atomic_write(path, &json.to_string());
             }
@@ -3227,6 +3238,9 @@ impl BotHandle {
             db.access_token = Some(tokens.access_token.clone());
             if let Some(account) = &account {
                 db.refresh_token_account = Some(account.clone());
+            }
+            if steam_id.is_some() {
+                db.refresh_token_steam_id = steam_id;
             }
             if self.save_db(&db).is_ok() {
                 *self.persisted_tokens.lock_recover() = Some(pair);
@@ -3320,10 +3334,14 @@ impl BotHandle {
             return;
         }
         let mut db = self.load_db();
-        if db.refresh_token.is_some() || db.access_token.is_some() {
+        if db.refresh_token.is_some()
+            || db.access_token.is_some()
+            || db.refresh_token_steam_id.is_some()
+        {
             db.refresh_token = None;
             db.access_token = None;
             db.refresh_token_account = None;
+            db.refresh_token_steam_id = None;
             if let Err(e) = self.save_db(&db) {
                 elog(
                     xrf_steam::LogLevel::Warn,
@@ -3514,7 +3532,9 @@ impl BotHandle {
             let login = self.config_snapshot().steam_login;
             let db = self.load_db();
             if let Some(token) = db.refresh_token.clone() {
-                if refresh_token_bound_to(db.refresh_token_account.as_deref(), login.as_deref()) {
+                if refresh_token_bound_to(db.refresh_token_account.as_deref(), login.as_deref())
+                    && refresh_token_steam_id_ok(db.refresh_token_steam_id, &token)
+                {
                     bot.lock_recover().set_refresh_token(Some(token));
                 } else {
                     elog(xrf_steam::LogLevel::Warn, &format!(
@@ -3530,7 +3550,10 @@ impl BotHandle {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                         if let Some(token) = v.get("refresh_token").and_then(|x| x.as_str()) {
                             let bound = v.get("account").and_then(|x| x.as_str());
-                            if refresh_token_bound_to(bound, login.as_deref()) {
+                            let bound_id = v.get("steam_id").and_then(|x| x.as_u64());
+                            if refresh_token_bound_to(bound, login.as_deref())
+                                && refresh_token_steam_id_ok(bound_id, token)
+                            {
                                 bot.lock_recover().set_refresh_token(Some(token.to_owned()));
                             } else {
                                 elog(xrf_steam::LogLevel::Warn, &format!(
@@ -3611,9 +3634,9 @@ impl BotHandle {
                 // remint racing the start cannot be overwritten by
                 // the start's older snapshot.
                 let _db_guard = self.db_guard();
-                let (tokens, account) = {
+                let (tokens, account, steam_id) = {
                     let bot = bot.lock_recover();
-                    (bot.session_tokens(), bot.account_name())
+                    (bot.session_tokens(), bot.account_name(), bot.steam_id())
                 };
                 if !self.is_retired() {
                     let mut db = self.load_db();
@@ -3624,6 +3647,7 @@ impl BotHandle {
                                 "access_token": tokens.access_token,
                                 "new_guard_data": tokens.new_guard_data,
                                 "account": account,
+                                "steam_id": steam_id,
                             });
                             let _ = xrf_config::atomic_write(path, &json.to_string());
                         }
@@ -3638,6 +3662,9 @@ impl BotHandle {
                     if db.refresh_token.is_some() {
                         if let Some(account) = &account {
                             db.refresh_token_account = Some(account.clone());
+                        }
+                        if steam_id.is_some() {
+                            db.refresh_token_steam_id = steam_id;
                         }
                     }
                     if self.save_db(&db).is_ok() {
@@ -5980,8 +6007,22 @@ fn run_redeem_family(
         })
         .cloned()
         .collect();
+    // Same dedup + cap as the single-bot redeem path: duplicate
+    // keys must not redeem across several candidate bots, and a
+    // family redeem is bounded like any other.
+    let keys = dedup_order(keys);
+    if keys.is_empty() {
+        return Some(format!("<{}> No keys given.", initial.name));
+    }
+    if keys.len() > 100 {
+        return Some(format!(
+            "<{}> Too many keys: {} given, at most 100 per redeem.",
+            initial.name,
+            keys.len()
+        ));
+    }
     let mut lines: Vec<String> = Vec::new();
-    for key in keys {
+    for key in &keys {
         let mut settled = false;
         for candidate in &candidates {
             if !allowed(candidate) {
@@ -6400,10 +6441,9 @@ fn elog(level: xrf_steam::LogLevel, message: &str) {
         tod % 60,
         level.label()
     );
-    let _ = writeln!(std::io::stdout().lock(), "{line}");
-    // Audit-5: cap stored line length. Log messages can embed
-    // unbounded input (command replies, Steam errors); the ring
-    // and every WS frame must stay bounded.
+    // Cap line length BEFORE stdout too: log messages can embed
+    // unbounded input (command replies, Steam errors); the
+    // journal, the ring and every WS frame must stay bounded.
     let line = if line.len() > 8192 {
         let mut end = 8192;
         while !line.is_char_boundary(end) {
@@ -6413,6 +6453,7 @@ fn elog(level: xrf_steam::LogLevel, message: &str) {
     } else {
         line
     };
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
     // Assign the sequence INSIDE the buffer lock: assigning
     // before it let concurrent elog calls insert out of order,
     // so `log_entries_since(seq)` could skip a line whose seq
@@ -6492,9 +6533,14 @@ fn valid_bot_name_inner(name: &str, allow_route_chars: bool) -> bool {
             return false;
         }
     }
-    if name == "." || name == ".." || name.ends_with('.') {
+    // Any dot: `foo.tokens` would write foo.tokens.json, the token
+    // file of bot `foo`; a leading dot hides the config file.
+    // Grandfathered names keep working via the existing-handle
+    // upsert path and case-only rename (allow_route_chars).
+    if name.contains('.') && !allow_route_chars {
         return false;
     }
+
     if name.starts_with('@') || name.starts_with('!') {
         return false;
     }
@@ -6623,25 +6669,50 @@ const GLOBAL_SECRET_FIELDS: &[&str] = &["IPCPassword", "WebProxyPassword"];
 /// Replace non-empty secret string fields with the mask, in place.
 fn mask_secret_fields(value: &mut serde_json::Value, fields: &[&str]) {
     if let Some(obj) = value.as_object_mut() {
-        for field in fields {
-            if let Some(slot) = obj.get_mut(*field) {
+        // Any casing: a hand-written `steampassword` extra field
+        // holds the same secret and must not echo back unmasked.
+        for (key, slot) in obj.iter_mut() {
+            if fields.iter().any(|f| key.eq_ignore_ascii_case(f)) {
                 if slot.as_str().map(|s| !s.is_empty()).unwrap_or(false) {
                     *slot = serde_json::Value::String(MASKED_SECRET.to_owned());
                 }
-            }
-        }
-        // Audit-6: WebProxy itself can embed credentials
-        // (http://user:pass@host:port) — mask the userinfo too,
-        // keeping scheme/host/port visible for the config editor.
-        if let Some(slot) = obj.get_mut("WebProxy") {
-            if let Some(url) = slot.as_str() {
-                let masked = mask_proxy_userinfo(url);
-                if masked != url {
-                    *slot = serde_json::Value::String(masked);
+            } else if key.eq_ignore_ascii_case("WebProxy") {
+                // Audit-6: WebProxy itself can embed credentials
+                // (http://user:pass@host:port) — mask the userinfo
+                // too, keeping scheme/host/port visible.
+                if let Some(url) = slot.as_str() {
+                    let masked = mask_proxy_userinfo(url);
+                    if masked != url {
+                        *slot = serde_json::Value::String(masked);
+                    }
                 }
             }
         }
     }
+}
+
+/// Reject case-variant secret keys in a posted config: serde
+/// would park `steampassword` in the extra-fields map, persist
+/// it verbatim and echo it unmasked, bypassing every mask/
+/// preserve rule the exact field gets. Names the field only,
+/// never the value.
+fn reject_secret_casing_variants(
+    config: &serde_json::Value,
+    fields: &[&str],
+) -> Result<(), String> {
+    if let Some(obj) = config.as_object() {
+        for key in obj.keys() {
+            let sensitive = fields.iter().any(|f| key.eq_ignore_ascii_case(f))
+                || key.eq_ignore_ascii_case("WebProxy");
+            let exact = fields.contains(&key.as_str()) || key == "WebProxy";
+            if sensitive && !exact {
+                return Err(format!(
+                    "Field {key} has the wrong casing; use the exact field name."
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Byte range of the userinfo (`user[:pass]@`) in a proxy URL,
@@ -6960,6 +7031,33 @@ impl IpcBots {
             .into_iter()
             .find(|h| h.name.eq_ignore_ascii_case(name))
     }
+    /// The canonical spelling of an existing bot name: the live
+    /// handle's name, else the stored `<name>.json` stem. A
+    /// case-variant upsert (`friday` for `Friday`) must write the
+    /// same file and replace the same handle, not fork a second
+    /// config under the posted casing.
+    fn canonical_bot_name(&self, name: &str) -> String {
+        if let Some(handle) = self.find(name) {
+            return handle.name.clone();
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.config_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if stem.eq_ignore_ascii_case(name)
+                        && !is_reserved_config_stem(stem)
+                        && !stem.ends_with(".tokens")
+                    {
+                        return stem.to_owned();
+                    }
+                }
+            }
+        }
+        name.to_owned()
+    }
     fn make_handle(&self, name: &str, cfg: xrf_config::BotConfig) -> Arc<BotHandle> {
         // Contract: cfg.steam_password is PLAIN here. The panel posts
         // plain (save encrypts the on-disk copy per PasswordFormat);
@@ -7039,6 +7137,18 @@ fn rfc3339_utc(secs: u64) -> String {
 /// unbound token (stored before the binding existed) is presented
 /// once and bound on success.
 #[cfg(any(feature = "steamkit", test))]
+/// Whether a stored token may be presented given its bound
+/// SteamID: with a known binding the token's JWT subject must
+/// match it exactly (unparseable = discard); without one, the
+/// account-name binding decides and this logon binds it.
+#[cfg(any(feature = "steamkit", test))]
+fn refresh_token_steam_id_ok(bound_steam_id: Option<u64>, token: &str) -> bool {
+    match bound_steam_id {
+        None => true,
+        Some(bound) => xrf_steam::web::jwt_subject(token) == Some(bound),
+    }
+}
+
 fn refresh_token_bound_to(bound_account: Option<&str>, login: Option<&str>) -> bool {
     match bound_account {
         None => true,
@@ -7161,10 +7271,12 @@ fn rollback_new_bot(
         }
     }
     let _db_guard = handle.db_guard();
+    let mut removal_failed = false;
     for suffix in ["json", "tokens.json", "db", "maFile"] {
         let path = config_dir.join(format!("{name}.{suffix}"));
         if path.exists() {
             if let Err(e) = std::fs::remove_file(&path) {
+                removal_failed = true;
                 elog(
                     xrf_steam::LogLevel::Error,
                     &format!(
@@ -7174,6 +7286,17 @@ fn rollback_new_bot(
                 );
             }
         }
+    }
+    if removal_failed {
+        // Files remain, so the bot can reappear on restart: the
+        // caller must not claim it was not added.
+        elog(
+            xrf_steam::LogLevel::Error,
+            &format!(
+                "{name}: Creation rollback incomplete; leftover files remain and the bot may reappear on restart."
+            ),
+        );
+        return RollbackOutcome::Kept;
     }
     elog(
         xrf_steam::LogLevel::Warn,
@@ -7211,82 +7334,18 @@ fn session_config_changed(old: &xrf_config::BotConfig, new: &xrf_config::BotConf
         || old.web_proxy_password != new.web_proxy_password
 }
 
-impl IpcBotApi for IpcBots {
-    fn bot_names(&self) -> Vec<String> {
-        self.snapshot().iter().map(|h| h.name.clone()).collect()
-    }
-    fn bot_status(&self, name: &str) -> Option<BotStatus> {
-        self.find(name)
-            .map(|h| BotStatus::new(h.name.clone(), h.is_running()))
-    }
-    fn start_bot(&self, name: &str) -> Result<bool, String> {
-        let h = self
-            .find(name)
-            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        // Explicit Start: also clears the persistent stopped-by-user
-        // marker (see BotHandle::start_by_user).
-        let result = h.start_by_user().map(|_| true);
-        if result.is_ok() {
-            elog(xrf_steam::LogLevel::Info, &format!("{}: Started.", h.name));
-        }
-        result
-    }
-    fn stop_bot(&self, name: &str) -> Result<bool, String> {
-        let h = self
-            .find(name)
-            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        // Explicit Stop: persistent — the bot stays stopped across
-        // process restarts until an explicit Start.
-        let result = h.stop_by_user().map(|_| true);
-        if result.is_ok() {
-            elog(xrf_steam::LogLevel::Info, &format!("{}: Stopped.", h.name));
-        }
-        result
-    }
-    fn execute_command(&self, command: &str) -> Result<String, String> {
-        run_command(&self.snapshot(), command)
-    }
-    fn bot_details(&self, name: &str) -> Option<serde_json::Value> {
-        self.find(name).map(|h| h.details())
-    }
-    fn picker_game_search(
+impl IpcBots {
+    /// Upsert preprocessing + write/apply/replacement, run under
+    /// the per-name lock (see upsert_bot): masked/absent secret
+    /// restoration and every stored-config read must observe the
+    /// same generation the write replaces, or a concurrent save/
+    /// delete/rename makes the preprocessing stale and a newer
+    /// secret gets overwritten (or a deleted bot resurrected).
+    fn upsert_bot_locked(
         &self,
         name: &str,
-        query: &str,
-        exclude: &[u32],
-    ) -> Result<Vec<(u32, String)>, String> {
-        let h = self
-            .find(name)
-            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        Ok(h.picker_game_search(query, exclude))
-    }
-    fn pause_bot(
-        &self,
-        name: &str,
-        permanent: bool,
-        resume_in_seconds: u32,
-    ) -> Result<bool, String> {
-        let h = self
-            .find(name)
-            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        if resume_in_seconds > 0 {
-            CmdBotApi::pause_timed(h.as_ref(), Some(u64::from(resume_in_seconds))).map(|_| true)
-        } else {
-            CmdBotApi::pause(h.as_ref(), permanent).map(|_| true)
-        }
-    }
-    fn resume_bot(&self, name: &str) -> Result<bool, String> {
-        let h = self
-            .find(name)
-            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
-        CmdBotApi::resume(h.as_ref()).map(|_| true)
-    }
-    fn upsert_bot(&self, name: &str, config: serde_json::Value) -> Result<bool, String> {
-        // Existing bots keep saving even if their name predates the
-        // reserved-name rules; only creation is gated.
-        if !valid_bot_name(name) && self.find(name).is_none() {
-            return Err(format!("Invalid bot name: {name}"));
-        }
+        config: serde_json::Value,
+    ) -> Result<UpsertOutcome, String> {
         // XinuRustyFarm has no remote-communication feature (removed at the
         // user's request): a config that does not mention
         // RemoteCommunication must not fall back to ASF's default (All),
@@ -7546,14 +7605,7 @@ impl IpcBotApi for IpcBots {
         // other bot operation behind the handles lock. The creation
         // gate and background start run after the lock is released,
         // so delete/rename/cancel during the gate still work.
-        enum UpsertOutcome {
-            Done,
-            Gate(Arc<BotHandle>),
-            Background(Arc<BotHandle>, u64),
-        }
         let outcome = {
-            let name_lock = bot_name_lock(name);
-            let _name_guard = name_lock.lock_recover();
             // Audit-8: decide newness BEFORE writing, from handle
             // AND files. Pre-existing files with no handle (a
             // corrupt config that never loaded) take the
@@ -7697,6 +7749,106 @@ impl IpcBotApi for IpcBots {
                     UpsertOutcome::Done
                 }
             }
+        };
+        Ok(outcome)
+    }
+}
+
+enum UpsertOutcome {
+    Done,
+    Gate(Arc<BotHandle>),
+    Background(Arc<BotHandle>, u64),
+}
+
+impl IpcBotApi for IpcBots {
+    fn bot_names(&self) -> Vec<String> {
+        self.snapshot().iter().map(|h| h.name.clone()).collect()
+    }
+    fn bot_status(&self, name: &str) -> Option<BotStatus> {
+        self.find(name)
+            .map(|h| BotStatus::new(h.name.clone(), h.is_running()))
+    }
+    fn start_bot(&self, name: &str) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        // Explicit Start: also clears the persistent stopped-by-user
+        // marker (see BotHandle::start_by_user).
+        let result = h.start_by_user().map(|_| true);
+        if result.is_ok() {
+            elog(xrf_steam::LogLevel::Info, &format!("{}: Started.", h.name));
+        }
+        result
+    }
+    fn stop_bot(&self, name: &str) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        // Explicit Stop: persistent — the bot stays stopped across
+        // process restarts until an explicit Start.
+        let result = h.stop_by_user().map(|_| true);
+        if result.is_ok() {
+            elog(xrf_steam::LogLevel::Info, &format!("{}: Stopped.", h.name));
+        }
+        result
+    }
+    fn execute_command(&self, command: &str) -> Result<String, String> {
+        run_command(&self.snapshot(), command)
+    }
+    fn bot_details(&self, name: &str) -> Option<serde_json::Value> {
+        self.find(name).map(|h| h.details())
+    }
+    fn picker_game_search(
+        &self,
+        name: &str,
+        query: &str,
+        exclude: &[u32],
+    ) -> Result<Vec<(u32, String)>, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        Ok(h.picker_game_search(query, exclude))
+    }
+    fn pause_bot(
+        &self,
+        name: &str,
+        permanent: bool,
+        resume_in_seconds: u32,
+    ) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        if resume_in_seconds > 0 {
+            CmdBotApi::pause_timed(h.as_ref(), Some(u64::from(resume_in_seconds))).map(|_| true)
+        } else {
+            CmdBotApi::pause(h.as_ref(), permanent).map(|_| true)
+        }
+    }
+    fn resume_bot(&self, name: &str) -> Result<bool, String> {
+        let h = self
+            .find(name)
+            .ok_or_else(|| format!("Couldn't find any bot named {name}!"))?;
+        CmdBotApi::resume(h.as_ref()).map(|_| true)
+    }
+    fn upsert_bot(&self, name: &str, config: serde_json::Value) -> Result<bool, String> {
+        // Canonicalize case-variants to the existing bot's
+        // spelling before anything reads or writes files.
+        let canonical = self.canonical_bot_name(name);
+        let name = canonical.as_str();
+        // Existing bots keep saving even if their name predates the
+        // reserved-name rules; only creation is gated.
+        if !valid_bot_name(name) && self.find(name).is_none() {
+            return Err(format!("Invalid bot name: {name}"));
+        }
+        reject_secret_casing_variants(&config, BOT_SECRET_FIELDS)?;
+        // Serialize preprocessing with the write/apply/replacement
+        // under the per-name lock; the creation gate and
+        // background start run after release, so delete/rename/
+        // cancel during the gate still work.
+        let outcome = {
+            let name_lock = bot_name_lock(name);
+            let _name_guard = name_lock.lock_recover();
+            self.upsert_bot_locked(name, config)?
         };
         match outcome {
             UpsertOutcome::Gate(handle) => {
@@ -8080,6 +8232,7 @@ impl IpcBotApi for IpcBots {
         // rejected by GlobalConfig::from_json before anything is
         // written.
         let _save_guard = self.global_config_lock.lock_recover();
+        reject_secret_casing_variants(&config, GLOBAL_SECRET_FIELDS)?;
         let mut config = config;
         // Audit-4 lockout guard: internal bookkeeping flags must
         // never be accepted from the posted JSON. The stored-form
@@ -8980,7 +9133,24 @@ async fn main() {
     // older version could sit world-readable forever if its bot
     // never saves. Runs before anything loads them.
     {
+        // Crash-stranded atomic-write temps hold full secret
+        // documents; remove ones older than an hour (a live
+        // instance's in-flight save is far younger).
+        let removed = xrf_config::cleanup_stale_atomic_temps(
+            &config_dir,
+            std::time::Duration::from_secs(3600),
+        );
+        if removed > 0 {
+            elog(
+                xrf_steam::LogLevel::Info,
+                &format!(
+                    "Removed {removed} stale temporary config {}.",
+                    plural(removed as u64, "file", "files")
+                ),
+            );
+        }
         let report = xrf_config::tighten_config_permissions(&config_dir);
+
         if report.tightened > 0 {
             elog(
                 xrf_steam::LogLevel::Info,
@@ -9108,6 +9278,7 @@ async fn main() {
     // 2026-12-11): GlobalConfig.IPC is still parsed for ASF config
     // compatibility but never acted on, so a config with IPC=false
     // can no longer lock the owner out of the panel.
+    let ipc_ready_state: Option<AppState>;
     let ipc_server = {
         let start_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -9135,6 +9306,10 @@ async fn main() {
         let mut state = AppState::new(Arc::new(ipc))
             .with_version(VERSION)
             .with_storage_path(panel_storage_path(&config_dir));
+        // Mutations answer 503 until load_bots has registered
+        // every boot handle (the panel itself loads immediately).
+        state.set_ready(false);
+        ipc_ready_state = Some(state.clone());
         // No IPC password = loopback only (audit 2026-12-19, severe):
         // a fresh install must never expose an unauthenticated panel
         // on all interfaces. The beginner flow is unaffected — an SSH
@@ -9299,6 +9474,9 @@ async fn main() {
                 &format!("{name}: Disabled in config."),
             );
         }
+    }
+    if let Some(state) = &ipc_ready_state {
+        state.set_ready(true);
     }
     if !starters.is_empty() {
         std::thread::spawn(move || start_bots_sequentially(starters));
@@ -10452,6 +10630,9 @@ mod tests {
             ".",
             "..",
             "bot.",
+            "foo.tokens",
+            ".hidden",
+            "a.b",
             "a:b",
             "a|b",
             // Route-breaking characters, rejected server-side.
@@ -10921,6 +11102,74 @@ mod tests {
         assert!(!crate::refresh_token_bound_to(Some("pemboy004"), None));
         // Legacy unbound token: presented once, bound on success.
         assert!(crate::refresh_token_bound_to(None, Some("anyone")));
+        // SteamID binding: JWT subject must match the bound ID.
+        let token = "h.eyJzdWIiOiI3NjU2MTE5ODAwMDAwMDAwMSJ9.s";
+        assert!(crate::refresh_token_steam_id_ok(
+            Some(76561198000000001),
+            token
+        ));
+        assert!(!crate::refresh_token_steam_id_ok(
+            Some(76561198000000002),
+            token
+        ));
+        assert!(!crate::refresh_token_steam_id_ok(
+            Some(76561198000000001),
+            "opaque"
+        ));
+        assert!(crate::refresh_token_steam_id_ok(None, "opaque"));
+    }
+
+    #[test]
+    fn secret_casing_variants_rejected_and_masked() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("SecretCase");
+        let ipc = ipc_bots(dir.clone(), vec![handle]);
+        let err = ipc
+            .upsert_bot(
+                "SecretCase",
+                serde_json::json!({"Enabled": false, "steampassword": "hunter2"}),
+            )
+            .unwrap_err();
+        assert!(err.contains("steampassword"), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
+        let mut value = serde_json::json!({
+            "steampassword": "hunter2",
+            "webproxy": "http://alice:s3cret@proxy.example:8080"
+        });
+        crate::mask_secret_fields(&mut value, crate::BOT_SECRET_FIELDS);
+        assert_eq!(value["steampassword"], crate::MASKED_SECRET);
+        assert!(!value["webproxy"].as_str().unwrap().contains("s3cret"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_case_variant_uses_canonical_name() {
+        use xrf_ipc::BotApi as _;
+        let (handle, dir) = temp_handle("FridayCase");
+        std::fs::write(
+            dir.join("FridayCase.json"),
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "test",
+                "SteamPassword": "pw"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ipc = ipc_bots(dir.clone(), vec![handle]);
+        // Posted absent secret must preserve from FridayCase.json,
+        // and no fridaycase.json fork may appear.
+        ipc.upsert_bot(
+            "fridaycase",
+            serde_json::json!({"Enabled": false, "SteamLogin": "test"}),
+        )
+        .unwrap();
+        assert!(!dir.join("fridaycase.json").exists());
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("FridayCase.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored["SteamPassword"], "pw");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

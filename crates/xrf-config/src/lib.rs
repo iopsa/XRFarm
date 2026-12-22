@@ -202,6 +202,47 @@ fn is_secret_config_file(name: &str) -> bool {
     base.ends_with(".json") || base.ends_with(".db") || base.ends_with(".mafile")
 }
 
+/// Remove crash-stranded atomic-write/rename temp files from
+/// `dir` (and its `panel` subdir): they carry full secret
+/// documents and otherwise sit there forever. Only regular files
+/// (never symlinks) older than `max_age` are removed, so a
+/// concurrently running instance's in-flight save is untouched.
+/// Returns how many were removed.
+pub fn cleanup_stale_atomic_temps(dir: &std::path::Path, max_age: std::time::Duration) -> usize {
+    fn sweep(dir: &std::path::Path, max_age: std::time::Duration) -> usize {
+        let mut removed = 0;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if !(lower.starts_with('.') && lower.contains(".tmp.")) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            let stale = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= max_age);
+            if stale && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+    sweep(dir, max_age) + sweep(&dir.join("panel"), max_age)
+}
+
 /// Outcome of [`tighten_config_permissions`]: how many files were
 /// tightened, and the paths that could not be (for the caller to log
 /// — paths only, never contents).
@@ -1180,6 +1221,34 @@ mod tests {
                 GlobalConfig::from_json(&format!(r#"{{ "IPCPasswordFormat": {ok} }}"#)).is_ok()
             );
         }
+    }
+
+    #[test]
+    fn cleanup_stale_atomic_temps_removes_only_old_temps() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrf-temp-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("panel")).unwrap();
+        std::fs::write(dir.join(".Friday.json.tmp.1.2.abc"), "secret").unwrap();
+        std::fs::write(dir.join("panel/.storage.json.tmp.1.2.abc"), "secret").unwrap();
+        std::fs::write(dir.join("Friday.json"), "{}").unwrap();
+        // Fresh temps survive a 1h threshold (in-flight save).
+        assert_eq!(
+            cleanup_stale_atomic_temps(&dir, std::time::Duration::from_secs(3600)),
+            0
+        );
+        // Zero threshold: both temps go, the real config stays.
+        assert_eq!(
+            cleanup_stale_atomic_temps(&dir, std::time::Duration::ZERO),
+            2
+        );
+        assert!(dir.join("Friday.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

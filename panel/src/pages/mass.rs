@@ -243,13 +243,14 @@ fn build_drafts(config: &Map<String, Value>, epoch: u64, schema: &[FieldSchema])
 fn merge_drafts(old: Vec<Draft>, mut fresh: Vec<Draft>) -> Vec<Draft> {
     for draft in &mut fresh {
         if let Some(previous) = old.iter().find(|item| item.key == draft.key) {
+            // Keep every existing row mounted (epoch is the <For>
+            // key): remounting loses focus and in-progress text.
+            // Untouched values refresh in place via the editors'
+            // draft-synced buffers.
+            draft.epoch = previous.epoch;
             if previous.apply || previous.value != previous.original {
                 draft.value = previous.value.clone();
                 draft.apply = previous.apply;
-                // Keep the row mounted (epoch is the <For> key):
-                // an edited row remounting loses focus and any
-                // invalid in-progress text the draft never held.
-                draft.epoch = previous.epoch;
             }
         }
     }
@@ -270,9 +271,9 @@ fn draft_signature(list: &[Draft]) -> String {
                 } else {
                     "set"
                 };
-                format!("{}={state}", draft.key)
+                format!("{}:{}={state}", draft.key, draft.apply as u8)
             } else {
-                format!("{}={}", draft.key, draft.value)
+                format!("{}:{}={}", draft.key, draft.apply as u8, draft.value)
             }
         })
         .collect::<Vec<_>>()
@@ -381,13 +382,37 @@ fn set_error(errors: Errors, key: &str, message: Option<String>) {
     });
 }
 
+/// Text buffer synced with the draft value: typing updates the
+/// buffer and records the draft value it produced (`last`), so
+/// the sync effect only rewrites the buffer on EXTERNAL draft
+/// changes (Clear/Keep buttons, apply reset, first-bot switch)
+/// and never reformats in-progress typing. Without this the
+/// secret input kept showing the typed secret after Clear/Keep/
+/// a successful apply reset the draft.
+fn synced_text_buffer(
+    current: impl Fn() -> Value + Clone + 'static,
+    initial: &Value,
+    format: impl Fn(&Value) -> String + Clone + 'static,
+) -> (RwSignal<String>, StoredValue<Value>) {
+    let buffer = RwSignal::new(format(initial));
+    let last = StoredValue::new(initial.clone());
+    Effect::new(move |_| {
+        let value = current();
+        if value != last.get_value() {
+            last.set_value(value.clone());
+            buffer.set(format(&value));
+        }
+    });
+    (buffer, last)
+}
+
 /// One field row: label + Apply switch + type-inferred editor.
 /// Editing a value ticks Apply automatically.
 fn field_row(
     drafts: RwSignal<Vec<Draft>>,
     errors: Errors,
     draft: Draft,
-    schema: Option<FieldSchema>,
+    schema_signal: RwSignal<Vec<FieldSchema>>,
     locked: RwSignal<bool>,
 ) -> impl IntoView {
     let key = draft.key.clone();
@@ -419,11 +444,54 @@ fn field_row(
             })
         }
     };
+    let current_untracked = {
+        let key = key.clone();
+        move || {
+            drafts.with_untracked(|list| {
+                list.iter()
+                    .find(|item| item.key == key)
+                    .map(|item| item.value.clone())
+                    .unwrap_or(Value::Null)
+            })
+        }
+    };
+    // Per-field schema memo: the schema arriving after the rows
+    // render upgrades this row's editor in place instead of
+    // remounting the whole row via the <For> key.
+    let schema_memo = {
+        let key = key.clone();
+        Memo::new(move |_| {
+            schema_signal.with(|fields| {
+                fields.iter().find(|field| field.param == key).cloned()
+            })
+        })
+    };
 
     // Schema-aware editors first (enum dropdown, flag chips,
     // enum-list picker); the type-inferred editors below are the
     // fallback when the schema could not be loaded (mock mode).
-    let schema_editor = schema.as_ref().and_then(|field| match &field.kind {
+    // Reactive on the per-field schema memo only.
+    let editor_current = current.clone();
+    let editor_current_untracked = current_untracked.clone();
+    let editor_set_value = set_value.clone();
+    let editor_key = key.clone();
+    let editor_control_id = control_id.clone();
+    let editor_help_id = help_id.clone();
+    let editor_error_id = error_id.clone();
+    let editor_original = original.clone();
+    let editor_initial = initial.clone();
+    let editor = move || {
+        let schema = schema_memo.get();
+        let current = editor_current.clone();
+        let current_untracked = editor_current_untracked.clone();
+        let set_value = editor_set_value.clone();
+        let key = editor_key.clone();
+        let control_id = editor_control_id.clone();
+        let help_id = editor_help_id.clone();
+        let error_id = editor_error_id.clone();
+        let original = editor_original.clone();
+        let initial = editor_initial.clone();
+        let schema_editor = schema.as_ref().and_then(|field| match &field.kind {
         FieldKind::Enum { values } => {
             let options = values.clone();
             let current = current.clone();
@@ -571,10 +639,10 @@ fn field_row(
                 .into_any(),
             )
         }
-        _ => None,
-    });
+            _ => None,
+        });
 
-    let editor = schema_editor.unwrap_or_else(|| match &initial {
+        schema_editor.unwrap_or_else(|| match &initial {
         Value::Bool(_) => {
             let current_class = current.clone();
             let current_aria = current.clone();
@@ -618,6 +686,19 @@ fn field_row(
             let set_value = set_value.clone();
             let key = key.clone();
             let original = original.clone();
+            let (buffer, last) = synced_text_buffer(
+                current.clone(),
+                &current_untracked(),
+                |value: &Value| {
+                    if value.is_null() {
+                        String::new()
+                    } else {
+                        value.to_string()
+                            .trim_matches('"')
+                            .to_string()
+                    }
+                },
+            );
             let range = schema.as_ref().and_then(|field| match &field.kind {
                 FieldKind::Number { max } => Some((
                     field
@@ -638,13 +719,14 @@ fn field_row(
                 <input autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id=control_id.clone() class="input" type="text" inputmode="decimal"
                     aria-describedby=format!("{help_id} {error_id}")
                     disabled=move || locked.get()
-                    prop:value=initial.to_string()
+                    prop:value=move || buffer.get()
                     on:input=move |ev| {
                         let Some(target) = ev.target() else { return };
                         let Ok(element) = target.dyn_into::<web_sys::HtmlInputElement>()
                         else {
                             return;
                         };
+                        buffer.set(element.value());
                         match parse_number(&element.value(), &original) {
                             Some(value)
                                 if range.is_some_and(|(min, max)| {
@@ -660,6 +742,7 @@ fn field_row(
                             }
                             Some(value) => {
                                 set_error(errors, &key, None);
+                                last.set_value(value.clone());
                                 set_value(value);
                             }
                             None => set_error(
@@ -795,19 +878,25 @@ fn field_row(
         Value::Object(_) => {
             let set_value = set_value.clone();
             let key = key.clone();
-            let initial_json =
-                serde_json::to_string_pretty(&initial).unwrap_or_else(|_| "{}".to_string());
+            let (buffer, last) = synced_text_buffer(
+                current.clone(),
+                &current_untracked(),
+                |value: &Value| {
+                    serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
+                },
+            );
             view! {
                 <textarea autocomplete="off" data-form-type="other" data-lpignore="true" data-1p-ignore="true" id=control_id.clone() class="textarea" spellcheck="false"
                     aria-describedby=format!("{help_id} {error_id}")
                     disabled=move || locked.get()
-                    prop:value=initial_json
+                    prop:value=move || buffer.get()
                     on:input=move |ev| {
                         let Some(target) = ev.target() else { return };
                         let Ok(element) = target.dyn_into::<web_sys::HtmlTextAreaElement>()
                         else {
                             return;
                         };
+                        buffer.set(element.value());
                         match serde_json::from_str::<Value>(&element.value()) {
                             Ok(value @ Value::Object(_)) => {
                                 // Schema-aware: permission values
@@ -835,6 +924,7 @@ fn field_row(
                                     );
                                 } else {
                                     set_error(errors, &key, None);
+                                    last.set_value(value.clone());
                                     set_value(value);
                                 }
                             }
@@ -852,7 +942,11 @@ fn field_row(
         _ => {
             let set_value = set_value.clone();
             let was_null = original.is_null();
-            let initial_text = initial.as_str().unwrap_or_default().to_string();
+            let (buffer, last) = synced_text_buffer(
+                current.clone(),
+                &current_untracked(),
+                |value: &Value| value.as_str().unwrap_or_default().to_string(),
+            );
             let is_secret = SECRET.contains(&key.as_str());
             let current_secret = current.clone();
             let set_value_clear = set_value.clone();
@@ -871,7 +965,7 @@ fn field_row(
                     } else {
                         ""
                     }
-                    prop:value=initial_text
+                    prop:value=move || buffer.get()
                     on:input=move |ev| {
                         let Some(target) = ev.target() else { return };
                         let Ok(element) = target.dyn_into::<web_sys::HtmlInputElement>()
@@ -879,11 +973,14 @@ fn field_row(
                             return;
                         };
                         let text = element.value();
-                        if was_null && text.is_empty() {
-                            set_value(Value::Null);
+                        buffer.set(text.clone());
+                        let value = if was_null && text.is_empty() {
+                            Value::Null
                         } else {
-                            set_value(json!(text));
-                        }
+                            json!(text)
+                        };
+                        last.set_value(value.clone());
+                        set_value(value);
                     }/>
                 {is_secret.then(|| view! {
                     <div style="margin-top:.45em">
@@ -917,7 +1014,8 @@ fn field_row(
             }
             .into_any()
         }
-    });
+        })
+    };
 
     let key_apply = key.clone();
     let key_state = key.clone();
@@ -1010,6 +1108,13 @@ pub fn MassPage() -> impl IntoView {
     // every poll and every selection change. Memos only notify
     // when their value actually changes.
     let has_selected = Memo::new(move |_| selected.with(|list| !list.is_empty()));
+    // Memoised so an unrelated settings change does not rebuild
+    // the field sections (remounting every row).
+    let display_categories_memo = Memo::new(move |_| {
+        app.setting("displayCategories", json!(true))
+            .as_bool()
+            .unwrap_or(true)
+    });
     let grid_state = Memo::new(move |_| {
         if !app.bots_loaded.get() && app.bots_stale.get() {
             GridState::LoadFailed
@@ -1555,10 +1660,7 @@ pub fn MassPage() -> impl IntoView {
                     {move || has_selected.get().then(|| {
                         // displayCategories setting: one flat card
                         // when off, category cards when on.
-                        let display_categories = app
-                            .setting("displayCategories", json!(true))
-                            .as_bool()
-                            .unwrap_or(true);
+                        let display_categories = display_categories_memo.get();
                         let sections: Vec<(
                             &'static str,
                             &'static str,
@@ -1599,18 +1701,7 @@ pub fn MassPage() -> impl IntoView {
                                                         .to_lowercase()
                                                         .contains(&query))
                                         })
-                                        .map(|draft| {
-                                        (
-                                            draft.epoch,
-                                            draft.key.clone(),
-                                            schema
-                                                .with(|fields| {
-                                                    fields.iter().any(|field| {
-                                                        field.param == draft.key
-                                                    })
-                                                }),
-                                        )
-                                    })
+                                        .map(|draft| (draft.epoch, draft.key.clone()))
                                         .collect::<Vec<_>>()
                                 })
                             });
@@ -1628,7 +1719,7 @@ pub fn MassPage() -> impl IntoView {
                                     <For
                                         each=move || visible_keys.get()
                                         key=|entry| entry.clone()
-                                        children=move |(_, key, _has_schema)| {
+                                        children=move |(_, key)| {
                                             let draft = drafts
                                                 .with_untracked(|list| {
                                                     list.iter()
@@ -1642,15 +1733,11 @@ pub fn MassPage() -> impl IntoView {
                                                     original: Value::Null,
                                                     epoch: 0,
                                                 });
-                                            let field_schema = schema
-                                                .get_untracked()
-                                                .into_iter()
-                                                .find(|field| field.param == key);
                                             field_row(
                                                 drafts,
                                                 errors,
                                                 draft,
-                                                field_schema,
+                                                schema,
                                                 applying,
                                             )
                                         }/>
@@ -1976,7 +2063,32 @@ mod tests {
         };
         let signature = draft_signature(&[draft]);
         assert!(!signature.contains("hunter2"));
-        assert!(signature.contains("SteamPassword=set"));
+        assert!(signature.contains("SteamPassword:1=set"));
+    }
+
+    #[test]
+    fn signature_tracks_apply_tick_and_merge_keeps_epochs() {
+        let mut draft = Draft {
+            key: "Enabled".to_string(),
+            original: json!(false),
+            value: json!(true),
+            apply: false,
+            epoch: 7,
+        };
+        let unticked = draft_signature(&[draft.clone()]);
+        draft.apply = true;
+        assert_ne!(unticked, draft_signature(&[draft]));
+        // Untouched rows keep their epoch across a merge (no
+        // remount on schema/first-bot refresh).
+        let config_a: Map<String, Value> =
+            serde_json::from_value(json!({"Enabled": true})).unwrap();
+        let config_b: Map<String, Value> =
+            serde_json::from_value(json!({"Enabled": false})).unwrap();
+        let merged = merge_drafts(
+            build_drafts(&config_a, 3, &[]),
+            build_drafts(&config_b, 9, &[]),
+        );
+        assert!(merged.iter().all(|draft| draft.epoch == 3));
     }
 
     #[test]

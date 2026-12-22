@@ -1073,6 +1073,20 @@ fn is_valid_value_exempt(value: &Value, field: &FieldSchema) -> bool {
 }
 
 fn validate_value(value: &Value, field: &FieldSchema, errors: &mut Vec<String>) {
+    validate_value_legacy(value, None, field, errors);
+}
+
+/// Like validate_value, but list items already present in the
+/// loaded snapshot (multiset match) are exempt: legacy
+/// non-AppID entries the GamesPicker deliberately preserves must
+/// not block saving an edit to the rest of the list. Newly added
+/// invalid items still block.
+fn validate_value_legacy(
+    value: &Value,
+    loaded: Option<&Value>,
+    field: &FieldSchema,
+    errors: &mut Vec<String>,
+) {
     if value.is_null() {
         let optional = field.nullable
             || matches!(field.kind, FieldKind::Text | FieldKind::Unknown)
@@ -1179,12 +1193,24 @@ fn validate_value(value: &Value, field: &FieldSchema, errors: &mut Vec<String>) 
                 errors.push("must be a list".to_string());
                 return;
             };
+            let loaded_items: &[Value] = loaded
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if let Some(max_items) = field.max_items {
-                if items.len() > max_items {
+                // A legacy over-long list may shrink freely; only
+                // growing past the cap (or past the loaded size)
+                // blocks.
+                if items.len() > max_items && items.len() > loaded_items.len() {
                     errors.push(format!("has more than {max_items} items"));
                 }
             }
+            let mut legacy_pool: Vec<&Value> = loaded_items.iter().collect();
             for item in items {
+                if let Some(pos) = legacy_pool.iter().position(|old| *old == item) {
+                    legacy_pool.remove(pos);
+                    continue;
+                }
                 validate_value(item, element, errors);
             }
         }
@@ -1251,7 +1277,7 @@ pub fn validate_changed(model: &Value, snapshot: &Value, schema: &[FieldSchema])
             continue;
         };
         let mut field_errors = Vec::new();
-        validate_value(&value, field, &mut field_errors);
+        validate_value_legacy(&value, loaded, field, &mut field_errors);
         field_errors.sort();
         field_errors.dedup();
         for error in field_errors {
@@ -2171,7 +2197,10 @@ fn FieldControl(
             return (Vec::new(), true);
         }
         let mut errors = Vec::new();
-        validate_value(&value, &field.get_value(), &mut errors);
+        let loaded = snapshot.and_then(|snapshot| {
+            snapshot.with(|snapshot| snapshot.get(&field.get_value().param_name).cloned())
+        });
+        validate_value_legacy(&value, loaded.as_ref(), &field.get_value(), &mut errors);
         errors.sort();
         errors.dedup();
         (errors, !legacy_unchanged.get())
@@ -2744,6 +2773,9 @@ fn GamesPicker(
     let bot = StoredValue::new(bot_name.clone());
     let names = RwSignal::new(HashMap::<u64, String>::new());
     let query = RwSignal::new(String::new());
+    // Dropdown open state separate from the query text: an
+    // outside click closes the menu but keeps the typed query.
+    let open = RwSignal::new(false);
     let results = RwSignal::new(Vec::<(u64, String)>::new());
     let loading = RwSignal::new(false);
     // Search failed (distinct from "no game found"); the online
@@ -2903,6 +2935,7 @@ fn GamesPicker(
             controller.abort();
         }
         query.set(String::new());
+        open.set(false);
         pending.clear();
         error.set(String::new());
         search_failed.set(false);
@@ -2921,6 +2954,7 @@ fn GamesPicker(
     let on_search_input = move |ev: web_sys::Event| {
         let text = event_target_value(&ev);
         pending.update_texts(&[&text]);
+        open.set(true);
         query.set(text.clone());
         error.set(String::new());
         search_failed.set(false);
@@ -3025,7 +3059,7 @@ fn GamesPicker(
         );
     };
 
-    let expanded = Memo::new(move |_| !query.get().trim().is_empty());
+    let expanded = Memo::new(move |_| open.get() && !query.get().trim().is_empty());
     let option_prefix = StoredValue::new(control_id.clone());
     let listbox_id_menu = StoredValue::new(listbox_id.clone());
     view! {
@@ -3116,6 +3150,11 @@ fn GamesPicker(
                 placeholder="Search by name or AppID"
                 aria-describedby=describedby
                 prop:value=move || query.get()
+                on:focus=move |_| {
+                    if !query.get_untracked().trim().is_empty() {
+                        open.set(true);
+                    }
+                }
                 on:input=on_search_input
                 on:keydown=move |ev: web_sys::KeyboardEvent| {
                     let count = results.get_untracked().len();
@@ -3155,6 +3194,7 @@ fn GamesPicker(
                                 controller.abort();
                             }
                             let _ = search_seq.try_update(|seq| *seq += 1);
+                            open.set(false);
                             query.set(String::new());
                             pending.clear();
                             results.set(Vec::new());
@@ -3166,6 +3206,19 @@ fn GamesPicker(
                 }
             />
             {move || expanded.get().then(|| view! {
+                <div style="position:fixed;inset:0;z-index:59" aria-hidden="true"
+                    on:click=move |_| {
+                        // Outside click: close, keep the query.
+                        open.set(false);
+                        if let Some(Some(controller)) =
+                            abort.try_update_value(|slot| slot.take())
+                        {
+                            controller.abort();
+                        }
+                        let _ = search_seq.try_update(|seq| *seq += 1);
+                        active_index.set(None);
+                        loading.set(false);
+                    }></div>
                 <div class="dropdown__menu" role="listbox" id=listbox_id_menu.get_value()
                     aria-label="Game search results">
                     {move || if loading.get() {
@@ -3488,6 +3541,36 @@ mod tests {
         // Fixing it passes.
         assert!(validate_changed(
             &json!({ "OnlineStatus": 1, "Enabled": false }),
+            &snapshot,
+            &schema
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn legacy_list_items_do_not_block_changed_save() {
+        let mut games = FieldSchema::blank(
+            "GamesPlayedWhileIdle",
+            FieldKind::List {
+                element: Box::new(FieldSchema::blank(
+                    "GamesPlayedWhileIdle",
+                    FieldKind::UInt64,
+                )),
+            },
+        );
+        games.max_items = Some(2);
+        let schema = vec![games];
+        let snapshot = json!({ "GamesPlayedWhileIdle": ["legacy", -1, 730] });
+        // Editing the valid part while legacy entries ride along.
+        assert!(validate_changed(
+            &json!({ "GamesPlayedWhileIdle": ["legacy", -1, 440] }),
+            &snapshot,
+            &schema
+        )
+        .is_empty());
+        // A newly added invalid item still blocks.
+        assert!(!validate_changed(
+            &json!({ "GamesPlayedWhileIdle": ["legacy", -1, 440, "new-bad"] }),
             &snapshot,
             &schema
         )

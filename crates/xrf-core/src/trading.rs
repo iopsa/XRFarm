@@ -110,7 +110,13 @@ impl Asset {
     /// The fairness/set key ASF groups by:
     /// `(AppID, ContextID, RealAppID, Type, Rarity)`.
     pub fn key(&self) -> SetKey {
-        (self.app_id, self.context_id, self.real_app_id, self.asset_type, self.rarity)
+        (
+            self.app_id,
+            self.context_id,
+            self.real_app_id,
+            self.asset_type,
+            self.rarity,
+        )
     }
 }
 
@@ -436,8 +442,10 @@ pub fn is_valid_steam_items_request(
 /// maximum is below ASF's built-in maximum (15).
 pub fn trade_needs_hold_duration(offer: &TradeOfferView, ctx: &TradeContext) -> bool {
     offer.items_to_give.iter().any(|item| {
-        matches!(item.asset_type, AssetType::TradingCard | AssetType::FoilTradingCard)
-            && SALES_BLACKLIST.contains(&item.real_app_id)
+        matches!(
+            item.asset_type,
+            AssetType::TradingCard | AssetType::FoilTradingCard
+        ) && SALES_BLACKLIST.contains(&item.real_app_id)
     }) || ctx.max_trade_hold_duration < 15
 }
 
@@ -468,7 +476,10 @@ pub fn should_accept_trade(
         }
     }
 
-    match (offer.items_to_give.is_empty(), offer.items_to_receive.is_empty()) {
+    match (
+        offer.items_to_give.is_empty(),
+        offer.items_to_receive.is_empty(),
+    ) {
         (true, true) => return TradeResult::TryAgain,
         (true, false) => {
             // Donation: decide from AcceptDonations / DontAcceptBotTrades.
@@ -505,13 +516,17 @@ pub fn should_accept_trade(
     }
 
     let has_blacklisted_cards = offer.items_to_give.iter().any(|item| {
-        matches!(item.asset_type, AssetType::TradingCard | AssetType::FoilTradingCard)
-            && SALES_BLACKLIST.contains(&item.real_app_id)
+        matches!(
+            item.asset_type,
+            AssetType::TradingCard | AssetType::FoilTradingCard
+        ) && SALES_BLACKLIST.contains(&item.real_app_id)
     });
     if has_blacklisted_cards || ctx.max_trade_hold_duration < 15 {
         match hold_duration {
             None => return TradeResult::TryAgain,
-            Some(days) if days > 0 && (has_blacklisted_cards || days > ctx.max_trade_hold_duration) => {
+            Some(days)
+                if days > 0 && (has_blacklisted_cards || days > ctx.max_trade_hold_duration) =>
+            {
                 return TradeResult::Rejected;
             }
             _ => {}
@@ -540,7 +555,8 @@ pub fn should_accept_trade(
                     && item.instance_id == give.instance_id
             })
             .map(|item| item.amount)
-            .sum();
+            .fold(0u32, u32::saturating_add);
+
         held >= give.amount
     });
     if !covered {
@@ -578,14 +594,21 @@ pub fn items_for_full_sets(
         std::collections::BTreeMap<u64, Vec<&Asset>>,
     > = std::collections::BTreeMap::new();
     for item in inventory {
-        per_set.entry(item.key()).or_default().entry(item.class_id).or_default().push(item);
+        per_set
+            .entry(item.key())
+            .or_default()
+            .entry(item.class_id)
+            .or_default()
+            .push(item);
     }
     let mut order: Vec<&(SetKey, u32, u8)> = amounts_to_extract.iter().collect();
     order.sort_by_key(|(_, _, items_per_set)| *items_per_set);
     let mut result: Vec<Asset> = Vec::new();
     for (set, sets_to_extract, items_per_set) in order {
         let items_per_set = u32::from(*items_per_set);
-        let Some(classes) = per_set.get(set) else { continue };
+        let Some(classes) = per_set.get(set) else {
+            continue;
+        };
         if items_per_set < classes.len() as u32 {
             continue; // ASF throws here; skipping is the safe mirror.
         }
@@ -655,7 +678,9 @@ pub fn complete_set_items(
         if !candidates.contains(&key.2) {
             continue;
         }
-        let Some(&cards) = cards_per_set.get(&key.2) else { continue };
+        let Some(&cards) = cards_per_set.get(&key.2) else {
+            continue;
+        };
         if cards == 0 || amounts.len() < cards as usize {
             continue;
         }
@@ -727,14 +752,30 @@ mod tests {
 
     #[test]
     fn mismatch_app_is_not_fair() {
-        let give = vec![item_full(1, 1337, STEAM_COMMUNITY_CONTEXT_ID, 1, STEAM_APP_ID, AssetType::TradingCard, AssetRarity::Common)];
+        let give = vec![item_full(
+            1,
+            1337,
+            STEAM_COMMUNITY_CONTEXT_ID,
+            1,
+            STEAM_APP_ID,
+            AssetType::TradingCard,
+            AssetRarity::Common,
+        )];
         let receive = vec![create_item(1)];
         assert!(!is_fair_exchange(&give, &receive));
     }
 
     #[test]
     fn mismatch_context_is_not_fair() {
-        let give = vec![item_full(1, STEAM_APP_ID, 1337, 1, STEAM_APP_ID, AssetType::TradingCard, AssetRarity::Common)];
+        let give = vec![item_full(
+            1,
+            STEAM_APP_ID,
+            1337,
+            1,
+            STEAM_APP_ID,
+            AssetType::TradingCard,
+            AssetRarity::Common,
+        )];
         let receive = vec![create_item(1)];
         assert!(!is_fair_exchange(&give, &receive));
     }
@@ -977,13 +1018,7 @@ mod tests {
             create_item(5),
         ];
         let give = vec![item(2, 73)];
-        let receive = vec![
-            item(1, 9),
-            item(3, 9),
-            item(4, 8),
-            item(5, 24),
-            item(6, 23),
-        ];
+        let receive = vec![item(1, 9), item(3, 9), item(4, 8), item(5, 24), item(6, 23)];
         assert!(is_fair_exchange(&give, &receive));
         assert!(is_trade_neutral_or_better(&inventory, &give, &receive));
     }
@@ -1021,7 +1056,12 @@ mod tests {
     }
 
     fn offer(give: Vec<Asset>, receive: Vec<Asset>) -> TradeOfferView {
-        TradeOfferView { id: 1, other_id: 42, items_to_give: give, items_to_receive: receive }
+        TradeOfferView {
+            id: 1,
+            other_id: 42,
+            items_to_give: give,
+            items_to_receive: receive,
+        }
     }
 
     #[test]
@@ -1031,13 +1071,25 @@ mod tests {
         let mut c = ctx(0);
         c.partner_blacklisted = true;
         assert_eq!(
-            should_accept_trade(&offer(vec![card(1, 730)], vec![card(2, 730)]), &c, &[], None, &mut handled),
+            should_accept_trade(
+                &offer(vec![card(1, 730)], vec![card(2, 730)]),
+                &c,
+                &[],
+                None,
+                &mut handled
+            ),
             TradeResult::Blacklisted
         );
         let mut c = ctx(0);
         c.partner_access = 100;
         assert_eq!(
-            should_accept_trade(&offer(vec![card(1, 730)], vec![]), &c, &[], None, &mut handled),
+            should_accept_trade(
+                &offer(vec![card(1, 730)], vec![]),
+                &c,
+                &[],
+                None,
+                &mut handled
+            ),
             TradeResult::Accepted,
             "master trades are always accepted"
         );
@@ -1051,23 +1103,47 @@ mod tests {
         let donation = || offer(vec![], vec![card(2, 730)]);
         // No preferences: donations off, bot trades on -> a human
         // donation is rejected, a bot donation accepted.
-        assert_eq!(should_accept_trade(&donation(), &ctx(0), &[], None, &mut handled), TradeResult::Rejected);
+        assert_eq!(
+            should_accept_trade(&donation(), &ctx(0), &[], None, &mut handled),
+            TradeResult::Rejected
+        );
         let mut c = ctx(0);
         c.partner_is_bot = true;
-        assert_eq!(should_accept_trade(&donation(), &c, &[], None, &mut handled), TradeResult::Accepted);
+        assert_eq!(
+            should_accept_trade(&donation(), &c, &[], None, &mut handled),
+            TradeResult::Accepted
+        );
         // AcceptDonations alone accepts everyone.
         assert_eq!(
-            should_accept_trade(&donation(), &ctx(p::ACCEPT_DONATIONS), &[], None, &mut handled),
+            should_accept_trade(
+                &donation(),
+                &ctx(p::ACCEPT_DONATIONS),
+                &[],
+                None,
+                &mut handled
+            ),
             TradeResult::Accepted
         );
         // AcceptDonations + DontAcceptBotTrades: humans yes, bots no.
         let mut c = ctx(p::ACCEPT_DONATIONS | p::DONT_ACCEPT_BOT_TRADES);
-        assert_eq!(should_accept_trade(&donation(), &c, &[], None, &mut handled), TradeResult::Accepted);
+        assert_eq!(
+            should_accept_trade(&donation(), &c, &[], None, &mut handled),
+            TradeResult::Accepted
+        );
         c.partner_is_bot = true;
-        assert_eq!(should_accept_trade(&donation(), &c, &[], None, &mut handled), TradeResult::Rejected);
+        assert_eq!(
+            should_accept_trade(&donation(), &c, &[], None, &mut handled),
+            TradeResult::Rejected
+        );
         // Empty/empty is a Steam glitch: try again.
         assert_eq!(
-            should_accept_trade(&offer(vec![], vec![]), &ctx(p::ALL), &[], None, &mut handled),
+            should_accept_trade(
+                &offer(vec![], vec![]),
+                &ctx(p::ALL),
+                &[],
+                None,
+                &mut handled
+            ),
             TradeResult::TryAgain
         );
     }
@@ -1078,11 +1154,20 @@ mod tests {
         let mut handled = std::collections::BTreeSet::new();
         let fair = || offer(vec![card(1, 730)], vec![card(2, 730)]);
         // Without SteamTradeMatcher, regular trades are rejected.
-        assert_eq!(should_accept_trade(&fair(), &ctx(0), &[], None, &mut handled), TradeResult::Rejected);
+        assert_eq!(
+            should_accept_trade(&fair(), &ctx(0), &[], None, &mut handled),
+            TradeResult::Rejected
+        );
         // Giving more stacks than received is rejected.
         let uneven = offer(vec![card(1, 730), card(3, 730)], vec![card(2, 730)]);
         assert_eq!(
-            should_accept_trade(&uneven, &ctx(p::STEAM_TRADE_MATCHER | p::MATCH_EVERYTHING), &[], None, &mut handled),
+            should_accept_trade(
+                &uneven,
+                &ctx(p::STEAM_TRADE_MATCHER | p::MATCH_EVERYTHING),
+                &[],
+                None,
+                &mut handled
+            ),
             TradeResult::Rejected
         );
         // A type outside MatchableTypes is rejected.
@@ -1090,12 +1175,24 @@ mod tests {
         alien.asset_type = AssetType::Emoticon;
         let alien_offer = offer(vec![alien], vec![card(2, 730)]);
         assert_eq!(
-            should_accept_trade(&alien_offer, &ctx(p::STEAM_TRADE_MATCHER | p::MATCH_EVERYTHING), &[], None, &mut handled),
+            should_accept_trade(
+                &alien_offer,
+                &ctx(p::STEAM_TRADE_MATCHER | p::MATCH_EVERYTHING),
+                &[],
+                None,
+                &mut handled
+            ),
             TradeResult::Rejected
         );
         // MatchEverything accepts a fair, valid trade outright.
         assert_eq!(
-            should_accept_trade(&fair(), &ctx(p::STEAM_TRADE_MATCHER | p::MATCH_EVERYTHING), &[], None, &mut handled),
+            should_accept_trade(
+                &fair(),
+                &ctx(p::STEAM_TRADE_MATCHER | p::MATCH_EVERYTHING),
+                &[],
+                None,
+                &mut handled
+            ),
             TradeResult::Accepted
         );
     }
@@ -1108,15 +1205,28 @@ mod tests {
         // 267420 is on ASF's sales blacklist: any hold rejects, an
         // unknown hold retries, no hold accepts.
         let blacklisted = || offer(vec![card(1, 267420)], vec![card(2, 267420)]);
-        assert_eq!(should_accept_trade(&blacklisted(), &c, &[], Some(3), &mut handled), TradeResult::Rejected);
-        assert_eq!(should_accept_trade(&blacklisted(), &c, &[], None, &mut handled), TradeResult::TryAgain);
-        assert_eq!(should_accept_trade(&blacklisted(), &c, &[], Some(0), &mut handled), TradeResult::Accepted);
+        assert_eq!(
+            should_accept_trade(&blacklisted(), &c, &[], Some(3), &mut handled),
+            TradeResult::Rejected
+        );
+        assert_eq!(
+            should_accept_trade(&blacklisted(), &c, &[], None, &mut handled),
+            TradeResult::TryAgain
+        );
+        assert_eq!(
+            should_accept_trade(&blacklisted(), &c, &[], Some(0), &mut handled),
+            TradeResult::Accepted
+        );
         assert!(trade_needs_hold_duration(&blacklisted(), &c));
-        assert!(!trade_needs_hold_duration(&offer(vec![card(1, 730)], vec![card(2, 730)]), &c));
+        assert!(!trade_needs_hold_duration(
+            &offer(vec![card(1, 730)], vec![card(2, 730)]),
+            &c
+        ));
     }
 
     #[test]
-    fn should_accept_neutrality_and_retry_after_others() {        use xrf_config::e_trading_preferences as p;
+    fn should_accept_neutrality_and_retry_after_others() {
+        use xrf_config::e_trading_preferences as p;
         let c = ctx(p::STEAM_TRADE_MATCHER);
         // Two copies of class 1, one of class 2: trading a spare class 1
         // for a second class 2 keeps the set's sorted amounts [1, 2].
@@ -1167,13 +1277,18 @@ mod tests {
             inventory.push(a);
         }
         let possibly: std::collections::BTreeSet<u32> = [730, 570].into_iter().collect();
-        let counts: std::collections::BTreeMap<u32, u8> = [(730, 5), (570, 5)].into_iter().collect();
+        let counts: std::collections::BTreeMap<u32, u8> =
+            [(730, 5), (570, 5)].into_iter().collect();
         let types: std::collections::BTreeSet<AssetType> =
             [AssetType::TradingCard].into_iter().collect();
         let taken = complete_set_items(&inventory, &possibly, &counts, &types);
         assert_eq!(taken.len(), 5, "one stack per class");
         assert!(taken.iter().all(|a| a.real_app_id == 730));
-        assert_eq!(taken.iter().map(|a| a.amount).sum::<u32>(), 10, "2 sets x 5 cards");
+        assert_eq!(
+            taken.iter().map(|a| a.amount).sum::<u32>(),
+            10,
+            "2 sets x 5 cards"
+        );
         // Nothing is taken when the type is not configured.
         let no_types: std::collections::BTreeSet<AssetType> = std::collections::BTreeSet::new();
         assert!(complete_set_items(&inventory, &possibly, &counts, &no_types).is_empty());
@@ -1187,6 +1302,10 @@ mod tests {
         }
         let counts3: std::collections::BTreeMap<u32, u8> = [(730, 5)].into_iter().collect();
         let taken = complete_set_items(&single, &possibly, &counts3, &types);
-        assert_eq!(taken.iter().map(|a| a.amount).sum::<u32>(), 15, "3 sets x 5 cards");
+        assert_eq!(
+            taken.iter().map(|a| a.amount).sum::<u32>(),
+            15,
+            "3 sets x 5 cards"
+        );
     }
 }

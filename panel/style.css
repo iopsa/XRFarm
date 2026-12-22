@@ -210,8 +210,15 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
   -webkit-mask-composite:xor;
   mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
   mask-composite:exclude}
-.bot:hover::after,.info-cards:hover::after,.card:hover::after,
-.mass-bot:hover::after,.setup__card:hover::after,.modal__main:hover::after,
+/* Only the innermost hovered card lights its edge: an ancestor
+   card also matches :hover and drew a second edge at a stale
+   centre. */
+.bot:hover::after,
+.info-cards:hover:not(:has(.bot:hover,.card:hover,.mass-bot:hover,.info-cards:hover))::after,
+.card:hover:not(:has(.bot:hover,.card:hover,.mass-bot:hover,.info-cards:hover))::after,
+.mass-bot:hover::after,
+.setup__card:hover:not(:has(.card:hover))::after,
+.modal__main:hover:not(:has(.card:hover,.bot:hover,.mass-bot:hover))::after,
 .tabs button:hover::after{opacity:1;transition-duration:.25s}
 }
 .bot__avatar{border-radius:50%;display:flex;align-items:center;justify-content:center;color:#fff;

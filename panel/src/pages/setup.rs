@@ -96,7 +96,7 @@ pub fn SetupPage() -> impl IntoView {
                     // renders, and an empty list would trip its
                     // missing-bot redirect to Bots.
                     let loaded = app.refresh_bots().await;
-                    app.auth.set(Some(AuthStatus::Authenticated));
+                    app.set_auth(AuthStatus::Authenticated);
                     let _ = busy.try_set(false);
                     // Route changed while logging in (popstate):
                     // the user is already somewhere else on
@@ -128,7 +128,7 @@ pub fn SetupPage() -> impl IntoView {
                     let _ = busy.try_set(false);
                     let _ = password.try_set(String::new());
                     let _ = show_password.try_set(false);
-                    app.auth.set(Some(AuthStatus::Unauthorized));
+                    app.set_auth(AuthStatus::Unauthorized);
                     let _ = error.try_set(Some(
                         "Invalid password! Repeated failures temporarily ban this address."
                             .to_string(),
@@ -144,7 +144,7 @@ pub fn SetupPage() -> impl IntoView {
                     // not leave it armed in the API client.
                     api::set_password(None);
                     let _ = busy.try_set(false);
-                    app.auth.set(Some(other));
+                    app.set_auth(other);
                     let _ = error.try_set(status_message(other).map(str::to_string));
                 }
             }

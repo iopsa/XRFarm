@@ -30,9 +30,10 @@ fn bot_name_error(name: &str) -> Option<String> {
             "You can't name your bot {name} - that name is reserved"
         ));
     }
-    if name == "." || name == ".." || name.ends_with('.') {
+    if name.contains('.') {
         return Some(invalid_name_message());
     }
+
     if name.starts_with('@') || name.starts_with('!') {
         return Some(invalid_name_message());
     }
@@ -448,6 +449,28 @@ impl CreationState {
                 .map(|document| document.hidden())
                 .unwrap_or(false);
             if hidden {
+                // The overall timeout still runs while hidden:
+                // check it here instead of sleeping past it
+                // forever in a background tab.
+                if js_sys::Date::now()
+                    - self
+                        .started_at
+                        .try_get_untracked()
+                        .unwrap_or_else(js_sys::Date::now)
+                    > CREATION_TIMEOUT_MS
+                {
+                    creation_flag_set(self.id, |flags| flags.abandoned = true);
+                    let _ = self.cancelled.try_set(true);
+                    let _ = api::del(&format!("bot/{}", api::encode(&name))).await;
+                    if self.still_here() {
+                        self.fail(
+                            "The bot did not appear after creation. Check the log, \
+                             then try again."
+                                .to_string(),
+                        );
+                    }
+                    return;
+                }
                 sleep_ms(5_000).await;
                 continue;
             }
@@ -1372,7 +1395,15 @@ pub fn DeleteBot(name: String) -> impl IntoView {
                                 // refreshing (disposed signal).
                                 let _ = deleting.try_set(false);
                                 app.ok(format!("Bot {bot_name} deleted"));
-                                app.navigate_replace(Route::Bots);
+                                // Only navigate if the user is
+                                // still on this delete page; a
+                                // late completion must not hijack
+                                // wherever they went meanwhile.
+                                if app.route.get_untracked()
+                                    == Route::BotDelete(bot_name.clone())
+                                {
+                                    app.navigate_replace(Route::Bots);
+                                }
                             }
                             Err(err) => {
                                 let _ = deleting.try_set(false);
@@ -1691,8 +1722,9 @@ fn parse_keys(input: &str) -> KeyEntries {
         .collect();
 
     let mut keys: KeyEntries = Vec::new();
-    let push = |key: String, name: String, keys: &mut KeyEntries| {
-        if !keys.iter().any(|(existing, _)| existing == &key) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |key: String, name: String, keys: &mut KeyEntries| {
+        if seen.insert(key.clone()) {
             keys.push((key, name));
         }
     };
@@ -1845,9 +1877,11 @@ impl BgrState {
         // Only keys not already queued count as added: reporting
         // every pasted key overstated duplicates as new.
         let mut merged = self.unused.get_untracked();
+        let mut known: std::collections::HashSet<String> =
+            merged.iter().map(|(key, _)| key.clone()).collect();
         let mut added_keys: KeyEntries = Vec::new();
         for (key, name) in &new_keys {
-            if !merged.iter().any(|(existing, _)| existing == key) {
+            if known.insert(key.clone()) {
                 merged.push((key.clone(), name.clone()));
                 added_keys.push((key.clone(), name.clone()));
             }

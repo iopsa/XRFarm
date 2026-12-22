@@ -32,7 +32,7 @@ pub fn badge_scrape_turnstile() -> std::sync::MutexGuard<'static, ()> {
 /// `None` for anything that does not parse as such — an opaque or
 /// malformed token is treated as non-expiring by the caller rather
 /// than reminted in a loop.
-pub fn access_token_expiry(token: &str) -> Option<u64> {
+fn jwt_claims(token: &str) -> Option<serde_json::Value> {
     let payload = token.split('.').nth(1)?;
     // base64url decode without padding.
     let mut value: u32 = 0;
@@ -55,8 +55,24 @@ pub fn access_token_expiry(token: &str) -> Option<u64> {
             decoded.push((value >> bits) as u8);
         }
     }
-    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    claims.get("exp")?.as_u64()
+    serde_json::from_slice(&decoded).ok()
+}
+
+pub fn access_token_expiry(token: &str) -> Option<u64> {
+    jwt_claims(token)?.get("exp")?.as_u64()
+}
+
+/// The `sub` claim (SteamID) of a Steam refresh/access token
+/// JWT. `None` for opaque/malformed tokens. Used to bind a
+/// stored refresh token to the account it was issued to: the
+/// account-name binding alone cannot tell two accounts apart
+/// when a login is renamed/reused, the SteamID can.
+pub fn jwt_subject(token: &str) -> Option<u64> {
+    let claims = jwt_claims(token)?;
+    let sub = claims.get("sub")?;
+    sub.as_u64()
+        .or_else(|| sub.as_str().and_then(|v| v.parse().ok()))
+        .filter(|id| *id != 0)
 }
 
 /// True when the token's JWT expiry has passed (or is within a
@@ -2660,6 +2676,14 @@ mod tests {
         for opaque in ["", "not-a-jwt", "a.!!!.c", "a.e30.c"] {
             assert_eq!(access_token_expiry(opaque), None, "{opaque}");
             assert!(!access_token_expired(opaque, u64::MAX - 120), "{opaque}");
+            // sub claim: string and numeric forms.
+            // {"sub":"76561198000000001"} base64url
+            assert_eq!(
+                jwt_subject("h.eyJzdWIiOiI3NjU2MTE5ODAwMDAwMDAwMSJ9.s"),
+                Some(76561198000000001)
+            );
+            assert_eq!(jwt_subject("not-a-jwt"), None);
+            assert_eq!(jwt_subject(token), Some(1));
         }
     }
 

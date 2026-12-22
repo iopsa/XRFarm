@@ -10,6 +10,7 @@
 
 use crate::api;
 use crate::state::{storage_remove, use_app};
+use crate::ui;
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
@@ -538,6 +539,9 @@ pub fn ConsolePage() -> impl IntoView {
     let search = RwSignal::new(String::new());
     let help_open = RwSignal::new(false);
     let help_search_ref = NodeRef::<leptos::html::Input>::new();
+    let help_root_ref = NodeRef::<leptos::html::Div>::new();
+    let help_inerted =
+        StoredValue::new_local(Vec::<(web_sys::HtmlElement, bool)>::new());
     let busy_count = RwSignal::new(0usize);
     let queue: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<String>>> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
@@ -935,11 +939,29 @@ pub fn ConsolePage() -> impl IntoView {
             .collect::<Vec<_>>()
     });
 
-    // Opening Help focuses its search box.
+    // Opening Help focuses its search box and makes the rest of
+    // the page inert (it declares aria-modal, so background
+    // focus/clicks must actually be blocked); closing restores.
     Effect::new(move |_| {
         if help_open.get() {
+            if let Some(root) = help_root_ref.get() {
+                help_inerted.set_value(ui::inert_outside(&root));
+            }
             if let Some(element) = help_search_ref.get() {
                 let _ = element.focus();
+            }
+        } else if let Some(changed) =
+            help_inerted.try_update_value(|list| std::mem::take(list))
+        {
+            for (element, was_inert) in changed {
+                element.set_inert(was_inert);
+            }
+        }
+    });
+    on_cleanup(move || {
+        if let Some(changed) = help_inerted.try_update_value(|list| std::mem::take(list)) {
+            for (element, was_inert) in changed {
+                element.set_inert(was_inert);
             }
         }
     });
@@ -1129,13 +1151,52 @@ pub fn ConsolePage() -> impl IntoView {
                     </div>
 
                     {move || help_open.get().then(|| view! {
-                        <div class="cmd-help__backdrop"
-                            on:click=move |_| help_open.set(false)>
+                        <div class="cmd-help__backdrop" node_ref=help_root_ref
+                            on:click=move |_| {
+                                help_open.set(false);
+                                if let Some(element) = input_ref.get() {
+                                    let _ = element.focus();
+                                }
+                            }>
                             <aside class="cmd-help" role="dialog" aria-modal="true"
                                 aria-label="Command help"
                                 on:click=move |ev| ev.stop_propagation()
                                 on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                    if ev.key() == "Escape" {
+                                    if ev.key() == "Tab" {
+                                        // Focus trap: wrap inside
+                                        // the drawer.
+                                        if let Some(root) = help_root_ref.get() {
+                                            let focusable =
+                                                ui::focusable_elements(&root);
+                                            if !focusable.is_empty() {
+                                                let active = web_sys::window()
+                                                    .and_then(|w| w.document())
+                                                    .and_then(|d| d.active_element());
+                                                let pos = active.and_then(|active| {
+                                                    focusable.iter().position(|el| {
+                                                        web_sys::Element::from(
+                                                            el.clone(),
+                                                        ) == active
+                                                    })
+                                                });
+                                                let next = match (pos, ev.shift_key()) {
+                                                    (Some(0), true) | (None, true) => {
+                                                        focusable.len() - 1
+                                                    }
+                                                    (Some(i), false)
+                                                        if i + 1 < focusable.len() =>
+                                                    {
+                                                        i + 1
+                                                    }
+                                                    (Some(_), false) => 0,
+                                                    (Some(i), true) => i - 1,
+                                                    (None, false) => 0,
+                                                };
+                                                ev.prevent_default();
+                                                let _ = focusable[next].focus();
+                                            }
+                                        }
+                                    } else if ev.key() == "Escape" {
                                         ev.prevent_default();
                                         help_open.set(false);
                                         if let Some(element) = input_ref.get() {
