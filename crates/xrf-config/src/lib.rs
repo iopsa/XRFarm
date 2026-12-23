@@ -1,34 +1,34 @@
-//! ASF-compatible configuration and databases.
+//! Configuration and databases.
 //!
-//! Contract (see docs/architecture.md): the JSON shapes are ASF's, field for field.
-//! Unknown fields are preserved in `extra` so a config written by ASF survives
-//! a round-trip through this crate, and every known field is optional with the
-//! same default ASF uses, so old configs keep loading.
+//! Contract (see docs/architecture.md): the JSON shapes are the
+//! established config format, field for field. Unknown fields are
+//! preserved in `extra` so a config written by another version
+//! survives a round-trip through this crate, and every known field
+//! is optional with its established default, so old configs keep
+//! loading.
 //!
-//! Field lists, JSON names, types and defaults are taken directly from ASF's
-//! `Storage/GlobalConfig.cs` and `Steam/Storage/BotConfig.cs`; the database
-//! types in [`database`] come from `Storage/GlobalDatabase.cs`,
-//! `Steam/Storage/BotDatabase.cs` and their base `Storage/GenericDatabase.cs`.
-//!
-//! Representation choices, mirroring how System.Text.Json sees ASF's types:
-//! - ASF enums serialize as numbers, so enum-typed fields are plain integer
-//!   aliases here (see the `e_*` constant modules for the named values). This
-//!   also means a value written by a newer ASF never fails to parse.
-//! - `Guid` and `DateTime` fields are carried as their JSON string forms
-//!   (ASF's `GuidJsonConverter` writes a plain string; STJ writes DateTime as
-//!   ISO 8601), so no extra dependencies are needed.
-//! - ASF sets serialize as JSON arrays → `BTreeSet`; ASF dictionaries with
-//!   integer keys serialize with string keys → `BTreeMap` (serde_json maps
-//!   integer keys to/from strings exactly like STJ).
-//! - ASF omits fields equal to their default when *saving* (its
-//!   `ShouldSerialize*` methods); this crate always writes the full shape.
-//!   ASF reads missing and default-valued fields identically, so files stay
-//!   interchangeable in both directions.
+//! Representation choices, mirroring how System.Text.Json sees the
+//! original types:
+//! - Enums serialize as numbers, so enum-typed fields are plain
+//!   integer aliases here (see the `e_*` constant modules for the
+//!   named values). This also means a value written by a newer
+//!   version never fails to parse.
+//! - `Guid` and `DateTime` fields are carried as their JSON string
+//!   forms (the `Guid` converter writes a plain string; STJ writes
+//!   DateTime as ISO 8601), so no extra dependencies are needed.
+//! - Sets serialize as JSON arrays → `BTreeSet`; dictionaries with
+//!   integer keys serialize with string keys → `BTreeMap`
+//!   (serde_json maps integer keys to/from strings exactly like
+//!   STJ).
+//! - Fields equal to their default may be omitted when *saving*
+//!   elsewhere (the `ShouldSerialize*` methods); this crate always
+//!   writes the full shape. Missing and default-valued fields read
+//!   identically, so files stay interchangeable in both directions.
 //!
 //! Deliberately not modelled (see the crate report / module docs):
-//! ASF's computed `WebProxy` object (the JSON field `WebProxy` is the proxy
-//! *text*, modelled as `web_proxy_text`) and ASF's internal `Is*Set`/`Saving`
-//! bookkeeping flags, which never appear in JSON.
+//! the computed `WebProxy` object (the JSON field `WebProxy` is the
+//! proxy *text*, modelled as `web_proxy_text`) and the internal
+//! `Is*Set`/`Saving` bookkeeping flags, which never appear in JSON.
 
 pub mod crypto;
 pub mod database;
@@ -309,13 +309,12 @@ pub fn tighten_config_permissions(dir: &std::path::Path) -> TightenReport {
 }
 
 // ---------------------------------------------------------------------------
-// Enum value tables (ASF serializes enums as numbers).
-// ASF's own enums are copied from its source; the SteamKit2 ones
+// Enum value tables (enums serialize as numbers). The SteamKit2 ones
 // (ProtocolTypes, EPersonaState, EPersonaStateFlag, EGamingDeviceType,
-// EUIMode) were read off the SteamKit2 4.0.0-beta.2 assembly ASF references.
+// EUIMode) were read off the SteamKit2 4.0.0-beta.2 assembly.
 // ---------------------------------------------------------------------------
 
-/// ASF `Helpers/EHashingMethod : byte` — `GlobalConfig.IPCPasswordFormat`.
+/// `EHashingMethod : byte` — `GlobalConfig.IPCPasswordFormat`.
 pub type EHashingMethod = u8;
 pub mod e_hashing_method {
     pub const PLAIN_TEXT: super::EHashingMethod = 0;
@@ -323,7 +322,7 @@ pub mod e_hashing_method {
     pub const PBKDF2: super::EHashingMethod = 2;
 }
 
-/// ASF `Helpers/ECryptoMethod : byte` — `BotConfig.PasswordFormat`.
+/// `ECryptoMethod : byte` — `BotConfig.PasswordFormat`.
 pub type ECryptoMethod = u8;
 pub mod e_crypto_method {
     pub const PLAIN_TEXT: super::ECryptoMethod = 0;
@@ -333,21 +332,21 @@ pub mod e_crypto_method {
     pub const FILE: super::ECryptoMethod = 4;
 }
 
-/// ASF `Storage/EOptimizationMode : byte` — `GlobalConfig.OptimizationMode`.
+/// `EOptimizationMode : byte` — `GlobalConfig.OptimizationMode`.
 pub type EOptimizationMode = u8;
 pub mod e_optimization_mode {
     pub const MAX_PERFORMANCE: super::EOptimizationMode = 0;
     pub const MIN_MEMORY_USAGE: super::EOptimizationMode = 1;
 }
 
-/// ASF `Storage/EPluginsUpdateMode : byte` — `GlobalConfig.PluginsUpdateMode`.
+/// `EPluginsUpdateMode : byte` — `GlobalConfig.PluginsUpdateMode`.
 pub type EPluginsUpdateMode = u8;
 pub mod e_plugins_update_mode {
     pub const WHITELIST: super::EPluginsUpdateMode = 0;
     pub const BLACKLIST: super::EPluginsUpdateMode = 1;
 }
 
-/// ASF `Storage/EUpdateChannel : byte` — `GlobalConfig.UpdateChannel`.
+/// `EUpdateChannel : byte` — `GlobalConfig.UpdateChannel`.
 pub type EUpdateChannel = u8;
 pub mod e_update_channel {
     pub const NONE: super::EUpdateChannel = 0;
@@ -364,7 +363,7 @@ pub mod protocol_types {
     pub const ALL: super::ProtocolTypes = 7;
 }
 
-/// ASF `Steam/Data/EAssetType : byte` — the `*Types` sets in `BotConfig`.
+/// `EAssetType : byte` — the `*Types` sets in `BotConfig`.
 pub type EAssetType = u8;
 pub mod e_asset_type {
     pub const UNKNOWN: super::EAssetType = 0;
@@ -386,7 +385,7 @@ pub mod e_asset_type {
     pub const STARTUP_VIDEO: super::EAssetType = 16;
 }
 
-/// ASF `Steam/Storage/EBotAccess : byte` — values of `BotConfig.SteamUserPermissions`.
+/// `EBotAccess : byte` — values of `BotConfig.SteamUserPermissions`.
 pub type EBotAccess = u8;
 pub mod e_bot_access {
     pub const NONE: super::EBotAccess = 0;
@@ -395,7 +394,7 @@ pub mod e_bot_access {
     pub const MASTER: super::EBotAccess = 3;
 }
 
-/// ASF `Steam/EBotUserAccess : byte` — the *effective* access ladder
+/// `EBotUserAccess : byte` — the *effective* access ladder
 /// `Bot.GetAccess` returns (note the spaced values; Owner sits above
 /// the Master a config can grant).
 pub type EBotUserAccess = u8;
@@ -407,7 +406,7 @@ pub mod e_bot_user_access {
     pub const OWNER: super::EBotUserAccess = 255;
 }
 
-/// ASF `Steam/Storage/EBotBehaviour : byte` (flags) — `BotConfig.BotBehaviour`.
+/// `EBotBehaviour : byte` (flags) — `BotConfig.BotBehaviour`.
 pub type EBotBehaviour = u8;
 pub mod e_bot_behaviour {
     pub const NONE: super::EBotBehaviour = 0;
@@ -421,7 +420,7 @@ pub mod e_bot_behaviour {
     pub const ALL: super::EBotBehaviour = 127;
 }
 
-/// ASF `Steam/Storage/EFarmingOrder : byte` — items of `BotConfig.FarmingOrders`.
+/// `EFarmingOrder : byte` — items of `BotConfig.FarmingOrders`.
 pub type EFarmingOrder = u8;
 pub mod e_farming_order {
     pub const UNORDERED: super::EFarmingOrder = 0;
@@ -442,7 +441,7 @@ pub mod e_farming_order {
     pub const MARKETABLE_DESCENDING: super::EFarmingOrder = 15;
 }
 
-/// ASF `Steam/Storage/EFarmingPreferences : ushort` (flags) — `BotConfig.FarmingPreferences`.
+/// `EFarmingPreferences : ushort` (flags) — `BotConfig.FarmingPreferences`.
 pub type EFarmingPreferences = u16;
 pub mod e_farming_preferences {
     pub const NONE: super::EFarmingPreferences = 0;
@@ -457,7 +456,7 @@ pub mod e_farming_preferences {
 }
 
 /// SteamKit2 `EGamingDeviceType : int` — `BotConfig.GamingDeviceType`.
-/// (Only the values ASF can reference by name are listed.)
+/// (Only the values referenceable by name are listed.)
 pub type EGamingDeviceType = i32;
 pub mod e_gaming_device_type {
     pub const UNKNOWN: super::EGamingDeviceType = 0;
@@ -492,7 +491,7 @@ pub mod e_persona_state_flag {
     pub const LAUNCH_TYPE_COMPAT_TOOL: super::EPersonaStateFlag = 8192;
 }
 
-/// ASF `Steam/Storage/ERedeemingPreferences : byte` (flags) — `BotConfig.RedeemingPreferences`.
+/// `ERedeemingPreferences : byte` (flags) — `BotConfig.RedeemingPreferences`.
 pub type ERedeemingPreferences = u8;
 pub mod e_redeeming_preferences {
     pub const NONE: super::ERedeemingPreferences = 0;
@@ -503,7 +502,7 @@ pub mod e_redeeming_preferences {
     pub const ALL: super::ERedeemingPreferences = 15;
 }
 
-/// ASF `Steam/Storage/ERemoteCommunication : byte` (flags) — `BotConfig.RemoteCommunication`.
+/// `ERemoteCommunication : byte` (flags) — `BotConfig.RemoteCommunication`.
 pub type ERemoteCommunication = u8;
 pub mod e_remote_communication {
     pub const NONE: super::ERemoteCommunication = 0;
@@ -512,7 +511,7 @@ pub mod e_remote_communication {
     pub const ALL: super::ERemoteCommunication = 3;
 }
 
-/// ASF `Steam/Storage/ETradingPreferences : byte` (flags) — `BotConfig.TradingPreferences`.
+/// `ETradingPreferences : byte` (flags) — `BotConfig.TradingPreferences`.
 pub type ETradingPreferences = u8;
 pub mod e_trading_preferences {
     pub const NONE: super::ETradingPreferences = 0;
@@ -539,11 +538,12 @@ pub mod e_ui_mode {
 }
 
 // ---------------------------------------------------------------------------
-// GlobalConfig — `config/ASF.json` in ASF (`Storage/GlobalConfig.cs`).
+// GlobalConfig — `config/XRF.json`.
 // ---------------------------------------------------------------------------
 
-/// ASF's `GlobalConfig`. Field order and defaults follow ASF's source;
-/// `Default` is ASF's default config, not Rust's zero value.
+/// The global config. Field order and defaults follow the
+/// established format; `Default` is the default config, not
+/// Rust's zero value.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GlobalConfig {
@@ -581,7 +581,7 @@ pub struct GlobalConfig {
     pub idle_farming_period: u8,
     #[serde(rename = "InventoryLimiterDelay")]
     pub inventory_limiter_delay: u8,
-    /// ASF `Guid?` — kept as its JSON string form (see module docs).
+    /// `Guid?` — kept as its JSON string form (see module docs).
     #[serde(rename = "LicenseID")]
     pub license_id: Option<String>,
     #[serde(rename = "LoginLimiterDelay")]
@@ -612,16 +612,16 @@ pub struct GlobalConfig {
     pub update_period: u8,
     #[serde(rename = "WebLimiterDelay")]
     pub web_limiter_delay: u16,
-    /// ASF serializes its proxy text under the JSON name `WebProxy`.
+    /// The proxy text is serialized under the JSON name `WebProxy`.
     #[serde(rename = "WebProxy")]
     pub web_proxy_text: Option<String>,
     #[serde(rename = "WebProxyUsername")]
     pub web_proxy_username: Option<String>,
     #[serde(rename = "WebProxyPassword")]
     pub web_proxy_password: Option<String>,
-    /// ASF's private `s_SteamOwnerID` compatibility string: parsed on load
-    /// (it sets `SteamOwnerID` in ASF) but never written by this crate,
-    /// exactly as ASF never writes it when saving.
+    /// The private `s_SteamOwnerID` compatibility string: parsed on
+    /// load (it sets `SteamOwnerID`) but never written by this crate,
+    /// exactly as it is never written when saving elsewhere.
     #[serde(rename = "s_SteamOwnerID", default, skip_serializing)]
     pub s_steam_owner_id: Option<String>,
     #[serde(flatten)]
@@ -651,7 +651,7 @@ impl Default for GlobalConfig {
             license_id: None,
             login_limiter_delay: 10,
             max_farming_time: 10,
-            max_trade_hold_duration: 15, // ASF: Trading.MaxTradeHoldDuration
+            max_trade_hold_duration: 15, // Trading.MaxTradeHoldDuration
             min_farming_delay_after_block: 60,
             optimization_mode: e_optimization_mode::MAX_PERFORMANCE,
             plugins_update_list: BTreeSet::new(),
@@ -685,7 +685,7 @@ impl GlobalConfig {
                 config.ipc_password_format
             )));
         }
-        // ASF's `s_SteamOwnerID` setter assigns SteamOwnerID when present.
+        // The `s_SteamOwnerID` setter assigns SteamOwnerID when present.
         if let Some(text) = config.s_steam_owner_id.take() {
             if let Ok(value) = text.parse::<u64>() {
                 config.steam_owner_id = value;
@@ -698,8 +698,7 @@ impl GlobalConfig {
         serde_json::to_string_pretty(self)
     }
 
-    /// Load from `path`; `Ok(None)` when the file does not exist, mirroring
-    /// ASF's `GlobalConfig.Load` returning null for a missing file.
+    /// Load from `path`; `Ok(None)` when the file does not exist.
     pub fn load(path: &std::path::Path) -> std::io::Result<Option<Self>> {
         match read_string_capped(path, MAX_CONFIG_FILE_BYTES) {
             Ok(text) => Self::from_json(&text)
@@ -719,12 +718,13 @@ impl GlobalConfig {
 }
 
 // ---------------------------------------------------------------------------
-// BotConfig — `config/<bot>.json` in ASF (`Steam/Storage/BotConfig.cs`).
+// BotConfig — `config/<bot>.json`.
 // ---------------------------------------------------------------------------
 
-/// ASF's `BotConfig`. Secrets (passwords, tokens) are carried as opaque
-/// strings here; at rest they must go through the same obfuscation /
-/// file-permission rules as ASF — see docs/architecture.md. Never log them.
+/// A bot config. Secrets (passwords, tokens) are carried as opaque
+/// strings here; at rest they must go through the established
+/// obfuscation / file-permission rules — see docs/architecture.md.
+/// Never log them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BotConfig {
@@ -774,7 +774,7 @@ pub struct BotConfig {
     pub steam_password: Option<String>,
     #[serde(rename = "SteamTradeToken")]
     pub steam_trade_token: Option<String>,
-    /// ASF `Dictionary<ulong, EBotAccess>` — JSON object keys are the
+    /// `Dictionary<ulong, EBotAccess>` — JSON object keys are the
     /// SteamIDs as strings, values the numeric access level.
     #[serde(rename = "SteamUserPermissions")]
     pub steam_user_permissions: BTreeMap<u64, EBotAccess>,
@@ -788,14 +788,14 @@ pub struct BotConfig {
     pub use_login_keys: bool,
     #[serde(rename = "UserInterfaceMode")]
     pub user_interface_mode: EUIMode,
-    /// ASF serializes its proxy text under the JSON name `WebProxy`.
+    /// The proxy text is serialized under the JSON name `WebProxy`.
     #[serde(rename = "WebProxy")]
     pub web_proxy_text: Option<String>,
     #[serde(rename = "WebProxyUsername")]
     pub web_proxy_username: Option<String>,
     #[serde(rename = "WebProxyPassword")]
     pub web_proxy_password: Option<String>,
-    /// ASF's private `s_SteamMasterClanID` compatibility string: parsed on
+    /// The private `s_SteamMasterClanID` compatibility string: parsed on
     /// load, never written (same treatment as `GlobalConfig.s_steam_owner_id`).
     #[serde(rename = "s_SteamMasterClanID", default, skip_serializing)]
     pub s_steam_master_clan_id: Option<String>,
@@ -865,7 +865,7 @@ impl BotConfig {
                 config.password_format
             )));
         }
-        // ASF's `s_SteamMasterClanID` setter assigns SteamMasterClanID.
+        // The `s_SteamMasterClanID` setter assigns SteamMasterClanID.
         if let Some(text) = config.s_steam_master_clan_id.take() {
             if let Ok(value) = text.parse::<u64>() {
                 config.steam_master_clan_id = value;
@@ -878,8 +878,7 @@ impl BotConfig {
         serde_json::to_string_pretty(self)
     }
 
-    /// Load from `path`; `Ok(None)` when the file does not exist, mirroring
-    /// ASF's `BotConfig.Load` returning null for a missing file.
+    /// Load from `path`; `Ok(None)` when the file does not exist.
     pub fn load(path: &std::path::Path) -> std::io::Result<Option<Self>> {
         match read_string_capped(path, MAX_CONFIG_FILE_BYTES) {
             Ok(text) => Self::from_json(&text)
@@ -890,8 +889,26 @@ impl BotConfig {
         }
     }
 
+    /// Save to `path`. A `SteamPassword` still encrypted under the
+    /// legacy default key (see [`crypto`]) is re-encrypted under
+    /// the current key in the written file; the in-memory config
+    /// is unchanged, and an already-migrated value is written
+    /// byte-for-byte as-is, so repeated saves are idempotent. If
+    /// re-encryption is unavailable the stored value is written
+    /// unchanged — it still decrypts through the legacy fallback.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let text = self
+        let migrated = self
+            .steam_password
+            .as_deref()
+            .and_then(|stored| crypto::migrate_encrypted(self.password_format, stored))
+            .map(|replacement| {
+                let mut config = self.clone();
+                config.steam_password = Some(replacement);
+                config
+            });
+        let text = migrated
+            .as_ref()
+            .unwrap_or(self)
             .to_json()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         atomic_write(path, &text)
@@ -1000,7 +1017,7 @@ mod tests {
 
     #[test]
     fn parses_real_xrf_bot_config_shape() {
-        // Shape taken from ASF's documented bot config (placeholder values).
+        // Shape taken from the documented bot config (placeholder values).
         let json = r#"{
             "Enabled": true,
             "SteamLogin": "example_bot",
@@ -1013,7 +1030,7 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(cfg.steam_login.as_deref(), Some("example_bot"));
         assert_eq!(cfg.games_played_while_idle, vec![730, 570]);
-        // Forward compatibility: unknown ASF fields are kept, not dropped.
+        // Forward compatibility: unknown fields are kept, not dropped.
         assert_eq!(cfg.extra.get("SomeFutureXrfField").unwrap(), 42);
         let back = cfg.to_json().unwrap();
         assert!(back.contains("SomeFutureXrfField"));
@@ -1022,11 +1039,11 @@ mod tests {
     #[test]
     fn empty_config_uses_xrf_defaults() {
         let cfg = BotConfig::from_json("{}").unwrap();
-        assert!(!cfg.enabled); // ASF default: a bot is disabled until enabled
+        assert!(!cfg.enabled); // default: a bot is disabled until enabled
     }
 
     #[test]
-    fn bot_config_defaults_match_asf() {
+    fn bot_config_defaults_match_established_format() {
         let cfg = BotConfig::default();
         assert_eq!(cfg.hours_until_card_drops, 3);
         assert_eq!(cfg.trade_check_period, 60);
@@ -1035,7 +1052,7 @@ mod tests {
         assert_eq!(cfg.online_status, e_persona_state::ONLINE);
         assert_eq!(cfg.gaming_device_type, e_gaming_device_type::STANDARD_PC);
         assert_eq!(cfg.user_interface_mode, e_ui_mode::VGUI);
-        // ASF's non-empty set defaults: Lootable/Transferable = BoosterPack,
+        // Non-empty set defaults: Lootable/Transferable = BoosterPack,
         // FoilTradingCard, TradingCard; Matchable = TradingCard only.
         assert_eq!(cfg.lootable_types, BTreeSet::from([1, 3, 5]),);
         assert_eq!(cfg.transferable_types, cfg.lootable_types);
@@ -1046,10 +1063,10 @@ mod tests {
     }
 
     #[test]
-    fn global_config_defaults_match_asf() {
+    fn global_config_defaults_match_established_format() {
         let cfg = GlobalConfig::default();
         assert!(cfg.auto_restart);
-        assert!(cfg.ipc); // ASF defaults IPC on
+        assert!(cfg.ipc); // IPC defaults on
         assert!(!cfg.headless);
         assert!(cfg.filter_bad_bots);
         assert_eq!(cfg.command_prefix.as_deref(), Some("!"));
@@ -1065,7 +1082,7 @@ mod tests {
         assert_eq!(cfg.ipc_password_format, e_hashing_method::PLAIN_TEXT);
     }
 
-    /// A full bot config in the shape ASF writes (placeholder secrets only).
+    /// A full bot config in the established shape (placeholder secrets only).
     const FULL_BOT_JSON: &str = r#"{
         "AcceptGifts": true,
         "BotBehaviour": 7,
@@ -1112,7 +1129,7 @@ mod tests {
             Some(&e_bot_access::MASTER)
         );
         // Round-trip: parse → serialize → parse must be a fixed point, and
-        // the serialized form must carry ASF's exact JSON names.
+        // the serialized form must carry the exact JSON names.
         let text = cfg.to_json().unwrap();
         for name in [
             "\"SteamUserPermissions\"",
@@ -1129,7 +1146,7 @@ mod tests {
 
     #[test]
     fn s_prefixed_ulong_compatibility_fields_are_accepted() {
-        // ASF emits `s_SteamOwnerID`/`s_SteamMasterClanID` string twins in
+        // The `s_SteamOwnerID`/`s_SteamMasterClanID` string twins appear in
         // its non-saving serialization; loading them must set the numbers.
         let global =
             GlobalConfig::from_json(r#"{ "s_SteamOwnerID": "76561197960265728" }"#).unwrap();
@@ -1141,7 +1158,7 @@ mod tests {
         assert!(!global.to_json().unwrap().contains("s_SteamOwnerID"));
     }
 
-    /// A global config in the shape ASF writes (placeholder values only).
+    /// A global config in the established shape (placeholder values only).
     const FULL_GLOBAL_JSON: &str = r#"{
         "AutoRestart": false,
         "Blacklist": [730, 570],
@@ -1198,7 +1215,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("example_bot.json");
 
-        // Missing file → None, like ASF's Load.
+        // Missing file → None.
         assert!(BotConfig::load(&path).unwrap().is_none());
 
         let mut cfg = BotConfig::default();
@@ -1208,6 +1225,64 @@ mod tests {
 
         let loaded = BotConfig::load(&path).unwrap().unwrap();
         assert_eq!(loaded, cfg);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bot_config_save_migrates_legacy_encrypted_password() {
+        // A bot config written before the default-key rename: the
+        // SteamPassword is AES ciphertext under the legacy key
+        // (fixed-IV vector for the test password, see crypto tests).
+        const LEGACY_CIPHERTEXT: &str = "ee92dkQz+BjfUfPPHMXqrzLZeW9V0ClffMlqoYU/wNzG7B3vNfbGOujI9J8n5jWOdRp0+GmgdN9ZXhKthgY2NMNOUu1MjUOYXMolrRD+MtSIOt2DMRD6UhOMLnY3cwun";
+        const PLAIN: &str = "a2o41PuPdZNDLw9AT6dZt5pLVC23MN9O7NfKI4a0MWJgWWIAVGt3naYiIA0BhPel";
+        let dir = std::env::temp_dir().join(format!(
+            "xrf-config-migrate-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy_bot.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{ "Enabled": true, "PasswordFormat": 1, "SteamLogin": "legacy_bot", "SteamPassword": "{LEGACY_CIPHERTEXT}" }}"#
+            ),
+        )
+        .unwrap();
+
+        // Load keeps the stored form; it decrypts through the
+        // legacy fallback.
+        let cfg = BotConfig::load(&path).unwrap().unwrap();
+        assert_eq!(cfg.steam_password.as_deref(), Some(LEGACY_CIPHERTEXT));
+        assert_eq!(
+            crypto::decrypt(cfg.password_format, LEGACY_CIPHERTEXT).as_deref(),
+            Some(PLAIN)
+        );
+
+        // Save migrates the written file to the new key without
+        // changing the in-memory config or the plaintext.
+        cfg.save(&path).unwrap();
+        assert_eq!(cfg.steam_password.as_deref(), Some(LEGACY_CIPHERTEXT));
+        let migrated = BotConfig::load(&path).unwrap().unwrap();
+        let stored = migrated.steam_password.as_deref().unwrap();
+        assert_ne!(stored, LEGACY_CIPHERTEXT);
+        assert_eq!(
+            crypto::decrypt(migrated.password_format, stored).as_deref(),
+            Some(PLAIN)
+        );
+        assert_eq!(
+            crypto::migrate_encrypted(migrated.password_format, stored),
+            None
+        );
+
+        // Idempotent: saving the migrated config again writes the
+        // exact same bytes (no re-encryption churn).
+        let first = std::fs::read(&path).unwrap();
+        migrated.save(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

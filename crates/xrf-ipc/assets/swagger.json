@@ -1,16 +1,16 @@
 {
   "openapi": "3.2.0",
   "info": {
-    "title": "XinuRustyFarm API",
+    "title": "XRFarm API",
     "contact": {
-      "name": "JustArchiNET/ArchiSteamFarm",
-      "url": "https://github.com/JustArchiNET/ArchiSteamFarm"
+      "name": "iopsa/XRFarm",
+      "url": "https://github.com/iopsa/XRFarm"
     },
     "license": {
-      "name": "Apache 2.0",
-      "url": "https://www.apache.org/licenses/LICENSE-2.0"
+      "name": "MIT",
+      "url": "https://opensource.org/licenses/MIT"
     },
-    "version": "7.0.1.1"
+    "version": "0.3.1"
   },
   "servers": [
     {
@@ -23,7 +23,7 @@
         "tags": [
           "XRF"
         ],
-        "summary": "Encrypts data with ASF encryption mechanisms using provided details.",
+        "summary": "Encrypts data with XRFarm encryption mechanisms using provided details.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -110,7 +110,7 @@
         "tags": [
           "XRF"
         ],
-        "summary": "Fetches common info related to ASF as a whole",
+        "summary": "Fetches common info related to XRFarm as a whole",
         "responses": {
           "200": {
             "description": "OK",
@@ -175,7 +175,7 @@
         "tags": [
           "XRF"
         ],
-        "summary": "Updates ASF's global config",
+        "summary": "Updates XRFarm's global config",
         "requestBody": {
           "content": {
             "application/json": {
@@ -262,7 +262,7 @@
         "tags": [
           "XRF"
         ],
-        "summary": "Hashes data with ASF hashing mechanisms using provided details",
+        "summary": "Hashes data with XRFarm hashing mechanisms using provided details",
         "requestBody": {
           "content": {
             "application/json": {
@@ -349,7 +349,7 @@
         "tags": [
           "XRF"
         ],
-        "summary": "Makes ASF shutdown itself",
+        "summary": "Makes XRFarm shutdown itself",
         "responses": {
           "200": {
             "description": "OK",
@@ -416,7 +416,7 @@
         "tags": [
           "XRF"
         ],
-        "summary": "Makes ASF restart itself",
+        "summary": "Makes XRFarm restart itself",
         "responses": {
           "200": {
             "description": "OK",
@@ -483,7 +483,7 @@
         "tags": [
           "XRF"
         ],
-        "summary": "Makes ASF update itself",
+        "summary": "Makes XRFarm update itself",
         "requestBody": {
           "content": {
             "application/json": {
@@ -575,7 +575,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -673,7 +673,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -749,7 +749,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -825,7 +825,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -923,7 +923,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1061,7 +1061,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1137,7 +1137,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1213,7 +1213,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1311,7 +1311,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1409,7 +1409,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1520,7 +1520,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1598,7 +1598,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1696,7 +1696,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1791,12 +1791,12 @@
           "Bot"
         ],
         "summary": "Redeems cd-keys on given bot",
-        "description": "Response contains a map that maps each provided cd-key to its redeem result. Redeem result can be a null value, this means that ASF didn't even attempt to send a request (e.g. because of bot not being connected to Steam network)",
+        "description": "Response contains a map that maps each provided cd-key to its redeem result. Redeem result can be a null value, this means that XRFarm didn't even attempt to send a request (e.g. because of bot not being connected to Steam network)",
         "parameters": [
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1894,7 +1894,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -1992,7 +1992,7 @@
           {
             "name": "botName",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -2090,7 +2090,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -2168,7 +2168,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -2246,7 +2246,7 @@
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -2320,7 +2320,7 @@
           "Command"
         ],
         "summary": "Executes a command",
-        "description": "This API endpoint is supposed to be entirely replaced by ASF actions available under /Api/XRF/{action} and /Api/Bot/{bot}/{action}. You should use \"given bot\" commands when executing this endpoint, omitting targets of the command will cause the command to be executed on DefaultBot",
+        "description": "This API endpoint is supposed to be entirely replaced by XRFarm actions available under /Api/XRF/{action} and /Api/Bot/{bot}/{action}. You should use \"given bot\" commands when executing this endpoint, omitting targets of the command will cause the command to be executed on DefaultBot",
         "requestBody": {
           "content": {
             "application/json": {
@@ -2402,331 +2402,6 @@
         ]
       }
     },
-    "/Api/WWW/GitHub/Release": {
-      "get": {
-        "tags": [
-          "GitHub"
-        ],
-        "summary": "Fetches the most recent GitHub release of ASF project",
-        "description": "This is internal API being utilizied by our panel. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime",
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfGitHubReleaseResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad Request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Forbidden",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal Server Error",
-            "content": {
-              "application/json": { }
-            }
-          },
-          "503": {
-            "description": "Service Unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "IPCPassword": [ ]
-          }
-        ]
-      }
-    },
-    "/Api/WWW/GitHub/Release/{version}": {
-      "get": {
-        "tags": [
-          "GitHub"
-        ],
-        "summary": "Fetches specific GitHub release of ASF project. Use \"latest\" for latest stable release",
-        "description": "This is internal API being utilizied by our panel. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime",
-        "parameters": [
-          {
-            "name": "version",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfGitHubReleaseResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad Request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Forbidden",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal Server Error",
-            "content": {
-              "application/json": { }
-            }
-          },
-          "503": {
-            "description": "Service Unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "IPCPassword": [ ]
-          }
-        ]
-      }
-    },
-    "/Api/WWW/GitHub/Wiki/History/{page}": {
-      "get": {
-        "tags": [
-          "GitHub"
-        ],
-        "summary": "Fetches history of specific GitHub page from ASF project",
-        "description": "This is internal API being utilizied by our panel. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime",
-        "parameters": [
-          {
-            "name": "page",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfstring"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad Request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Forbidden",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal Server Error",
-            "content": {
-              "application/json": { }
-            }
-          },
-          "503": {
-            "description": "Service Unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "IPCPassword": [ ]
-          }
-        ]
-      }
-    },
-    "/Api/WWW/GitHub/Wiki/Page/{page}": {
-      "get": {
-        "tags": [
-          "GitHub"
-        ],
-        "summary": "Fetches specific GitHub page of ASF project",
-        "description": "This is internal API being utilizied by our panel. You should not depend on existence of any /Api/WWW endpoints as they can disappear and change anytime. Specifying revision is optional - when not specified, will fetch latest available. If specified revision is invalid, GitHub will automatically fetch the latest revision as well",
-        "parameters": [
-          {
-            "name": "page",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "revision",
-            "in": "query",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfstring"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad Request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Forbidden",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponseOfStatusCodeResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal Server Error",
-            "content": {
-              "application/json": { }
-            }
-          },
-          "503": {
-            "description": "Service Unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenericResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "IPCPassword": [ ]
-          }
-        ]
-      }
-    },
     "/HealthCheck": {
       "get": {
         "tags": [
@@ -2763,7 +2438,7 @@
         "tags": [
           "IPCBans"
         ],
-        "summary": "Clears the list of all IP addresses currently blocked by ASFs IPC module",
+        "summary": "Clears the list of all IP addresses currently blocked by XRFarm's IPC module",
         "responses": {
           "200": {
             "description": "OK",
@@ -2828,7 +2503,7 @@
         "tags": [
           "IPCBans"
         ],
-        "summary": "Gets all IP addresses currently blocked by ASFs IPC module",
+        "summary": "Gets all IP addresses currently blocked by XRFarm's IPC module",
         "responses": {
           "200": {
             "description": "OK",
@@ -2895,7 +2570,7 @@
         "tags": [
           "IPCBans"
         ],
-        "summary": "Removes an IP address from the list of addresses currently blocked by ASFs IPC module",
+        "summary": "Removes an IP address from the list of addresses currently blocked by XRFarm's IPC module",
         "parameters": [
           {
             "name": "ipAddress",
@@ -2972,7 +2647,7 @@
         "tags": [
           "NLog"
         ],
-        "summary": "Fetches ASF log file",
+        "summary": "Fetches XRFarm log file",
         "description": "This works on assumption that the log file is in fact generated, as user could disable it through custom configuration",
         "parameters": [
           {
@@ -3159,7 +2834,7 @@
         "tags": [
           "Plugins"
         ],
-        "summary": "Makes ASF update selected plugins",
+        "summary": "Makes XRFarm update selected plugins",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3246,7 +2921,7 @@
         "tags": [
           "Storage"
         ],
-        "summary": "Deletes entry under specified key from ASF's persistent KeyValue JSON storage",
+        "summary": "Deletes entry under specified key from XRFarm's persistent KeyValue JSON storage",
         "parameters": [
           {
             "name": "key",
@@ -3321,7 +2996,7 @@
         "tags": [
           "Storage"
         ],
-        "summary": "Loads entry under specified key from ASF's persistent KeyValue JSON storage",
+        "summary": "Loads entry under specified key from XRFarm's persistent KeyValue JSON storage",
         "parameters": [
           {
             "name": "key",
@@ -3396,7 +3071,7 @@
         "tags": [
           "Storage"
         ],
-        "summary": "Saves entry under specified key in ASF's persistent KeyValue JSON storage",
+        "summary": "Saves entry under specified key in XRFarm's persistent KeyValue JSON storage",
         "parameters": [
           {
             "name": "key",
@@ -3565,12 +3240,12 @@
         "tags": [
           "TwoFactorAuthentication"
         ],
-        "summary": "Fetches pending 2FA confirmations of given bots, requires ASF 2FA module to be active on them",
+        "summary": "Fetches pending 2FA confirmations of given bots, requires XRFarm 2FA module to be active on them",
         "parameters": [
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -3641,12 +3316,12 @@
         "tags": [
           "TwoFactorAuthentication"
         ],
-        "summary": "Handles 2FA confirmations of given bots, requires ASF 2FA module to be active on them",
+        "summary": "Handles 2FA confirmations of given bots, requires XRFarm 2FA module to be active on them",
         "parameters": [
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -3739,12 +3414,12 @@
         "tags": [
           "TwoFactorAuthentication"
         ],
-        "summary": "Deletes the MobileAuthenticator of given bots if an ASF 2FA module is active on them",
+        "summary": "Deletes the MobileAuthenticator of given bots if an XRFarm 2FA module is active on them",
         "parameters": [
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -3815,12 +3490,12 @@
         "tags": [
           "TwoFactorAuthentication"
         ],
-        "summary": "Imports a MobileAuthenticator into the ASF 2FA module of a given bot",
+        "summary": "Imports a MobileAuthenticator into the XRFarm 2FA module of a given bot",
         "parameters": [
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -3913,12 +3588,12 @@
         "tags": [
           "TwoFactorAuthentication"
         ],
-        "summary": "Fetches 2FA tokens of given bots, requires ASF 2FA module to be active on them",
+        "summary": "Fetches 2FA tokens of given bots, requires XRFarm 2FA module to be active on them",
         "parameters": [
           {
             "name": "botNames",
             "in": "path",
-            "description": "Plural argument accepting one or many bots, acts the same as [Bots] parameter in the commands - https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Commands#bots-argument",
+            "description": "Plural argument accepting one or many bots, acts the same as the [Bots] parameter in the commands",
             "required": true,
             "schema": {
               "type": "string"
@@ -4069,7 +3744,7 @@
         "tags": [
           "NLog"
         ],
-        "summary": "Fetches ASF log in realtime",
+        "summary": "Fetches XRFarm log in realtime",
         "description": "This API endpoint requires a websocket connection",
         "responses": {
           "101": {
@@ -4093,7 +3768,7 @@
           "tags": [
             "NLog"
           ],
-          "summary": "Fetches ASF log in realtime",
+          "summary": "Fetches XRFarm log in realtime",
           "description": "This API endpoint requires a websocket connection",
           "responses": {
             "101": {
@@ -4916,7 +4591,7 @@
                 "default": "0"
               }
             },
-            "description": "ASF's global config structure",
+            "description": "XRFarm's global config structure",
             "default": {
               "WebProxy": null,
               "AutoRestart": true,
@@ -4969,11 +4644,11 @@
         "properties": {
           "BuildVariant": {
             "type": "string",
-            "description": "ASF's build variant"
+            "description": "XRFarm's build variant"
           },
           "CanUpdate": {
             "type": "boolean",
-            "description": "A value specifying whether this variant of ASF is capable of auto-update"
+            "description": "A value specifying whether this variant of XRFarm is capable of auto-update"
           },
           "GlobalConfig": {
             "type": "object",
@@ -5275,7 +4950,7 @@
                 "default": "0"
               }
             },
-            "description": "Currently loaded ASF's global config"
+            "description": "Currently loaded XRFarm's global config"
           },
           "MemoryUsage": {
             "pattern": "^-?(?:0|[1-9]\\d*)$",
@@ -5293,12 +4968,12 @@
           },
           "Service": {
             "type": "boolean",
-            "description": "Boolean value specifying whether ASF has been started with a --service parameter"
+            "description": "Boolean value specifying whether XRFarm has been started with a --service parameter"
           },
           "Version": {
             "pattern": "^\\d+(\\.\\d+){1,3}$",
             "type": "string",
-            "description": "ASF version of currently running binary"
+            "description": "XRFarm version of currently running binary"
           }
         }
       },
@@ -6714,7 +6389,7 @@
         "properties": {
           "NewName": {
             "type": "string",
-            "description": "Specifies the new name for the bot. The new name can't be ASF, neither the one used by any existing bot",
+            "description": "Specifies the new name for the bot. The new name can't be XRF, neither the one used by any existing bot",
             "default": ""
           }
         }
@@ -7033,7 +6708,7 @@
                 "default": "0"
               }
             },
-            "description": "ASF's bot config structure",
+            "description": "XRFarm's bot config structure",
             "default": {
               "WebProxy": null,
               "AcceptGifts": false,
@@ -7599,7 +7274,7 @@
         "properties": {
           "Command": {
             "type": "string",
-            "description": "Specifies the command that will be executed by ASF",
+            "description": "Specifies the command that will be executed by XRFarm",
             "default": ""
           }
         }
@@ -8225,38 +7900,6 @@
               {
                 "description": "The actual result of the request, if available. The type of the result depends on the API endpoint that you've called",
                 "$ref": "#/components/schemas/XRFResponse"
-              }
-            ]
-          },
-          "Message": {
-            "type": [
-              "null",
-              "string"
-            ],
-            "description": "A message that describes what happened with the request, if available. This property will provide exact reason for majority of expected failures",
-            "default": null
-          },
-          "Success": {
-            "type": "boolean",
-            "description": "Boolean type that specifies if the request has succeeded",
-            "default": false
-          }
-        }
-      },
-      "GenericResponseOfGitHubReleaseResponse": {
-        "required": [
-          "Success"
-        ],
-        "type": "object",
-        "properties": {
-          "Result": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "description": "The actual result of the request, if available. The type of the result depends on the API endpoint that you've called",
-                "$ref": "#/components/schemas/GitHubReleaseResponse"
               }
             ]
           },
@@ -9261,34 +8904,6 @@
           }
         }
       },
-      "GitHubReleaseResponse": {
-        "required": [
-          "ChangelogHTML",
-          "ReleasedAt",
-          "Stable",
-          "Version"
-        ],
-        "type": "object",
-        "properties": {
-          "ChangelogHTML": {
-            "type": "string",
-            "description": "Changelog of the release rendered in HTML"
-          },
-          "ReleasedAt": {
-            "type": "string",
-            "description": "Date of the release",
-            "format": "date-time"
-          },
-          "Stable": {
-            "type": "boolean",
-            "description": "Boolean value that specifies whether the build is stable or not (pre-release)"
-          },
-          "Version": {
-            "type": "string",
-            "description": "Version of the release"
-          }
-        }
-      },
       "HealthCheckResponse": {
         "required": [
           "Status"
@@ -9553,7 +9168,7 @@
           },
           "Forced": {
             "type": "boolean",
-            "description": "Forced update. This allows ASF to potentially downgrade to previous version available on selected Channel, which isn't permitted normally",
+            "description": "Forced update. This allows XRFarm to potentially downgrade to previous version available on selected Channel, which isn't permitted normally",
             "default": false
           },
           "Plugins": {
@@ -9579,7 +9194,7 @@
         "properties": {
           "Permanent": {
             "type": "boolean",
-            "description": "Value indicating whether the status is permanent. If yes, retrying the request with exactly the same payload doesn't make sense due to a permanent problem (e.g. ASF misconfiguration)"
+            "description": "Value indicating whether the status is permanent. If yes, retrying the request with exactly the same payload doesn't make sense due to a permanent problem (e.g. XRFarm misconfiguration)"
           },
           "StatusCode": {
             "enum": [
@@ -9792,7 +9407,7 @@
           },
           "WaitIfNeeded": {
             "type": "boolean",
-            "description": "Specifies whether we should wait for the confirmations to arrive, in case they're not available immediately. This option makes sense only if AcceptedCreatorIDs is specified as well, and in this case ASF will add a few more tries if needed to ensure that all specified IDs are handled. Useful if confirmations are generated with a delay on Steam network side, which happens fairly often",
+            "description": "Specifies whether we should wait for the confirmations to arrive, in case they're not available immediately. This option makes sense only if AcceptedCreatorIDs is specified as well, and in this case XRFarm will add a few more tries if needed to ensure that all specified IDs are handled. Useful if confirmations are generated with a delay on Steam network side, which happens fairly often",
             "default": false
           }
         }
@@ -9870,7 +9485,7 @@
           },
           "Forced": {
             "type": "boolean",
-            "description": "Forced update. This allows ASF to potentially downgrade to previous version available on selected Channel, which isn't permitted normally",
+            "description": "Forced update. This allows XRFarm to potentially downgrade to previous version available on selected Channel, which isn't permitted normally",
             "default": false
           }
         }
@@ -9879,7 +9494,7 @@
     "securitySchemes": {
       "IPCPassword": {
         "type": "apiKey",
-        "description": "IPCPassword authentication using request headers. Check https://github.com/JustArchiNET/ArchiSteamFarm/wiki/IPC#authentication for more info.",
+        "description": "IPCPassword authentication using request headers.",
         "name": "Authentication",
         "in": "header"
       }
@@ -9894,9 +9509,6 @@
     },
     {
       "name": "Command"
-    },
-    {
-      "name": "GitHub"
     },
     {
       "name": "HealthCheck"

@@ -1,35 +1,35 @@
-//! Faithful port of the pure decision logic in ASF's
-//! `ArchiSteamFarm/Steam/Exchange/Trading.cs`:
+//! Faithful port of the pure decision logic in the reference's
+//! `Steam/Exchange/Trading.cs`:
 //! [`is_fair_exchange`], [`is_trade_neutral_or_better`] and
 //! [`get_inventory_sets`] (plus their private helper `GetInventoryState`).
 //!
-//! ASF models items as `Asset` (Steam/Data/Asset.cs) whose fairness-relevant
+//! The reference models items as `Asset` (Steam/Data/Asset.cs) whose fairness-relevant
 //! identity is the tuple `(AppID, ContextID, RealAppID, Type, Rarity)` plus
 //! `ClassID` for set membership and a mutable `Amount`. [`Asset`] here keeps
-//! exactly those fields (plus `InstanceID`, which ASF's removal loop matches
+//! exactly those fields (plus `InstanceID`, which the reference's removal loop matches
 //! on, and the marketable/tradable flags carried by the description).
 //!
-//! ASF throws `ArgumentNullException` for null/empty collections; this port
-//! panics with the argument name instead, mirroring the throw. ASF's
+//! The reference throws `ArgumentNullException` for null/empty collections; this port
+//! panics with the argument name instead, mirroring the throw. The reference's
 //! `HashSet<Asset>` uses reference equality, so collection semantics that
 //! matter (grouping/summing by class) are reproduced with ordered `Vec`s —
-//! enumeration order follows the caller's order, as in ASF's tests.
+//! enumeration order follows the caller's order, as in the reference's tests.
 //!
 //! `ShouldAcceptTrade` is ported below as [`should_accept_trade`]: the
-//! caller supplies the live state ASF fetches inline (partner access,
+//! caller supplies the live state the reference fetches inline (partner access,
 //! blacklist membership, own inventory, trade-hold duration). The one
-//! branch not reproduced is ASF's FilterBadBots lookup, which consults
-//! ASF's own network service (ArchiNet) — XinuRustyFarm does not phone ASF
-//! infrastructure. `ParseTrade`'s actions on the result live in the app.
+//! branch not reproduced is the FilterBadBots lookup, which consults
+//! an external network service — XRFarm does not phone home.
+//! `ParseTrade`'s actions on the result live in the app.
 
 use std::collections::BTreeMap;
 
-/// `Asset.SteamAppID` in ASF.
+/// `Asset.SteamAppID` in the reference.
 pub const STEAM_APP_ID: u32 = 753;
-/// `Asset.SteamCommunityContextID` in ASF.
+/// `Asset.SteamCommunityContextID` in the reference.
 pub const STEAM_COMMUNITY_CONTEXT_ID: u64 = 6;
 
-/// ASF's `EAssetType` (Steam/Data/EAssetType.cs), discriminants in ASF order.
+/// The reference's `EAssetType` (Steam/Data/EAssetType.cs), discriminants in the reference order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum AssetType {
@@ -52,7 +52,7 @@ pub enum AssetType {
     StartupVideo,
 }
 
-/// ASF's `EAssetRarity` (Steam/Data/EAssetRarity.cs). ASF aliases
+/// The reference's `EAssetRarity` (Steam/Data/EAssetRarity.cs). The reference aliases
 /// (Epic = Mythical, Exotic = Legendary, Extraordinary = Ancient,
 /// Contraband = Immortal) collapse to the canonical variants here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -70,7 +70,7 @@ pub enum AssetRarity {
     Unusual,
 }
 
-/// The subset of ASF's `Asset` + `InventoryDescription` that the pure
+/// The subset of the reference's `Asset` + `InventoryDescription` that the pure
 /// trading logic reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asset {
@@ -89,7 +89,7 @@ pub struct Asset {
 
 impl Asset {
     /// Mirrors the `Asset(appID, contextID, classID, amount, description)`
-    /// construction ASF's tests use, with ASF's defaults
+    /// construction the reference's tests use, with the reference's defaults
     /// (SteamAppID / SteamCommunityContextID / instance 0).
     pub fn new(class_id: u64) -> Self {
         Asset {
@@ -107,7 +107,7 @@ impl Asset {
         }
     }
 
-    /// The fairness/set key ASF groups by:
+    /// The fairness/set key the reference groups by:
     /// `(AppID, ContextID, RealAppID, Type, Rarity)`.
     pub fn key(&self) -> SetKey {
         (
@@ -120,17 +120,17 @@ impl Asset {
     }
 }
 
-/// ASF's set key: `(AppID, ContextID, RealAppID, Type, Rarity)`.
+/// The reference's set key: `(AppID, ContextID, RealAppID, Type, Rarity)`.
 pub type SetKey = (u32, u64, u32, AssetType, AssetRarity);
 
 fn require_non_empty<T>(items: &[T], name: &str) {
     if items.is_empty() {
-        // ASF: throw new ArgumentNullException(name) for null *or* empty.
+        // The reference: throw new ArgumentNullException(name) for null *or* empty.
         panic!("ArgumentNullException: {name}");
     }
 }
 
-/// ASF's `GetInventoryState`: per set, a map of `ClassID -> total amount`.
+/// The reference's `GetInventoryState`: per set, a map of `ClassID -> total amount`.
 fn get_inventory_state(inventory: &[Asset]) -> BTreeMap<SetKey, BTreeMap<u64, u32>> {
     require_non_empty(inventory, "inventory");
 
@@ -145,7 +145,7 @@ fn get_inventory_state(inventory: &[Asset]) -> BTreeMap<SetKey, BTreeMap<u64, u3
     state
 }
 
-/// ASF's `Trading.GetInventorySets`: per set, the per-class amounts sorted
+/// The reference's `Trading.GetInventorySets`: per set, the per-class amounts sorted
 /// in ascending order.
 pub fn get_inventory_sets(inventory: &[Asset]) -> BTreeMap<SetKey, Vec<u32>> {
     get_inventory_state(inventory)
@@ -158,9 +158,9 @@ pub fn get_inventory_sets(inventory: &[Asset]) -> BTreeMap<SetKey, Vec<u32>> {
         .collect()
 }
 
-/// ASF's `Trading.IsFairExchange`: for every fairness key, the amount
+/// The reference's `Trading.IsFairExchange`: for every fairness key, the amount
 /// received must be at least the amount given (amounts are summed across
-/// classIDs within the same key, exactly as ASF does).
+/// classIDs within the same key, exactly as the reference does).
 pub fn is_fair_exchange(items_to_give: &[Asset], items_to_receive: &[Asset]) -> bool {
     require_non_empty(items_to_give, "itemsToGive");
     require_non_empty(items_to_receive, "itemsToReceive");
@@ -178,8 +178,8 @@ pub fn is_fair_exchange(items_to_give: &[Asset], items_to_receive: &[Asset]) -> 
     }
 
     // Ensure that amount of items to give is at least amount of items to
-    // receive (per all fairness factors) — ASF's wording; the check below is
-    // ASF's code verbatim in effect.
+    // receive (per all fairness factors) — the reference's wording; the check below is
+    // The reference's code verbatim in effect.
     for (key, amount_to_give) in &give_amounts {
         match receive_amounts.get(key) {
             Some(amount_to_receive) if amount_to_give <= amount_to_receive => {}
@@ -190,9 +190,9 @@ pub fn is_fair_exchange(items_to_give: &[Asset], items_to_receive: &[Asset]) -> 
     true
 }
 
-/// ASF's `Trading.IsTradeNeutralOrBetter`: apply the exchange to a copy of
+/// The reference's `Trading.IsTradeNeutralOrBetter`: apply the exchange to a copy of
 /// the inventory and verify that, for every set present before the trade,
-/// the sorted per-class amounts never lose ground (see ASF's comments and
+/// the sorted per-class amounts never lose ground (see the reference's comments and
 /// the ported unit tests in this module).
 pub fn is_trade_neutral_or_better(
     inventory: &[Asset],
@@ -239,7 +239,7 @@ pub fn is_trade_neutral_or_better(
             // The offer asks for more of this item than the
             // inventory holds — reachable with cumulative duplicate
             // entries for one stack, each individually satisfiable.
-            // ASF throws InvalidOperationException here; for a trade
+            // The reference throws InvalidOperationException here; for a trade
             // decision the honest answer is simply "not neutral":
             // we cannot give what we do not have, and a panic in
             // the trade round must never be the outcome.
@@ -286,10 +286,10 @@ pub fn is_trade_neutral_or_better(
 
         // Neutrality is the running difference of the sorted amounts,
         // starting from the amounts we have the least of; it may never dip
-        // below zero at any point. Computed in i64: ASF does the
+        // below zero at any point. Computed in i64: the reference does the
         // subtraction in wrapping uint arithmetic cast to int, which
         // flips sign for amounts near u32::MAX; the mathematical
-        // difference is the decision ASF means to make.
+        // difference is the decision the reference means to make.
         let mut neutrality: i64 = 0;
 
         for i in 0..after_amounts.len() {
@@ -305,7 +305,7 @@ pub fn is_trade_neutral_or_better(
     true
 }
 
-/// ASF's `CardsFarmer.SalesBlacklist`: app IDs whose cards ASF refuses
+/// The reference's `CardsFarmer.SalesBlacklist`: app IDs whose cards the reference refuses
 /// to trade away when a trade hold is present.
 pub const SALES_BLACKLIST: &[u32] = &[
     267420, 303700, 335590, 368020, 425280, 480730, 566020, 639900, 762800, 876740, 991980,
@@ -313,7 +313,7 @@ pub const SALES_BLACKLIST: &[u32] = &[
     2861720, 3558920, 3558940, 4761370,
 ];
 
-/// ASF's `ETradeResult` (Steam/Exchange/ETradeResult.cs).
+/// The reference's `ETradeResult` (Steam/Exchange/ETradeResult.cs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TradeResult {
@@ -327,7 +327,7 @@ pub enum TradeResult {
 }
 
 impl AssetType {
-    /// From ASF's EAssetType discriminant (the web layer's raw value).
+    /// From the reference's EAssetType discriminant (the web layer's raw value).
     pub fn from_u8(value: u8) -> Self {
         match value {
             1 => Self::BoosterPack,
@@ -352,7 +352,7 @@ impl AssetType {
 }
 
 impl AssetRarity {
-    /// From ASF's EAssetRarity discriminant (the web layer's raw value).
+    /// From the reference's EAssetRarity discriminant (the web layer's raw value).
     pub fn from_u8(value: u8) -> Self {
         match value {
             1 => Self::Common,
@@ -371,7 +371,7 @@ impl AssetRarity {
 
 impl Asset {
     /// Build the decision-layer asset from a web-layer trade item
-    /// (asf-steam's `TradeItem`, whose derivations mirror ASF's
+    /// (xrf-steam's `TradeItem`, whose derivations mirror the reference's
     /// `InventoryDescription`).
     pub fn from_trade_item(item: &xrf_steam::web::TradeItem) -> Self {
         Asset {
@@ -390,7 +390,7 @@ impl Asset {
     }
 }
 
-/// A received trade offer at the decision layer (ASF's `TradeOffer`).
+/// A received trade offer at the decision layer (the reference's `TradeOffer`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TradeOfferView {
     pub id: u64,
@@ -399,27 +399,27 @@ pub struct TradeOfferView {
     pub items_to_receive: Vec<Asset>,
 }
 
-/// Everything ASF's `ShouldAcceptTrade` reads from the bot and the
+/// Everything the reference's `ShouldAcceptTrade` reads from the bot and the
 /// global config, gathered by the caller.
 #[derive(Debug, Clone)]
 pub struct TradeContext {
-    /// `Bot.GetAccess(other)` result (ASF's EBotUserAccess value).
+    /// `Bot.GetAccess(other)` result (the reference's EBotUserAccess value).
     pub partner_access: u8,
     /// The partner is on the bot's trading blacklist (TB list).
     pub partner_blacklisted: bool,
     /// The partner is one of our own bots.
     pub partner_is_bot: bool,
-    /// `BotConfig.TradingPreferences` (ASF's ETradingPreferences).
+    /// `BotConfig.TradingPreferences` (the reference's ETradingPreferences).
     pub trading_preferences: u8,
-    /// `BotConfig.MatchableTypes` (ASF EAssetType values).
+    /// `BotConfig.MatchableTypes` (EAssetType values).
     pub matchable_types: std::collections::BTreeSet<AssetType>,
-    /// `GlobalConfig.MaxTradeHoldDuration` (ASF default 15).
+    /// `GlobalConfig.MaxTradeHoldDuration` (reference default 15).
     pub max_trade_hold_duration: u8,
 }
 
-/// ASF's `TradeOffer.IsValidSteamItemsRequest`: every item we would
+/// The reference's `TradeOffer.IsValidSteamItemsRequest`: every item we would
 /// give must be a fully-described Steam Community item of an accepted
-/// type. (ASF also requires AssetID > 0, which the Web API guarantees
+/// type. (the reference also requires AssetID > 0, which the Web API guarantees
 /// for offer items and this layer does not model.)
 pub fn is_valid_steam_items_request(
     items_to_give: &[Asset],
@@ -437,9 +437,9 @@ pub fn is_valid_steam_items_request(
     })
 }
 
-/// Whether ASF would fetch the trade-hold duration for this offer at
+/// Whether the reference would fetch the trade-hold duration for this offer at
 /// all: only when a blacklisted card is involved, or the configured
-/// maximum is below ASF's built-in maximum (15).
+/// maximum is below the reference's built-in maximum (15).
 pub fn trade_needs_hold_duration(offer: &TradeOfferView, ctx: &TradeContext) -> bool {
     offer.items_to_give.iter().any(|item| {
         matches!(
@@ -449,13 +449,13 @@ pub fn trade_needs_hold_duration(offer: &TradeOfferView, ctx: &TradeContext) -> 
     }) || ctx.max_trade_hold_duration < 15
 }
 
-/// ASF's `Trading.ShouldAcceptTrade`, with the caller supplying what
-/// ASF fetches inline: the bot's own inventory (only the sets the
+/// The reference's `Trading.ShouldAcceptTrade`, with the caller supplying what
+/// The reference fetches inline: the bot's own inventory (only the sets the
 /// offer touches matter) and the trade-hold duration when
-/// [`trade_needs_hold_duration`] says ASF would fetch it (`None` then
-/// means the fetch failed). ASF's FilterBadBots/ArchiNet lookup is the
-/// one branch not reproduced: XinuRustyFarm does not consult ASF's network
-/// services. `handled_sets` is ASF's per-round set of already-accepted
+/// [`trade_needs_hold_duration`] says the reference would fetch it (`None` then
+/// means the fetch failed). The FilterBadBots lookup is the
+/// one branch not reproduced: XRFarm does not consult any external
+/// network service. `handled_sets` is the reference's per-round set of already-accepted
 /// sets, for the RetryAfterOthers rule.
 #[allow(clippy::too_many_arguments)]
 pub fn should_accept_trade(
@@ -466,7 +466,7 @@ pub fn should_accept_trade(
     handled_sets: &mut std::collections::BTreeSet<SetKey>,
 ) -> TradeResult {
     use xrf_config::e_trading_preferences as prefs;
-    // ASF: EBotUserAccess::Master = 100.
+    // The reference: EBotUserAccess::Master = 100.
     if offer.other_id != 0 {
         if ctx.partner_blacklisted {
             return TradeResult::Blacklisted;
@@ -537,12 +537,12 @@ pub fn should_accept_trade(
         return TradeResult::Accepted;
     }
 
-    // Neutrality check against our own inventory (ASF fetches it live;
-    // an empty fetch is a temporary failure for ASF, hence TryAgain).
+    // Neutrality check against our own inventory (the reference fetches it live;
+    // an empty fetch is a temporary failure for the reference, hence TryAgain).
     if inventory.is_empty() {
         return TradeResult::TryAgain;
     }
-    // ASF's neutrality core throws when the offer asks for items the
+    // The reference's neutrality core throws when the offer asks for items the
     // inventory does not hold (that exception surfaces as a retry);
     // guard instead of panicking.
     let covered = offer.items_to_give.iter().all(|give| {
@@ -574,12 +574,12 @@ pub fn should_accept_trade(
     TradeResult::Accepted
 }
 
-/// ASF's `Trading.MaxItemsPerTrade`.
+/// The reference's `Trading.MaxItemsPerTrade`.
 pub const MAX_ITEMS_PER_TRADE: u32 = 255;
-/// ASF's `Bot.MinCardsPerBadge`.
+/// The reference's `Bot.MinCardsPerBadge`.
 pub const MIN_CARDS_PER_BADGE: usize = 5;
 
-/// ASF's `Bot.GetItemsForFullSets`: from each listed set, take
+/// The reference's `Bot.GetItemsForFullSets`: from each listed set, take
 /// `sets_to_extract` items of *every* class (splitting stacks),
 /// processing sets in ascending cards-per-set order and never
 /// exceeding `max_items` items in total.
@@ -610,7 +610,7 @@ pub fn items_for_full_sets(
             continue;
         };
         if items_per_set < classes.len() as u32 {
-            continue; // ASF throws here; skipping is the safe mirror.
+            continue; // The reference throws here; skipping is the safe mirror.
         }
         if items_per_set > classes.len() as u32 {
             continue;
@@ -641,12 +641,12 @@ pub fn items_for_full_sets(
     result
 }
 
-/// ASF's `Bot.SendCompletedSets` selection: from the tradable
+/// The reference's `Bot.SendCompletedSets` selection: from the tradable
 /// inventory, the items forming complete badge sets of the configured
 /// types, for games Steam shows as craftable (possibly completed).
-/// `cards_per_set` comes from ASF's per-game card counts (badge pages,
+/// `cards_per_set` comes from the per-game card counts (badge pages,
 /// cached in the global database); a missing count skips the game
-/// (ASF aborts the whole round on a failed fetch — the caller treats
+/// (the reference aborts the whole round on a failed fetch — the caller treats
 /// an empty result the same way, by sending nothing).
 pub fn complete_set_items(
     inventory: &[Asset],
@@ -696,7 +696,7 @@ pub fn complete_set_items(
 
 #[cfg(test)]
 mod tests {
-    //! Ported 1:1 from `ArchiSteamFarm.Tests/Trading.cs` (MSTest).
+    //! Ported 1:1 from `Trading.cs` (MSTest).
     //! `create_item` mirrors the C# `CreateItem` helper and its defaults.
     use super::*;
 
@@ -1027,7 +1027,7 @@ mod tests {
     fn cumulative_duplicate_give_beyond_inventory_rejects_without_panic() {
         // Each duplicate entry is individually satisfiable from the
         // single stack of 2, but together they ask for 3: this used
-        // to panic (ASF throws); the decision is a plain reject.
+        // to panic (the reference throws); the decision is a plain reject.
         let inventory = vec![item(1, 2), item(2, 2)];
         let give = vec![item(1, 2), create_item(1)];
         let receive = vec![item(2, 3)];
@@ -1202,7 +1202,7 @@ mod tests {
         use xrf_config::e_trading_preferences as p;
         let mut handled = std::collections::BTreeSet::new();
         let c = ctx(p::STEAM_TRADE_MATCHER | p::MATCH_EVERYTHING);
-        // 267420 is on ASF's sales blacklist: any hold rejects, an
+        // 267420 is on the reference's sales blacklist: any hold rejects, an
         // unknown hold retries, no hold accepts.
         let blacklisted = || offer(vec![card(1, 267420)], vec![card(2, 267420)]);
         assert_eq!(

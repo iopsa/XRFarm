@@ -423,7 +423,7 @@ struct GuardAuthenticator {
     /// submitted/preset `device_code` still wins over the source.
     device_code_source: Option<crate::TwoFactorCodeSource>,
     code_file: Option<PathBuf>,
-    /// Code submitted while the logon is already waiting (ASF's IPC
+    /// Code submitted while the logon is already waiting (the reference's IPC
     /// Input endpoint writes here via the client's setters).
     manual_code: Arc<Mutex<Option<String>>>,
     /// The last code this authenticator returned: when Steam reports
@@ -774,20 +774,20 @@ pub struct SteamKitClient {
     web_access: Arc<Mutex<Option<String>>>,
     wallet: Arc<Mutex<Option<(i64, i32)>>>,
     /// Playing-session state from Steam's ClientPlayingSessionState
-    /// callback (ASF's `Bot.PlayingBlocked`): `Some((true, app_id))`
+    /// callback (the reference's `Bot.PlayingBlocked`): `Some((true, app_id))`
     /// while another client on the account holds the playing
     /// session, `Some((false, _))` once free, `None` until Steam
     /// reports anything this session.
     playing_session: Arc<Mutex<Option<(bool, u32)>>>,
-    /// Parental settings from the latest logon response (ASF's
+    /// Parental settings from the latest logon response (the reference's
     /// `LoggedOnCallback.ParentalSettings`).
     parental: Arc<Mutex<Option<crate::ParentalSettings>>>,
     /// Pending incoming friend invites (RequestRecipient, individual
-    /// accounts) from the friends-list callbacks (ASF's OnFriendsList).
+    /// accounts) from the friends-list callbacks (the reference's OnFriendsList).
     friend_invites: Arc<Mutex<std::collections::BTreeSet<u64>>>,
     /// Pending incoming group invites (RequestRecipient, clan accounts).
     group_invites: Arc<Mutex<std::collections::BTreeSet<u64>>>,
-    /// Guest pass IDs Steam listed as redeemable (ASF's OnGuestPassList).
+    /// Guest pass IDs Steam listed as redeemable (the reference's OnGuestPassList).
     guest_passes: Arc<Mutex<std::collections::BTreeSet<u64>>>,
     /// A guest-pass list has arrived this session (distinguishes
     /// "no list yet" from "Steam listed none").
@@ -797,7 +797,7 @@ pub struct SteamKitClient {
     pending_friend_results: PendingResults,
     pending_guest_results: PendingResults,
     /// BotConfig.OnlineStatus / OnlineFlags, applied after every logon
-    /// (ASF's ResetPersonaState). Defaults mirror ASF's config defaults.
+    /// (the reference's ResetPersonaState). Defaults mirror the reference's config defaults.
     persona_status: i32,
     persona_flags: i32,
     /// GlobalConfig.SteamProtocols / ConnectionTimeout pending
@@ -805,7 +805,7 @@ pub struct SteamKitClient {
     connection_options: Option<(i32, u8)>,
     connection_options_applied: Option<(i32, u8)>,
     /// BotConfig.GamingDeviceType / MachineName for the next logon
-    /// (ASF's LogOnDetails + auth-session device name).
+    /// (the reference's LogOnDetails + auth-session device name).
     gaming_device_type: i32,
     machine_name: Option<String>,
 
@@ -859,11 +859,11 @@ impl SteamKitClient {
             guest_pass_list_received: Arc::new(AtomicBool::new(false)),
             pending_friend_results: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_guest_results: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            persona_status: 1, // EPersonaState::Online, ASF's default
+            persona_status: 1, // EPersonaState::Online, the reference's default
             persona_flags: 0,
             connection_options: None,
             connection_options_applied: None,
-            gaming_device_type: 1, // EGamingDeviceType::StandardPC, ASF's default
+            gaming_device_type: 1, // EGamingDeviceType::StandardPC, the reference's default
             machine_name: None,
             owned_expansion: Arc::new((
                 Mutex::new(OwnedExpansionState::default()),
@@ -931,7 +931,7 @@ impl SteamKitClient {
             let mut w = self.wallet.lock_recover();
             *w = None;
         }
-        // ASF resets PlayingBlocked on logoff: a verdict from the
+        // The reference resets PlayingBlocked on logoff: a verdict from the
         // previous session must not gate (or un-gate) this one.
         {
             let mut p = self.playing_session.lock_recover();
@@ -993,7 +993,7 @@ impl SteamKitClient {
         }
     }
 
-    /// ASF's `Bot.ResetPersonaState` + `ArchiHandler.SetPersonaState`:
+    /// The reference's `Bot.ResetPersonaState` + `Handler.SetPersonaState`:
     /// an Offline config sends nothing at all (the account simply never
     /// comes online); any other status goes out as a persona-state
     /// change, and positive flags additionally as a raw
@@ -1004,7 +1004,7 @@ impl SteamKitClient {
             return; // EPersonaState::Offline
         }
         let Some(state) = EPersonaState::from_value(self.persona_status) else {
-            return; // Undefined enum value: ASF would throw; we stay put.
+            return; // Undefined enum value: the reference would throw; we stay put.
         };
         let _ = self.friends.set_persona_state(state);
         if self.persona_flags > 0 {
@@ -1019,7 +1019,7 @@ impl SteamKitClient {
         }
     }
 
-    /// ASF's `ArchiHandler.PlayGames`: a `ClientGamesPlayedWithDataBlob`
+    /// The reference's `Handler.PlayGames`: a `ClientGamesPlayedWithDataBlob`
     /// message carrying the OS type and the played-games entries.
     fn send_games_played(&self, app_ids: &[u32]) {
         if !self.connected {
@@ -1339,7 +1339,7 @@ fn pics_owned_inner(
                 return (Vec::new(), false);
             }
             let owned_ids: Vec<u32> = owned.into_iter().collect();
-            // Names/types (ASF's `owns` lists them) come from the
+            // Names/types (the reference's `owns` lists them) come from the
             // persistent AppID.json cache first; only missing or stale
             // (>30 days) entries are fetched from PICS (app info
             // carries the display name under common/name) and then
@@ -2027,7 +2027,7 @@ impl SteamClient for SteamKitClient {
                         }
                     }),
                 );
-            // Playing-session state (ASF's OnPlayingSessionState): Steam
+            // Playing-session state (the reference's OnPlayingSessionState): Steam
             // reports when another client on the account — the user
             // playing on their PC — takes or releases the account's one
             // playing session. While blocked, sending ClientGamesPlayed
@@ -2093,7 +2093,7 @@ impl SteamClient for SteamKitClient {
                         });
                     }
                 }));
-            // Guest passes (ASF's OnGuestPassList): each list update
+            // Guest passes (the reference's OnGuestPassList): each list update
             // REPLACES the known set — including an empty redeem list —
             // so a pass that disappeared (redeemed elsewhere, expired)
             // is observed as gone and its retry state can be evicted,
@@ -2160,7 +2160,7 @@ impl SteamClient for SteamKitClient {
                 cb.result() == EResult::OK,
             );
         }));
-            // Pending invites (ASF's OnFriendsList): track the
+            // Pending invites (the reference's OnFriendsList): track the
             // RequestRecipient entries, split by account type; entries
             // whose relationship moved on are dropped again.
             let friend_invites = Arc::clone(&self.friend_invites);
@@ -2373,7 +2373,7 @@ impl SteamClient for SteamKitClient {
                         details.username = Some(login_owned.clone());
                         details.password = Some(password_owned.clone());
                         details.is_persistent_session = true;
-                        // ASF sets the auth session's device name from
+                        // The reference sets the auth session's device name from
                         // the same computed MachineName as the CM logon.
                         if let Some(name) = &machine_name {
                             details.device_friendly_name = Some(name.clone());
@@ -2546,7 +2546,7 @@ impl SteamClient for SteamKitClient {
                 logon.username = Some(account_name.clone());
                 logon.access_token = Some(token);
                 logon.should_remember_password = true;
-                // ASF's LogOnDetails: GamingDeviceType + MachineName
+                // The reference's LogOnDetails: GamingDeviceType + MachineName
                 // from the bot config (A3/A4).
                 logon.gaming_device_type =
                     steamkit::base::generated::steam_language::EGamingDeviceType::from_value(
@@ -2591,7 +2591,7 @@ impl SteamClient for SteamKitClient {
                             }
                         }
                         if result == EResult::OK {
-                            // Web access token for the web session (ASF's
+                            // Web access token for the web session (the reference's
                             // Bot.AccessToken): minted from the refresh
                             // token now that the account's SteamID is known.
                             // Failure is not fatal — farming continues, the
@@ -2750,7 +2750,7 @@ impl SteamClient for SteamKitClient {
             }
         };
         self.connected = true;
-        // ASF sets the persona state right after logon (BotConfig
+        // The reference sets the persona state right after logon (BotConfig
         // OnlineStatus/OnlineFlags via ResetPersonaState; default
         // Online). Without this the account stays "Offline" to everyone
         // and Steam shows no in-game status, even though games-played
@@ -2865,7 +2865,7 @@ impl SteamClient for SteamKitClient {
     }
 
     fn decline_group_invite(&mut self, clan_id: u64) -> bool {
-        // ASF's ArchiHandler.AcknowledgeClanInvite: a raw
+        // The reference's Handler.AcknowledgeClanInvite: a raw
         // ClientAcknowledgeClanInvite CM message. steamkit-protos does
         // not generate that body, so it is defined locally (SteamKit2's
         // steammessages layout: fixed64 clan_id, bool accept_invite).
@@ -2917,7 +2917,7 @@ impl SteamClient for SteamKitClient {
     }
 
     fn redeem_guest_pass(&mut self, guest_pass_id: u64) -> bool {
-        // ASF's ArchiHandler.RedeemGuestPass awaits the response
+        // The reference's Handler.RedeemGuestPass awaits the response
         // job; so do we. The message carries a source job id, the
         // ClientRedeemGuestPassResponse callback reports it back,
         // and only an OK result counts as redeemed — a refused

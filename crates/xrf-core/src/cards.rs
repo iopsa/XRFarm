@@ -1,7 +1,7 @@
 //! CardsFarmer data layer (execution-plan item 2): parsing of the Steam
-//! badges page and ASF's farming-order application.
+//! badges page and the farming-order application.
 //!
-//! The parsing mirrors ASF's `CardsFarmer.CheckPage` semantics: one
+//! The parsing mirrors the reference's `CardsFarmer.CheckPage` semantics: one
 //! `badge_row` per badge; the appID comes from the
 //! `card_drop_info_dialog` element id (5th `_`-separated field)
 //! inside that row's own `badge_title_stats_content`, cards
@@ -11,12 +11,12 @@
 //! `badge_title_stats_playtime`, the game name from the badge
 //! title (dialog body fallback) and the badge level from
 //! "Level N," in the badge description. Only games with cards
-//! remaining are returned (ASF's zero-remaining "risky discovery"
+//! remaining are returned (the reference's zero-remaining "risky discovery"
 //! re-check of individual game pages is not ported).
 
 use std::collections::BTreeSet;
 
-/// One game with cards left to drop — ASF's `Steam/Cards/Game.cs`.
+/// One game with cards left to drop — the reference's `Steam/Cards/Game.cs`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FarmGame {
     pub app_id: u32,
@@ -64,7 +64,7 @@ fn clean_name(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Percent-decode (`Uri.UnescapeDataString` in ASF: `%XX` only, `+` kept).
+/// Percent-decode (`Uri.UnescapeDataString` in the reference: `%XX` only, `+` kept).
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -152,7 +152,7 @@ fn first_number(text: &str) -> Option<f32> {
 /// community-task count like 14/18/19) then borrowed the next
 /// game's gamecards AppID and farmed a Franken-game named "Pillar
 /// of Community" with the task count as cards remaining. Rows are
-/// the unit ASF parses, so rows are the unit here: a segment runs
+/// the unit the reference parses, so rows are the unit here: a segment runs
 /// from one `class="badge_row` opening to the next, excluding the
 /// `_inner`/`_overlay` sub-elements that share the prefix.
 fn badge_rows(html: &str) -> Vec<&str> {
@@ -182,7 +182,7 @@ fn badge_rows(html: &str) -> Vec<&str> {
 }
 
 /// The stats-content slice of one row, when present. The card
-/// dialog must live inside it (ASF parity): a dialog or gamecards
+/// dialog must live inside it (reference parity): a dialog or gamecards
 /// link elsewhere in the row — or in a neighbouring row — never
 /// makes this badge a farmable game.
 fn stats_content(row: &str) -> Option<&str> {
@@ -333,8 +333,8 @@ pub fn parse_badge_page(html: &str) -> Vec<FarmGame> {
     games
 }
 
-/// Apply ASF's `FarmingOrders` (EFarmingOrder values from asf-config)
-/// the way ASF's SortGamesToFarm does: priority-queue membership is the
+/// Apply the reference's `FarmingOrders` (EFarmingOrder values from xrf-config)
+/// the way the reference's SortGamesToFarm does: priority-queue membership is the
 /// primary key, each configured order a ThenBy tiebreaker. Orders
 /// needing data we do not have (RedeemDateTimes, Marketable) are
 /// skipped, as is Unordered.
@@ -373,7 +373,7 @@ pub fn order_games(
     } else {
         std::collections::HashMap::new()
     };
-    // ASF's SortGamesToFarm: OrderByDescending(IsPriorityIdling) first,
+    // The reference's SortGamesToFarm: OrderByDescending(IsPriorityIdling) first,
     // then every FarmingOrder as a ThenBy tiebreaker.
     games.sort_by(|a, b| {
         let mut result = priority
@@ -430,7 +430,7 @@ mod tests {
     </div>"#;
 
     #[test]
-    fn parses_badge_rows_like_asf() {
+    fn parses_badge_rows_like_reference() {
         let games = parse_badge_page(PAGE);
         // Dota 2 has no progress_info_bold -> 0 remaining -> excluded.
         assert_eq!(games.len(), 1);

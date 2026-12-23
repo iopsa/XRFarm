@@ -1,35 +1,36 @@
-//! ASF IPC: the HTTP API the panel and external tools talk to
-//! (`ArchiSteamFarm/IPC/` in ASF, ASP.NET Core + Kestrel there, `axum` here).
+//! XRFarm IPC: the HTTP API the panel and external tools talk to
+//! (built on `axum`).
 //!
-//! Compatibility contract (docs/architecture.md): routes, JSON field names and the
-//! `{ Success, Message, Result }` envelope stay ASF's, and `/swagger/ASF/
-//! swagger.json` must keep the metadata the panel reads from it.
+//! Compatibility contract (docs/architecture.md): routes, JSON field
+//! names and the `{ Success, Message, Result }` envelope are stable,
+//! and `/swagger/XRF/swagger.json` must keep the metadata the panel
+//! reads from it.
 //!
-//! Behaviour notes, checked against ASF's controllers
-//! (`IPC/Controllers/Api/*.cs`, `IPC/Integration/ApiAuthenticationMiddleware.cs`):
-//! - ASF answers API-level failures with the same envelope and
-//!   `Success: false` (e.g. bot-not-found is
-//!   `"Couldn't find any bot named {botNames}!"`); this implementation
-//!   returns those with HTTP 200, and reserves 404 for unknown routes
-//!   (no route matched at all).
-//! - ASF's POST `/Api/Bot/{botNames}` updates bot config and its DELETE
-//!   deletes bot files; this crate exposes the same surface through
+//! Behaviour notes:
+//! - API-level failures use the same envelope with `Success: false`
+//!   (e.g. bot-not-found is
+//!   `"Couldn't find any bot named {botNames}!"`); those return
+//!   HTTP 200, and 404 is reserved for unknown routes (no route
+//!   matched at all).
+//! - POST `/Api/Bot/{botNames}` updates bot config and its DELETE
+//!   deletes bot files; this crate exposes that surface through
 //!   [`BotApi`] — config upsert with gated creation on POST, bot
 //!   deletion on DELETE — alongside the wider route set in [`routes`].
-//! - IPC password: ASF compares the `Authentication` header against the
-//!   configured IPC password and answers 401 on mismatch. When no password
-//!   is configured the API is loopback-only: the embedding app binds
-//!   127.0.0.1 in that mode (see [`ipc_bind_addr`]) and the auth
-//!   middleware additionally refuses non-loopback peers and requests
-//!   carrying `X-Forwarded-For` (i.e. arriving through a reverse
-//!   proxy), so removing the password at runtime can never silently
-//!   expose an unauthenticated panel. Set an IPC password (and
-//!   restart) to reach the panel from other machines. Open mode
-//!   additionally requires a loopback `Host` header and, when an
-//!   `Origin` header is present, a loopback origin: loopback-only
-//!   binding alone does not stop DNS rebinding (an attacker domain
-//!   resolving to 127.0.0.1) or CSRF from a page the owner visits
-//!   while the panel runs. The SSH-tunnel beginner flow
+//! - IPC password: the `Authentication` header is compared against
+//!   the configured IPC password and answered 401 on mismatch. When
+//!   no password is configured the API is loopback-only: the
+//!   embedding app binds 127.0.0.1 in that mode (see
+//!   [`ipc_bind_addr`]) and the auth middleware additionally refuses
+//!   non-loopback peers and requests carrying `X-Forwarded-For`
+//!   (i.e. arriving through a reverse proxy), so removing the
+//!   password at runtime can never silently expose an
+//!   unauthenticated panel. Set an IPC password (and restart) to
+//!   reach the panel from other machines. Open mode additionally
+//!   requires a loopback `Host` header and, when an `Origin` header
+//!   is present, a loopback origin: loopback-only binding alone
+//!   does not stop DNS rebinding (an attacker domain resolving to
+//!   127.0.0.1) or CSRF from a page the owner visits while the
+//!   panel runs. The SSH-tunnel beginner flow
 //!   (`http://localhost:1242`) is exactly the allowed shape. In
 //!   password mode a present `Origin` must match the effective
 //!   `Host` (same-origin panel, reverse proxy included); non-browser
@@ -47,7 +48,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use xrf_config::{MutexExt, RwLockExt};
 
-/// ASF's standard IPC response envelope.
+/// The standard IPC response envelope.
 #[derive(Debug, Serialize, PartialEq)]
 pub struct ApiResponse<T: Serialize> {
     #[serde(rename = "Success")]
@@ -77,8 +78,8 @@ impl<T: Serialize> ApiResponse<T> {
 
 /// (method, route) pairs for the surface `router()` registers
 /// (each in both casings; "*" = the path serves several methods).
-/// Mirrors ASF's Api controllers, minus the features XinuRustyFarm
-/// removed (Plugins, Releases).
+/// The IPC surface, minus the removed features (Plugins,
+/// Releases).
 pub fn routes() -> Vec<(&'static str, &'static str)> {
     vec![
         ("GET", "/Api/XRF"),
@@ -116,9 +117,6 @@ pub fn routes() -> Vec<(&'static str, &'static str)> {
         ("*", "/Api/IPC/Bans/{ip}"),
         ("GET", "/Api/Type/{type_name}"),
         ("GET", "/Api/Structure/{structure_name}"),
-        ("GET", "/Api/WWW/GitHub/Release/{version}"),
-        ("GET", "/Api/WWW/GitHub/Wiki/Page/{page}"),
-        ("GET", "/Api/WWW/GitHub/Wiki/History/{page}"),
         ("GET", "/HealthCheck"),
         ("GET", "/swagger/XRF/swagger.json"),
     ]
@@ -129,13 +127,13 @@ pub fn routes() -> Vec<(&'static str, &'static str)> {
 // ---------------------------------------------------------------------------
 
 /// Status of one bot, as returned inside the envelope's `Result`
-/// (a map of bot name → status, like ASF's `BotGet`).
+/// (a map of bot name → status).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct BotStatus {
     #[serde(rename = "BotName")]
     pub bot_name: String,
-    /// Whether the bot is started (ASF's `Bot.IsConnectedAndLoggedOn` is the
-    /// finer-grained live state; `Running` is this crate's start/stop state).
+    /// Whether the bot is started (`Running` is this crate's
+    /// start/stop state, not the finer-grained live connection state).
     #[serde(rename = "Running")]
     pub running: bool,
 }
@@ -149,7 +147,7 @@ impl BotStatus {
     }
 }
 
-/// The bot operations the IPC layer needs. The embedding app (asf-core)
+/// The bot operations the IPC layer needs. The embedding app (xrf-core)
 /// implements this over its real bots; tests implement it over a fake.
 /// All methods take `&self` — implementations use interior mutability.
 pub trait BotApi: Send + Sync {
@@ -157,20 +155,20 @@ pub trait BotApi: Send + Sync {
     fn bot_names(&self) -> Vec<String>;
     /// Status of one bot, or `None` when no bot has that name.
     fn bot_status(&self, name: &str) -> Option<BotStatus>;
-    /// Start one bot. `Err(message)` is an ASF-style failure message.
+    /// Start one bot. `Err(message)` is a failure message for the envelope.
     fn start_bot(&self, name: &str) -> Result<bool, String>;
-    /// Stop one bot. `Err(message)` is an ASF-style failure message.
+    /// Stop one bot. `Err(message)` is a failure message for the envelope.
     fn stop_bot(&self, name: &str) -> Result<bool, String>;
-    /// Execute an ASF command (without any leading command prefix) and
-    /// return its reply text, as ASF's `/Api/Command` does.
+    /// Execute a command (without any leading command prefix) and
+    /// return its reply text, as `/Api/Command` does.
     fn execute_command(&self, command: &str) -> Result<String, String>;
-    /// Full ASF `Bot` object for GET /Api/Bot/{botNames} (the panel builds its
+    /// Full `Bot` object for GET /Api/Bot/{botNames} (the panel builds its
     /// dashboard from these fields). `None` = fall back to the minimal
     /// `{ BotName, Running }` status object.
     fn bot_details(&self, _name: &str) -> Option<serde_json::Value> {
         None
     }
-    /// Pause one bot (ASF's POST /Api/Bot/{botNames}/Pause with a
+    /// Pause one bot (POST /Api/Bot/{botNames}/Pause with a
     /// BotPauseRequest body: `permanent`, plus `resume_in_seconds > 0`
     /// for a timed pause that resumes on its own).
     fn pause_bot(
@@ -181,36 +179,36 @@ pub trait BotApi: Send + Sync {
     ) -> Result<bool, String> {
         Err("Pause is not available for this bot.".into())
     }
-    /// Resume one bot (ASF's POST /Api/Bot/{botNames}/Resume).
+    /// Resume one bot (POST /Api/Bot/{botNames}/Resume).
     fn resume_bot(&self, _name: &str) -> Result<bool, String> {
         Err("Resume is not available for this bot.".into())
     }
-    /// Create or replace a bot from a posted BotConfig JSON (ASF's
+    /// Create or replace a bot from a posted BotConfig JSON (
     /// POST /Api/Bot/{botNames} with a `{ botConfig }` body, used by
     /// the panel's create/edit dialogs). The bot starts if enabled.
     fn upsert_bot(&self, _name: &str, _config: serde_json::Value) -> Result<bool, String> {
         Err("Bot creation is not supported by this IPC handler.".into())
     }
 
-    /// Delete a bot: stop it and remove its config (ASF's
+    /// Delete a bot: stop it and remove its config (
     /// DELETE /Api/Bot/{botNames}, used by the panel's delete dialog).
     fn delete_bot(&self, _name: &str) -> Result<bool, String> {
         Err("Bot deletion is not supported by this IPC handler.".into())
     }
 
-    /// Current 2FA token for one bot (ASF's
+    /// Current 2FA token for one bot (
     /// GET /Api/Bot/{botNames}/TwoFactorAuthentication/Token).
     fn two_factor_token(&self, _name: &str) -> Result<String, String> {
         Err("Two-factor authentication is not available for this bot.".into())
     }
-    /// Pending mobile confirmations of one bot, as ASF `Confirmation`
+    /// Pending mobile confirmations of one bot, as `Confirmation`
     /// JSON objects (GET .../TwoFactorAuthentication/Confirmations).
     fn two_factor_confirmations(&self, _name: &str) -> Result<Vec<serde_json::Value>, String> {
         Err("Two-factor authentication is not available for this bot.".into())
     }
     /// Accept/decline pending confirmations of one bot (POST
     /// .../TwoFactorAuthentication/Confirmations); returns the handled
-    /// confirmations in ASF's shape.
+    /// confirmations in the standard shape.
     fn two_factor_handle_confirmations(
         &self,
         _name: &str,
@@ -229,12 +227,12 @@ pub trait BotApi: Send + Sync {
         Err("Two-factor authentication is not available for this bot.".into())
     }
     /// Remove the bot's mobile authenticator (DELETE
-    /// .../TwoFactorAuthentication); the Ok text is ASF's message.
+    /// .../TwoFactorAuthentication); the Ok text is the result message.
     fn two_factor_remove(&self, _name: &str) -> Result<String, String> {
         Err("Two-factor authentication is not available for this bot.".into())
     }
 
-    /// Save a new global config (ASF's POST /Api/ASF).
+    /// Save a new global config (POST /Api/XRF).
     fn update_global_config(&self, _config: serde_json::Value) -> Result<bool, String> {
         Err("Updating the global config is not supported by this IPC handler.".into())
     }
@@ -247,28 +245,49 @@ pub trait BotApi: Send + Sync {
     fn stored_ipc_password(&self) -> Option<(Option<String>, u8)> {
         None
     }
-    /// Process-level ASF actions: "exit", "restart", "update"
-    /// (ASF's POST /Api/ASF/Exit|Restart|Update).
+    /// Persist a migrated IPC password hash after a successful
+    /// login verified against the legacy-salt hash `old_stored`:
+    /// `new_stored` is the same password hashed with the current
+    /// key (see `xrf_config::crypto::legacy_hash_replacement`), so
+    /// the password itself does not change. Implementations must
+    /// compare-and-swap: only replace the stored value when it is
+    /// still exactly `old_stored` under `format` (or already
+    /// `new_stored`), write atomically, and return whether the
+    /// stored form is now `new_stored`. Returning `false` leaves
+    /// the legacy hash in place; it keeps verifying through the
+    /// fallback and migration retries on a later login. The
+    /// default handler manages no stored password and never
+    /// persists.
+    fn persist_migrated_ipc_password(
+        &self,
+        _format: u8,
+        _old_stored: &str,
+        _new_stored: &str,
+    ) -> bool {
+        false
+    }
+    /// Process-level actions: "exit", "restart", "update"
+    /// (POST /Api/XRF/Exit|Restart|Update).
     fn xrf_action(&self, _action: &str) -> Result<String, String> {
         Err("This XRF action is not supported by this IPC handler.".into())
     }
-    /// ASF's POST /Api/Bot/{botNames}/AddLicense.
+    /// POST /Api/Bot/{botNames}/AddLicense.
     fn add_license(&self, _name: &str, _apps: Vec<u32>) -> Result<bool, String> {
         Err("AddLicense is not available for this bot.".into())
     }
-    /// ASF's POST /Api/Bot/{botNames}/Redeem.
+    /// POST /Api/Bot/{botNames}/Redeem.
     fn redeem_keys(&self, _name: &str, _keys: Vec<String>) -> Result<bool, String> {
         Err("Redeem is not available for this bot.".into())
     }
-    /// ASF's POST /Api/Bot/{botNames}/Input (EInputType + value).
+    /// POST /Api/Bot/{botNames}/Input (EInputType + value).
     fn bot_input(&self, _name: &str, _input_type: i32, _value: String) -> Result<bool, String> {
         Err("Input is not available for this bot.".into())
     }
-    /// ASF's POST /Api/Bot/{botName}/Rename.
+    /// POST /Api/Bot/{botName}/Rename.
     fn rename_bot(&self, _name: &str, _new_name: &str) -> Result<bool, String> {
         Err("Rename is not supported by this IPC handler.".into())
     }
-    /// ASF's GET /Api/Bot/{botNames}/Inventory (optionally per app/context).
+    /// GET /Api/Bot/{botNames}/Inventory (optionally per app/context).
     fn bot_inventory(&self, _name: &str) -> Result<serde_json::Value, String> {
         Err("Inventory is not available for this bot.".into())
     }
@@ -285,12 +304,12 @@ pub trait BotApi: Send + Sync {
     ) -> Result<Vec<(u32, String)>, String> {
         Err("Game search is not available for this bot.".into())
     }
-    /// ASF's GET /Api/Bot/{botNames}/GamesToRedeemInBackground:
+    /// GET /Api/Bot/{botNames}/GamesToRedeemInBackground:
     /// the key → name map from the bot database.
     fn games_to_redeem(&self, _name: &str) -> Result<serde_json::Value, String> {
         Err("GamesToRedeemInBackground is not available for this bot.".into())
     }
-    /// ASF's POST /Api/Bot/{botNames}/GamesToRedeemInBackground.
+    /// POST /Api/Bot/{botNames}/GamesToRedeemInBackground.
     fn set_games_to_redeem(
         &self,
         _name: &str,
@@ -298,12 +317,12 @@ pub trait BotApi: Send + Sync {
     ) -> Result<bool, String> {
         Err("GamesToRedeemInBackground is not available for this bot.".into())
     }
-    /// ASF's DELETE /Api/Bot/{botNames}/GamesToRedeemInBackground.
+    /// DELETE /Api/Bot/{botNames}/GamesToRedeemInBackground.
     fn clear_games_to_redeem(&self, _name: &str) -> Result<bool, String> {
         Err("GamesToRedeemInBackground is not available for this bot.".into())
     }
     /// Recent log entries as (absolute sequence, epoch seconds, line),
-    /// oldest first (ASF's NLog file source). The sequence grows
+    /// oldest first (the NLog file source). The sequence grows
     /// monotonically for the whole process run, so pagination indices
     /// stay stable even though the backing ring buffer evicts old
     /// lines, and the epoch lets each line be dated correctly.
@@ -340,11 +359,11 @@ pub trait BotApi: Send + Sync {
         (total, picked)
     }
 
-    /// The global config object ASF embeds in GET /Api/ASF responses.
+    /// The global config object embedded in GET /Api/XRF responses.
     fn global_config(&self) -> Option<serde_json::Value> {
         None
     }
-    /// Process start time (RFC 3339) for GET /Api/ASF.
+    /// Process start time (RFC 3339) for GET /Api/XRF.
     fn process_start_time(&self) -> Option<String> {
         None
     }
@@ -354,8 +373,8 @@ pub trait BotApi: Send + Sync {
 // Application state
 // ---------------------------------------------------------------------------
 
-/// The stored IPC password and the EHashingMethod it uses (ASF's
-/// IPCPassword + IPCPasswordFormat; format 0 = PlainText). Held
+/// The stored IPC password and the EHashingMethod it uses
+/// (IPCPassword + IPCPasswordFormat; format 0 = PlainText). Held
 /// behind a lock in [`AppState`] so a global-config save can swap
 /// it live instead of waiting for a restart.
 #[derive(Clone, Default)]
@@ -373,9 +392,9 @@ pub struct AppState {
     pub handler: Arc<dyn BotApi>,
     /// Live IPC password; swapped in place on global-config saves.
     pub ipc_password: Arc<RwLock<IpcPassword>>,
-    /// Version string reported by GET /Api/ASF.
+    /// Version string reported by GET /Api/XRF.
     pub version: String,
-    /// ASF Storage endpoint backing map (the panel keeps its settings here).
+    /// Storage endpoint backing map (the panel keeps its settings here).
     pub storage:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
     /// Where the storage map persists across restarts (panel
@@ -386,9 +405,8 @@ pub struct AppState {
     /// it, so an older snapshot could rename over a newer one
     /// and silently lose the later update on restart.
     pub storage_persist_lock: std::sync::Arc<std::sync::Mutex<()>>,
-    /// Failed-authentication counters per client IP (ASF's
-    /// ApiAuthenticationMiddleware: 5 failures = banned, counters
-    /// cleared hourly).
+    /// Failed-authentication counters per client IP (5 failures
+    /// = banned, counters cleared hourly).
     pub failed_auth: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, (u8, std::time::Instant)>>,
     >,
@@ -576,8 +594,8 @@ impl AppState {
     }
 
     /// The stored IPC password is hashed with the given EHashingMethod
-    /// (ASF's IPCPasswordFormat); presented passwords are verified
-    /// against it with ASF's ArchiCryptoHelper.VerifyHash.
+    /// (IPCPasswordFormat); presented passwords are verified
+    /// against it with the matching hash check.
     pub fn with_ipc_password_format(self, format: u8) -> Self {
         self.ipc_password.write_recover().format = format;
         self
@@ -617,6 +635,33 @@ impl AppState {
         self.auth_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         true
+    }
+
+    /// Swap the live stored hash for its migrated form after the
+    /// handler persisted it (see
+    /// [`BotApi::persist_migrated_ipc_password`]). This is NOT a
+    /// password rotation — the same password verifies before and
+    /// after — so unlike [`AppState::set_ipc_password`] it must
+    /// not bump the auth epoch, clear persistent sessions, or
+    /// touch ban/memo state: log streams and panel sessions
+    /// authenticated under the legacy hash stay valid. Compare-
+    /// and-swap only: when a concurrent global-config save already
+    /// rotated the password, the live value no longer matches
+    /// `old_stored` and is left exactly as that save set it.
+    /// Returns whether the live stored form is now `new_stored`.
+    fn swap_migrated_ipc_password(&self, format: u8, old_stored: &str, new_stored: &str) -> bool {
+        let mut current = self.ipc_password.write_recover();
+        if current.format != format {
+            return false;
+        }
+        match current.password.as_deref() {
+            Some(stored) if stored == new_stored => true,
+            Some(stored) if stored == old_stored => {
+                current.password = Some(new_stored.to_owned());
+                true
+            }
+            _ => false,
+        }
     }
 
     fn auth_epoch(&self) -> u64 {
@@ -659,7 +704,7 @@ impl AppState {
             .unwrap_or_else(|| "unknown".into())
     }
 
-    /// ASF bans an IP at 5 failed authorization attempts; the counters
+    /// An IP is banned at 5 failed authorization attempts; the counters
     /// are cleared hourly, so a ban (and the count leading to it) only
     /// lives inside a one-hour window from the first failure.
     fn is_banned(&self, ip: &str) -> bool {
@@ -705,7 +750,7 @@ impl AppState {
         }
     }
 
-    /// Currently banned IPs (ASF's IPCBans GET).
+    /// Currently banned IPs (GET /Api/IPC/Bans).
     pub fn banned_ips(&self) -> Vec<String> {
         {
             let mut map = self.failed_auth.lock_recover();
@@ -717,7 +762,7 @@ impl AppState {
         }
     }
 
-    /// ASF's IPCBans DELETE /{ip}: true when the IP was banned.
+    /// DELETE /Api/IPC/Bans/{ip}: true when the IP was banned.
     pub fn unban_ip(&self, ip: &str) -> bool {
         // The ban map keys normalized addresses; accept the
         // mapped/expanded spellings of the same address too.
@@ -734,7 +779,7 @@ impl AppState {
         was_banned
     }
 
-    /// ASF's IPCBans DELETE: clear all bans/counters.
+    /// DELETE /Api/IPC/Bans: clear all bans/counters.
     pub fn clear_bans(&self) {
         {
             let mut map = self.failed_auth.lock_recover();
@@ -747,8 +792,8 @@ impl AppState {
         self
     }
 
-    /// Resolve an ASF `botNames` path segment: `"ASF"` means all bots,
-    /// otherwise a comma-separated list of names. Returns the ASF-style
+    /// Resolve a `botNames` path segment: `"XRF"` means all bots,
+    /// otherwise a comma-separated list of names. Returns the standard
     /// error message when any requested bot is unknown.
     fn resolve_bots(&self, bot_names: &str) -> Result<Vec<String>, String> {
         let known = self.handler.bot_names();
@@ -816,8 +861,8 @@ fn partial_fail(message: String, result: serde_json::Value) -> Envelope {
     )
 }
 
-/// Info object for GET /Api/ASF, mirroring ASF's `ASFResponse`
-/// (version / variant / can-update / memory usage).
+/// Info object for GET /Api/XRF (the `XRFResponse` shape: version /
+/// variant / can-update / memory usage).
 #[derive(Debug, Serialize)]
 pub struct XrfInfo {
     #[serde(rename = "Version")]
@@ -830,7 +875,7 @@ pub struct XrfInfo {
     pub memory_usage: u64,
 }
 
-/// Process resident memory in kibibytes (ASF's MemoryUsage unit: the
+/// Process resident memory in kibibytes (the MemoryUsage unit: the
 /// panel divides by 1024 and shows MB). Linux reads /proc/self/statm
 /// (resident pages x 4 KB on 4K-page platforms); elsewhere 0.
 fn memory_usage_kb() -> u64 {
@@ -961,9 +1006,9 @@ fn multi_bot_config_forbidden_field(config: &serde_json::Value) -> Option<&'stat
     None
 }
 
-/// POST /Api/Bot/{botNames}: with a `{ botConfig }` body this is ASF's
+/// POST /Api/Bot/{botNames}: with a `{ botConfig }` body this is the
 /// create/update-bot call (the panel's create & config dialogs); with no
-/// config body it starts the bot(s), as ASF does. A MALFORMED body —
+/// config body it starts the bot(s). A MALFORMED body —
 /// invalid JSON, a non-object document, or a `botConfig` that is
 /// present but not an object — is rejected before any side effect:
 /// it used to fall through to the start path, so a broken config
@@ -1077,7 +1122,7 @@ async fn bot_post(
     }
 }
 
-/// DELETE /Api/Bot/{botNames}: ASF deletes the bot (config included).
+/// DELETE /Api/Bot/{botNames}: deletes the bot (config included).
 async fn bot_delete(State(state): State<AppState>, Path(bot_names): Path<String>) -> Envelope {
     bot_action_blocking(&state, &bot_names, |handler, name| handler.delete_bot(name)).await
 }
@@ -1087,7 +1132,7 @@ async fn bot_pause(
     Path(bot_names): Path<String>,
     body: axum::body::Bytes,
 ) -> Envelope {
-    // ASF's BotPauseRequest; the panel posts camelCase keys, ASF's own
+    // BotPauseRequest; the panel posts camelCase keys, other
     // clients PascalCase — accept both. An EMPTY body is a plain
     // pause, but a malformed one is an error (audit-4): the old
     // Option<Json<_>> extractor turned unparseable JSON, non-object
@@ -1194,7 +1239,7 @@ async fn bot_action_blocking(
         .unwrap_or_else(|_| fail("IPC action task failed".to_owned()))
 }
 
-/// Body of ASF's POST /Api/Command: `{ "Command": "..." }`.
+/// Body of POST /Api/Command: `{ "Command": "..." }`.
 #[derive(Debug, Deserialize)]
 pub struct CommandRequest {
     #[serde(rename = "Command", default)]
@@ -1207,7 +1252,6 @@ async fn command_post(
 ) -> Envelope {
     let command = request.command.unwrap_or_default();
     if command.trim().is_empty() {
-        // ASF: Strings.FormatErrorIsEmpty(nameof(Command))
         return fail("\"Command\" is empty!");
     }
     let Ok(_permit) = state.expensive_semaphore.clone().try_acquire_owned() else {
@@ -1222,552 +1266,8 @@ async fn command_post(
     .unwrap_or_else(|_| fail("IPC command task failed".to_owned()))
 }
 
-/// GET Api/WWW/GitHub/Release — the panel compares our version against the
-/// latest release to decide which wiki revision to read. Reporting our
-/// own version (truthful: this build is not ASF) makes the UI use the
-/// current wiki page, which is what we serve below.
-async fn github_release_get(State(state): State<AppState>) -> Envelope {
-    ok(serde_json::json!({
-        "ChangelogHTML": "",
-        "ChangelogPlainText": "",
-        "ReleasedAt": state.handler.process_start_time().unwrap_or_default(),
-        "Stable": true,
-        "Version": state.version,
-    }))
-}
-
-/// Wiki pages cached with a TTL and hard caps: the page name comes
-/// from the URL, so an unbounded cache is an unbounded memory sink
-/// for anyone who can call the route.
-const WIKI_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
-const MAX_WIKI_CACHE_ENTRIES: usize = 32;
-const MAX_WIKI_CACHE_BYTES: usize = 8 * 1024 * 1024;
-
-/// A wiki page name is a single path segment of plain name
-/// characters. Anything else (`..`, `/`, URL escapes) could walk
-/// the github.com URL into a different path.
-fn valid_wiki_page(page: &str) -> bool {
-    !page.is_empty()
-        && page.len() <= 128
-        && !page.contains("..")
-        && page
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-/// Insert into the wiki cache, expiring stale entries and evicting
-/// oldest-first until both caps hold. A page larger than the whole
-/// byte budget is served but not cached.
-fn wiki_cache_insert(
-    cache: &mut std::collections::HashMap<String, (std::time::Instant, String)>,
-    page: String,
-    text: String,
-    now: std::time::Instant,
-) {
-    cache.retain(|_, (at, _)| now.duration_since(*at) < WIKI_CACHE_TTL);
-    if text.len() > MAX_WIKI_CACHE_BYTES {
-        return;
-    }
-    cache.insert(page, (now, text));
-    loop {
-        let bytes: usize = cache
-            .values()
-            .fold(0usize, |acc, (_, t)| acc.saturating_add(t.len()));
-        if cache.len() <= MAX_WIKI_CACHE_ENTRIES && bytes <= MAX_WIKI_CACHE_BYTES {
-            break;
-        }
-        let oldest = cache
-            .iter()
-            .min_by_key(|(_, (at, _))| *at)
-            .map(|(page, _)| page.clone());
-        match oldest {
-            Some(oldest) => {
-                cache.remove(&oldest);
-            }
-            None => break,
-        }
-    }
-}
-
-/// Fetch a GitHub wiki/release document with hard timeouts. The
-/// bare `ureq::get` default agent has no global timeout: a hung
-/// connection parked a blocking-pool thread (and the panel request
-/// behind it) indefinitely, and a few such requests could exhaust
-/// the pool for every other IPC call. 15 s global / 5 s connect is
-/// generous for a wiki page and bounds the damage.
-const GITHUB_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-const GITHUB_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-fn fetch_text(url: &str) -> Result<String, String> {
-    use std::sync::OnceLock;
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    let agent = AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_global(Some(GITHUB_FETCH_TIMEOUT))
-            .timeout_connect(Some(GITHUB_CONNECT_TIMEOUT))
-            .build()
-            .into()
-    });
-    let mut response = agent
-        .get(url)
-        .header("User-Agent", "XinuRustyFarm")
-        .call()
-        .map_err(|e| e.to_string())?;
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(4 * 1024 * 1024 + 1)
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
-    if body.len() > 4 * 1024 * 1024 {
-        return Err("Response too large.".into());
-    }
-    Ok(body)
-}
-
-/// GET Api/WWW/GitHub/Wiki/Page/{page} — ASF proxies the project's wiki
-/// page (the `markdown-body` fragment) for the panel's parameter
-/// descriptions. We fetch it live the same way and cache it in memory.
-async fn github_wiki_page_get(Path(page): Path<String>) -> Envelope {
-    if !valid_wiki_page(&page) {
-        return fail("Invalid wiki page!");
-    }
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>,
-    > = OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    {
-        let mut c = cache.lock_recover();
-        let now = std::time::Instant::now();
-        c.retain(|_, (at, _)| now.duration_since(*at) < WIKI_CACHE_TTL);
-        if let Some((_, html)) = c.get(&page) {
-            return ok(html.clone());
-        }
-    }
-    let url = format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}");
-    // Blocking HTTP on a worker thread: this handler is async.
-    let fetched = tokio::task::spawn_blocking(move || fetch_text(&url)).await;
-    match fetched {
-        Ok(Ok(html)) => {
-            // Fail closed when the fragment is absent (audit-7):
-            // serving the whole GitHub document into the panel
-            // DOM would inject its scripts/handlers into the
-            // panel origin; a missing markdown-body means the
-            // markup drifted and an honest error beats that.
-            let Some(mut fragment) = extract_markdown_body(&html) else {
-                return fail("Couldn't fetch the wiki page.");
-            };
-            // XinuRustyFarm has no remote-communication feature (no ASF group
-            // auto-join, no public listing), and the user asked for it to
-            // disappear from the bot menu entirely: strip the parameter's
-            // section from the Configuration page the panel builds the
-            // config editor from.
-            if page.eq_ignore_ascii_case("Configuration") {
-                fragment = strip_remote_communication(&fragment);
-                fragment = strip_wiki_parameter(&fragment, "SteamMasterClanID");
-                fragment = strip_wiki_parameter(&fragment, "UserInterfaceMode");
-            }
-            let fragment = sanitize_wiki_html(&fragment);
-            {
-                let mut c = cache.lock_recover();
-                wiki_cache_insert(&mut c, page, fragment.clone(), std::time::Instant::now());
-            }
-            ok(fragment)
-        }
-        _ => fail("Couldn't fetch the wiki page."),
-    }
-}
-
-/// Backend sanitizer for proxied wiki HTML. The fragment is
-/// third-party markup (GitHub's rendering of a wiki anyone with
-/// repo access can edit) that the panel inserts into its own DOM
-/// in the panel origin, where the IPC password lives in page
-/// state: a `<script>`, an `onerror=` handler or a
-/// `javascript:` link in the fragment would run with panel
-/// privileges. GitHub sanitizes its own rendering today, but
-/// the backend must not depend on that (the history view's
-/// `<main>` region is page chrome, not sanitized markdown at
-/// all). Allowlist tags/attributes, drop dangerous containers
-/// with their content, and scheme-check every URL attribute.
-fn sanitize_wiki_html(html: &str) -> String {
-    const ALLOWED_TAGS: &[&str] = &[
-        "a",
-        "abbr",
-        "b",
-        "blockquote",
-        "br",
-        "caption",
-        "cite",
-        "code",
-        "dd",
-        "del",
-        "details",
-        "dfn",
-        "div",
-        "dl",
-        "dt",
-        "em",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "hr",
-        "i",
-        "img",
-        "ins",
-        "kbd",
-        "li",
-        "mark",
-        "ol",
-        "p",
-        "pre",
-        "q",
-        "s",
-        "samp",
-        "small",
-        "span",
-        "strong",
-        "sub",
-        "summary",
-        "sup",
-        "table",
-        "tbody",
-        "td",
-        "tfoot",
-        "th",
-        "thead",
-        "tr",
-        "u",
-        "ul",
-        "var",
-    ];
-    // Containers whose CONTENT is active or non-textual: drop the
-    // whole subtree, not just the tag.
-    const DROP_CONTENT_TAGS: &[&str] = &[
-        "applet", "audio", "button", "canvas", "embed", "form", "frame", "frameset", "iframe",
-        "math", "noscript", "object", "script", "select", "style", "svg", "template", "textarea",
-        "title", "video",
-    ];
-    const ALLOWED_ATTRS: &[&str] = &[
-        "align",
-        "alt",
-        "aria-hidden",
-        "aria-label",
-        "checked",
-        "class",
-        "colspan",
-        "dir",
-        "disabled",
-        "height",
-        "href",
-        "id",
-        "lang",
-        "open",
-        "rel",
-        "rowspan",
-        "src",
-        "start",
-        "title",
-        "type",
-        "width",
-    ];
-    fn url_is_safe(value: &str) -> bool {
-        // Decode numeric character references and strip ASCII
-        // whitespace/control before the scheme check, so
-        // `java&#x09;script:` cannot slip past.
-        let mut decoded = String::with_capacity(value.len());
-        let mut rest = value;
-        while let Some(at) = rest.find("&#") {
-            decoded.push_str(&rest[..at]);
-            let tail = &rest[at + 2..];
-            let (digits, radix, consumed) = if let Some(hex) = tail.strip_prefix(['x', 'X']) {
-                let n = hex.chars().take_while(|c| c.is_ascii_hexdigit()).count();
-                (&hex[..n], 16, 1 + n)
-            } else {
-                let n = tail.chars().take_while(|c| c.is_ascii_digit()).count();
-                (&tail[..n], 10, n)
-            };
-            match u32::from_str_radix(digits, radix)
-                .ok()
-                .and_then(char::from_u32)
-            {
-                Some(c) => decoded.push(c),
-                None => decoded.push_str("&#"),
-            }
-            rest = &tail[consumed..];
-            rest = rest.strip_prefix(';').unwrap_or(rest);
-        }
-        decoded.push_str(rest);
-        let compact: String = decoded
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
-            .collect();
-        let lower = compact.to_ascii_lowercase();
-        // Relative references (path, fragment, query) carry no scheme.
-        let Some(colon) = lower.find(':') else {
-            return true;
-        };
-        let scheme = &lower[..colon];
-        if scheme.contains(['/', '?', '#']) {
-            return true; // colon sits in the path/query, not a scheme
-        }
-        matches!(scheme, "http" | "https" | "mailto")
-    }
-    fn escape_attr(value: &str) -> String {
-        value
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    }
-
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    // Name of a drop-content container we are inside, with depth.
-    let mut dropping: Option<(&str, usize)> = None;
-    while let Some(at) = rest.find('<') {
-        if dropping.is_none() {
-            out.push_str(&rest[..at]);
-        }
-        let tail = &rest[at..];
-        // Comments and declarations never survive.
-        if let Some(end) = tail.strip_prefix("<!--").and_then(|t| t.find("-->")) {
-            rest = &tail[4 + end + 3..];
-            continue;
-        }
-        // Find the tag end, respecting quoted attribute values.
-        let mut quote: Option<u8> = None;
-        let mut tag_end = None;
-        for (i, b) in tail.bytes().enumerate().skip(1) {
-            match quote {
-                Some(q) if b == q => quote = None,
-                Some(_) => {}
-                None if b == b'"' || b == b'\'' => quote = Some(b),
-                None if b == b'>' => {
-                    tag_end = Some(i);
-                    break;
-                }
-                None => {}
-            }
-        }
-        let Some(tag_end) = tag_end else {
-            if dropping.is_none() {
-                out.push_str("&lt;");
-                out.push_str(&tail[1..]);
-            }
-            break;
-        };
-        let inner = &tail[1..tag_end];
-        rest = &tail[tag_end + 1..];
-        let inner = inner.trim();
-        if inner.starts_with('!') || inner.starts_with('?') {
-            continue;
-        }
-        let (closing, inner) = match inner.strip_prefix('/') {
-            Some(stripped) => (true, stripped.trim_start()),
-            None => (false, inner),
-        };
-        let name_end = inner
-            .find(|c: char| c.is_ascii_whitespace() || c == '/')
-            .unwrap_or(inner.len());
-        let name = inner[..name_end].to_ascii_lowercase();
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            if dropping.is_none() {
-                out.push_str("&lt;");
-                out.push_str(&tail[1..=tag_end]);
-            }
-            continue;
-        }
-        if let Some((drop_name, depth)) = dropping {
-            if name == drop_name {
-                if closing {
-                    dropping = if depth <= 1 {
-                        None
-                    } else {
-                        Some((drop_name, depth - 1))
-                    };
-                } else if !inner.ends_with('/') {
-                    dropping = Some((drop_name, depth + 1));
-                }
-            }
-            continue;
-        }
-        if DROP_CONTENT_TAGS.contains(&name.as_str()) {
-            if !closing && !inner.ends_with('/') {
-                // Leak the name to a 'static slice from the table.
-                let static_name = DROP_CONTENT_TAGS
-                    .iter()
-                    .find(|t| **t == name)
-                    .copied()
-                    .unwrap_or("script");
-                dropping = Some((static_name, 1));
-            }
-            continue;
-        }
-        if !ALLOWED_TAGS.contains(&name.as_str()) {
-            continue; // strip the tag, keep its text content
-        }
-        if closing {
-            out.push_str(&format!("</{name}>"));
-            continue;
-        }
-        // Parse and filter attributes.
-        let mut attrs = String::new();
-        let mut attr_rest = inner[name_end..].trim();
-        if let Some(stripped) = attr_rest.strip_suffix('/') {
-            attr_rest = stripped.trim_end();
-        }
-        while !attr_rest.is_empty() {
-            let attr_end = attr_rest
-                .find(|c: char| c.is_ascii_whitespace() || c == '=')
-                .unwrap_or(attr_rest.len());
-            let attr_name = attr_rest[..attr_end].to_ascii_lowercase();
-            let mut remainder = attr_rest[attr_end..].trim_start();
-            let mut value: Option<String> = None;
-            if let Some(after_eq) = remainder.strip_prefix('=') {
-                let after_eq = after_eq.trim_start();
-                if let Some(quoted) = after_eq.strip_prefix(['"', '\'']) {
-                    let quote_char = after_eq.chars().next().unwrap_or('"');
-                    let end = quoted.find(quote_char).unwrap_or(quoted.len());
-                    value = Some(quoted[..end].to_owned());
-                    remainder = quoted[end..].strip_prefix(quote_char).unwrap_or("");
-                } else {
-                    let end = after_eq
-                        .find(|c: char| c.is_ascii_whitespace())
-                        .unwrap_or(after_eq.len());
-                    value = Some(after_eq[..end].to_owned());
-                    remainder = &after_eq[end..];
-                }
-            }
-            attr_rest = remainder.trim_start();
-            if !ALLOWED_ATTRS.contains(&attr_name.as_str()) {
-                continue;
-            }
-            match value {
-                Some(value) => {
-                    if (attr_name == "href" || attr_name == "src") && !url_is_safe(&value) {
-                        continue;
-                    }
-                    attrs.push_str(&format!(" {attr_name}=\"{}\"", escape_attr(&value)));
-                }
-                None => attrs.push_str(&format!(" {attr_name}")),
-            }
-        }
-        out.push_str(&format!("<{name}{attrs}>"));
-    }
-    if dropping.is_none() {
-        out.push_str(rest);
-    }
-    out
-}
-
-/// Remove the `RemoteCommunication` parameter from a rendered wiki
-/// Configuration fragment: its whole section (from the preceding <hr>
-/// to the next one) plus its lines in the example configs. the panel builds
-/// the config editor's fields from these sections, so a stripped
-/// parameter simply does not appear in the menu.
-fn strip_remote_communication(fragment: &str) -> String {
-    let mut out = fragment.to_owned();
-    // The parameter section.
-    if let Some(heading) = out.find("<code>RemoteCommunication</code>") {
-        let section_start = out[..heading].rfind("<hr>").unwrap_or(heading);
-        let section_end = out[heading..]
-            .find("<hr>")
-            .map(|i| i + heading)
-            .unwrap_or(out.len());
-        out.replace_range(section_start..section_end, "");
-    }
-    // Its lines in the example configs (plain and syntax-highlighted).
-    for needle in [
-        "&quot;RemoteCommunication&quot;: 3,",
-        ">\"RemoteCommunication\"</span>: <span class=\"pl-c1\">3</span>,",
-    ] {
-        if let Some(pos) = out.find(needle) {
-            let line_start = out[..pos].rfind('\n').map(|i| i + 1).unwrap_or(pos);
-            let line_end = out[pos..]
-                .find('\n')
-                .map(|i| i + pos + 1)
-                .unwrap_or(out.len());
-            out.replace_range(line_start..line_end, "");
-        }
-    }
-    out
-}
-
-/// Remove one parameter from a rendered wiki Configuration fragment:
-/// its whole section (from the preceding <hr> to the next one) plus
-/// every example-config line mentioning it (plain `&quot;Name&quot;`
-/// and syntax-highlighted forms). Generic counterpart of
-/// `strip_remote_communication` for the M1-hidden parameters.
-fn strip_wiki_parameter(fragment: &str, name: &str) -> String {
-    let mut out = fragment.to_owned();
-    let heading_marker = format!("<code>{name}</code>");
-    if let Some(heading) = out.find(&heading_marker) {
-        let section_start = out[..heading].rfind("<hr>").unwrap_or(heading);
-        let section_end = out[heading..]
-            .find("<hr>")
-            .map(|i| i + heading)
-            .unwrap_or(out.len());
-        out.replace_range(section_start..section_end, "");
-    }
-    for needle in [format!("&quot;{name}&quot;"), format!(">\"{name}\"</span>")] {
-        while let Some(pos) = out.find(&needle) {
-            let line_start = out[..pos].rfind('\n').map(|i| i + 1).unwrap_or(pos);
-            let line_end = out[pos..]
-                .find('\n')
-                .map(|i| i + pos + 1)
-                .unwrap_or(out.len());
-            out.replace_range(line_start..line_end, "");
-        }
-    }
-    out
-}
-
-/// Slice out the inner HTML of GitHub's `markdown-body` div by balancing
-/// nested <div> tags (good enough for GitHub's rendered wiki pages).
-fn extract_markdown_body(html: &str) -> Option<String> {
-    let marker = html.find("markdown-body")?;
-    let open_end = html[marker..].find('>')? + marker + 1;
-    let mut depth = 1usize;
-    let mut pos = open_end;
-    while depth > 0 {
-        let next_open = html[pos..].find("<div").map(|i| i + pos);
-        let next_close = html[pos..].find("</div>").map(|i| i + pos);
-        match (next_open, next_close) {
-            (Some(o), Some(c)) if o < c => {
-                depth += 1;
-                pos = o + 4;
-            }
-            (_, Some(c)) => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(html[open_end..c].to_owned());
-                }
-                pos = c + 6;
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// The `<main>...</main>` region of a page, when present in that
-/// order. Audit-7 panic: the old inline slice searched `<main`
-/// and `</main>` independently, so a document whose closing tag
-/// preceded the opening one (drifted/hostile markup) sliced
-/// `html[start..end + 7]` with start > end and panicked the
-/// request task.
-fn extract_main_content(html: &str) -> Option<String> {
-    let start = html.find("<main")?;
-    let end = html[start..].find("</main>")? + start + "</main>".len();
-    Some(html[start..end].to_owned())
-}
-
-/// GET Api/NLog/File?count=N&lastAt=M — ASF's log history endpoint with
-/// ASF's pagination semantics (lastAt 0 = from the end).
+/// GET Api/NLog/File?count=N&lastAt=M — the log history endpoint,
+/// with pagination semantics (lastAt 0 = from the end).
 async fn nlog_file_get(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -1876,7 +1376,7 @@ async fn storage_delete(State(state): State<AppState>, Path(key): Path<String>) 
     ok(false)
 }
 
-/// ASF's nested per-bot GenericResponse shape used by the
+/// The nested per-bot GenericResponse shape used by the
 /// TwoFactorAuthentication controller: Result maps each bot name to its
 /// own { Success, Message, Result } envelope.
 fn nested_envelope(
@@ -1905,9 +1405,8 @@ fn nested_envelope(
 }
 
 /// Like `nested_envelope`, but the success Message carries the number
-/// of handled confirmations, as ASF's
-/// `FormatBotHandledConfirmations(count)` does — the panel extracts that
-/// count from the message text.
+/// of handled confirmations — the panel extracts that count from the
+/// message text.
 fn nested_envelope_counted(
     state: &AppState,
     bot_names: &str,
@@ -1990,11 +1489,11 @@ async fn two_factor_confirmations_get(
     .await
 }
 
-/// Body of ASF's Confirmations POST
+/// Body of the Confirmations POST
 /// (TwoFactorAuthenticationConfirmationsRequest).
 #[derive(Debug, Deserialize)]
 pub struct ConfirmationsRequest {
-    // ASF's ASP.NET binding is case-insensitive and the panel posts
+    // Binding is case-insensitive and the panel posts
     // camelCase keys ({ accept: true }); serde must accept both.
     // `accept` is REQUIRED (no default): a body that omits it is
     // malformed, and defaulting it to false would turn a broken
@@ -2074,7 +1573,7 @@ async fn two_factor_delete(
     .await
 }
 
-/// POST /Api/ASF — ASF's global-config update (body: { GlobalConfig }).
+/// POST /Api/XRF — the global-config update (body: { GlobalConfig }).
 async fn xrf_post(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Envelope {
     let config = body
         .get("GlobalConfig")
@@ -2109,7 +1608,7 @@ async fn xrf_post(State(state): State<AppState>, Json(body): Json<serde_json::Va
     .unwrap_or_else(|_| fail("IPC global config task failed".to_owned()))
 }
 
-/// An ASF enum field given as a number or a friendly name.
+/// An enum field given as a number or a friendly name.
 fn enum_value(value: Option<&serde_json::Value>, names: &[&str]) -> Option<u8> {
     match value {
         // A number outside the enum's own range is invalid, not a
@@ -2128,7 +1627,7 @@ fn enum_value(value: Option<&serde_json::Value>, names: &[&str]) -> Option<u8> {
     }
 }
 
-/// POST /Api/ASF/Encrypt — ASF's ArchiCryptoHelper.Encrypt over IPC.
+/// POST /Api/XRF/Encrypt — encrypts data over IPC.
 async fn xrf_encrypt(Json(body): Json<serde_json::Value>) -> Envelope {
     let method = enum_value(
         body.get("CryptoMethod"),
@@ -2159,7 +1658,7 @@ async fn xrf_encrypt(Json(body): Json<serde_json::Value>) -> Envelope {
     }
 }
 
-/// POST /Api/ASF/Hash — ASF's ArchiCryptoHelper.Hash over IPC.
+/// POST /Api/XRF/Hash — hashes data over IPC.
 async fn xrf_hash(Json(body): Json<serde_json::Value>) -> Envelope {
     let method = enum_value(
         body.get("HashingMethod"),
@@ -2307,7 +1806,7 @@ async fn bot_input(
     Path(bot_names): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Envelope {
-    // the panel posts { type, value } in camelCase; ASF's binding accepts
+    // the panel posts { type, value } in camelCase; the binding accepts
     // any casing, so read both — PascalCase-only reads made every
     // panel-typed Guard code arrive as type 0 with an empty value.
     let input_type = match body.get("Type").or_else(|| body.get("type")) {
@@ -2342,7 +1841,7 @@ async fn bot_rename(
     if new_name.is_empty() {
         return fail("\"NewName\" is empty!");
     }
-    // ASF's rename applies to exactly one bot.
+    // Rename applies to exactly one bot.
     let names = match state.resolve_bots(&bot_name) {
         Ok(names) if names.len() == 1 => names,
         _ => return fail(format!("Couldn't find any bot named {bot_name}!")),
@@ -2495,9 +1994,9 @@ async fn bot_bgr_post(
 ) -> Envelope {
     // Validate before replacing the queue: a malformed body used to
     // parse as an empty map and WIPE the queued keys. The shape is
-    // ASF's { GamesToRedeemInBackground: { key: gameName, ... } };
+    // The { GamesToRedeemInBackground: { key: gameName, ... } } shape;
     // anything else is an error and the stored queue is untouched.
-    // An explicit empty object still clears the queue, as ASF does.
+    // An explicit empty object still clears the queue.
     let Some(map) = body
         .get("GamesToRedeemInBackground")
         .or_else(|| body.get("gamesToRedeemInBackground"))
@@ -2550,7 +2049,7 @@ async fn bot_inventory_ctx_get(
     bot_inventory_get(State(state), Path(bot_names)).await
 }
 
-/// GET /Api/Type/{type} — ASF's type decomposition (enums and the two
+/// GET /Api/Type/{type} — type decomposition (enums and the two
 /// config classes, from this implementation's own definitions).
 async fn type_get(Path(type_name): Path<String>) -> Envelope {
     match type_response(&type_name) {
@@ -2686,7 +2185,7 @@ fn type_response(name: &str) -> Option<serde_json::Value> {
     })
 }
 
-/// GET /HealthCheck — ASF's health endpoint (unauthenticated, at root).
+/// GET /HealthCheck — the health endpoint (unauthenticated, at root).
 async fn health_check() -> Envelope {
     ok(serde_json::json!({ "Status": 2, "StatusText": "Healthy" }))
 }
@@ -2705,92 +2204,7 @@ async fn bans_delete_one(State(state): State<AppState>, Path(ip): Path<String>) 
     ok(state.unban_ip(&ip))
 }
 
-/// GET /Api/WWW/GitHub/Release/{version} — ASF's release info for a
-/// specific version, fetched from the ASF GitHub repository.
-/// A release version path segment: ASF tags look like
-/// "7.0.0.11" / "v7.0.0.11" / prerelease suffixes. Anything else
-/// (audit-6: `..%2f..` walks into other api.github.com paths —
-/// an SSRF-shaped fetch with the server's network position) is
-/// refused before any URL is built, exactly like wiki pages.
-fn valid_release_version(version: &str) -> bool {
-    !version.is_empty()
-        && version.len() <= 64
-        && !version.contains("..")
-        && version
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_alphanumeric())
-            .unwrap_or(false)
-        && version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
-}
-
-async fn github_release_version_get(
-    State(state): State<AppState>,
-    Path(version): Path<String>,
-) -> Envelope {
-    if !valid_release_version(&version) {
-        return fail("Invalid version!");
-    }
-    if version == state.version {
-        return github_release_get(State(state)).await;
-    }
-    if version.eq_ignore_ascii_case("latest") {
-        return github_release_get(State(state)).await;
-    }
-    // ASF tags carry no "v" prefix (e.g. "7.0.0.11"); accept both.
-    let url =
-        format!("https://api.github.com/repos/JustArchiNET/ArchiSteamFarm/releases/tags/{version}");
-    let alt_url = if version.starts_with('v') {
-        url.clone()
-    } else {
-        format!("https://api.github.com/repos/JustArchiNET/ArchiSteamFarm/releases/tags/v{version}")
-    };
-    let fetched =
-        tokio::task::spawn_blocking(move || fetch_text(&url).or_else(|_| fetch_text(&alt_url)))
-            .await;
-    match fetched {
-        Ok(Ok(text)) => {
-            let value: serde_json::Value =
-                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-            ok(serde_json::json!({
-                "ChangelogHTML": "",
-                "ChangelogPlainText": value.get("body").and_then(|v| v.as_str()).unwrap_or(""),
-                "ReleasedAt": value.get("published_at").and_then(|v| v.as_str()).unwrap_or(""),
-                "Stable": !value.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false),
-                "Version": version,
-            }))
-        }
-        _ => fail(format!("Couldn't fetch release {version}.")),
-    }
-}
-
-/// GET /Api/WWW/GitHub/Wiki/History/{page} — like the wiki page proxy,
-/// against the page's _history view.
-async fn github_wiki_history_get(Path(page): Path<String>) -> Envelope {
-    if !valid_wiki_page(&page) {
-        return fail("Invalid wiki page!");
-    }
-    let url = format!("https://github.com/JustArchiNET/ArchiSteamFarm/wiki/{page}/_history");
-    let fetched = tokio::task::spawn_blocking(move || fetch_text(&url)).await;
-    match fetched {
-        Ok(Ok(html)) => {
-            // The _history view has no markdown-body; ASF serves
-            // the page's main content region instead. Fail closed
-            // like the page proxy when neither fragment exists —
-            // never serve the whole GitHub document.
-            let fragment = extract_markdown_body(&html).or_else(|| extract_main_content(&html));
-            match fragment {
-                Some(fragment) => ok(sanitize_wiki_html(&fragment)),
-                None => fail("Couldn't fetch the wiki history page."),
-            }
-        }
-        _ => fail("Couldn't fetch the wiki history page."),
-    }
-}
-
-/// Format a stored log line ("HH:MM:SS message", UTC) the way ASF's
+/// Format a stored log line ("HH:MM:SS message", UTC) the way the
 /// NLog layout streams it: "yyyy-MM-dd HH:MM:SS|process|level|logger|text".
 /// Lines that do not start with a time pass through unchanged (the panel's
 /// parser tolerates them as plain text).
@@ -2865,7 +2279,7 @@ async fn close_log_ws_unauthorized(socket: &mut axum::extract::ws::WebSocket) {
     .await;
 }
 
-/// GET /Api/NLog (websocket) — ASF's live log stream: backlog first,
+/// GET /Api/NLog (websocket) — the live log stream: backlog first,
 /// then every new line as it is logged.
 async fn nlog_ws(
     State(state): State<AppState>,
@@ -3094,10 +2508,9 @@ async fn swagger_get(
 ) -> Json<serde_json::Value> {
     let mut document = swagger_document();
     document["info"]["version"] = serde_json::Value::String(state.version.clone());
-    // The served document is ASF's spec (the panel reads its paths/schemas),
-    // but the product presenting it is XinuRustyFarm.
-    document["info"]["title"] = serde_json::Value::String("XinuRustyFarm".into());
-    // ASF generates the spec per request with the address the client
+    // The panel reads the served document's paths/schemas.
+    document["info"]["title"] = serde_json::Value::String("XRFarm".into());
+    // The spec is generated per request with the address the client
     // actually used; the panel takes its API base URL from `servers`, so a
     // baked-in 127.0.0.1 would send every browser to its own localhost.
     // Audit-5: X-Forwarded-* is only trusted from the loopback
@@ -3167,10 +2580,9 @@ fn strip_schema_property(value: &mut serde_json::Value, name: &str) {
     }
 }
 
-/// ASF's OpenAPI document (from ASF's own IPC, Apache-2.0), embedded so
-/// the panel — which builds its entire API client from this spec — can drive
-/// XinuRustyFarm exactly like ASF. Paths XinuRustyFarm has not implemented yet simply
-/// answer 404 until they land.
+/// The OpenAPI document, embedded so the panel — which builds its
+/// entire API client from this spec — can drive XRFarm. Paths that
+/// are not implemented yet simply answer 404 until they land.
 pub fn swagger_document() -> serde_json::Value {
     // Template cache (minor): parse + strip hidden properties once.
     static TEMPLATE: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
@@ -3491,7 +2903,7 @@ fn origin_matches_host(headers: &HeaderMap, remote: Option<std::net::SocketAddr>
         }
 }
 
-/// ASF's `ApiAuthenticationMiddleware`, reduced to the password check:
+/// The authentication middleware, reduced to the password check:
 /// when an IPC password is configured, `/Api/*` requires the
 /// `Authentication` header to match it, otherwise 401 + envelope.
 /// With no password configured the API answers loopback callers only
@@ -3566,7 +2978,7 @@ async fn verify_ipc_password(
     let Some(password) = stored.password.as_deref().filter(|p| !p.is_empty()) else {
         return AuthOutcome::Invalid;
     };
-    // ASF: a banned IP stays banned even with the right password —
+    // A banned IP stays banned even with the right password —
     // enforced here too, not only in the middleware, so a WS
     // first-message attempt deferred before the ban accrued (or a
     // memo hit) cannot slip past it.
@@ -3627,11 +3039,22 @@ async fn verify_ipc_password(
     let format = stored.format;
     let candidate = candidate.to_owned();
     let stored_password = password.to_owned();
-    let valid = tokio::task::spawn_blocking(move || {
-        xrf_config::crypto::verify_hash(format, &candidate, &stored_password)
+    // On a successful verify, also compute the migrated stored
+    // form when the hash still uses the legacy salt: this is the
+    // one moment the plaintext is available, and a hash cannot be
+    // migrated without it. `None` for an already-current hash, so
+    // repeat logins stay idempotent.
+    let (valid, migrated) = tokio::task::spawn_blocking(move || {
+        let valid = xrf_config::crypto::verify_hash(format, &candidate, &stored_password);
+        let migrated = valid
+            .then(|| {
+                xrf_config::crypto::legacy_hash_replacement(format, &candidate, &stored_password)
+            })
+            .flatten();
+        (valid, migrated)
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or((false, None));
     if valid {
         if let Some(digest) = digest {
             let mut memo = state.auth_memo.lock_recover();
@@ -3645,6 +3068,33 @@ async fn verify_ipc_password(
                 }
             }
             memo.insert(digest, now + std::time::Duration::from_secs(15 * 60));
+        }
+        if let Some(new_stored) = migrated {
+            // Persist + live-swap the migrated hash. The global-
+            // config update lock is held across both, exactly as
+            // xrf_post holds it across save + hot-swap, so a
+            // concurrent global-config save can never observe the
+            // file/cache already migrated while the live hash is
+            // still legacy (its set_ipc_password would read that
+            // as a rotation and evict sessions). Both steps are
+            // compare-and-swap on the legacy value, so a save that
+            // rotated the password first wins untouched. Migration
+            // failure never fails the login: the legacy hash keeps
+            // verifying through the fallback and a later login
+            // retries. Memo-hit logins skip this (no KDF ran); the
+            // first non-memo login after a failure retries.
+            let state = state.clone();
+            let old_stored = password.to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _update_guard = state.global_config_update_lock.lock_recover();
+                if state
+                    .handler
+                    .persist_migrated_ipc_password(format, &old_stored, &new_stored)
+                {
+                    state.swap_migrated_ipc_password(format, &old_stored, &new_stored);
+                }
+            })
+            .await;
         }
         AuthOutcome::Valid
     } else {
@@ -3912,7 +3362,7 @@ async fn require_authentication(
                 .into_response();
         }
         let ip = AppState::client_ip(&headers, remote);
-        // ASF: a banned IP stays banned even with the right password.
+        // A banned IP stays banned even with the right password.
         if state.is_banned(&ip) {
             let body = ApiResponse::<serde_json::Value>::fail("Unauthorized");
             return (
@@ -4098,8 +3548,8 @@ async fn guard_swagger(
 
 /// Build the IPC router for `state`.
 pub fn router(state: AppState) -> Router {
-    // ASF's Kestrel routing is case-insensitive, and the panel calls the API
-    // in lowercase (`/api/asf`, `/api/bot/{name}/pause`, ...). Axum is
+    // The panel calls the API in lowercase (`/api/xrf`,
+    // `/api/bot/{name}/pause`, ...). Axum is
     // case-sensitive, so every route is registered in both casings.
     let api = Router::new()
         .route("/Api/XRF", get(xrf_get).post(xrf_post))
@@ -4138,34 +3588,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/bot/{botNames}/stop", post(bot_stop))
         .route("/api/bot/{botNames}/pause", post(bot_pause))
         .route("/api/bot/{botNames}/resume", post(bot_resume))
-        .route("/api/www/github/release", get(github_release_get))
-        .route("/Api/WWW/GitHub/Release", get(github_release_get))
-        .route("/api/www/github/release/", get(github_release_get))
-        .route("/Api/WWW/GitHub/Release/", get(github_release_get))
-        .route(
-            "/Api/WWW/GitHub/Release/{version}",
-            get(github_release_version_get),
-        )
-        .route(
-            "/api/www/github/release/{version}",
-            get(github_release_version_get),
-        )
-        .route(
-            "/api/www/github/wiki/page/{page}",
-            get(github_wiki_page_get),
-        )
-        .route(
-            "/Api/WWW/GitHub/Wiki/Page/{page}",
-            get(github_wiki_page_get),
-        )
-        .route(
-            "/Api/WWW/GitHub/Wiki/History/{page}",
-            get(github_wiki_history_get),
-        )
-        .route(
-            "/api/www/github/wiki/history/{page}",
-            get(github_wiki_history_get),
-        )
         .route(
             "/Api/Bot/{botNames}/TwoFactorAuthentication/Token",
             get(two_factor_token_get),
@@ -4390,8 +3812,8 @@ async fn security_headers(request: axum::extract::Request, next: Next) -> axum::
     response
 }
 
-/// Directory holding the the panel static files, mirroring ASF serving its
-/// bundled `www` folder at the IPC root (the UI itself prompts for the IPC
+/// Directory holding the panel static files, served from the bundled
+/// `www` folder at the IPC root (the UI itself prompts for the IPC
 /// password when the API answers 401, so static files are public by design).
 /// Resolution: `$XRF_WWW_DIR`, else `www` next to the executable, else `./www`.
 fn www_dir() -> Option<std::path::PathBuf> {
@@ -4545,12 +3967,11 @@ fn safe_static_relative(raw: &str) -> Option<std::path::PathBuf> {
     Some(relative)
 }
 
-/// Literal route segments (lowercase canonical form). ASF
-/// routing is case-insensitive; only the two common casings are
-/// registered, so any other casing (`/API/BOT/x/START`) used to
-/// 404. The fallback normalizes literal segments position-aware
-/// — bot names, type names, storage keys, IPs and wiki pages keep
-/// their case — and redispatches once.
+/// Literal route segments (lowercase canonical form). Only the two
+/// common casings are registered, so any other casing
+/// (`/API/BOT/x/START`) used to 404. The fallback normalizes literal
+/// segments position-aware — bot names, type names, storage keys and
+/// IPs keep their case — and redispatches once.
 const ROUTE_LITERALS: &[&str] = &[
     "api",
     "bot",
@@ -4558,12 +3979,6 @@ const ROUTE_LITERALS: &[&str] = &[
     "command",
     "type",
     "structure",
-    "www",
-    "github",
-    "release",
-    "wiki",
-    "page",
-    "history",
     "nlog",
     "file",
     "storage",
@@ -4605,7 +4020,7 @@ fn normalize_route_path(path: &str) -> Option<String> {
         }
         let lower = segment.to_ascii_lowercase();
         if preserve_next {
-            // Bot/type/storage/IP/page parameter: keep as sent.
+            // Bot/type/storage/IP parameter: keep as sent.
             out.push(segment.to_owned());
             preserve_next = false;
             continue;
@@ -4616,11 +4031,8 @@ fn normalize_route_path(path: &str) -> Option<String> {
             }
             preserve_next = matches!(
                 lower.as_str(),
-                "bot" | "type" | "structure" | "storage" | "bans" | "page" | "history" | "release"
-            ) && !(lower == "release"
-                && out.last().is_some_and(|prev| prev == "github"));
-            // `release` is followed by a version (preserve), but
-            // the segment after `github` is the literal itself.
+                "bot" | "type" | "structure" | "storage" | "bans"
+            );
             out.push(lower);
         } else {
             out.push(segment.to_owned());
@@ -4692,7 +4104,7 @@ fn static_etag(bytes: &[u8]) -> String {
 }
 
 /// Serve the panel (SPA): real files when they exist, `index.html` for
-/// client-side routes, ASF's JSON 404 envelope when no UI is installed.
+/// client-side routes, the JSON 404 envelope when no UI is installed.
 async fn static_fallback(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -4908,7 +4320,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 /// so the app can bind BEFORE starting bots and exit nonzero on
 /// failure — the old shape spawned serve() into a task, logged
 /// the bind error, and ran panel-less forever (systemd saw a
-/// healthy process). Retries briefly: an ASF-Restart re-exec
+/// healthy process). Retries briefly: a restart re-exec
 /// overlaps the old process for a moment, and the new one must
 /// not lose its IPC.
 pub async fn bind_ipc(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
@@ -4938,7 +4350,7 @@ pub async fn serve_listener(
     .await
 }
 
-/// Serve the IPC API on `addr` (e.g. `"127.0.0.1:1242"`, ASF's default
+/// Serve the IPC API on `addr` (e.g. `"127.0.0.1:1242"`, the default
 /// IPC address) until the process is stopped.
 pub async fn serve(addr: &str, state: AppState) -> std::io::Result<()> {
     serve_listener(bind_ipc(addr).await?, state).await
@@ -4999,16 +4411,16 @@ mod tests {
     }
 
     #[test]
-    fn confirmations_request_accepts_asf_and_panel_casing() {
+    fn confirmations_request_accepts_pascal_and_panel_casing() {
         // the panel posts { accept: true }; with PascalCase-only serde
         // renames that silently parsed as accept = false, turning an
         // Accept click into a decline of every pending confirmation.
         let panel: ConfirmationsRequest =
             serde_json::from_value(serde_json::json!({"accept": true})).unwrap();
         assert!(panel.accept);
-        let asf: ConfirmationsRequest =
+        let pascal: ConfirmationsRequest =
             serde_json::from_value(serde_json::json!({"Accept": false})).unwrap();
-        assert!(!asf.accept);
+        assert!(!pascal.accept);
         let full: ConfirmationsRequest = serde_json::from_value(serde_json::json!({
             "accept": true, "acceptedCreatorIDs": ["42"], "acceptedType": 2
         }))
@@ -5615,55 +5027,6 @@ mod tests {
     }
 
     #[test]
-    fn wiki_page_names_cannot_traverse() {
-        assert!(valid_wiki_page("Configuration"));
-        assert!(valid_wiki_page("Commands-2_x"));
-        for bad in ["", "..", "../secret", "a/b", "a%2fb", "a b", "a?x=1"] {
-            assert!(!valid_wiki_page(bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn wiki_html_is_sanitized_on_the_backend() {
-        let dirty = concat!(
-            "<h2 id=\"x\">Title</h2>",
-            "<script>alert(1)</script>",
-            "<p onclick=\"alert(1)\" style=\"color:red\">Text ",
-            "<a href=\"javascript:alert(1)\">bad</a> ",
-            "<a href=\"java&#x09;script:alert(1)\">bad2</a> ",
-            "<a href=\"https://github.com/x\" title=\"ok\">good</a> ",
-            "<a href=\"/wiki/Commands\">relative</a></p>",
-            "<img src=\"x\" onerror=\"alert(1)\">",
-            "<iframe src=\"https://evil.example\"></iframe>",
-            "<form action=\"https://evil.example\"><input value=\"v\"></form>",
-            "<svg><a xlink:href=\"javascript:alert(1)\"><text>x</text></a></svg>",
-            "<!-- comment --><code>SteamLogin</code><hr>"
-        );
-        let clean = sanitize_wiki_html(dirty);
-        for banned in [
-            "<script",
-            "alert(1)",
-            "onclick",
-            "onerror",
-            "javascript:",
-            "<iframe",
-            "<form",
-            "<input",
-            "<svg",
-            "style=",
-            "<!--",
-        ] {
-            assert!(!clean.contains(banned), "{banned} survived: {clean}");
-        }
-        // Ordinary wiki markup survives intact.
-        assert!(clean.contains("<h2 id=\"x\">Title</h2>"), "{clean}");
-        assert!(clean.contains("href=\"https://github.com/x\""), "{clean}");
-        assert!(clean.contains("href=\"/wiki/Commands\""), "{clean}");
-        assert!(clean.contains("<code>SteamLogin</code><hr>"), "{clean}");
-        assert!(clean.contains("<img src=\"x\">"), "{clean}");
-    }
-
-    #[test]
     fn auth_memo_key_requires_real_rng_output() {
         // RNG failure / short / all-zero draws disable the memo
         // instead of keying it with a predictable fallback.
@@ -5705,28 +5068,6 @@ mod tests {
             assert_eq!(saved[format!("key{i}")], serde_json::json!(i));
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn audit6_release_version_cannot_traverse_the_github_api() {
-        for good in ["7.0.0.11", "v7.0.0.11", "0.2.3", "1.0.0-beta.1", "latest"] {
-            assert!(valid_release_version(good), "{good}");
-        }
-        for bad in [
-            "",
-            "..",
-            "../..",
-            "..%2f..%2frepos",
-            "a/b",
-            "a?x=1",
-            "a#frag",
-            "-leading",
-            ".hidden",
-            "a b",
-        ] {
-            assert!(!valid_release_version(bad), "{bad}");
-        }
-        assert!(!valid_release_version(&"1".repeat(65)));
     }
 
     #[test]
@@ -5791,30 +5132,6 @@ mod tests {
                 "{unhashed}"
             );
         }
-    }
-
-    #[test]
-    fn wiki_cache_is_capped_and_expires() {
-        let mut cache = std::collections::HashMap::new();
-        let now = std::time::Instant::now();
-        for i in 0..(MAX_WIKI_CACHE_ENTRIES + 5) {
-            wiki_cache_insert(
-                &mut cache,
-                format!("page{i}"),
-                "x".into(),
-                now + std::time::Duration::from_millis(i as u64),
-            );
-        }
-        assert_eq!(cache.len(), MAX_WIKI_CACHE_ENTRIES);
-        assert!(!cache.contains_key("page0"));
-        wiki_cache_insert(
-            &mut cache,
-            "fresh".into(),
-            "y".into(),
-            now + WIKI_CACHE_TTL + std::time::Duration::from_secs(60),
-        );
-        assert_eq!(cache.len(), 1);
-        assert!(cache.contains_key("fresh"));
     }
 
     #[tokio::test]
@@ -5909,15 +5226,6 @@ mod tests {
         assert!(text.contains("\"GamesPlayedWhileIdle\""));
     }
 
-    #[test]
-    fn wiki_parameter_strip_removes_section_and_examples() {
-        let fragment = "intro<hr><h2><code>SteamMasterClanID</code></h2><p>docs</p>\n&quot;SteamMasterClanID&quot;: 123,\n<hr><h2><code>Enabled</code></h2>keep";
-        let out = strip_wiki_parameter(fragment, "SteamMasterClanID");
-        assert!(!out.contains("SteamMasterClanID"));
-        assert!(out.contains("Enabled"));
-        assert!(out.contains("keep"));
-    }
-
     // -- Fake BotApi --------------------------------------------------------
 
     #[derive(Default)]
@@ -5930,6 +5238,10 @@ mod tests {
         global_password: Mutex<Option<(Option<String>, u8)>>,
         save_global_fails: Mutex<bool>,
         pauses: Mutex<Vec<(String, bool, u32)>>,
+        /// (format, old, new) migration persists the auth layer
+        /// asked for, in order.
+        migrated_passwords: Mutex<Vec<(u8, String, String)>>,
+        migrate_persist_fails: Mutex<bool>,
     }
 
     impl FakeApi {
@@ -5941,6 +5253,8 @@ mod tests {
                 global_password: Mutex::new(None),
                 save_global_fails: Mutex::new(false),
                 pauses: Mutex::new(Vec::new()),
+                migrated_passwords: Mutex::new(Vec::new()),
+                migrate_persist_fails: Mutex::new(false),
             }
         }
     }
@@ -6037,6 +5351,19 @@ mod tests {
         }
         fn stored_ipc_password(&self) -> Option<(Option<String>, u8)> {
             self.global_password.lock_recover().clone()
+        }
+        fn persist_migrated_ipc_password(
+            &self,
+            format: u8,
+            old_stored: &str,
+            new_stored: &str,
+        ) -> bool {
+            self.migrated_passwords.lock_recover().push((
+                format,
+                old_stored.to_owned(),
+                new_stored.to_owned(),
+            ));
+            !*self.migrate_persist_fails.lock_recover()
         }
         fn picker_game_search(
             &self,
@@ -6420,6 +5747,92 @@ mod tests {
         assert!(!state.is_banned("198.51.100.4"));
     }
 
+    #[tokio::test]
+    async fn legacy_ipc_hash_migrates_on_login_without_breaking_sessions() {
+        // Stored-value vectors for the test password (see the
+        // xrf-config crypto tests): legacy salt vs current salt.
+        const PLAIN: &str = "a2o41PuPdZNDLw9AT6dZt5pLVC23MN9O7NfKI4a0MWJgWWIAVGt3naYiIA0BhPel";
+        const LEGACY_HASH: &str = "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A=";
+        const NEW_HASH: &str = "ylXsi/HK7v64qZQQRM3NFtY6dlXw8TvaYs2TPfRZLOs=";
+        let handler = Arc::new(FakeApi::with_bots(&["bot1"]));
+        let state = AppState::new(handler.clone())
+            .with_ipc_password(Some(LEGACY_HASH.to_owned()))
+            .with_ipc_password_format(xrf_config::e_hashing_method::PBKDF2);
+        // A persistent session + log-stream epoch from before the
+        // migration must survive it: the password did not change.
+        let epoch = state.auth_epoch();
+        state
+            .sessions
+            .lock_recover()
+            .insert(session_digest("session-token"), (epoch, 1));
+
+        // Wrong password: no migration is attempted.
+        let stored = state.ipc_password_snapshot();
+        assert_eq!(
+            verify_ipc_password(&state, &stored, "wrong-password", "198.51.100.4").await,
+            AuthOutcome::Invalid
+        );
+        assert!(handler.migrated_passwords.lock_recover().is_empty());
+        assert_eq!(
+            state.ipc_password_snapshot().password.as_deref(),
+            Some(LEGACY_HASH)
+        );
+
+        // Correct password against the legacy hash: login succeeds,
+        // the handler is asked to persist the current-salt hash,
+        // and the live stored form swaps to it.
+        assert_eq!(
+            verify_ipc_password(&state, &stored, PLAIN, "198.51.100.4").await,
+            AuthOutcome::Valid
+        );
+        assert_eq!(
+            *handler.migrated_passwords.lock_recover(),
+            vec![(
+                xrf_config::e_hashing_method::PBKDF2,
+                LEGACY_HASH.to_owned(),
+                NEW_HASH.to_owned()
+            )]
+        );
+        let live = state.ipc_password_snapshot();
+        assert_eq!(live.password.as_deref(), Some(NEW_HASH));
+        assert_eq!(live.format, xrf_config::e_hashing_method::PBKDF2);
+        // Epoch and sessions untouched; the same password still
+        // verifies against the migrated hash.
+        assert_eq!(state.auth_epoch(), epoch);
+        assert!(state
+            .sessions
+            .lock_recover()
+            .contains_key(&session_digest("session-token")));
+        assert!(ws_stream_still_authorized(&state, "198.51.100.4", epoch));
+
+        // Idempotent: the next login verifies against the new hash
+        // and asks for no further migration.
+        assert_eq!(
+            verify_ipc_password(&state, &live, PLAIN, "198.51.100.4").await,
+            AuthOutcome::Valid
+        );
+        assert_eq!(handler.migrated_passwords.lock_recover().len(), 1);
+        assert_eq!(state.auth_epoch(), epoch);
+
+        // Persist failure never fails the login and leaves the
+        // legacy hash live (it keeps verifying; a later login
+        // retries the migration).
+        let failing = Arc::new(FakeApi::with_bots(&["bot1"]));
+        *failing.migrate_persist_fails.lock_recover() = true;
+        let state = AppState::new(failing)
+            .with_ipc_password(Some(LEGACY_HASH.to_owned()))
+            .with_ipc_password_format(xrf_config::e_hashing_method::PBKDF2);
+        let stored = state.ipc_password_snapshot();
+        assert_eq!(
+            verify_ipc_password(&state, &stored, PLAIN, "198.51.100.4").await,
+            AuthOutcome::Valid
+        );
+        assert_eq!(
+            state.ipc_password_snapshot().password.as_deref(),
+            Some(LEGACY_HASH)
+        );
+    }
+
     // -- Endpoint tests -----------------------------------------------------
 
     #[tokio::test]
@@ -6450,7 +5863,7 @@ mod tests {
         assert_eq!(json["Success"], true);
         assert!(json["Result"].get("bot2").is_some());
 
-        // Unknown bot: ASF-style message in a Success=false envelope, HTTP 200.
+        // Unknown bot: standard message in a Success=false envelope, HTTP 200.
         let (status, json) = call(app, get("/Api/Bot/nope")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["Success"], false);
@@ -6474,7 +5887,7 @@ mod tests {
         let (_, json) = call(app.clone(), get("/Api/Bot/bot1")).await;
         assert_eq!(json["Result"]["bot1"]["Running"], true);
 
-        // ASF semantics: DELETE removes the bot entirely.
+        // DELETE removes the bot entirely.
         let delete_req = Request::builder()
             .method("DELETE")
             .uri("/Api/Bot/bot1")
@@ -6486,7 +5899,7 @@ mod tests {
         let (_, json) = call(app.clone(), get("/Api/Bot/bot1")).await;
         assert_eq!(json["Success"], false);
 
-        // ASF semantics: POST with a { botConfig } body creates the bot.
+        // POST with a { botConfig } body creates the bot.
         let body = serde_json::json!({ "botConfig": { "Enabled": true } }).to_string();
         let create_req = Request::builder()
             .method("POST")
@@ -6659,6 +6072,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn served_swagger_document_has_no_legacy_branding() {
+        // The embedded document is XRFarm's own: contact, license and
+        // version are ours, and no legacy branding survives anywhere
+        // in the served text (needles are split so this test itself
+        // does not reintroduce them).
+        let document = swagger_document();
+        assert_eq!(document["info"]["contact"]["name"], "iopsa/XRFarm");
+        assert_eq!(document["info"]["license"]["name"], "MIT");
+        assert_eq!(document["info"]["version"], "0.3.1");
+        let (status, json) = call(router(test_state()), get("/swagger/XRF/swagger.json")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = json.to_string();
+        for needle in [
+            concat!("A", "SF"),
+            concat!("Ar", "chi"),
+            concat!("Apa", "che"),
+        ] {
+            assert!(
+                !text.contains(needle),
+                "legacy branding {needle} in swagger"
+            );
+        }
+        let proxy_prefix = concat!("/Api/WWW/", "Git", "Hub");
+        assert!(
+            json["paths"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|path| !path.starts_with(proxy_prefix)),
+            "proxy path still in swagger"
+        );
+        assert!(
+            routes()
+                .iter()
+                .all(|&(_, route)| !route.starts_with(proxy_prefix)),
+            "proxy route still registered"
+        );
+    }
+
+    #[tokio::test]
     async fn swagger_document_is_valid_openapi() {
         let (status, json) = call(router(test_state()), get("/swagger/XRF/swagger.json")).await;
         assert_eq!(status, StatusCode::OK);
@@ -6720,7 +6173,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["Success"], true);
 
-        // Swagger stays reachable without a password, as in ASF.
+        // Swagger stays reachable without a password.
         let (status, _) = call(app, get("/swagger/XRF/swagger.json")).await;
         assert_eq!(status, StatusCode::OK);
     }
@@ -7160,23 +6613,6 @@ mod tests {
         assert!(resolve_ipc_bind_addr(false, Some("192.168.1.5:1242")).is_err());
         assert!(resolve_ipc_bind_addr(true, Some("panel.example:1242")).is_err());
         assert!(resolve_ipc_bind_addr(true, Some("127.0.0.1")).is_err());
-    }
-
-    #[test]
-    fn audit7_wiki_main_extraction_cannot_panic() {
-        // Closing tag before the opening one used to slice
-        // start..end+7 with start > end and panic the task.
-        assert_eq!(extract_main_content("</main><main>late"), None);
-        assert_eq!(extract_main_content("<p>no main</p>"), None);
-        assert_eq!(
-            extract_main_content("pre<main class=\"x\">body</main>post").as_deref(),
-            Some("<main class=\"x\">body</main>")
-        );
-        // A stray earlier close does not hide a later real pair.
-        assert_eq!(
-            extract_main_content("</main><main>real</main>").as_deref(),
-            Some("<main>real</main>")
-        );
     }
 
     #[test]

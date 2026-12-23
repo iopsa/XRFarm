@@ -1,14 +1,14 @@
-//! Faithful port of the pure cryptography in ASF's
-//! `ArchiSteamFarm/Steam/Security/MobileAuthenticator.cs`:
+//! Faithful port of the pure cryptography in the reference's
+//! `Steam/Security/MobileAuthenticator.cs`:
 //! [`generate_token_for_time`] (the Steam Guard 5-character code) and
 //! [`generate_confirmation_hash`] (the base64 HMAC used for mobile
 //! confirmations).
 //!
-//! ASF's versions are instance methods that additionally require a live
+//! The reference's versions are instance methods that additionally require a live
 //! `Bot` (for logging and, elsewhere in the class, for Steam time sync and
 //! web requests). The computation itself is pure, so here the secrets and
 //! the time are explicit parameters and an invalid secret yields `None`
-//! where ASF logs an error and returns `null`. ASF throws
+//! where the reference logs an error and returns `null`. The reference throws
 //! `ArgumentOutOfRangeException` for `time == 0`; this port returns
 //! `None` instead (audit-7): callers derive the time from the
 //! system clock with an epoch fallback, so a clock set before
@@ -25,15 +25,15 @@ use sha1::Sha1;
 
 type HmacSha1 = Hmac<Sha1>;
 
-/// ASF's `MobileAuthenticator.CodeDigits`.
+/// The reference's `MobileAuthenticator.CodeDigits`.
 pub const CODE_DIGITS: usize = 5;
-/// ASF's `MobileAuthenticator.CodeInterval` (seconds).
+/// The reference's `MobileAuthenticator.CodeInterval` (seconds).
 pub const CODE_INTERVAL: u64 = 30;
-/// ASF's `CodeCharacters`, in order:
+/// The reference's `CodeCharacters`, in order:
 /// `23456789BCDFGHJKMNPQRTVWXY` (26 symbols).
 pub const CODE_CHARACTERS: &[u8; 26] = b"23456789BCDFGHJKMNPQRTVWXY";
 
-/// ASF decodes secrets into a fixed 32-byte buffer, so a secret decoding to
+/// The reference decodes secrets into a fixed 32-byte buffer, so a secret decoding to
 /// more than 32 bytes is invalid there; the same limit is enforced here.
 const MAX_SECRET_BYTES: usize = 32;
 
@@ -46,7 +46,7 @@ fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
     out
 }
 
-/// ASF's decode path: strict base64 first, then the relaxed fallback
+/// The reference's decode path: strict base64 first, then the relaxed fallback
 /// (`TryFromBase64StringRelaxed`) for non-canonical secrets whose final
 /// group carries non-zero discarded bits.
 fn decode_secret(secret: &str) -> Option<Vec<u8>> {
@@ -54,13 +54,13 @@ fn decode_secret(secret: &str) -> Option<Vec<u8>> {
         if bytes.len() <= MAX_SECRET_BYTES {
             return Some(bytes);
         }
-        // ASF's strict decode into the 32-byte buffer would have failed too.
+        // The reference's strict decode into the 32-byte buffer would have failed too.
     }
 
     decode_secret_relaxed(secret)
 }
 
-/// Port of ASF's `TryFromBase64StringRelaxed`: validate the padding shape,
+/// Port of the reference's `TryFromBase64StringRelaxed`: validate the padding shape,
 /// decode with `=` replaced by `A`, then keep only the bytes the unpadded
 /// length actually encodes.
 fn decode_secret_relaxed(input: &str) -> Option<Vec<u8>> {
@@ -99,16 +99,16 @@ fn decode_secret_relaxed(input: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// ASF's `GenerateTokenForTime(time)`: the 5-character Steam Guard code for
+/// The reference's `GenerateTokenForTime(time)`: the 5-character Steam Guard code for
 /// the given Unix time, from the base64 `shared_secret`.
 ///
 /// HMAC-SHA1 over the big-endian `time / 30` counter, dynamic truncation
 /// (offset = low nibble of the last hash byte), then 5 symbols drawn from
 /// [`CODE_CHARACTERS`] by repeated modulo/division — exactly Steam's
-/// algorithm as ASF implements it.
+/// algorithm as the reference implements it.
 pub fn generate_token_for_time(shared_secret: &str, time: u64) -> Option<String> {
     if time == 0 {
-        // ASF throws ArgumentOutOfRangeException here; None is
+        // The reference throws ArgumentOutOfRangeException here; None is
         // this port's error channel (see module docs).
         return None;
     }
@@ -122,9 +122,12 @@ pub fn generate_token_for_time(shared_secret: &str, time: u64) -> Option<String>
     let start = (hash[hash.len() - 1] & 0x0f) as usize;
 
     // Extract those 4 bytes and build the alphanumeric code.
-    let mut full_code =
-        u32::from_be_bytes([hash[start], hash[start + 1], hash[start + 2], hash[start + 3]])
-            & 0x7fff_ffff;
+    let mut full_code = u32::from_be_bytes([
+        hash[start],
+        hash[start + 1],
+        hash[start + 2],
+        hash[start + 3],
+    ]) & 0x7fff_ffff;
 
     let mut code = String::with_capacity(CODE_DIGITS);
     for _ in 0..CODE_DIGITS {
@@ -135,9 +138,9 @@ pub fn generate_token_for_time(shared_secret: &str, time: u64) -> Option<String>
     Some(code)
 }
 
-/// ASF's `GenerateConfirmationHash(time, tag)`: base64 of HMAC-SHA1 (keyed
+/// The reference's `GenerateConfirmationHash(time, tag)`: base64 of HMAC-SHA1 (keyed
 /// with the base64 `identity_secret`) over the big-endian time followed by
-/// the UTF-8 tag, the tag truncated to at most 32 characters as in ASF.
+/// the UTF-8 tag, the tag truncated to at most 32 characters as in the reference.
 /// A missing/empty tag hashes the time alone.
 pub fn generate_confirmation_hash(
     identity_secret: &str,
@@ -145,7 +148,7 @@ pub fn generate_confirmation_hash(
     tag: Option<&str>,
 ) -> Option<String> {
     if time == 0 {
-        // ASF throws ArgumentOutOfRangeException here; None is
+        // The reference throws ArgumentOutOfRangeException here; None is
         // this port's error channel (see module docs).
         return None;
     }
@@ -157,7 +160,7 @@ pub fn generate_confirmation_hash(
 
     if let Some(tag) = tag {
         if !tag.is_empty() {
-            // ASF: (byte) Math.Min(32, tag.Length), taken over the char span.
+            // The reference: (byte) Math.Min(32, tag.Length), taken over the char span.
             let truncated: String = tag.chars().take(32).collect();
             buffer.extend_from_slice(truncated.as_bytes());
         }
@@ -170,7 +173,7 @@ pub fn generate_confirmation_hash(
 
 #[cfg(test)]
 mod tests {
-    //! Ported 1:1 from `ArchiSteamFarm.Tests/MobileAuthenticator.cs`
+    //! Ported 1:1 from `MobileAuthenticator.cs`
     //! (the `[DataRow]` vectors of both test methods).
     use super::*;
 
@@ -247,6 +250,9 @@ mod tests {
     #[test]
     fn invalid_secret_yields_none_like_xrf_null() {
         assert_eq!(generate_token_for_time("!!!not-base64!!!", 1337), None);
-        assert_eq!(generate_confirmation_hash("!!!not-base64!!!", 1337, None), None);
+        assert_eq!(
+            generate_confirmation_hash("!!!not-base64!!!", 1337, None),
+            None
+        );
     }
 }

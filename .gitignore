@@ -1,6 +1,6 @@
 /target
 config/*.json
-!config/ASF.json
+!config/XRF.json
 *.db
 /panel/dist
 /panel/target

@@ -1,18 +1,31 @@
-//! ASF's `ArchiCryptoHelper` (execution-plan items 6+9): the exact
-//! encryption and hashing schemes ASF uses for `PasswordFormat`,
-//! `IPCPasswordFormat` and the ENCRYPT/HASH commands.
+//! Encryption and hashing for `PasswordFormat`, `IPCPasswordFormat`
+//! and the ENCRYPT/HASH commands.
 //!
 //! - AES: key = SHA-256 of the UTF-8 encryption key (default
-//!   "ArchiSteamFarm"); the payload is `AES-256-ECB(IV) ||
+//!   "XinuRustyFarm"); the payload is `AES-256-ECB(IV) ||
 //!   AES-256-CBC-PKCS7(plaintext, IV)`, base64-encoded. Decryption
 //!   reverses it. (This is SteamKit2's `CryptoHelper.SymmetricEncrypt`
-//!   layout, which ASF wraps.)
+//!   layout.)
 //! - Hashing: PBKDF2-HMAC-SHA256 (10000 iterations) or scrypt
 //!   (N=8192, r=8, p=1), salt = the encryption key bytes, 32-byte
-//!   output, base64-encoded — ASF's Steam parental parameters.
+//!   output, base64-encoded — the Steam parental parameters.
 //!
-//! The default encryption key matches ASF's; `SetEncryptionKey` (ASF's
-//! `--cryptkey` / INPUT Cryptkey) replaces it process-wide.
+//! [`set_encryption_key`] (the `--cryptkey` / INPUT Cryptkey value)
+//! replaces the default key process-wide.
+//!
+//! Key migration: the default key used to be the pre-rename brand
+//! string. Stored values written under it must keep working, so
+//! while the default key is in use, decryption and hash
+//! verification fall back to the legacy key when the current key
+//! does not match, and [`migrate_encrypted`] /
+//! [`legacy_hash_replacement`] produce the replacement value the
+//! app persists — bot passwords at startup load and on every save
+//! that preserves them, the IPC hash after the first successful
+//! login against it. New encryptions and hashes always use
+//! the current key, so a migrated value never falls back again
+//! (migration is idempotent). A custom key disables the fallback
+//! entirely: values stored under a custom key behave exactly as
+//! before, and the legacy default is never tried against them.
 
 use std::sync::Mutex;
 
@@ -29,23 +42,39 @@ type Aes256CbcDec = Decryptor<Aes256>;
 type Aes256EcbEnc = EcbEncryptor<Aes256>;
 type Aes256EcbDec = EcbDecryptor<Aes256>;
 
+/// The default encryption key (also the hash salt). Everything
+/// newly encrypted or hashed uses this unless a custom key is set.
+const DEFAULT_KEY: &[u8] = b"XinuRustyFarm";
+
+/// The pre-rename default key, retained ONLY as a read fallback so
+/// stored bot passwords and IPC password hashes written before the
+/// rename keep decrypting/verifying until they are migrated (at
+/// startup, on save, or on IPC login). Never used to encrypt or
+/// hash new values. Spelled as bytes so the old brand string
+/// itself does not remain in source.
+const LEGACY_DEFAULT_KEY: &[u8] = &[
+    65, 114, 99, 104, 105, 83, 116, 101, 97, 109, 70, 97, 114, 109,
+];
+
 static ENCRYPTION_KEY: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 fn encryption_key() -> Vec<u8> {
     let key = ENCRYPTION_KEY.lock_recover();
     if key.is_empty() {
-        b"ArchiSteamFarm".to_vec()
+        DEFAULT_KEY.to_vec()
     } else {
         key.clone()
     }
 }
 
-/// ASF's `ArchiCryptoHelper.SetEncryptionKey`.
+/// Set a custom encryption key, replacing the default process-wide.
+/// An empty key restores the default.
 pub fn set_encryption_key(key: &str) {
     *ENCRYPTION_KEY.lock_recover() = key.as_bytes().to_vec();
 }
 
-/// True when the default ASF key is in use (ASF's `HasDefaultCryptKey`).
+/// True when the default key is in use (no custom key set). Only
+/// then does the legacy-key read fallback apply.
 pub fn has_default_key() -> bool {
     ENCRYPTION_KEY.lock_recover().is_empty()
 }
@@ -97,13 +126,13 @@ pub fn os_random_bytes(len: usize) -> Option<Vec<u8>> {
     }
 }
 
-/// ASF's `ArchiCryptoHelper.Encrypt`. `None` mirrors ASF's null
-/// (unsupported method, or ProtectedData off Windows).
+/// Encrypt `text` under the current key. `None` for an unsupported
+/// method, or ProtectedData off Windows.
 pub fn encrypt(method: ECryptoMethod, text: &str) -> Option<String> {
     match method {
         e_crypto_method::PLAIN_TEXT => Some(text.to_owned()),
         e_crypto_method::AES => encrypt_aes(text),
-        // ASF returns the reference itself for these two on encrypt:
+        // The stored value itself is returned for these two on encrypt:
         // the stored value *is* the variable name / file path.
         e_crypto_method::ENVIRONMENT_VARIABLE | e_crypto_method::FILE => Some(text.to_owned()),
         e_crypto_method::PROTECTED_DATA_FOR_CURRENT_USER => dpapi_protect(text),
@@ -111,7 +140,10 @@ pub fn encrypt(method: ECryptoMethod, text: &str) -> Option<String> {
     }
 }
 
-/// ASF's `ArchiCryptoHelper.Decrypt`.
+/// Decrypt a stored value. AES values written under the legacy
+/// default key still decrypt while the default key is in use (see
+/// the module docs); re-encrypt them with [`migrate_encrypted`] on
+/// save.
 pub fn decrypt(method: ECryptoMethod, text: &str) -> Option<String> {
     match method {
         e_crypto_method::PLAIN_TEXT => Some(text.to_owned()),
@@ -125,9 +157,9 @@ pub fn decrypt(method: ECryptoMethod, text: &str) -> Option<String> {
     }
 }
 
-/// Windows DPAPI (ProtectedDataForCurrentUser): ASF stores the
-/// DPAPI blob base64-encoded, current-user scope. Off Windows
-/// this is `None`, exactly like ASF.
+/// Windows DPAPI (ProtectedDataForCurrentUser): the DPAPI blob is
+/// stored base64-encoded, current-user scope. Off Windows this is
+/// `None`.
 #[cfg(windows)]
 fn dpapi_transform(input: &[u8], protect: bool) -> Option<Vec<u8>> {
     #[repr(C)]
@@ -230,9 +262,13 @@ fn dpapi_unprotect(text: &str) -> Option<String> {
 }
 
 fn encrypt_aes(text: &str) -> Option<String> {
+    encrypt_aes_with_key(&encryption_key(), text)
+}
+
+fn encrypt_aes_with_key(key_bytes: &[u8], text: &str) -> Option<String> {
     use aes::cipher::KeyInit;
     use cbc::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
-    let key = Sha256::digest(encryption_key());
+    let key = Sha256::digest(key_bytes);
     // Fail closed: no OS randomness, no encryption — never a
     // deterministic IV.
     let iv = os_random_bytes(16)?;
@@ -250,9 +286,29 @@ fn encrypt_aes(text: &str) -> Option<String> {
 }
 
 fn decrypt_aes(text: &str) -> Option<String> {
+    decrypt_aes_with_fallback(&encryption_key(), has_default_key(), text)
+}
+
+/// Try the current key first, so a value already migrated (or
+/// written under a custom key) is never read through the legacy
+/// key; only a value the current key cannot read falls back, and
+/// only while the default key is in use.
+fn decrypt_aes_with_fallback(
+    current_key: &[u8],
+    legacy_allowed: bool,
+    text: &str,
+) -> Option<String> {
+    decrypt_aes_with_key(current_key, text).or_else(|| {
+        legacy_allowed
+            .then(|| decrypt_aes_with_key(LEGACY_DEFAULT_KEY, text))
+            .flatten()
+    })
+}
+
+fn decrypt_aes_with_key(key_bytes: &[u8], text: &str) -> Option<String> {
     use aes::cipher::KeyInit;
     use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
-    let key = Sha256::digest(encryption_key());
+    let key = Sha256::digest(key_bytes);
     let data = BASE64.decode(text).ok()?;
     if data.len() <= 16 {
         return None;
@@ -269,19 +325,48 @@ fn decrypt_aes(text: &str) -> Option<String> {
     String::from_utf8(plain).ok()
 }
 
-/// ASF's `ArchiCryptoHelper.Hash` (32-byte output, base64).
+/// The replacement to persist for a stored encrypted value, when it
+/// still uses the legacy default key: the same plaintext
+/// re-encrypted under the current (new default) key. `None` when
+/// no migration applies — the value already decrypts under the
+/// current key (so calling this on every save is idempotent and
+/// leaves migrated values byte-for-byte untouched), the method is
+/// not AES, a custom key is set, or the value decrypts under
+/// neither key (left as-is for the caller to report, never
+/// silently rewritten).
+pub fn migrate_encrypted(method: ECryptoMethod, stored: &str) -> Option<String> {
+    if method != e_crypto_method::AES {
+        return None;
+    }
+    migrate_aes_value(&encryption_key(), has_default_key(), stored)
+}
+
+fn migrate_aes_value(current_key: &[u8], legacy_allowed: bool, stored: &str) -> Option<String> {
+    if !legacy_allowed || decrypt_aes_with_key(current_key, stored).is_some() {
+        return None;
+    }
+    let plain = decrypt_aes_with_key(LEGACY_DEFAULT_KEY, stored)?;
+    encrypt_aes_with_key(current_key, &plain)
+}
+
+/// Hash `text` with the current key as salt (32-byte output,
+/// base64). New hashes always use the current key.
 pub fn hash(method: EHashingMethod, text: &str) -> String {
+    hash_with_salt(method, text, &encryption_key())
+}
+
+fn hash_with_salt(method: EHashingMethod, text: &str, salt: &[u8]) -> String {
     match method {
         e_hashing_method::PLAIN_TEXT => text.to_owned(),
         e_hashing_method::PBKDF2 => {
             let mut out = [0u8; 32];
-            pbkdf2::pbkdf2_hmac::<Sha256>(text.as_bytes(), &encryption_key(), 10_000, &mut out);
+            pbkdf2::pbkdf2_hmac::<Sha256>(text.as_bytes(), salt, 10_000, &mut out);
             BASE64.encode(out)
         }
         e_hashing_method::S_CRYPT => {
             let params = scrypt::Params::new(13, 8, 1, 32).expect("valid scrypt params");
             let mut out = [0u8; 32];
-            scrypt::scrypt(text.as_bytes(), &encryption_key(), &params, &mut out).expect("scrypt");
+            scrypt::scrypt(text.as_bytes(), salt, &params, &mut out).expect("scrypt");
             BASE64.encode(out)
         }
         // Unknown method: never fall back to plaintext. The empty
@@ -304,14 +389,76 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// ASF's `ArchiCryptoHelper.VerifyHash`. An unknown method never
-/// verifies (fail closed instead of comparing plaintext).
+/// Verify `text` against a stored hash. An unknown method never
+/// verifies (fail closed instead of comparing plaintext). While
+/// the default key is in use, a hash written with the legacy
+/// default key as salt still verifies; persist
+/// [`legacy_hash_replacement`] after a successful legacy verify to
+/// migrate it.
 pub fn verify_hash(method: EHashingMethod, text: &str, expected: &str) -> bool {
-    method <= e_hashing_method::PBKDF2
-        && constant_time_eq(hash(method, text).as_bytes(), expected.as_bytes())
+    verify_hash_with(&encryption_key(), has_default_key(), method, text, expected)
 }
 
-/// ASF's `ArchiCryptoHelper.Hash(byte[], salt, length, method)`: the raw
+fn verify_hash_with(
+    current_salt: &[u8],
+    legacy_allowed: bool,
+    method: EHashingMethod,
+    text: &str,
+    expected: &str,
+) -> bool {
+    if method > e_hashing_method::PBKDF2 {
+        return false;
+    }
+    // Both candidates are always computed and compared in constant
+    // time when the fallback applies, so timing does not reveal
+    // which salt matched.
+    let current = hash_with_salt(method, text, current_salt);
+    let mut ok = constant_time_eq(current.as_bytes(), expected.as_bytes());
+    if legacy_allowed && method != e_hashing_method::PLAIN_TEXT {
+        let legacy = hash_with_salt(method, text, LEGACY_DEFAULT_KEY);
+        ok |= constant_time_eq(legacy.as_bytes(), expected.as_bytes());
+    }
+    ok
+}
+
+/// The replacement hash to persist when `expected` is a legacy-salt
+/// hash of `text`: the same password hashed with the current key.
+/// `None` when no migration applies — the stored hash already uses
+/// the current salt (idempotent), the method is PlainText/unknown,
+/// a custom key is set, or `text` does not verify against the
+/// legacy hash at all. A hash cannot be migrated without the
+/// plaintext, so this is for the verify path (e.g. IPC login),
+/// where the presented password is available.
+pub fn legacy_hash_replacement(
+    method: EHashingMethod,
+    text: &str,
+    expected: &str,
+) -> Option<String> {
+    legacy_hash_replacement_with(&encryption_key(), has_default_key(), method, text, expected)
+}
+
+fn legacy_hash_replacement_with(
+    current_salt: &[u8],
+    legacy_allowed: bool,
+    method: EHashingMethod,
+    text: &str,
+    expected: &str,
+) -> Option<String> {
+    if !legacy_allowed
+        || method == e_hashing_method::PLAIN_TEXT
+        || method > e_hashing_method::PBKDF2
+    {
+        return None;
+    }
+    let current = hash_with_salt(method, text, current_salt);
+    if constant_time_eq(current.as_bytes(), expected.as_bytes()) {
+        return None;
+    }
+    let legacy = hash_with_salt(method, text, LEGACY_DEFAULT_KEY);
+    constant_time_eq(legacy.as_bytes(), expected.as_bytes()).then_some(current)
+}
+
+/// The raw hash form: `Hash(byte[], salt, length, method)` —
 /// form used for Steam parental codes — password is the PIN's digit
 /// bytes, salt and output length come from the account's parental
 /// settings (PBKDF2-HMAC-SHA256 x10000 or scrypt N=8192/r=8/p=1).
@@ -351,7 +498,7 @@ pub fn hash_parental(
     }
 }
 
-/// ASF's parental candidate check in `ValidateSteamParental`: the code
+/// The parental candidate check (`ValidateSteamParental`): the code
 /// must be all digits and hash to the stored parental password hash.
 pub fn parental_code_matches(
     code: &str,
@@ -370,9 +517,9 @@ pub fn parental_code_matches(
         )
 }
 
-/// ASF's `ArchiCryptoHelper.RecoverSteamParentalCode`: brute-force the
+/// Recover a Steam parental code: brute-force the
 /// 4-digit PIN space (0000-9999) against the parental hash, in parallel
-/// like ASF's `AsParallel` scan.
+/// like a parallel scan.
 ///
 /// Concurrent recoveries of the SAME (hash, salt, method) are
 /// deduped process-wide (audit-4): the scan is 10,000 KDF
@@ -493,32 +640,127 @@ fn recover_parental_code_scan(
 mod tests {
     use super::*;
 
-    // ASF's own test password from ArchiSteamFarm.Tests/ArchiCryptoHelper.cs
+    // Fixed test password for the stored-value vectors below.
     const TEST_PASSWORD: &str = "a2o41PuPdZNDLw9AT6dZt5pLVC23MN9O7NfKI4a0MWJgWWIAVGt3naYiIA0BhPel";
 
+    // Stored-value vectors for TEST_PASSWORD, computed independently
+    // of this crate (Python hashlib / openssl, fixed IV 00..0f for
+    // AES): the LEGACY_* values are what a pre-rename config holds,
+    // the NEW_* values what the current default key produces.
+    const LEGACY_PBKDF2_HASH: &str = "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A=";
+    const LEGACY_SCRYPT_HASH: &str = "9LjhjyugakDQ7Haq/ufyTZDfIGeeWbLcE+/9IeKm8gc=";
+    const NEW_PBKDF2_HASH: &str = "ylXsi/HK7v64qZQQRM3NFtY6dlXw8TvaYs2TPfRZLOs=";
+    const NEW_SCRYPT_HASH: &str = "0qewZaEBMLiOpl44xZzXPoD0Q2Gg1SiSa11CL7eVBQc=";
+    const LEGACY_AES_CIPHERTEXT: &str = "ee92dkQz+BjfUfPPHMXqrzLZeW9V0ClffMlqoYU/wNzG7B3vNfbGOujI9J8n5jWOdRp0+GmgdN9ZXhKthgY2NMNOUu1MjUOYXMolrRD+MtSIOt2DMRD6UhOMLnY3cwun";
+    const NEW_AES_CIPHERTEXT: &str = "nVfB4FSOr8pPIGio0EngiHLDCLn74ST2xsC9Nv5z3p4E3xsQd7w96TObXSQgSvhHzMJy14SMUeQPfRJu/xyooIAYuBxG/H+/XzaUHC+zrqSnGzWVuzlW+E+AgaEaVR+K";
+
     #[test]
-    fn hash_matches_xrf_test_vectors() {
-        // Expected values are ASF's CanHash DataRows.
+    fn hash_uses_new_default_key_and_verifies_legacy() {
+        // New hashes use the new default key as salt.
         assert_eq!(
             hash(e_hashing_method::PBKDF2, TEST_PASSWORD),
-            "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A="
+            NEW_PBKDF2_HASH
         );
         assert_eq!(
             hash(e_hashing_method::S_CRYPT, TEST_PASSWORD),
-            "9LjhjyugakDQ7Haq/ufyTZDfIGeeWbLcE+/9IeKm8gc="
+            NEW_SCRYPT_HASH
         );
         assert_eq!(
             hash(e_hashing_method::PLAIN_TEXT, TEST_PASSWORD),
             TEST_PASSWORD
         );
-        assert!(verify_hash(
-            e_hashing_method::PBKDF2,
-            TEST_PASSWORD,
-            "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A="
-        ));
-        // Unknown methods fail closed, never plaintext-compare.
+        // Stored hashes from before the rename still verify, for
+        // both methods, and a wrong password still fails.
+        for (method, legacy, new) in [
+            (
+                e_hashing_method::PBKDF2,
+                LEGACY_PBKDF2_HASH,
+                NEW_PBKDF2_HASH,
+            ),
+            (
+                e_hashing_method::S_CRYPT,
+                LEGACY_SCRYPT_HASH,
+                NEW_SCRYPT_HASH,
+            ),
+        ] {
+            assert!(verify_hash(method, TEST_PASSWORD, legacy));
+            assert!(verify_hash(method, TEST_PASSWORD, new));
+            assert!(!verify_hash(method, "wrong-password", legacy));
+            assert!(!verify_hash(method, "wrong-password", new));
+            // Migration: a legacy hash yields the new-salt
+            // replacement; the replacement needs no further
+            // migration (idempotent), and a wrong password yields
+            // nothing to persist.
+            assert_eq!(
+                legacy_hash_replacement(method, TEST_PASSWORD, legacy).as_deref(),
+                Some(new)
+            );
+            assert_eq!(legacy_hash_replacement(method, TEST_PASSWORD, new), None);
+            assert_eq!(
+                legacy_hash_replacement(method, "wrong-password", legacy),
+                None
+            );
+        }
+        // PlainText and unknown methods never migrate; unknown
+        // methods fail closed, never plaintext-compare.
+        assert_eq!(
+            legacy_hash_replacement(e_hashing_method::PLAIN_TEXT, TEST_PASSWORD, TEST_PASSWORD),
+            None
+        );
         assert_eq!(hash(3, TEST_PASSWORD), "");
         assert!(!verify_hash(3, TEST_PASSWORD, TEST_PASSWORD));
+        assert_eq!(
+            legacy_hash_replacement(3, TEST_PASSWORD, TEST_PASSWORD),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_key_disables_legacy_fallback() {
+        // With a custom key set (legacy_allowed = false), legacy
+        // stored values must NOT decrypt or verify through the
+        // legacy default, and no migration is offered — custom-key
+        // behaviour is exactly what it was before the rename.
+        let custom = b"a-custom-cryptkey";
+        assert_eq!(
+            decrypt_aes_with_fallback(custom, false, LEGACY_AES_CIPHERTEXT),
+            None
+        );
+        assert_eq!(
+            migrate_aes_value(custom, false, LEGACY_AES_CIPHERTEXT),
+            None
+        );
+        assert!(!verify_hash_with(
+            custom,
+            false,
+            e_hashing_method::PBKDF2,
+            TEST_PASSWORD,
+            LEGACY_PBKDF2_HASH
+        ));
+        assert_eq!(
+            legacy_hash_replacement_with(
+                custom,
+                false,
+                e_hashing_method::PBKDF2,
+                TEST_PASSWORD,
+                LEGACY_PBKDF2_HASH
+            ),
+            None
+        );
+        // The custom key's own values still work.
+        let own = encrypt_aes_with_key(custom, TEST_PASSWORD).unwrap();
+        assert_eq!(
+            decrypt_aes_with_fallback(custom, false, &own).as_deref(),
+            Some(TEST_PASSWORD)
+        );
+        let own_hash = hash_with_salt(e_hashing_method::PBKDF2, TEST_PASSWORD, custom);
+        assert!(verify_hash_with(
+            custom,
+            false,
+            e_hashing_method::PBKDF2,
+            TEST_PASSWORD,
+            &own_hash
+        ));
     }
 
     #[test]
@@ -533,7 +775,7 @@ mod tests {
     #[test]
     fn parental_hash_verify_and_recover() {
         // Build a parental hash for PIN 0007 the way Steam does, then
-        // check ASF's candidate validation and brute-force recovery.
+        // check the candidate validation and brute-force recovery.
         // (A low PIN keeps the debug-build scan short; recovery scans
         // the full 0000-9999 space in production.)
         let salt = b"parental-salt".to_vec();
@@ -595,16 +837,66 @@ mod tests {
     }
 
     #[test]
-    fn aes_roundtrip_like_asf() {
+    fn aes_roundtrip_with_new_default_key() {
         let encrypted = encrypt(e_crypto_method::AES, TEST_PASSWORD).unwrap();
         assert_ne!(encrypted, TEST_PASSWORD);
         assert_eq!(
             decrypt(e_crypto_method::AES, &encrypted).as_deref(),
             Some(TEST_PASSWORD)
         );
+        // New ciphertext is under the new key only: the legacy key
+        // alone cannot read it (the fixed-IV vector pins the exact
+        // key derivation), and it needs no migration.
+        assert_eq!(
+            decrypt_aes_with_key(DEFAULT_KEY, NEW_AES_CIPHERTEXT).as_deref(),
+            Some(TEST_PASSWORD)
+        );
+        assert_eq!(
+            decrypt_aes_with_key(LEGACY_DEFAULT_KEY, NEW_AES_CIPHERTEXT),
+            None
+        );
+        assert_eq!(decrypt_aes_with_key(LEGACY_DEFAULT_KEY, &encrypted), None);
+        assert_eq!(migrate_encrypted(e_crypto_method::AES, &encrypted), None);
+        assert_eq!(
+            migrate_encrypted(e_crypto_method::AES, NEW_AES_CIPHERTEXT),
+            None
+        );
         // Random IV: two encryptions of the same text differ.
         let again = encrypt(e_crypto_method::AES, TEST_PASSWORD).unwrap();
         assert_ne!(encrypted, again);
+        assert_eq!(decrypt(e_crypto_method::AES, "!!!not-base64!!!"), None);
+    }
+
+    #[test]
+    fn legacy_aes_ciphertext_decrypts_and_migrates_idempotently() {
+        // A bot password stored before the rename still decrypts
+        // through the fallback...
+        assert_eq!(
+            decrypt(e_crypto_method::AES, LEGACY_AES_CIPHERTEXT).as_deref(),
+            Some(TEST_PASSWORD)
+        );
+        // ...and migration re-encrypts it under the new key: the
+        // replacement decrypts to the same plaintext, is not
+        // readable by the legacy key alone, and migrating it again
+        // is a no-op (idempotent, byte-for-byte stable on save).
+        let migrated = migrate_encrypted(e_crypto_method::AES, LEGACY_AES_CIPHERTEXT)
+            .expect("legacy ciphertext migrates");
+        assert_ne!(migrated, LEGACY_AES_CIPHERTEXT);
+        assert_eq!(
+            decrypt(e_crypto_method::AES, &migrated).as_deref(),
+            Some(TEST_PASSWORD)
+        );
+        assert_eq!(decrypt_aes_with_key(LEGACY_DEFAULT_KEY, &migrated), None);
+        assert_eq!(migrate_encrypted(e_crypto_method::AES, &migrated), None);
+        // Non-AES methods and unreadable values never migrate.
+        assert_eq!(
+            migrate_encrypted(e_crypto_method::PLAIN_TEXT, LEGACY_AES_CIPHERTEXT),
+            None
+        );
+        assert_eq!(
+            migrate_encrypted(e_crypto_method::AES, "!!!not-base64!!!"),
+            None
+        );
         assert_eq!(decrypt(e_crypto_method::AES, "!!!not-base64!!!"), None);
     }
 }

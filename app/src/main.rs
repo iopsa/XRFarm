@@ -1,9 +1,9 @@
-//! XinuRustyFarm entry point — the counterpart of ASF's `Program.cs`.
+//! XRFarm entry point.
 //!
 //! Modes:
-//!   asf --config <dir>              load ASF config, start enabled bots, serve IPC, run until Ctrl-C
-//!   asf --config <dir> --dry-run    same, but bots use the fake Steam client (no network)
-//!   asf --config <dir> --once       start bots, print status, exit (smoke test / scripting)
+//!   xrfarm --config <dir>           load the config, start enabled bots, serve IPC, run until Ctrl-C
+//!   xrfarm --config <dir> --dry-run same, but bots use the fake Steam client (no network)
+//!   xrfarm --config <dir> --once    start bots, print status, exit (smoke test / scripting)
 //!
 //! Live Steam logon uses the real steamkit-rs client and needs the `steamkit`
 //! cargo feature plus `--live`; without `--live` the fake client is used, so
@@ -22,10 +22,10 @@ use xrf_steam::FakeSteamClient;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------------------------------------------------------------------------
-// Bot handle: one ASF bot, shared between the command system and IPC.
+// Bot handle: one bot, shared between the command system and IPC.
 // ---------------------------------------------------------------------------
 
-/// One inventory asset with the description data ASF's trading and
+/// One inventory asset with the description data the reference's trading and
 /// loot logic needs.
 struct InvItem {
     asset_id: String,
@@ -37,7 +37,7 @@ struct InvItem {
 }
 
 impl InvItem {
-    /// ASF's EAssetType for this item, from Steam's description `type`.
+    /// The reference's EAssetType for this item, from Steam's description `type`.
     fn asset_type(&self) -> xrf_config::EAssetType {
         use xrf_config::e_asset_type as t;
         let name = self.type_name.as_str();
@@ -378,10 +378,10 @@ struct BotHandle {
     /// 2FAOK could otherwise list and submit the same
     /// confirmations concurrently.
     confirmation_lock: Mutex<()>,
-    /// ASF's `Trading.HandledTradeOfferIDs`: offers already decided
+    /// The reference's `Trading.HandledTradeOfferIDs`: offers already decided
     /// in this process run (retryable outcomes remove themselves).
     handled_trades: Mutex<std::collections::BTreeMap<u64, std::time::Instant>>,
-    /// ASF's `Actions.HandledGifts`: guest passes already redeemed.
+    /// The reference's `Actions.HandledGifts`: guest passes already redeemed.
     handled_gifts: Mutex<std::collections::BTreeSet<u64>>,
     /// Guest passes whose redemption failed: `take_guest_passes`
     /// drains the client's list, so failures are kept here and merged
@@ -488,7 +488,7 @@ fn register_retired(handle: &Arc<BotHandle>) {
 }
 
 /// The trade token an offer to `steam_id` must carry: the recipient's
-/// own token when the recipient is one of our bots. (ASF fetches a
+/// own token when the recipient is one of our bots. (the reference fetches a
 /// foreign account's token from Steam; what must never happen is
 /// sending the SENDER's token, which the old loot paths did — Steam
 /// validates the token against the recipient.)
@@ -532,9 +532,9 @@ fn build_trade_offer(chunk: &[(u64, u32)]) -> serde_json::Value {
 /// the offer page for this partner, addressed by account ID (the
 /// SteamID64 minus the individual-account base), carrying the trade
 /// token when the offer does.
-/// ASF's `WalletBalance` (a decimal amount) and `WalletCurrency`
+/// The reference's `WalletBalance` (a decimal amount) and `WalletCurrency`
 /// from the client's (cents, currency code) wallet report. Unknown
-/// wallet reports 0/0, as ASF does before Steam reports one. The
+/// wallet reports 0/0, as the reference does before Steam reports one. The
 /// amount is built as an exact decimal string, never via f64.
 fn wallet_json(wallet: Option<(i64, i32)>) -> (serde_json::Value, serde_json::Value) {
     match wallet {
@@ -886,8 +886,8 @@ impl BotHandle {
         // Catch token rotations from paths that never build a web
         // session (audit-5); cheap when unchanged.
         self.persist_session_tokens_if_changed();
-        // ASF's OnFriendsList invite handling rides the same loop
-        // (ASF reacts in the CM callback; we poll once a minute).
+        // The reference's OnFriendsList invite handling rides the same loop
+        // (the reference reacts in the CM callback; we poll once a minute).
         let owner = *STEAM_OWNER_ID.lock_recover();
         match &self.inner {
             Inner::Fake(bot) => {
@@ -1000,7 +1000,7 @@ impl BotHandle {
         }
     }
 
-    /// ASF's `Bot.GetAccess` for the trading engine.
+    /// The reference's `Bot.GetAccess` for the trading engine.
     fn get_access(&self, steam_id: u64, owner_id: u64) -> u8 {
         match &self.inner {
             Inner::Fake(bot) => bot.lock_recover().get_access(steam_id, owner_id),
@@ -1009,7 +1009,7 @@ impl BotHandle {
         }
     }
 
-    /// ASF's `Actions.GetFirstSteamMasterID`: the smallest SteamID
+    /// The reference's `Actions.GetFirstSteamMasterID`: the smallest SteamID
     /// holding an explicit Master permission (never the bot itself),
     /// falling back to the global SteamOwnerID.
     fn first_master_id(&self) -> u64 {
@@ -1033,8 +1033,8 @@ impl BotHandle {
     }
 
     /// Post a trade offer with the given (asset_id, amount) items to a
-    /// SteamID, ASF's `ArchiWebHandler.SendTradeOffer` core as already
-    /// proven by LOOT/TRANSFER: chunked at ASF's MaxItemsPerTrade,
+    /// SteamID, the reference's `WebHandler.SendTradeOffer` core as already
+    /// proven by LOOT/TRANSFER: chunked at the reference's MaxItemsPerTrade,
     /// mobile-confirmed when needed, inventory notifications dismissed
     /// when configured.
     fn send_items_to_id(
@@ -1166,7 +1166,7 @@ impl BotHandle {
         ))
     }
 
-    /// ASF's `Actions.SendInventory` (loot form): every tradable item
+    /// The reference's `Actions.SendInventory` (loot form): every tradable item
     /// of the given types goes to the first master, carrying the
     /// MASTER's trade token (Steam validates it against the
     /// recipient).
@@ -1195,7 +1195,7 @@ impl BotHandle {
         self.send_items_to_id(master, token, &selected)
     }
 
-    /// ASF's `OnSendItemsTimer`: the SendTradePeriod timer exists only
+    /// The reference's `OnSendItemsTimer`: the SendTradePeriod timer exists only
     /// when the period is set, LootableTypes is non-empty, and some
     /// user holds Master access; it loots LootableTypes to the master.
     fn send_loot_scheduled(&self) {
@@ -1203,7 +1203,7 @@ impl BotHandle {
         if cfg.send_trade_period == 0 || cfg.lootable_types.is_empty() {
             return;
         }
-        // ASF's timer gate is "a master exists"; first_master_id
+        // The reference's timer gate is "a master exists"; first_master_id
         // (which send_loot uses) also falls back to the global
         // SteamOwnerID, so gating only on SteamUserPermissions made
         // the timer never fire for owner-only setups.
@@ -1226,9 +1226,9 @@ impl BotHandle {
         }
     }
 
-    /// ASF's `Bot.SendCompletedSets` for `CompleteTypesToSend`: items
+    /// The reference's `Bot.SendCompletedSets` for `CompleteTypesToSend`: items
     /// forming complete badge sets (of the configured types, in games
-    /// Steam shows as craftable) go to the first master. ASF triggers
+    /// Steam shows as craftable) go to the first master. The reference triggers
     /// this from the inventory-changed CM notification, which
     /// steamkit-rs does not expose; our trigger is the trade-check
     /// round (and it runs only when types are configured).
@@ -1323,7 +1323,7 @@ impl BotHandle {
             }
         }
         if fetch_failed {
-            return; // ASF aborts the round on a failed fetch.
+            return; // The reference aborts the round on a failed fetch.
         }
         let types: std::collections::BTreeSet<AssetType> = complete_types
             .iter()
@@ -1350,7 +1350,7 @@ impl BotHandle {
         }
     }
 
-    /// ASF's `OnGuestPassList` + `Actions.AcceptGuestPasses`: with
+    /// The reference's `OnGuestPassList` + `Actions.AcceptGuestPasses`: with
     /// `AcceptGifts` enabled, redeem every guest pass Steam lists for
     /// redemption, once each (HandledGifts dedupe). A pass whose
     /// redemption keeps failing backs off per item (15 minutes, then
@@ -1468,12 +1468,12 @@ impl BotHandle {
         (snapshot, context)
     }
 
-    /// ASF's `Trading.ParseTrades` round: fetch the active received
+    /// The reference's `Trading.ParseTrades` round: fetch the active received
     /// offers over the web API, decide each with the ported
     /// `ShouldAcceptTrade`, and act (accept + mobile-confirm, or
     /// decline for blacklisted partners and — with RejectInvalidTrades
     /// — rejected ones). Driven by the TradeCheckPeriod timer in the
-    /// bot loop; ASF's additional trigger (the CM trading
+    /// bot loop; the reference's additional trigger (the CM trading
     /// notification) has no steamkit-rs equivalent.
     fn process_trades(&self) {
         use xrf_core::trading::{
@@ -1652,7 +1652,7 @@ impl BotHandle {
             } else {
                 None
             };
-            // ASF fetches the inventory only on the neutrality path;
+            // The reference fetches the inventory only on the neutrality path;
             // mirror that: fetch once per round, only when an offer
             // can actually reach the check, filtered to its sets.
             let needs_inventory = !view.items_to_give.is_empty()
@@ -1911,7 +1911,7 @@ impl BotHandle {
 
     /// The background farming engine: every minute the bot accrues played
     /// time (solo/batch re-evaluation, MaxFarmingTime), and every
-    /// FarmingDelay minutes the badge data is re-scraped (ASF's farming
+    /// FarmingDelay minutes the badge data is re-scraped (the reference's farming
     /// loop cadence). Started once per handle, on first successful start.
     fn ensure_farming_loop(&self) {
         use std::sync::atomic::Ordering;
@@ -2074,7 +2074,7 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
             if let Some(id) = handle.steam_id() {
                 register_bot_id(id, &handle.name);
             }
-            // ASF's TradeCheckTimer (TradeCheckPeriod minutes),
+            // The reference's TradeCheckTimer (TradeCheckPeriod minutes),
             // driven by accumulated real time, not tick counts.
             trade_acc_secs += elapsed_secs;
             let trade_period = u64::from(handle.with_config(|c| c.trade_check_period));
@@ -2083,7 +2083,7 @@ fn run_farming_loop(handle: &Arc<BotHandle>) {
                 handle.process_trades();
                 handle.send_completed_sets();
             }
-            // ASF's SendItemsTimer (SendTradePeriod hours).
+            // The reference's SendItemsTimer (SendTradePeriod hours).
             send_acc_secs += elapsed_secs;
             let send_period = u64::from(handle.with_config(|c| c.send_trade_period));
             if send_period > 0 && send_acc_secs >= send_period * 3600 {
@@ -2204,7 +2204,7 @@ fn merge_busy_details(
 }
 
 impl BotHandle {
-    /// ASF's full `Bot` object for the IPC (the panel's dashboard data).
+    /// The reference's full `Bot` object for the IPC (the panel's dashboard data).
     fn details(&self) -> serde_json::Value {
         // One try_lock snapshot (#2): a busy bot (logon/discovery
         // finish) answers with the skeleton instead of blocking,
@@ -2332,7 +2332,7 @@ impl BotHandle {
             "QrChallengeURL": null,
             "SteamID": steam_id.unwrap_or(0),
             "WalletBalance": wallet_balance,
-            // No delayed-balance source exists in the client; ASF
+            // No delayed-balance source exists in the client; the reference
             // reports the pending part separately, we honestly
             // report none rather than inventing a split.
             "WalletBalanceDelayed": 0,
@@ -2552,7 +2552,7 @@ impl BotHandle {
             .iter()
             .filter(|g| played.contains(&g.app_id))
             .collect();
-        // ASF-style estimate: batch-boost deficit is shared across the
+        // reference-style estimate: batch-boost deficit is shared across the
         // batch; afterwards each remaining card drops roughly every
         // 30 minutes of solo play.
         let threshold = config_json
@@ -2590,7 +2590,7 @@ impl BotHandle {
             "GamesToRedeemInBackgroundCount": self.bgr_count(),
             "HasMobileAuthenticator": self.ma.lock_recover().is_some(),
             "IsConnectedAndLoggedOn": online,
-            // ASF's IsPlayingPossible: false while the user plays
+            // The reference's IsPlayingPossible: false while the user plays
             // on another client and this bot is occupied.
             "IsPlayingPossible": !playing_blocked,
             "PlayingBlocked": playing_blocked,
@@ -2608,13 +2608,13 @@ impl BotHandle {
             "AccountFlags": 0,
             "AvatarHash": avatar_hash,
             // Internal wait value 6 means "approve in the Steam app":
-            // ASF's EUserInputType has no such value, so it is reported
+            // The reference's EUserInputType has no such value, so it is reported
             // as its own flag and RequiredInput stays 0 for it.
             "RequiredInput": if required_input == 6 { 0 } else { required_input },
             "AwaitingDeviceConfirmation": required_input == 6,
             "GuardCodeRejected": self.guard_rejections_count(),
             "BotConfig": config_json,
-            // ASF's KeepRunning means the bot instance is active (enabled
+            // The reference's KeepRunning means the bot instance is active (enabled
             // and registered), not "currently connected": the panel renders
             // !KeepRunning as "Disabled" and KeepRunning + !connected as
             // "Offline", which is the distinction that matters there.
@@ -2661,7 +2661,7 @@ impl BotHandle {
         )
     }
 
-    /// ASF behaviour: with a mobile authenticator (.maFile) attached, the bot
+    /// Reference behaviour: with a mobile authenticator (.maFile) attached, the bot
     /// generates its own 2FA code at logon time — no phone needed.
     fn arm_mafile_code(&self) {
         let secret = self
@@ -2904,8 +2904,8 @@ impl BotHandle {
             .ok_or_else(|| "Mobile authenticator is not enabled on this bot.".to_string())
     }
 
-    /// ASF's device ID resolution: the maFile's `device_id` when present,
-    /// otherwise one derived from the SteamID (ASF generates it the same
+    /// The reference's device ID resolution: the maFile's `device_id` when present,
+    /// otherwise one derived from the SteamID (the reference generates it the same
     /// way when a maFile lacks one).
     fn device_id(&self, ma: &MaData, steam_id: u64) -> String {
         if let Some(id) = &ma.device_id {
@@ -2938,7 +2938,7 @@ impl BotHandle {
         Ok((ma.clone(), session, identity))
     }
 
-    /// Pending mobile confirmations (mobileconf getlist), ASF shape.
+    /// Pending mobile confirmations (mobileconf getlist), in the IPC shape.
     fn confirmations(&self) -> Result<Vec<xrf_core::mobileconf::Confirmation>, String> {
         let (ma, session, identity) = self.confirmations_session()?;
         let steam_id = session.steam_id();
@@ -2956,7 +2956,7 @@ impl BotHandle {
 
     /// Accept/decline pending confirmations (mobileconf multiajaxop).
     /// With no creator filter (`None`), all pending confirmations are
-    /// handled — ASF's behaviour for 2FAOK/2FANO without arguments.
+    /// handled — the reference's behaviour for 2FAOK/2FANO without arguments.
     /// An explicitly EMPTY filter handles none: it must never widen
     /// to "all" (a malformed request that lost its creator IDs used
     /// to accept/decline everything).
@@ -3043,7 +3043,7 @@ impl BotHandle {
         Ok(selected)
     }
 
-    /// Import a mobile authenticator (ASF's IPC POST
+    /// Import a mobile authenticator (the reference's IPC POST
     /// TwoFactorAuthentication): validates the maFile JSON, stores it as
     /// `<bot>.maFile` and activates it for this handle.
     fn import_authenticator(&self, value: &serde_json::Value) -> Result<bool, String> {
@@ -3076,7 +3076,7 @@ impl BotHandle {
         Ok(true)
     }
 
-    /// Remove the mobile authenticator (ASF's IPC DELETE
+    /// Remove the mobile authenticator (the reference's IPC DELETE
     /// TwoFactorAuthentication): drops the maFile and deactivates it.
     fn remove_authenticator(&self) -> Result<String, String> {
         let _ma_guard = self.ma_lock.lock_recover();
@@ -3126,7 +3126,7 @@ impl BotHandle {
             // persist them now (audit-5), not only at start.
             self.persist_session_tokens_if_changed();
         }
-        // ASF persists a parental code it validated/recovered itself
+        // The reference persists a parental code it validated/recovered itself
         // into the bot config (SetUserInput in OnLoggedOn); mirror that
         // so the code survives restarts in the config file.
         if session.is_some() {
@@ -3140,7 +3140,7 @@ impl BotHandle {
     }
 
     /// The bot's resolved parental code, when family view is active and
-    /// a code was determined (ASF's `ValidateSteamParental` outcome).
+    /// a code was determined (the reference's `ValidateSteamParental` outcome).
     fn parental_code(&self) -> Option<String> {
         // Snapshot the handle under the mutex; resolve outside.
         let handle = match &self.inner {
@@ -3290,7 +3290,7 @@ impl BotHandle {
         }
     }
 
-    /// ASF's INPUT TwoFactorAuthentication: a one-time 2FA code to use
+    /// The reference's INPUT TwoFactorAuthentication: a one-time 2FA code to use
     /// at the next logon.
     fn set_two_factor_code(&self, code: Option<String>) {
         // Same empty-submission guard as set_guard_code (audit #4
@@ -3514,7 +3514,7 @@ impl BotHandle {
         // (whose 30-second TOTP window has long passed by the time of
         // a later reconnect anyway). No-op without a .maFile.
         self.arm_mafile_code();
-        // Reuse a stored refresh token when one exists (ASF behaviour: no
+        // Reuse a stored refresh token when one exists (the reference behaviour: no
         // password prompt, no new Steam Guard e-mail on later runs) —
         // but only when it is bound to the account the config still
         // names. Editing SteamLogin used to leave the old account
@@ -3526,7 +3526,7 @@ impl BotHandle {
         // below).
         #[cfg(feature = "steamkit")]
         if let Inner::Live(bot) = &self.inner {
-            // ASF stores session tokens in the bot database
+            // The reference stores session tokens in the bot database
             // (BackingRefreshToken); the .tokens.json file is our
             // fallback for databases written before this wiring.
             let login = self.config_snapshot().steam_login;
@@ -3651,7 +3651,7 @@ impl BotHandle {
                             });
                             let _ = xrf_config::atomic_write(path, &json.to_string());
                         }
-                        // ASF's canonical store is the bot database.
+                        // The reference's canonical store is the bot database.
                         db.refresh_token = Some(tokens.refresh_token.clone());
                         db.access_token = Some(tokens.access_token.clone());
                     }
@@ -3684,7 +3684,7 @@ impl BotHandle {
         }
         if result.is_ok() && !self.is_retired() {
             self.ensure_farming_loop();
-            // ASF runs the background redeemer on logon: keys queued
+            // The reference runs the background redeemer on logon: keys queued
             // while offline redeem now that the bot is connected.
             self.spawn_background_redeemer();
         } else if result.is_err()
@@ -3833,7 +3833,7 @@ impl BotHandle {
     }
 
     /// The persistent "stopped by user" marker (user decision,
-    /// 2026-12-06): a deliberate deviation from ASF, where Stop is a
+    /// 2026-12-06): a deliberate deviation from the reference behavior, where Stop is a
     /// runtime-only state and every enabled bot restarts with the
     /// process. Here an explicit Stop is recorded in the bot database
     /// and survives process restarts; only an explicit Start clears
@@ -4202,10 +4202,10 @@ fn format_list<T: std::fmt::Display>(
 /// Process start instant, for the STATS command (set in main).
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
-/// Global SteamOwnerID from ASF.json, for the LOOT command (set in main).
+/// Global SteamOwnerID from XRF.json, for the LOOT command (set in main).
 static STEAM_OWNER_ID: Mutex<u64> = Mutex::new(0);
 
-/// GlobalConfig.MaxTradeHoldDuration from ASF.json (ASF default 15).
+/// GlobalConfig.MaxTradeHoldDuration from XRF.json (reference default 15).
 static MAX_TRADE_HOLD_DURATION: Mutex<u8> = Mutex::new(15);
 
 /// SteamIDs of all bots in this process (self-registered by each bot's
@@ -4249,7 +4249,7 @@ fn peer_name_alive(name: &str) -> bool {
     })
 }
 
-/// ASF's effective redeem switches (Commands.cs `ResponseRedeem`):
+/// The reference's effective redeem switches (Commands.cs `ResponseRedeem`):
 /// each behavior is on when its `R^` Skip flag is absent AND (its Force
 /// flag is present OR the bot's `RedeemingPreferences` config sets it).
 /// `assume_wallet`/`validate`/`skip_initial` are consumed by the
@@ -4321,7 +4321,7 @@ fn redeem_switches(
     }
 }
 
-/// ASF's trade-hold duration in days for an offer, from its escrow
+/// The reference's trade-hold duration in days for an offer, from its escrow
 /// end date (0 when the offer is not held).
 fn escrow_hold_days(escrow_end_date: u64) -> u8 {
     let now = std::time::SystemTime::now()
@@ -4348,9 +4348,9 @@ enum WalletOutcome {
     Failed,
 }
 
-/// ASF's `ArchiWebHandler.RedeemWalletKey`: try the code as a Steam
+/// The reference's `WebHandler.RedeemWalletKey`: try the code as a Steam
 /// wallet code; success requires EResult OK *and* detail NoDetail
-/// (ASF does not trust the result alone), and yields the new balance.
+/// (the reference does not trust the result alone), and yields the new balance.
 fn redeem_wallet_key(session: &xrf_steam::web::WebSession, key: &str) -> (WalletOutcome, String) {
     let params = vec![
         ("wallet_code".to_owned(), key.to_owned()),
@@ -4391,7 +4391,7 @@ fn redeem_wallet_key(session: &xrf_steam::web::WebSession, key: &str) -> (Wallet
 /// Redeem one product key through the store's ajaxregisterkey
 /// endpoint. Returns Steam's purchase_result_details (None on a
 /// transport/HTTP failure), the human-readable outcome, and the
-/// wallet outcome when a wallet attempt was made. ASF: a code the
+/// wallet outcome when a wallet attempt was made. The reference: a code the
 /// client cannot redeem (50), or a bad activation code (14) when
 /// the wallet-key assumption is in effect, is retried as a wallet
 /// code and the wallet result becomes primary.
@@ -4545,11 +4545,11 @@ fn bgr_remove_redeemed(queue: &mut Vec<(String, String)>, redeemed: &[String]) {
 }
 
 impl BotHandle {
-    /// ASF's REDEEM: activate product keys through the store's
+    /// The reference's REDEEM: activate product keys through the store's
     /// ajaxregisterkey endpoint. Offline bots queue keys into the
-    /// background redeemer (BotDatabase) instead, exactly like ASF;
+    /// background redeemer (BotDatabase) instead, exactly like the reference;
     /// R^ (foreground) refuses to queue. R^ flags are validated against
-    /// ASF's ERedeemFlags set; the distribution flags affect only
+    /// The reference's ERedeemFlags set; the distribution flags affect only
     /// multi-bot key distribution and are no-ops for a single bot.
     fn redeem(
         &self,
@@ -4584,7 +4584,7 @@ impl BotHandle {
                 return Err(format!("Invalid flag: {flag}"));
             }
         }
-        // ASF's effective redeem switches (Commands.cs): each is
+        // The reference's effective redeem switches (Commands.cs): each is
         // !Skip && (Force || config RedeemingPreferences).
         let switches = redeem_switches(flags, self.config_snapshot().redeeming_preferences);
         let keys = dedup_order(keys);
@@ -4714,7 +4714,7 @@ impl BotHandle {
         Ok((details, format!("{} | {text}", mask_product_key(key))))
     }
 
-    /// ASF's BackgroundGamesRedeemer pass: redeem the queued keys
+    /// The reference's BackgroundGamesRedeemer pass: redeem the queued keys
     /// (GamesToRedeemInBackground) while the bot is logged on.
     /// Terminal outcomes leave the queue; a rate limit, transport
     /// failure or unrecognized result keeps the key and stops the
@@ -4817,10 +4817,10 @@ impl BotHandle {
         }
     }
 
-    /// Send this bot's items (filtered by asset type, ASF's
+    /// Send this bot's items (filtered by asset type, the reference's
     /// LootableTypes/TransferableTypes) to another bot as a trade offer
     /// through the web session; mobile-confirms the offer when Steam
-    /// asks and this bot has an authenticator (ASF's LOOT/TRANSFER).
+    /// asks and this bot has an authenticator (the reference's LOOT/TRANSFER).
     fn transfer_items_to(
         &self,
         destination: &BotHandle,
@@ -4857,14 +4857,14 @@ impl BotHandle {
             .filter_map(|i| i.asset_id.parse::<u64>().ok().map(|id| (id, i.amount)))
             .filter(|(id, _)| *id != 0)
             .collect();
-        // send_items_to_id chunks to ASF's MaxItemsPerTrade and
+        // send_items_to_id chunks to the reference's MaxItemsPerTrade and
         // mobile-confirms each offer; building one oversized offer
         // here made Steam reject any transfer of more than 255 items.
         self.send_items_to_id(dest_id, dest_token, &items)
     }
 
     /// FB/FQ/MAB/TB list edits (…ADD/…RM), persisted to `<bot>.db`
-    /// (ASF keeps these lists in BotDatabase) and applied live for the
+    /// (the reference keeps these lists in BotDatabase) and applied live for the
     /// farming lists.
     fn edit_list(
         &self,
@@ -4952,7 +4952,7 @@ impl BotHandle {
         ))
     }
 
-    /// ASF's INPUT command: set one bot config property and persist it.
+    /// The reference's INPUT command: set one bot config property and persist it.
     /// Values are never logged (they are usually passwords).
     fn input_property(&self, property: &str, value: &str) -> Result<String, String> {
         // #12: serialize with upsert/rename/delete for this bot,
@@ -5025,7 +5025,9 @@ impl BotHandle {
             if let Some(plain) = file_cfg.steam_password.take() {
                 let unchanged = old_plain.as_deref() == Some(plain.as_str());
                 let preserved = if unchanged {
-                    // Preserve the stored encrypted value byte-for-byte.
+                    // Preserve the stored encrypted value, migrated
+                    // to the current default key when it still uses
+                    // the legacy one (see migrated_preserved_password).
                     let path = self.config_dir.join(format!("{}.json", self.name));
                     xrf_config::read_string_capped(&path, xrf_config::MAX_CONFIG_FILE_BYTES)
                         .ok()
@@ -5039,7 +5041,9 @@ impl BotHandle {
                     None
                 };
                 file_cfg.steam_password = Some(match preserved {
-                    Some(stored) => stored,
+                    Some(stored) => {
+                        migrated_preserved_password(file_cfg.password_format, stored)
+                    }
                     None => xrf_config::crypto::encrypt(file_cfg.password_format, &plain)
                         .ok_or_else(|| {
                             "Couldn't encrypt the password with the configured PasswordFormat; config unchanged."
@@ -5545,10 +5549,10 @@ impl CmdBotApi for BotHandle {
                 let session = self
                     .web_session()
                     .ok_or_else(|| "Bot is not logged on (no web session).".to_string())?;
-                // ASF's argument order: Profile, OwnedGames, Playtime,
+                // The reference's argument order: Profile, OwnedGames, Playtime,
                 // FriendsList, Inventory, InventoryGifts, Comments.
                 // ECommunityPrivacy: Private=1, FriendsOnly=2, Public=3;
-                // unspecified settings default to Private, as in ASF.
+                // unspecified settings default to Private, as in the reference.
                 let parse_setting = |s: &str| -> Option<i32> {
                     match s.to_ascii_lowercase().as_str() {
                         "private" => Some(1),
@@ -5632,7 +5636,7 @@ impl CmdBotApi for BotHandle {
                     Ok("No games are waiting to be redeemed in the background.".into())
                 } else {
                     // Names only: CD keys are credentials and stay out of
-                    // replies/logs (ASF prints them; we deliberately don't).
+                    // replies/logs (the reference prints them; we deliberately don't).
                     let names: Vec<&str> = db
                         .games_to_redeem_in_background
                         .iter()
@@ -5698,7 +5702,7 @@ impl CmdBotApi for BotHandle {
         // The CM RequestFreeLicense only grants apps whose own
         // package is free (F2P, true free packages). Discounted-to-
         // free offers — 100%-off games and promotional DLC packs —
-        // exist only as store packages: fall back to ASF's web route
+        // exist only as store packages: fall back to the reference's web route
         // (resolve the app's free package, claim it by subID) for
         // whatever the CM request did not grant.
         let granted_set: std::collections::HashSet<u32> = granted.iter().copied().collect();
@@ -5746,7 +5750,7 @@ impl CmdBotApi for BotHandle {
 }
 
 // ---------------------------------------------------------------------------
-// Command resolution across all bots + the global (ASF) target.
+// Command resolution across all bots + the global (XRF) target.
 // ---------------------------------------------------------------------------
 
 struct Global;
@@ -5764,7 +5768,7 @@ impl GlobalApi for Global {
         Err("Self-update is disabled in XinuRustyFarm.".into())
     }
     /// ENCRYPT/HASH (owner-only, deliberately absent from the panel
-    /// commands help): the crypto itself is ASF's ArchiCryptoHelper
+    /// commands help): the crypto itself is the reference's CryptoHelper
     /// port, the same code the IPC Encrypt/Hash endpoints use. An
     /// unknown method is an error, never a plaintext fallback.
     fn handle(&self, cmd: &xrf_commands::Command) -> Result<String, String> {
@@ -6067,7 +6071,7 @@ fn run_redeem_family(
 /// through exactly as [`xrf_commands::execute_with_access`] receives
 /// it: `receiving_name`/`receiving_access` describe the bot that
 /// received the command, and `access_of` resolves the caller's access
-/// on any other bot for ASF's proxy rule. Every source bot is gated
+/// on any other bot for the reference's proxy rule. Every source bot is gated
 /// per bot (Master, per `min_access`) before anything is sent from
 /// it, so a future chat ingress through `run_command_with_access`
 /// cannot loot or transfer from a bot the caller does not master.
@@ -6095,13 +6099,13 @@ fn run_transfer_family(
     if !handled {
         return None;
     }
-    // ASF feedback rule, same as the dispatcher: a caller below
+    // The feedback rule, same as the dispatcher: a caller below
     // FamilySharing on the receiving bot gets total silence.
     if receiving_access < xrf_commands::access::FAMILY_SHARING {
         return Some(String::new());
     }
     let find = |name: &str| handles.iter().find(|h| h.name.eq_ignore_ascii_case(name));
-    // Comma-separated source lists (ASF fan-out): each name
+    // Comma-separated source lists (fan-out): each name
     // resolves independently — XRF means every bot except the
     // destination, a known bot runs (gated per bot in `run`), and
     // an unknown name answers bot-not-found in place instead of
@@ -6143,7 +6147,7 @@ fn run_transfer_family(
                apps: Option<(&[u32], bool)>| {
         // Per-source-bot gate, mirroring the dispatcher's fan-out:
         // the receiving bot itself uses the receiving access, any
-        // other source goes through ASF's proxy rule (Owner on the
+        // other source goes through the reference's proxy rule (Owner on the
         // receiving bot carries over; below that the caller's access
         // on the source bot itself governs). A source the caller
         // does not master is denied in place and sends nothing,
@@ -6228,7 +6232,7 @@ fn run_transfer_family(
                     "<XRF> loot& (rarity-based loot) is not supported by XinuRustyFarm.".into(),
                 );
             }
-            // ASF loots to the master account's bot: the bot whose
+            // The reference loots to the master account's bot: the bot whose
             // SteamID is the configured SteamOwnerID.
             let owner = *STEAM_OWNER_ID.lock_recover();
             let dest = handles.iter().find(|h| h.steam_id() == Some(owner));
@@ -6275,7 +6279,7 @@ fn run_transfer_family(
 }
 
 /// Run a command as the IPC panel and the local CLI do: as Owner,
-/// exactly like ASF's IPC controllers. Production callers use this;
+/// exactly like the reference's IPC controllers. Production callers use this;
 /// it is a thin wrapper over [`run_command_with_access`].
 fn run_command(handles: &[Arc<BotHandle>], text: &str) -> Result<String, String> {
     run_command_with_access(handles, 0, text, xrf_commands::access::OWNER, &|_| {
@@ -6350,7 +6354,7 @@ fn run_command_with_access(
 // IPC surface over the same handles.
 // ---------------------------------------------------------------------------
 
-/// In-memory log ring buffer backing ASF's NLog file endpoint. Lines are
+/// In-memory log ring buffer backing the IPC log endpoint. Lines are
 /// also printed to stdout, exactly like before.
 static LOG_BUFFER: Mutex<std::collections::VecDeque<(u64, u64, String)>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -6359,7 +6363,7 @@ static LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// Current epoch seconds for Steam Guard/confirmation signing.
 /// A clock before the epoch is an honest error (audit-7): the
 /// old `unwrap_or(0)` fed time=0 into the maFile crypto, which
-/// panicked mirroring ASF's throw.
+/// panicked mirroring the reference's throw.
 fn epoch_secs_now() -> Result<u64, String> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6468,7 +6472,7 @@ fn elog(level: xrf_steam::LogLevel, message: &str) {
     }
 }
 
-/// Process-level action requested over IPC (ASF's Exit/Restart):
+/// Process-level action requested over IPC (the reference's Exit/Restart):
 /// 0 = none, 1 = exit, 2 = restart (re-exec self, then exit),
 /// 3 = IPC server failure (clean shutdown, exit nonzero).
 static PROCESS_ACTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -6767,6 +6771,19 @@ fn is_masked(value: Option<&serde_json::Value>) -> bool {
     value.and_then(|v| v.as_str()) == Some(MASKED_SECRET)
 }
 
+/// The value to write back for a preserved (unchanged) stored
+/// SteamPassword: re-encrypted under the current default key when
+/// the stored AES ciphertext still uses the legacy default key
+/// (see `xrf_config::crypto::migrate_encrypted`). Idempotent — an
+/// already-migrated value comes back byte-for-byte — and when no
+/// migration applies (non-AES format, custom cryptkey, value
+/// decrypts under neither key, re-encryption unavailable) the
+/// stored value is written exactly as it was, so a failed
+/// migration never loses or alters the password.
+fn migrated_preserved_password(format: u8, stored: String) -> String {
+    xrf_config::crypto::migrate_encrypted(format, &stored).unwrap_or(stored)
+}
+
 /// The bot config stored in `<name>.json`, with SteamPassword
 /// decrypted to plain form (the form the panel contract posts).
 /// Read from the file, not the live handle, so a save never blocks
@@ -6993,7 +7010,7 @@ fn validate_bgr_queue(games: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// ASF's release version, for the IPC version field (crate version).
+/// Release version, for the IPC version field (crate version).
 struct IpcBots {
     handles: Arc<Mutex<Vec<Arc<BotHandle>>>>,
     config_dir: PathBuf,
@@ -7311,7 +7328,7 @@ fn rollback_new_bot(
 /// credentials, the parental code, the logon presentation and the
 /// connection route. Changing any of these can only take effect
 /// through a fresh logon, so a config save that touches one keeps
-/// ASF's full bot restart; every other field applies live instead
+/// The reference's full bot restart; every other field applies live instead
 /// (Bot::apply_config).
 /// The credential fields themselves: only a change to one of these
 /// (or a manual Start) may clear the InvalidPassword latch.
@@ -7348,7 +7365,7 @@ impl IpcBots {
     ) -> Result<UpsertOutcome, String> {
         // XinuRustyFarm has no remote-communication feature (removed at the
         // user's request): a config that does not mention
-        // RemoteCommunication must not fall back to ASF's default (All),
+        // RemoteCommunication must not fall back to the reference's default (All),
         // absence here means None (0).
         let mut config = config;
         if config.get("RemoteCommunication").is_none() {
@@ -7358,7 +7375,7 @@ impl IpcBots {
         }
         // M1 (Program 2): SteamMasterClanID is hidden from the menu and
         // never implemented — XinuRustyFarm bots must never join a Steam
-        // group. Force 0 when a posted config omits it so ASF's
+        // group. Force 0 when a posted config omits it so the reference's
         // default can never sneak a clan in.
         if config.get("SteamMasterClanID").is_none() {
             if let Some(obj) = config.as_object_mut() {
@@ -7539,7 +7556,7 @@ impl IpcBots {
             cfg.steam_password = xrf_config::crypto::decrypt(cfg.password_format, reference);
         }
         // An invalid WebProxy is a visible save error, never a
-        // silent direct connection at runtime (ASF falls back to
+        // silent direct connection at runtime (the reference falls back to
         // no proxy, leaking the real IP the proxy was meant to
         // hide). Reject before anything is written.
         if let Some(text) = cfg
@@ -7556,7 +7573,7 @@ impl IpcBots {
             xrf_steam::web::validate_proxy(&proxy)?;
         }
         let enabled = cfg.enabled;
-        // ASF stores SteamPassword per PasswordFormat; encrypt the
+        // The reference stores SteamPassword per PasswordFormat; encrypt the
         // on-disk copy when the format asks for it.
         let save_text = if cfg.password_format != xrf_config::e_crypto_method::PLAIN_TEXT {
             let mut save_cfg = cfg.clone();
@@ -7564,9 +7581,11 @@ impl IpcBots {
                 save_cfg.steam_password = Some(reference.clone());
             } else if let Some(plain) = save_cfg.steam_password.take() {
                 // #12: unchanged password + format preserves the
-                // stored encrypted value byte-for-byte; encryption
-                // failure is an honest error before any write, never
-                // a null password in the saved file.
+                // stored encrypted value (migrated to the current
+                // default key when it still uses the legacy one, see
+                // migrated_preserved_password); encryption failure
+                // is an honest error before any write, never a null
+                // password in the saved file.
                 let stored = stored_bot_config(&self.config_dir, name);
                 let preserved = match &stored {
                     Some(stored)
@@ -7586,7 +7605,9 @@ impl IpcBots {
                     _ => None,
                 };
                 save_cfg.steam_password = Some(match preserved {
-                    Some(stored) => stored,
+                    Some(stored) => {
+                        migrated_preserved_password(save_cfg.password_format, stored)
+                    }
                     None => xrf_config::crypto::encrypt(save_cfg.password_format, &plain)
                         .ok_or_else(|| {
                             "Couldn't encrypt the password with the configured PasswordFormat; config unchanged."
@@ -7636,8 +7657,8 @@ impl IpcBots {
             // for a bot that never connects.
             let mut in_place_outcome: Option<UpsertOutcome> = None;
             if let Some(existing) = &existing {
-                // XinuRustyFarm deviation from ASF (user request, 2026-12-08):
-                // ASF restarts a bot on EVERY config save, so a light edit
+                // XinuRustyFarm deviation from the reference behavior (user request, 2026-12-08):
+                // The reference restarts a bot on EVERY config save, so a light edit
                 // (GamesPlayedWhileIdle above all) tore the session down and
                 // the bot vanished from the panel for minutes while it logged
                 // on again and rescanned its library. When nothing the logon
@@ -7722,7 +7743,7 @@ impl IpcBots {
                     }
                 }
                 if carry_pause {
-                    // A config save replaces the handle; ASF keeps a paused
+                    // A config save replaces the handle; the reference keeps a paused
                     // bot paused, so the pause carries over to the new handle
                     // instead of silently resuming the bot.
                     let _ = CmdBotApi::pause(handle.as_ref(), false);
@@ -8076,7 +8097,7 @@ impl IpcBotApi for IpcBots {
                 }
             }
             UpsertOutcome::Background(handle, epoch) => {
-                // ASF connects a freshly saved bot in the background; the
+                // The reference connects a freshly saved bot in the background; the
                 // logon (with a possible Steam Guard round-trip) must not
                 // block the IPC response. The spawned start rechecks the
                 // stopped-by-user marker, the auth latch and the start
@@ -8430,7 +8451,7 @@ impl IpcBotApi for IpcBots {
         let text = serde_json::to_string(&config).map_err(|e| e.to_string())?;
         let mut parsed = xrf_config::GlobalConfig::from_json(&text)
             .map_err(|e| format!("Invalid global config: {e}"))?;
-        // ASF stores IPCPassword hashed per IPCPasswordFormat; the API
+        // The reference stores IPCPassword hashed per IPCPasswordFormat; the API
         // receives the plain value and the stored form is the hash.
         if !ipc_password_stored_form {
             if let Some(plain) = parsed.ipc_password.take() {
@@ -8549,6 +8570,83 @@ impl IpcBotApi for IpcBots {
         };
         Some((password, format))
     }
+    fn persist_migrated_ipc_password(
+        &self,
+        format: u8,
+        old_stored: &str,
+        new_stored: &str,
+    ) -> bool {
+        // Compare-and-swap under the same lock update_global_config
+        // holds for its whole save, so file, cache and the live
+        // hash the IPC layer swaps right after can never come from
+        // different generations. The password itself is unchanged
+        // (new_stored is the same password hashed with the current
+        // key); only the stored hash form moves off the legacy
+        // salt. Any mismatch — a concurrent save rotated the
+        // password, the file was hand-edited, the cache form is
+        // unknown — leaves everything untouched and the legacy
+        // hash keeps verifying through the fallback.
+        if old_stored.is_empty()
+            || new_stored.is_empty()
+            || old_stored == new_stored
+            || format == xrf_config::e_hashing_method::PLAIN_TEXT
+            || format > xrf_config::e_hashing_method::PBKDF2
+        {
+            return false;
+        }
+        let _save_guard = self.global_config_lock.lock_recover();
+        {
+            let cache = self.global_config.lock_recover();
+            if !cache.is_object() {
+                return false;
+            }
+            let cached = cache.get("IPCPassword").and_then(|v| v.as_str());
+            let cached_format = cache
+                .get("IPCPasswordFormat")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let matches = cached_format == u64::from(format)
+                && matches!(cached, Some(p) if p == old_stored || p == new_stored);
+            if !matches {
+                return false;
+            }
+        }
+        let path = self.config_dir.join("XRF.json");
+        let mut global = match xrf_config::GlobalConfig::load(&path) {
+            Ok(Some(global)) => global,
+            _ => return false,
+        };
+        if global.ipc_password_format != format {
+            return false;
+        }
+        match global.ipc_password.as_deref() {
+            // Already migrated on disk (a twin login won the race):
+            // just bring the cache field in line below.
+            Some(stored) if stored == new_stored => {}
+            Some(stored) if stored == old_stored => {
+                global.ipc_password = Some(new_stored.to_owned());
+                // GlobalConfig::save is the atomic write every
+                // global save uses; every other field round-trips
+                // through the struct (unknown fields included).
+                if global.save(&path).is_err() {
+                    return false;
+                }
+                elog(
+                    xrf_steam::LogLevel::Info,
+                    "IPC password hash migrated to the current key; the password itself is unchanged.",
+                );
+            }
+            _ => return false,
+        }
+        let mut cache = self.global_config.lock_recover();
+        if let Some(obj) = cache.as_object_mut() {
+            obj.insert(
+                "IPCPassword".into(),
+                serde_json::Value::String(new_stored.to_owned()),
+            );
+        }
+        true
+    }
     fn xrf_action(&self, action: &str) -> Result<String, String> {
         match action {
             "exit" => {
@@ -8561,8 +8659,8 @@ impl IpcBotApi for IpcBots {
             }
             "update" => {
                 // Self-update is fully disabled by the user's decision
-                // (2026-12-06): XinuRustyFarm is a separate project from ASF,
-                // so ASF's release feed must never drive an update here.
+                // (2026-12-06): no external release feed must ever drive an
+                // update here.
                 Err("Self-update is disabled in XinuRustyFarm.".into())
             }
             _ => Err(format!("Unknown XRF action: {action}")),
@@ -8819,7 +8917,7 @@ impl IpcBotApi for IpcBots {
         for (key, game_name) in db.games_to_redeem_in_background {
             map.insert(key, serde_json::Value::String(game_name));
         }
-        // ASF's GamesToRedeemInBackgroundResponse shape: the panel
+        // The reference's GamesToRedeemInBackgroundResponse shape: the panel
         // destructures { UnusedKeys, UsedKeys } per bot. Only the unused
         // queue is tracked here; used keys are not recorded.
         Ok(serde_json::json!({
@@ -8860,7 +8958,7 @@ impl IpcBotApi for IpcBots {
 }
 
 // ---------------------------------------------------------------------------
-// Config loading (ASF layout) and maFile secrets.
+// Config loading and maFile secrets.
 // ---------------------------------------------------------------------------
 
 /// A bot's mobile authenticator data (its `.maFile`): the shared secret
@@ -8997,6 +9095,57 @@ fn panel_storage_path(config_dir: &Path) -> PathBuf {
     new_path
 }
 
+/// Startup migration for one bot config file: a SteamPassword
+/// still AES-encrypted under the legacy default key is rewritten
+/// under the current default key, so the legacy fallback is not
+/// needed for this bot ever again and no manual save is required
+/// to get there. Only the SteamPassword string changes — the rest
+/// of the document is rewritten value-for-value (unknown fields
+/// included), through the same atomic write every config save
+/// uses, so a crash leaves the whole old or whole new file and
+/// both decrypt to the same password. Returns `None` when no
+/// migration applies (already migrated, non-AES format, custom
+/// cryptkey, undecryptable value — the file is not touched),
+/// `Some(true)` after a successful rewrite (the in-memory config
+/// is updated to the migrated value), and `Some(false)` when the
+/// rewrite failed, in which case the legacy value stays on disk
+/// and keeps working through the read fallback until the next
+/// start or save retries.
+fn migrate_legacy_bot_password_file(path: &Path, cfg: &mut xrf_config::BotConfig) -> Option<bool> {
+    let stored = cfg.steam_password.as_deref().filter(|p| !p.is_empty())?;
+    let replacement = xrf_config::crypto::migrate_encrypted(cfg.password_format, stored)?;
+    // Proof before writing: the replacement must decrypt to the
+    // exact plaintext the stored value decrypts to.
+    let plain = xrf_config::crypto::decrypt(cfg.password_format, stored)?;
+    if xrf_config::crypto::decrypt(cfg.password_format, &replacement).as_deref()
+        != Some(plain.as_str())
+    {
+        return Some(false);
+    }
+    let migrated = (|| -> Option<()> {
+        let text = xrf_config::read_string_capped(path, xrf_config::MAX_CONFIG_FILE_BYTES).ok()?;
+        let mut value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        // The file must still hold the exact value we loaded; a
+        // hand edit in between wins and is left for the next load.
+        if value.get("SteamPassword").and_then(|p| p.as_str()) != Some(stored) {
+            return None;
+        }
+        value.as_object_mut()?.insert(
+            "SteamPassword".into(),
+            serde_json::Value::String(replacement.clone()),
+        );
+        let text = serde_json::to_string_pretty(&value).ok()?;
+        xrf_config::atomic_write(path, &text).ok()
+    })();
+    match migrated {
+        Some(()) => {
+            cfg.steam_password = Some(replacement);
+            Some(true)
+        }
+        None => Some(false),
+    }
+}
+
 fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(config_dir) {
@@ -9048,7 +9197,30 @@ fn load_bots(config_dir: &Path) -> Vec<(String, xrf_config::BotConfig)> {
         // never silently become a default config with its
         // credentials lost, and it must not take healthy bots down.
         match xrf_config::BotConfig::load(&p) {
-            Ok(Some(cfg)) => out.push((name, cfg)),
+            Ok(Some(mut cfg)) => {
+                // Migrate a legacy-key SteamPassword on first load
+                // (see migrate_legacy_bot_password_file). Safe here:
+                // boot mutations still answer 503 until load_bots
+                // finishes registering handles, so no save can race
+                // this rewrite, and a failed rewrite only leaves the
+                // legacy value working through the read fallback.
+                match migrate_legacy_bot_password_file(&p, &mut cfg) {
+                    Some(true) => elog(
+                        xrf_steam::LogLevel::Info,
+                        &format!(
+                            "{name}: SteamPassword migrated to the current encryption key; the password itself is unchanged."
+                        ),
+                    ),
+                    Some(false) => elog(
+                        xrf_steam::LogLevel::Warn,
+                        &format!(
+                            "{name}: Could not migrate the stored SteamPassword to the current encryption key; it still works and migration will retry on the next start or save."
+                        ),
+                    ),
+                    None => {}
+                }
+                out.push((name, cfg));
+            }
             Ok(None) => {}
             Err(err) => {
                 elog(xrf_steam::LogLevel::Error, &format!(
@@ -9200,13 +9372,13 @@ async fn main() {
         &format!("Global config: headless={}.", global.headless),
     );
     // Self-update is fully disabled (user decision, 2026-12-06):
-    // GlobalConfig.UpdatePeriod is still parsed for ASF config
+    // GlobalConfig.UpdatePeriod is still parsed for config
     // compatibility but never acted on.
     *STEAM_OWNER_ID.lock_recover() = global.steam_owner_id;
     *MAX_TRADE_HOLD_DURATION.lock_recover() = global.max_trade_hold_duration;
 
-    // ASF's global database (ASF.db): create-or-load, minting the
-    // Identifier ASF assigns on first run, and persist it back.
+    // Global database (XRF.db): create-or-load, minting the Identifier
+    // assigned on first run, and persist it back.
     {
         let _gdb_guard = GLOBAL_DB_LOCK.lock_recover();
         let db_path = config_dir.join("XRF.db");
@@ -9275,7 +9447,7 @@ async fn main() {
     // look dead — the old order (bots first, IPC last) caused exactly
     // that, twice. Bots register into the shared list as they start.
     // IPC is built in and cannot be disabled (user decision,
-    // 2026-12-11): GlobalConfig.IPC is still parsed for ASF config
+    // 2026-12-11): GlobalConfig.IPC is still parsed for config
     // compatibility but never acted on, so a config with IPC=false
     // can no longer lock the owner out of the panel.
     let ipc_ready_state: Option<AppState>;
@@ -9488,7 +9660,7 @@ async fn main() {
         );
     }
 
-    // A one-off command from the CLI: asf --config config --command "status ASF"
+    // A one-off command from the CLI: xrfarm --config config --command "status XRF"
     if let Some(text) = arg_value(&args, "--command") {
         match run_command(&handles.lock_recover().clone(), &text) {
             Ok(reply) => println!("{reply}"),
@@ -9496,7 +9668,7 @@ async fn main() {
         }
     }
 
-    // One-off web-session diagnostic: asf --config <dir> --live --web-check
+    // One-off web-session diagnostic: xrfarm --config <dir> --live --web-check
     if args.iter().any(|a| a == "--web-check") {
         for h in handles.lock_recover().iter() {
             match h.web_session() {
@@ -9563,7 +9735,7 @@ async fn main() {
             );
             std::process::exit(75);
         }
-        // ASF's Restart: re-exec ourselves with the original arguments;
+        // The reference's Restart: re-exec ourselves with the original arguments;
         // the new process retries the IPC bind until this one exits.
         match std::env::current_exe() {
             Ok(exe) => {
@@ -9858,7 +10030,7 @@ mod tests {
         // Force flags turn behaviors on without config.
         let s = redeem_switches(&flags(&["FD", "FKMG"]), 0);
         assert!(s.distribute && s.keep_missing && !s.forward);
-        // Skip beats both Force and config (ASF: !Skip && (Force || pref)).
+        // Skip beats both Force and config (the reference: !Skip && (Force || pref)).
         let s = redeem_switches(&flags(&["FF", "SF"]), p::FORWARDING);
         assert!(!s.forward);
         let s = redeem_switches(
@@ -11676,6 +11848,242 @@ mod tests {
         let stored = read(&dir);
         assert!(stored["IPCPassword"].is_null(), "{stored}");
         assert!(stored["WebProxyPassword"].is_null(), "{stored}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Stored-value vectors for the test password (see the
+    // xrf-config crypto tests): AES ciphertext / PBKDF2 hash under
+    // the legacy default key, and the hash under the current key.
+    const LEGACY_TEST_PLAIN: &str =
+        "a2o41PuPdZNDLw9AT6dZt5pLVC23MN9O7NfKI4a0MWJgWWIAVGt3naYiIA0BhPel";
+    const LEGACY_TEST_CIPHERTEXT: &str = "ee92dkQz+BjfUfPPHMXqrzLZeW9V0ClffMlqoYU/wNzG7B3vNfbGOujI9J8n5jWOdRp0+GmgdN9ZXhKthgY2NMNOUu1MjUOYXMolrRD+MtSIOt2DMRD6UhOMLnY3cwun";
+    const LEGACY_TEST_HASH: &str = "WlS48GNrs1hAhcNHPfV09TPTLhf03gExb6zpaKiwX5A=";
+    const NEW_TEST_HASH: &str = "ylXsi/HK7v64qZQQRM3NFtY6dlXw8TvaYs2TPfRZLOs=";
+
+    fn legacy_bot_handle(name: &str, dir: &PathBuf) -> Arc<BotHandle> {
+        let mut cfg = xrf_config::BotConfig::default();
+        cfg.enabled = false;
+        cfg.steam_login = Some("legacy_bot".to_owned());
+        cfg.steam_password = Some(LEGACY_TEST_PLAIN.to_owned());
+        cfg.password_format = xrf_config::e_crypto_method::AES;
+        BotHandle::fake_in(name.to_owned(), cfg, None, dir.clone())
+    }
+
+    fn write_legacy_bot_file(dir: &PathBuf, name: &str) {
+        std::fs::write(
+            dir.join(format!("{name}.json")),
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "legacy_bot",
+                "SteamPassword": LEGACY_TEST_CIPHERTEXT,
+                "PasswordFormat": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn stored_bot_password(dir: &PathBuf, name: &str) -> String {
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap(),
+        )
+        .unwrap();
+        value["SteamPassword"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn upsert_and_input_migrate_preserved_legacy_bot_password() {
+        use xrf_ipc::BotApi as _;
+        // A value that cannot migrate is written back exactly.
+        assert_eq!(
+            crate::migrated_preserved_password(
+                xrf_config::e_crypto_method::AES,
+                "!!!not-base64!!!".to_owned()
+            ),
+            "!!!not-base64!!!"
+        );
+        assert_eq!(
+            crate::migrated_preserved_password(
+                xrf_config::e_crypto_method::PLAIN_TEXT,
+                LEGACY_TEST_CIPHERTEXT.to_owned()
+            ),
+            LEGACY_TEST_CIPHERTEXT
+        );
+
+        // Upsert with a masked (preserved) password rewrites the
+        // legacy ciphertext under the current key, same plaintext.
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-upsert-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_legacy_bot_file(&dir, "LegacyBot");
+        let handle = legacy_bot_handle("LegacyBot", &dir);
+        let ipc = ipc_bots(dir.clone(), vec![handle]);
+        let body = serde_json::json!({
+            "Enabled": false,
+            "SteamLogin": "legacy_bot",
+            "SteamPassword": crate::MASKED_SECRET,
+            "PasswordFormat": 1
+        });
+        ipc.upsert_bot("LegacyBot", body.clone()).unwrap();
+        let migrated = stored_bot_password(&dir, "LegacyBot");
+        assert_ne!(migrated, LEGACY_TEST_CIPHERTEXT);
+        assert_eq!(
+            xrf_config::crypto::decrypt(xrf_config::e_crypto_method::AES, &migrated).as_deref(),
+            Some(LEGACY_TEST_PLAIN)
+        );
+        assert_eq!(
+            xrf_config::crypto::migrate_encrypted(xrf_config::e_crypto_method::AES, &migrated),
+            None
+        );
+        // Idempotent: saving again preserves the migrated value
+        // byte-for-byte, no re-encryption churn.
+        let first = std::fs::read(dir.join("LegacyBot.json")).unwrap();
+        ipc.upsert_bot("LegacyBot", body).unwrap();
+        assert_eq!(std::fs::read(dir.join("LegacyBot.json")).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // INPUT of an unrelated property (password unchanged) does
+        // the same migration on its direct-JSON write path.
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-input-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_legacy_bot_file(&dir, "InputBot");
+        let handle = legacy_bot_handle("InputBot", &dir);
+        handle.input_property("SteamParentalCode", "1234").unwrap();
+        let migrated = stored_bot_password(&dir, "InputBot");
+        assert_ne!(migrated, LEGACY_TEST_CIPHERTEXT);
+        assert_eq!(
+            xrf_config::crypto::decrypt(xrf_config::e_crypto_method::AES, &migrated).as_deref(),
+            Some(LEGACY_TEST_PLAIN)
+        );
+        // Idempotent, including INPUT of the same password value.
+        handle
+            .input_property("SteamPassword", LEGACY_TEST_PLAIN)
+            .unwrap();
+        assert_eq!(stored_bot_password(&dir, "InputBot"), migrated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_bots_migrates_legacy_bot_password_at_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrfarm-startup-migrate-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("LegacyStart.json"),
+            serde_json::json!({
+                "Enabled": false,
+                "SteamLogin": "legacy_bot",
+                "SteamPassword": LEGACY_TEST_CIPHERTEXT,
+                "PasswordFormat": 1,
+                "SomeFutureField": 42
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("PlainStart.json"),
+            r#"{ "Enabled": false, "SteamLogin": "plain_bot", "SteamPassword": "plain-pw", "PasswordFormat": 0 }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("BrokenStart.json"), "{ not json").unwrap();
+        let plain_before = std::fs::read(dir.join("PlainStart.json")).unwrap();
+
+        let bots = crate::load_bots(&dir);
+        assert_eq!(bots.len(), 2);
+        // Legacy file migrated in place, unknown fields preserved,
+        // and the loaded config already carries the migrated value.
+        let migrated = stored_bot_password(&dir, "LegacyStart");
+        assert_ne!(migrated, LEGACY_TEST_CIPHERTEXT);
+        assert_eq!(
+            xrf_config::crypto::decrypt(xrf_config::e_crypto_method::AES, &migrated).as_deref(),
+            Some(LEGACY_TEST_PLAIN)
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("LegacyStart.json")).unwrap())
+                .unwrap();
+        assert_eq!(value["SomeFutureField"], 42);
+        let loaded = bots.iter().find(|(name, _)| name == "LegacyStart").unwrap();
+        assert_eq!(loaded.1.steam_password.as_deref(), Some(migrated.as_str()));
+        // Plain-format and corrupt files are never touched.
+        assert_eq!(
+            std::fs::read(dir.join("PlainStart.json")).unwrap(),
+            plain_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("BrokenStart.json")).unwrap(),
+            "{ not json"
+        );
+        // Idempotent: a second startup rewrites nothing.
+        let first = std::fs::read(dir.join("LegacyStart.json")).unwrap();
+        let bots = crate::load_bots(&dir);
+        assert_eq!(bots.len(), 2);
+        assert_eq!(std::fs::read(dir.join("LegacyStart.json")).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_migrated_ipc_password_compare_and_swaps_xrf_json() {
+        use xrf_ipc::BotApi as _;
+        let dir =
+            std::env::temp_dir().join(format!("xrfarm-ipc-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stored = serde_json::json!({
+            "IPCPassword": LEGACY_TEST_HASH,
+            "IPCPasswordFormat": 2,
+            "MaxFarmingTime": 3,
+            "SomeFutureField": "keep"
+        });
+        std::fs::write(dir.join("XRF.json"), stored.to_string()).unwrap();
+        let ipc = ipc_bots(dir.clone(), Vec::new());
+        *ipc.global_config.lock_recover() = stored;
+
+        // Legacy hash migrates; format and every other field stay.
+        assert!(ipc.persist_migrated_ipc_password(2, LEGACY_TEST_HASH, NEW_TEST_HASH));
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("XRF.json")).unwrap()).unwrap();
+        assert_eq!(value["IPCPassword"], NEW_TEST_HASH);
+        assert_eq!(value["IPCPasswordFormat"], 2);
+        assert_eq!(value["MaxFarmingTime"], 3);
+        assert_eq!(value["SomeFutureField"], "keep");
+        assert_eq!(
+            ipc.stored_ipc_password(),
+            Some((Some(NEW_TEST_HASH.to_owned()), 2))
+        );
+        // The same password verifies against the migrated hash.
+        assert!(xrf_config::crypto::verify_hash(
+            2,
+            LEGACY_TEST_PLAIN,
+            NEW_TEST_HASH
+        ));
+        // Idempotent twin login: already migrated, no rewrite.
+        let first = std::fs::read(dir.join("XRF.json")).unwrap();
+        assert!(ipc.persist_migrated_ipc_password(2, LEGACY_TEST_HASH, NEW_TEST_HASH));
+        assert_eq!(std::fs::read(dir.join("XRF.json")).unwrap(), first);
+        // Stale/format-mismatched requests change nothing.
+        assert!(!ipc.persist_migrated_ipc_password(2, LEGACY_TEST_HASH, "other-hash"));
+        assert!(!ipc.persist_migrated_ipc_password(1, NEW_TEST_HASH, "other-hash"));
+        assert_eq!(std::fs::read(dir.join("XRF.json")).unwrap(), first);
+
+        // A real rotation wins: a late migration for the old hash
+        // must not overwrite the rotated password.
+        ipc.update_global_config(serde_json::json!({
+            "IPCPassword": "rotated-pw",
+            "IPCPasswordFormat": 2
+        }))
+        .unwrap();
+        let rotated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("XRF.json")).unwrap()).unwrap();
+        assert!(!ipc.persist_migrated_ipc_password(2, LEGACY_TEST_HASH, NEW_TEST_HASH));
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("XRF.json")).unwrap()).unwrap();
+        assert_eq!(after["IPCPassword"], rotated["IPCPassword"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

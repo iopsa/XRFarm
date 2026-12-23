@@ -1,16 +1,14 @@
 # Architecture
 
 XRFarm is a single Rust program: a Steam trading-card farming bot
-with a built-in web panel. It is inspired by ArchiSteamFarm (ASF),
-whose behaviour, config format, and IPC API shape serve as the
-specification; no ASF code is copied.
+with a built-in web panel.
 
 ## Layout
 
 ```
 app/        binary entry point, bot lifecycle, farming loop
 crates/xrf-core/   farming, trading, card/badge logic
-crates/xrf-config/ config and database JSON (ASF-compatible shapes)
+crates/xrf-config/ config and database JSON
 crates/xrf-commands/ command parsing and dispatch
 crates/xrf-ipc/    HTTP API and static panel serving
 crates/xrf-steam/  Steam client abstraction and web calls
@@ -27,8 +25,8 @@ docs/operations.md operations runbook (deploy/backup/CSP/HSTS/non-root)
 ## Compatibility contract
 
 Routes, JSON field names, and the `{ Success, Message, Result }`
-envelope match ASF's IPC so existing tooling and config folders
-keep working. Config and `.db` files are ASF-shaped JSON, read and
+envelope are a stable contract, so existing tooling and config
+folders keep working. Config and `.db` files are JSON, read and
 written field for field; unknown fields are preserved on save.
 
 All Steam access goes through the `xrf-steam` client trait. The

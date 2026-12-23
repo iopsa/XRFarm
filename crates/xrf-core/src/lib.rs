@@ -1,8 +1,8 @@
-//! Bot core: the Rust counterpart of ASF's `Steam/Bot.cs`, `Steam/Cards/`
-//! (CardsFarmer) and `Steam/Exchange/` (Trading) — see docs/architecture.md.
-//! State machines only; all Steam I/O goes through `asf_steam::SteamClient`.
+//! Bot core: bot lifecycle, card farming (CardsFarmer) and trading —
+//! see docs/architecture.md. State machines only; all Steam I/O goes
+//! through `xrf_steam::SteamClient`.
 //!
-//! Pure ASF logic ported with ASF's own test cases lives in [`trading`],
+//! Pure logic with its test cases lives in [`trading`],
 //! [`ma`] and [`steam_utilities`].
 
 pub mod cards;
@@ -19,7 +19,7 @@ use xrf_steam::{LogOnError, SessionTokens, SteamClient};
 
 /// Invalid persona values used to silently do nothing (the
 /// account stayed at whatever Steam defaulted to, with no log).
-/// Clamp to ASF's defaults and say so.
+/// Clamp to the reference's defaults and say so.
 fn sanitize_persona_status(status: i32) -> i32 {
     if (0..=7).contains(&status) {
         status
@@ -117,7 +117,7 @@ fn badge_429_wait_secs(retry_after_secs: Option<u64>, attempt: u32) -> u64 {
 /// `GamesPlayedWhileIdle` and retries discovery sooner (see
 /// `TRANSIENT_DISCOVERY_RETRY_MINUTES`); only a sustained run of
 /// failures — a persistently private profile, say, where badge
-/// data is genuinely unobtainable — takes the ASF-parity blind
+/// data is genuinely unobtainable — takes the reference-parity blind
 /// fallback. A successful discovery resets the count.
 pub const ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD: u32 = 3;
 
@@ -131,7 +131,7 @@ const TRANSIENT_DISCOVERY_RETRY_MINUTES: u64 = 5;
 
 /// Minutes until the next periodic badge discovery: the normal
 /// FarmingDelay cadence, except after a rate-limited (HTTP 429,
-/// retries exhausted) discovery, where ASF's
+/// retries exhausted) discovery, where the reference's
 /// `MinFarmingDelayAfterBlock` governs instead — Steam has just
 /// throttled this account's badge scrape, so the next scrape waits
 /// the long block delay rather than re-hitting the limiter one
@@ -259,7 +259,7 @@ impl<K: Ord + Clone> ItemRetryBackoff<K> {
     }
 }
 
-/// One ASF bot. ASF keeps one `Bot` per config file in `config/`; so do we.
+/// One bot, one per config file in `config/`.
 pub struct Bot<C: SteamClient> {
     pub name: String,
     pub config: BotConfig,
@@ -272,7 +272,7 @@ pub struct Bot<C: SteamClient> {
     paused: bool,
     /// Another client on the account (the user playing on their
     /// PC) holds the account's one playing session, per Steam's
-    /// ClientPlayingSessionState callback (ASF's
+    /// ClientPlayingSessionState callback (the reference's
     /// `Bot.PlayingBlocked`). While true — including the short
     /// anti-flap cooldown after Steam reports the session free —
     /// the bot sends no games-played at all: Steam revoked its
@@ -298,7 +298,7 @@ pub struct Bot<C: SteamClient> {
     /// `Bot::start` together with the farmed-time counter.
     max_farming_exhausted: bool,
     farming_delay_minutes: u8,
-    /// ASF's `MinFarmingDelayAfterBlock`: minutes before the next
+    /// The reference's `MinFarmingDelayAfterBlock`: minutes before the next
     /// badge discovery after Steam rate-limited one (HTTP 429).
     min_farming_delay_after_block_minutes: u8,
     /// Backoff for failed friend/group invite actions, keyed by
@@ -329,10 +329,10 @@ pub struct Bot<C: SteamClient> {
     cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Outcome of ASF's `Bot.ValidateSteamParental` for the current logon:
+/// Outcome of the reference's `Bot.ValidateSteamParental` for the current logon:
 /// whether family view is active on the account, and the PIN that
 /// unlocks it (from the config, or brute-force recovered from the
-/// parental hash exactly like ASF) when one could be determined.
+/// parental hash exactly like the reference) when one could be determined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentalResolution {
     pub active: bool,
@@ -368,7 +368,7 @@ impl ParentalHandle {
         self.shared.cache.lock_recover().1.clone()
     }
 
-    /// Resolve (deduped, cached): config code first, then ASF's
+    /// Resolve (deduped, cached): config code first, then the reference's
     /// 4-digit PIN brute-force. Expensive — call WITHOUT the bot
     /// mutex held.
     pub fn resolution(&self) -> ParentalResolution {
@@ -394,7 +394,7 @@ impl ParentalHandle {
     }
 }
 
-/// ASF's `Bot.ValidateSteamParental` core over snapshot inputs.
+/// The reference's `Bot.ValidateSteamParental` core over snapshot inputs.
 fn resolve_parental(
     settings: Option<&xrf_steam::ParentalSettings>,
     config_code: Option<&str>,
@@ -702,8 +702,8 @@ impl<C: SteamClient> Bot<C> {
 
     /// A Steam web session for this bot (item 1 of the execution plan):
     /// built from the logon SteamID + the session access token, exactly
-    /// like ASF's ArchiWebHandler.Init. `None` until the bot is logged on
-    /// with a token-backed session. When family view is active, ASF's
+    /// like the reference's WebHandler.Init. `None` until the bot is logged on
+    /// with a token-backed session. When family view is active, the reference's
     /// Init unlocks it with the parental code first — and fails without
     /// a code — so the same happens here.
     /// Callers holding the bot mutex must use [`Self::web_session_job`]
@@ -728,7 +728,7 @@ impl<C: SteamClient> Bot<C> {
         }
     }
 
-    /// ASF's `Bot.ValidateSteamParental`, resolved once per logon and
+    /// The reference's `Bot.ValidateSteamParental`, resolved once per logon and
     /// cached. Expensive on first call (PIN brute-force): callers
     /// holding the bot mutex must snapshot [`Self::parental_handle`]
     /// and resolve after releasing it (audit-5).
@@ -744,7 +744,7 @@ impl<C: SteamClient> Bot<C> {
         cache.1 = None;
     }
 
-    /// Guest passes Steam listed as redeemable (ASF's OnGuestPassList
+    /// Guest passes Steam listed as redeemable (the reference's OnGuestPassList
     /// source), drained for the app's AcceptGifts handling.
     pub fn take_guest_passes(&mut self) -> Vec<u64> {
         self.client.take_guest_passes()
@@ -756,18 +756,18 @@ impl<C: SteamClient> Bot<C> {
         self.client.guest_passes_snapshot()
     }
 
-    /// Redeem one guest pass (ASF's `ArchiHandler.RedeemGuestPass`).
+    /// Redeem one guest pass (the reference's `Handler.RedeemGuestPass`).
     pub fn redeem_guest_pass(&mut self, guest_pass_id: u64) -> bool {
         self.client.redeem_guest_pass(guest_pass_id)
     }
 
-    /// ASF's `OnFriendsList` invite handling, driven from the app's
+    /// The reference's `OnFriendsList` invite handling, driven from the app's
     /// per-minute loop instead of the CM callback: a friend invite from
     /// a user with at least FamilySharing access is accepted; with
     /// `RejectInvalidFriendInvites` any other invite is declined;
-    /// otherwise it is left pending (ASF only logs it). Group invites
+    /// otherwise it is left pending (the reference only logs it). Group invites
     /// are declined with `RejectInvalidGroupInvites` — and never
-    /// accepted: ASF accepts only its configured master clan, and
+    /// accepted: the reference accepts only its configured master clan, and
     /// XinuRustyFarm never configures one (SteamMasterClanID stays 0).
     pub fn process_friend_invites(&mut self, owner_id: u64) {
         self.process_friend_invites_at(owner_id, std::time::Instant::now());
@@ -831,10 +831,10 @@ impl<C: SteamClient> Bot<C> {
         }
     }
 
-    /// ASF's `ShouldAckChatMessage`: mark a conversation as read when    /// `MarkReceivedMessagesAsRead` is set, or — with
+    /// The reference's `ShouldAckChatMessage`: mark a conversation as read when    /// `MarkReceivedMessagesAsRead` is set, or — with
     /// `MarkBotMessagesAsRead` — when the sender is one of our bots.
     /// (No Steam chat ingress exists yet to consume this; the predicate
-    /// is ASF's, ready for it.)
+    /// is the reference's, ready for it.)
     pub fn should_ack_chat_message(&self, steam_id: u64, bot_steam_ids: &[u64]) -> bool {
         use xrf_config::e_bot_behaviour as behaviour;
         if self.config.bot_behaviour & behaviour::MARK_RECEIVED_MESSAGES_AS_READ != 0 {
@@ -851,7 +851,7 @@ impl<C: SteamClient> Bot<C> {
 
     /// EUserInputType the current logon is waiting for (0 = none). When
     /// family view is active but no parental code could be determined,
-    /// ASF asks for `SteamParentalCode` (4) — mirrored here once the
+    /// The reference asks for `SteamParentalCode` (4) — mirrored here once the
     /// (cheap, settings-gated) resolution has run.
     pub fn awaiting_input(&self) -> u8 {
         let waiting = self.client.awaiting_input();
@@ -893,7 +893,7 @@ impl<C: SteamClient> Bot<C> {
         self.client.owned_app_ids()
     }
 
-    /// Farming priority queue (ASF's BotDatabase
+    /// Farming priority queue (the reference's BotDatabase
     /// `FarmingPriorityQueueAppIDs`, loaded by the app).
     pub fn set_farming_priority(&mut self, ids: std::collections::BTreeSet<u32>) {
         self.farming_priority = ids;
@@ -905,18 +905,18 @@ impl<C: SteamClient> Bot<C> {
         self.idling_blacklist = ids;
     }
 
-    /// Members of this account's Steam family group (ASF's
+    /// Members of this account's Steam family group (the reference's
     /// `SteamFamilySharingIDs`, the fallback source of FamilySharing
     /// access in `GetAccess`).
     pub fn set_family_sharing_ids(&mut self, ids: std::collections::BTreeSet<u64>) {
         self.family_sharing_ids = ids;
     }
 
-    /// ASF's `Bot.GetAccess`: the effective access of a Steam user on
+    /// The reference's `Bot.GetAccess`: the effective access of a Steam user on
     /// this bot. The global owner (`GlobalConfig.SteamOwnerID`) is
     /// Owner; a `SteamUserPermissions` entry maps 1:1 onto the
     /// `EBotUserAccess` ladder; a family-group member gets at least
-    /// FamilySharing; everyone else gets None. (ASF throws for
+    /// FamilySharing; everyone else gets None. (the reference throws for
     /// SteamID 0; we answer None.)
     pub fn get_access(&self, steam_id: u64, owner_id: u64) -> xrf_config::EBotUserAccess {
         use xrf_config::{e_bot_access, e_bot_user_access};
@@ -941,7 +941,7 @@ impl<C: SteamClient> Bot<C> {
         e_bot_user_access::NONE
     }
 
-    /// Global farming limits (ASF's GlobalConfig `MaxFarmingTime` in
+    /// Global farming limits (the reference's GlobalConfig `MaxFarmingTime` in
     /// hours, `FarmingDelay` in minutes, and
     /// `MinFarmingDelayAfterBlock` in minutes).
     pub fn set_farming_limits(
@@ -1155,7 +1155,7 @@ impl<C: SteamClient> Bot<C> {
     }
 
     /// Scrape the badges pages through the web session and rebuild the
-    /// farming queue from real card data (ASF's CardsFarmer discovery).
+    /// farming queue from real card data (the reference's CardsFarmer discovery).
     /// Returns false when no web session is available or the scrape
     /// failed — the caller then keeps the previous queue. Every
     /// failure is logged with its reason and recorded on the farmer
@@ -1247,7 +1247,7 @@ impl<C: SteamClient> Bot<C> {
                 // large scrapes rate-limited in the first place.
                 std::thread::sleep(BADGE_PAGE_PACING);
             }
-            // Audit-6 (Banishers): /my/badges/, exactly like ASF
+            // Audit-6 (Banishers): /my/badges/, exactly like the reference
             // and the completed-sets rescrape — never
             // /profiles/{id}/badges/. The profile URL is a PUBLIC
             // page: with a dead/expired web session Steam serves
@@ -1643,7 +1643,7 @@ impl<C: SteamClient> Bot<C> {
             && self.farming.farmed_total
                 >= std::time::Duration::from_secs(u64::from(self.max_farming_time_hours) * 3600)
         {
-            // ASF stops farming when MaxFarmingTime is reached and
+            // The reference stops farming when MaxFarmingTime is reached and
             // falls back to the idle games. Latch the exhaustion: the
             // budget covers the whole logon session, and without the
             // latch the next badge refresh re-entered farming and
@@ -1707,7 +1707,7 @@ impl<C: SteamClient> Bot<C> {
             // replacement. Enabling is a transition to Stopped.
             self.state = BotState::Stopped;
         }
-        // Starting an already-live bot is a no-op (ASF semantics): a
+        // Starting an already-live bot is a no-op (reference semantics): a
         // second logon attempt against the live session is rejected by
         // SteamKit ("a connection is already in progress") and must
         // never tear the healthy session down.
@@ -1720,7 +1720,7 @@ impl<C: SteamClient> Bot<C> {
         // the parental resolution belongs to the old session's
         // settings and must be re-resolved from this logon's.
         self.reset_parental_cache();
-        // Same for the playing-blocked verdict (ASF resets it on
+        // Same for the playing-blocked verdict (the reference resets it on
         // logoff): if the user is still playing when this logon
         // lands, Steam reports it again on the new session and
         // the gate re-engages before any games-played send.
@@ -1733,7 +1733,7 @@ impl<C: SteamClient> Bot<C> {
         // start(): above), so a Stop signalled while this start
         // was queued survives into the attempt it cancels.
         self.state = BotState::Connecting;
-        // Persona + logon presentation come from the config (ASF applies
+        // Persona + logon presentation come from the config (the reference applies
         // them on every logon): OnlineStatus/OnlineFlags (A1),
         // GamingDeviceType + MachineName (A3/A4).
         self.client.set_persona(
@@ -1842,11 +1842,11 @@ impl<C: SteamClient> Bot<C> {
         done
     }
 
-    /// Decide what Steam sees this bot playing, ASF-style: a paused bot (or
+    /// Decide what Steam sees this bot playing, reference-style: a paused bot (or
     /// one with nothing to farm) idles `GamesPlayedWhileIdle`; otherwise the
     /// CardsFarmer queue is played and the bot is Farming.
     fn apply_play_selection(&mut self) {
-        // Occupied gate (ASF's IsPlayingPossible): while the user
+        // Occupied gate (the reference's IsPlayingPossible): while the user
         // plays on another client, send nothing at all — Steam
         // revoked this bot's playing session and any
         // ClientGamesPlayed now logs it off with
@@ -1912,12 +1912,12 @@ impl<C: SteamClient> Bot<C> {
                     // discovery has failed ordinarily a sustained run
                     // of times since the last success, so card data is
                     // unobtainable and the owned games are farmed
-                    // blind (ASF parity for a persistently private
+                    // blind (reference parity for a persistently private
                     // profile). The initial no-data state — no
                     // discovery has completed yet — never reaches
                     // this branch and idles below instead.
                     //
-                    // Resolve the owned set once per session (ASF
+                    // Resolve the owned set once per session (the reference
                     // parity): re-running the full licenses-to-PICS
                     // query on every evaluation would repeat it every
                     // farming tick for bots whose badge discovery is
@@ -1958,7 +1958,7 @@ impl<C: SteamClient> Bot<C> {
         self.state = BotState::Online;
     }
 
-    /// ASF's idle play: the bot plays its `GamesPlayedWhileIdle`.
+    /// The reference's idle play: the bot plays its `GamesPlayedWhileIdle`.
     fn play_idle(&mut self) {
         let idle = self.config.games_played_while_idle.clone();
         self.play_games(idle);
@@ -1982,7 +1982,7 @@ impl<C: SteamClient> Bot<C> {
         self.played_games = apps;
     }
 
-    /// ASF pause semantics: pausing stops farming and switches to the idle
+    /// Pause semantics: pausing stops farming and switches to the idle
     /// games; resuming re-evaluates farming.
     pub fn set_paused(&mut self, paused: bool) {
         // Pausing also stops a manual PLAY selection: manual games
@@ -2030,7 +2030,7 @@ impl<C: SteamClient> Bot<C> {
     }
 
     /// Fold Steam's latest playing-session verdict into the bot
-    /// state (ASF's `OnPlayingSessionState` +
+    /// state (the reference's `OnPlayingSessionState` +
     /// `CheckOccupationStatus`). Called at every play decision and
     /// on the farming tick, so no send path can act on a stale
     /// verdict. Returns true exactly once, on the call where the
@@ -2108,7 +2108,7 @@ impl<C: SteamClient> Bot<C> {
     }
 
     /// Replace this bot's config without touching its session
-    /// (XinuRustyFarm deviation from ASF, at the user's request): the
+    /// (XinuRustyFarm deviation from the reference behavior, at the user's request): the
     /// persona and the current play selection are re-applied from the
     /// new config, and farming/trading/redeeming read the config fresh
     /// every cycle, so light edits — GamesPlayedWhileIdle above all —
@@ -2200,12 +2200,12 @@ impl<C: SteamClient> Bot<C> {
         self.client.invalidate_owned_games();
     }
 
-    /// Set the persona name (ASF's NICKNAME command).
+    /// Set the persona name (the reference's NICKNAME command).
     pub fn set_nickname(&mut self, name: &str) -> bool {
         self.client.set_nickname(name)
     }
 
-    /// ASF's PLAY: play the given games manually, suspending farming
+    /// The reference's PLAY: play the given games manually, suspending farming
     /// selection until resume/reset/start re-evaluates it.
     pub fn play_custom(&mut self, app_ids: Vec<u32>) {
         self.manual_games = Some(app_ids.clone());
@@ -2215,7 +2215,7 @@ impl<C: SteamClient> Bot<C> {
         }
     }
 
-    /// ASF's RESET: drop the current farming queue and rediscover.
+    /// The reference's RESET: drop the current farming queue and rediscover.
     pub fn reset_farming(&mut self) {
         let job = self.begin_reset();
         let outcome = Self::scrape_discovery_guarded(&job);
@@ -2293,10 +2293,10 @@ pub enum BadgeFailureKind {
     Other,
 }
 
-/// Counterpart of ASF's `CardsFarmer`: holds the queue of games that
+/// Counterpart of the reference's `CardsFarmer`: holds the queue of games that
 /// still have cards to drop (from badge-page discovery) and decides what
 /// is played — solo for games past `HoursUntilCardDrops`, batch-boosting
-/// (up to 32 at once, ASF's MaxGamesPlayedConcurrently) for the rest.
+/// (up to 32 at once, the reference's MaxGamesPlayedConcurrently) for the rest.
 /// Without badge data it falls back to the owned-games queue — but only
 /// after a sustained run of ordinary discovery failures since the last
 /// success (see `ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD`): the
@@ -2323,7 +2323,7 @@ pub struct CardsFarmer {
     /// `ORDINARY_DISCOVERY_FAILURE_FALLBACK_THRESHOLD` the failure
     /// is treated as transient: idle on GamesPlayedWhileIdle and
     /// retry discovery sooner. At the threshold the owned-games
-    /// fallback engages (ASF parity for card data that is
+    /// fallback engages (reference parity for card data that is
     /// genuinely unobtainable). A successful discovery resets
     /// the count, and so does a rate-limited discovery — the
     /// threshold is a run of ordinary failures, and Steam
@@ -2532,7 +2532,7 @@ impl CardsFarmer {
             .collect()
     }
 
-    /// ASF's farming selection: with a card-drop hour threshold, games at
+    /// The reference's farming selection: with a card-drop hour threshold, games at
     /// or past it are farmed one at a time (first in queue order); games
     /// below it are boosted together, closest to the threshold first.
     /// Without a threshold, the first game is farmed solo.
@@ -2577,11 +2577,11 @@ impl CardsFarmer {
     }
 }
 
-/// ASF's machine-name computation (`Bot.OnLoggedOn`): the config value
+/// The reference's machine-name computation (`Bot.OnLoggedOn`): the config value
 /// is a format string over `{0}` = the machine's host name, `{1}` = the
-/// program identifier, `{2}` = the program version; when unset, ASF
+/// program identifier, `{2}` = the program version; when unset, the reference
 /// uses `"{0} ({1}/{2})"`. XinuRustyFarm's identifier/version are its own
-/// ("XinuRustyFarm", workspace version) — the mechanism is ASF's, the
+/// ("XinuRustyFarm", workspace version) — the mechanism is the reference's, the
 /// product identity is this program's.
 pub fn machine_name_for(config_value: Option<&str>, host_name: &str) -> String {
     let template = config_value
@@ -2593,7 +2593,7 @@ pub fn machine_name_for(config_value: Option<&str>, host_name: &str) -> String {
         .replace("{2}", env!("CARGO_PKG_VERSION"))
 }
 
-/// This machine's host name, the way ASF's `Environment.MachineName`
+/// This machine's host name, the way the reference's `Environment.MachineName`
 /// would see it.
 fn host_name() -> String {
     if let Ok(text) = std::fs::read_to_string("/etc/hostname") {
@@ -2607,9 +2607,9 @@ fn host_name() -> String {
         .unwrap_or_else(|_| "unknown".to_owned())
 }
 
-/// Count-only convenience. This is **not** ASF's
-/// trade decision: ASF's pure logic is [`trading::is_fair_exchange`] /
-/// [`trading::is_trade_neutral_or_better`] (ported with ASF's tests in
+/// Count-only convenience. This is **not** the reference's
+/// trade decision: the reference's pure logic is [`trading::is_fair_exchange`] /
+/// [`trading::is_trade_neutral_or_better`] (ported with the reference's tests in
 /// [`trading`]), and its full `ShouldAcceptTrade` additionally needs live
 /// bot/Steam state, so it is not ported. This helper merely encodes the
 /// naive pre-check shape: never give items for nothing unless donations
@@ -3125,7 +3125,7 @@ mod tests {
 
     #[test]
     fn sustained_ordinary_discovery_failures_farm_the_fallback() {
-        // The ASF-parity posture, gated on persistence: ordinary
+        // The reference-parity posture, gated on persistence: ordinary
         // failures below the threshold idle on the idle games;
         // reaching it arms the games-only fallback.
         let mut cfg = BotConfig::default();
@@ -3320,7 +3320,7 @@ mod tests {
             salt,
             hash_type: 4,
         };
-        // No config code: ASF brute-force recovers the PIN.
+        // No config code: the reference brute-force recovers the PIN.
         let mut client = FakeSteamClient::default();
         client.set_parental_settings(Some(settings.clone()));
         let bot = Bot::new("b", BotConfig::default(), client);
@@ -3462,7 +3462,7 @@ mod tests {
     }
 
     #[test]
-    fn should_ack_chat_message_matches_asf() {
+    fn should_ack_chat_message_matches_reference() {
         use xrf_config::e_bot_behaviour;
         let mut cfg = BotConfig::default();
         cfg.bot_behaviour = e_bot_behaviour::MARK_BOT_MESSAGES_AS_READ;
@@ -3505,7 +3505,7 @@ mod tests {
 
     #[test]
     fn machine_name_formatting() {
-        // ASF default: "{0} ({1}/{2})" with host name + identity.
+        // reference default: "{0} ({1}/{2})" with host name + identity.
         assert_eq!(
             machine_name_for(None, "serperku"),
             format!("serperku (XinuRustyFarm/{})", env!("CARGO_PKG_VERSION"))
@@ -3816,7 +3816,7 @@ mod tests {
         bot.stop();
         assert!(!bot.playing_blocked());
         assert_eq!(bot.playing_blocked_app_id(), 0);
-        // A fresh logon starts with no verdict (ASF resets on
+        // A fresh logon starts with no verdict (the reference resets on
         // logoff): play selection proceeds normally.
         bot.start().unwrap();
         assert!(!bot.playing_blocked());

@@ -12,10 +12,9 @@ browser. No Steam client needs to be running, and it uses very little memory
 (about 30–70 MB with five bots), so it is happy on a small home server, a VPS, or
 a Raspberry Pi.
 
-It is a from-scratch Rust rewrite inspired by
-[ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm) — backend and
-web panel alike. If you have used ASF before, XRFarm will feel
-familiar — but it is a single small program with no runtime to install.
+It is a from-scratch Rust program — backend and web panel alike — in a
+single small binary with no runtime to install. If you have used a
+Steam farming bot before, XRFarm will feel familiar.
 
 ![Bots overview](docs/screenshots/bots-overview.png)
 
@@ -157,12 +156,11 @@ You need: a computer or server that stays on, and a Steam account.
   settings are untouched. Operators: see
   [docs/operations.md](docs/operations.md) for the full deploy, backup,
   reverse-proxy compression, and hardening runbook.
-- **Settings reference:** most settings match ArchiSteamFarm's, so ASF's
-  [configuration wiki](https://github.com/JustArchiNET/ArchiSteamFarm/wiki/Configuration)
-  explains what each one does.
-- **Settings that are read but have no effect:** for ASF config
-  compatibility XRFarm parses (and preserves) some settings it does not
-  act on, so an ASF config folder loads unchanged. These currently do
+- **Settings reference:** each setting is described in the panel
+  itself, next to the field it controls.
+- **Settings that are read but have no effect:** XRFarm parses (and
+  preserves) some legacy settings it does not act on, so an existing
+  config folder loads unchanged. These currently do
   nothing: `AutoRestart`, `CommandPrefix`, `ConfirmationsLimiterDelay`,
   `ConnectionTimeout`, `CurrentCulture`, `Debug`, `DefaultBot`,
   `FilterBadBots`, `GiftsLimiterDelay`, `IdleFarmingPeriod`,
@@ -236,10 +234,6 @@ Run the backend tests with `cargo test --workspace`.
 XRFarm stands on its own as a standalone project under the
 [MIT License](LICENSE) — Copyright (c) 2026 Viko.
 
-XRFarm is inspired by [ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm)
-(Apache-2.0) and its web interface
-[ASF-ui](https://github.com/JustArchiNET/ASF-ui), whose behaviour and design
-served as the specification for this rewrite; no ASF or ASF-ui code is copied.
 The backend and the panel are distributed under the root MIT license.
 The internal Steam protocol crates under `crates/protocol` and
 `crates/protocol-protos` are based on
@@ -259,4 +253,4 @@ dependencies fetched from crates.io retain their own licenses.
 XRFarm automates Steam accounts, which is against Steam's terms of service.
 Accounts can, in principle, be restricted for using tools like this. Use it at
 your own risk, preferably on accounts you can afford to lose. This project is
-not affiliated with Valve or ArchiSteamFarm.
+not affiliated with Valve.

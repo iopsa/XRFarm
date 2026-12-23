@@ -565,8 +565,8 @@ Before rebooting:
 
 ## Obsolete / no-effect config fields
 
-For ASF config compatibility XRFarm parses and preserves some global
-settings it does not act on, so an ASF config folder loads unchanged.
+XRFarm parses and preserves some legacy global settings it does not
+act on, so an existing config folder loads unchanged.
 Notably **`AutoRestart`** (the supervisor — systemd `Restart=` — owns
 restarts; XRFarm never restarts itself on a timer) and
 **`UpdatePeriod` / `UpdateChannel`** (no self-update; update by
@@ -582,11 +582,11 @@ deploying a new artifact as above) do nothing, along with
 `s_SteamMasterClanID` string twin, `UseLoginKeys`, and
 `RemoteCommunication` (hidden from the panel and forced to `0`/None
 when omitted: Steam-group joining and public listing are not
-implemented, so setting it to ASF's `All` value does nothing).
+implemented, so setting it to the `All` value does nothing).
 
 New configs should simply omit them — see
 `config/example-global.json.example` (minimal: owner id + panel
 password placeholder; set the real password in the panel, never commit
 it) and `config/example-bot.json.example`. Existing configs may keep
 the fields; they are preserved on save and harmless. Do not set
-`AutoRestart`/`UpdatePeriod` expecting ASF behaviour.
+`AutoRestart`/`UpdatePeriod` expecting any effect.

@@ -11,12 +11,6 @@ The backend (`app/`, `crates/xrf-*`) and the web panel (`panel/`) are an
 original Rust rewrite, distributed under the MIT License in the root
 [`LICENSE`](../LICENSE) — Copyright (c) 2026 Viko.
 
-XRFarm is inspired by [ArchiSteamFarm](https://github.com/JustArchiNET/ArchiSteamFarm)
-(Apache-2.0) and its web interface
-[ASF-ui](https://github.com/JustArchiNET/ASF-ui), whose behaviour, config
-format, and IPC API shape served as the specification for this rewrite.
-No ASF or ASF-ui code is copied.
-
 ## Internal Steam protocol crates (`crates/protocol`, `crates/protocol-protos`)
 
 These crates are **based on**

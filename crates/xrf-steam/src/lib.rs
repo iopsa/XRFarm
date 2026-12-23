@@ -1,6 +1,6 @@
 //! Steam network boundary.
 //!
-//! Everything ASF does through SteamKit2 lives behind [`SteamClient`] so the
+//! Everything done through SteamKit2 lives behind [`SteamClient`] so the
 //! rest of the workspace never depends on a concrete Steam implementation.
 //! The production implementation is planned on `steamkit` (steamkit-rs, the
 //! Rust port of SteamKit2 — CM over TCP/WebSocket/UDP, password/Steam Guard/QR
@@ -44,7 +44,7 @@ pub struct SessionTokens {
     pub new_guard_data: Option<String>,
 }
 
-/// The subset of SteamKit2's surface that ASF's bot core actually uses.
+/// The subset of SteamKit2's surface that the reference's bot core actually uses.
 pub mod app_id_cache;
 pub mod web;
 
@@ -125,7 +125,7 @@ macro_rules! log_debug {
 /// The parental-control facts Steam reports in the logon response
 /// (SteamKit2's `ParentalSettings` proto): whether family view is
 /// enabled, and the PIN hash + salt used to validate a candidate code
-/// (`passwordhashtype` 4 = PBKDF2, 6 = SCrypt, ASF's
+/// (`passwordhashtype` 4 = PBKDF2, 6 = SCrypt, the reference's
 /// `Bot.ValidateSteamParental`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentalSettings {
@@ -240,7 +240,7 @@ pub trait SteamClient {
     fn session_tokens(&self) -> Option<SessionTokens> {
         None
     }
-    /// Web-capable access token from the current CM session (ASF's
+    /// Web-capable access token from the current CM session (the reference's
     /// `Bot.AccessToken`): the backing credential of the web session.
     /// Default: none (fake client).
     fn access_token(&self) -> Option<String> {
@@ -279,7 +279,7 @@ pub trait SteamClient {
     fn game_app_ids(&self, ids: &[u32]) -> Vec<u32> {
         ids.to_vec()
     }
-    /// Owned games with display names (ASF's `owns` data). The default
+    /// Owned games with display names (the reference's `owns` data). The default
     /// knows IDs only; live clients fill names from PICS app info.
     fn owned_games(&self) -> Vec<(u32, String)> {
         self.owned_app_ids()
@@ -316,7 +316,7 @@ pub trait SteamClient {
     fn avatar_hash(&self) -> Option<String> {
         None
     }
-    /// ASF's EUserInputType the logon is currently waiting for, if any:
+    /// The reference's EUserInputType the logon is currently waiting for, if any:
     /// 3 = SteamGuard (e-mail code), 5 = TwoFactorAuthentication (device
     /// code), 0 = not waiting. Drives the IPC `RequiredInput` field.
     fn awaiting_input(&self) -> u8 {
@@ -338,24 +338,24 @@ pub trait SteamClient {
     fn group_invites(&self) -> Vec<u64> {
         Vec::new()
     }
-    /// Accept a pending friend invite (ASF's `ArchiHandler.AddFriend`
+    /// Accept a pending friend invite (the reference's `Handler.AddFriend`
     /// in `OnFriendsList`). Default: unsupported.
     fn accept_friend_invite(&mut self, _steam_id: u64) -> bool {
         false
     }
-    /// Decline a pending friend invite (ASF's `RemoveFriend`).
+    /// Decline a pending friend invite (the reference's `RemoveFriend`).
     fn decline_friend_invite(&mut self, _steam_id: u64) -> bool {
         false
     }
-    /// Decline a pending group invite (ASF's
-    /// `ArchiHandler.AcknowledgeClanInvite(id, false)`). Accepting a
-    /// group invite is deliberately not offered: ASF accepts only its
+    /// Decline a pending group invite (the reference's
+    /// `Handler.AcknowledgeClanInvite(id, false)`). Accepting a
+    /// group invite is deliberately not offered: the reference accepts only its
     /// configured master clan, and XinuRustyFarm never configures one.
     fn decline_group_invite(&mut self, _clan_id: u64) -> bool {
         false
     }
     /// Guest passes waiting to be redeemed, as reported by Steam's
-    /// GuestPassList callback (ASF's `OnGuestPassList` source).
+    /// GuestPassList callback (the reference's `OnGuestPassList` source).
     /// Default: none (fake client).
     fn take_guest_passes(&mut self) -> Vec<u64> {
         Vec::new()
@@ -370,7 +370,7 @@ pub trait SteamClient {
     fn guest_passes_snapshot(&mut self) -> Option<Vec<u64>> {
         None
     }
-    /// Redeem one guest pass (ASF's `ArchiHandler.RedeemGuestPass`).
+    /// Redeem one guest pass (the reference's `Handler.RedeemGuestPass`).
     /// Default: unsupported.
     fn redeem_guest_pass(&mut self, _guest_pass_id: u64) -> bool {
         false
@@ -381,7 +381,7 @@ pub trait SteamClient {
         None
     }
     /// Playing-session state as last reported by Steam (SteamKit2's
-    /// `PlayingSessionStateCallback`, ASF's `Bot.PlayingBlocked`):
+    /// `PlayingSessionStateCallback`, the reference's `Bot.PlayingBlocked`):
     /// `Some((true, app_id))` while another client on the same
     /// account — the user playing on their PC — holds the account's
     /// one playing session, `Some((false, _))` once Steam reports
@@ -393,14 +393,14 @@ pub trait SteamClient {
     fn playing_session_state(&self) -> Option<(bool, u32)> {
         None
     }
-    /// Request free licenses (ASF's ADDLICENSE via SteamApps
+    /// Request free licenses (the reference's ADDLICENSE via SteamApps
     /// RequestFreeLicense); returns the granted appIDs.
     fn request_free_license(&mut self, _app_ids: &[u32]) -> Vec<u32> {
         Vec::new()
     }
     /// Drop owned-games caches after a free-license grant (#3).
     fn invalidate_owned_games(&mut self) {}
-    /// Set the account's persona name (ASF's NICKNAME). Default: unsupported.
+    /// Set the account's persona name (the reference's NICKNAME). Default: unsupported.
     fn set_nickname(&mut self, _name: &str) -> bool {
         false
     }
@@ -410,13 +410,13 @@ pub trait SteamClient {
     fn set_games_played(&mut self, app_ids: &[u32]);
 
     /// Persona presentation from `BotConfig.OnlineStatus` /
-    /// `BotConfig.OnlineFlags` (ASF's `Bot.ResetPersonaState`, applied on
+    /// `BotConfig.OnlineFlags` (the reference's `Bot.ResetPersonaState`, applied on
     /// every logon): the client stores the pair and applies it right
     /// after a successful logon, and immediately when called while
     /// already connected. Default: ignored (fake client).
     fn set_persona(&mut self, _status: i32, _flags: i32) {}
 
-    /// Logon presentation from the config (ASF's `LogOnDetails`):
+    /// Logon presentation from the config (the reference's `LogOnDetails`):
     /// `BotConfig.GamingDeviceType`, and the already-formatted machine
     /// name derived from `BotConfig.MachineName`. Consumed by the next
     /// logon (auth session device name + CM logon details). Default:
@@ -428,13 +428,13 @@ pub trait SteamClient {
     fn set_connection_options(&mut self, _protocols: i32, _timeout_secs: u8) {}
 }
 
-/// Steam's concurrent-games cap (ASF's `MaxGamesPlayedConcurrently`).
+/// Steam's concurrent-games cap (the reference's `MaxGamesPlayedConcurrently`).
 pub const MAX_GAMES_PLAYED: usize = 32;
 
 /// Build the `(game_id, game_extra_info)` entries of a
 /// `CMsgClientGamesPlayed` body: the unique positive app IDs, capped
 /// at Steam's concurrent-games limit — games beyond the cap are
-/// dropped (ASF throws there; a library must not panic its host, so
+/// dropped (the reference throws there; a library must not panic its host, so
 /// we truncate instead).
 pub fn build_play_entries(app_ids: &[u32]) -> Vec<(u64, Option<String>)> {
     let mut entries: Vec<(u64, Option<String>)> = Vec::new();
@@ -595,7 +595,7 @@ impl SteamClient for FakeSteamClient {
             return Err(LogOnError::InvalidPassword);
         }
         // A fresh session has no playing-session verdict yet, like
-        // the live client (ASF resets PlayingBlocked on logoff).
+        // the live client (the reference resets PlayingBlocked on logoff).
         self.playing_session = None;
         self.connected = true;
         Ok(LoggedOn {
@@ -741,9 +741,8 @@ mod tests {
         crate::log_warn!("bot1: Badge scan failed: {}.", "HTTP 429");
         let captured = CAPTURED.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
-            captured
-                .iter()
-                .any(|(level, line)| *level == LogLevel::Warn && line == "bot1: Badge scan failed: HTTP 429."),
+            captured.iter().any(|(level, line)| *level == LogLevel::Warn
+                && line == "bot1: Badge scan failed: HTTP 429."),
             "{captured:?}"
         );
     }

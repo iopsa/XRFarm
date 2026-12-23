@@ -1,24 +1,24 @@
-//! Faithful port of the pure `TryParseGameIdentifier` overloads in ASF's
-//! `ArchiSteamFarm/Steam/Integration/SteamUtilities.cs` — the only
-//! `SteamUtilities` helpers ASF's test suite covers
-//! (`ArchiSteamFarm.Tests/SteamUtilities.cs`, all 30 `[DataRow]` cases are
+//! Faithful port of the pure `TryParseGameIdentifier` overloads in the reference's
+//! `Steam/Integration/SteamUtilities.cs` — the only
+//! `SteamUtilities` helpers the reference's test suite covers
+//! (`SteamUtilities.cs`, all 30 `[DataRow]` cases are
 //! ported in this module's tests).
 //!
-//! ASF parses through .NET's `System.Uri`; Rust's std has no URI type, so
-//! the two URI shapes ASF actually handles — `http(s)://
+//! The reference parses through .NET's `System.Uri`; Rust's std has no URI type, so
+//! the two URI shapes the reference actually handles — `http(s)://
 //! store.steampowered.com/<app|sub>/<id>/…` and
 //! `steam://<launch|install|run>/<id>/…` — are matched directly. Every
-//! other absolute URI falls through to ASF's `<prefix>/<value>` handling
+//! other absolute URI falls through to the reference's `<prefix>/<value>` handling
 //! exactly as in C# (where an unmatched URI scheme/host simply exits the
-//! URI switch). ASF throws on null/empty input; this port returns `None`
-//! for empty input. ASF also validates that `default_type` is a defined
+//! URI switch). The reference throws on null/empty input; this port returns `None`
+//! for empty input. The reference also validates that `default_type` is a defined
 //! enum value — unrepresentable here, as [`GameIdentifier`] is closed.
 //!
 //! Not ported: `ToSteamClientLanguage` (needs .NET `CultureInfo` semantics;
-//! a pure mapping is possible but ASF's tests do not cover it) and
-//! `InterpretError` (depends on SteamKit2's `EResult` and ASF's logger).
+//! a pure mapping is possible but the reference's tests do not cover it) and
+//! `InterpretError` (depends on SteamKit2's `EResult` and the reference's logger).
 
-/// ASF's `EGameIdentifier` (Steam/Interaction/EGameIdentifier.cs).
+/// The reference's `EGameIdentifier` (Steam/Interaction/EGameIdentifier.cs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameIdentifier {
     Application,
@@ -47,7 +47,7 @@ fn parse_positive_u32(text: &str) -> Option<u32> {
     }
 }
 
-/// Splits `input` as `<scheme>://<host><path>` for the URI shapes ASF
+/// Splits `input` as `<scheme>://<host><path>` for the URI shapes the reference
 /// handles. Returns `(scheme, host, path)` with scheme/host lowercased
 /// (as .NET's `Uri` normalizes them), or `None` when there is no `://`.
 fn split_absolute_uri(input: &str) -> Option<(&str, String, String, &str)> {
@@ -82,7 +82,7 @@ fn split_absolute_uri(input: &str) -> Option<(&str, String, String, &str)> {
     Some((scheme, scheme.to_ascii_lowercase(), host, path))
 }
 
-/// ASF's string overload:
+/// The reference's string overload:
 /// `TryParseGameIdentifier(input, defaultType, out type, out string? value)`.
 /// Returns `(type, value)` on success.
 pub fn try_parse_game_identifier_str(
@@ -90,7 +90,7 @@ pub fn try_parse_game_identifier_str(
     default_type: GameIdentifier,
 ) -> Option<(GameIdentifier, String)> {
     if input.is_empty() {
-        // ASF: ArgumentException.ThrowIfNullOrEmpty(input)
+        // The reference: ArgumentException.ThrowIfNullOrEmpty(input)
         return None;
     }
 
@@ -113,7 +113,7 @@ pub fn try_parse_game_identifier_str(
                         }
                     }
                 }
-                // ASF `break`s out of the URI switch here and continues
+                // The reference `break`s out of the URI switch here and continues
                 // with the <format>/<input> handling below.
             }
             "steam" if matches!(host.as_str(), "launch" | "install" | "run") => {
@@ -126,13 +126,13 @@ pub fn try_parse_game_identifier_str(
                         return Some((GameIdentifier::Application, (*first).to_owned()));
                     }
                 }
-                // ASF `break`s to the <format>/<input> handling below.
+                // The reference `break`s to the <format>/<input> handling below.
             }
             _ => {}
         }
     }
 
-    // Handle common ASF-specific format of <format>/<input>
+    // Handle the common <format>/<input> format
     if let Some(slash_index) = input.find('/') {
         if (slash_index > 0) && (input.len() > slash_index + 1) {
             let input_type = &input[..slash_index];
@@ -149,15 +149,17 @@ pub fn try_parse_game_identifier_str(
                 Some(parsed_type) => {
                     let value = &input[slash_index + 1..];
 
-                    if matches!(parsed_type, GameIdentifier::Application | GameIdentifier::Package)
-                        && parse_positive_u32(value).is_none()
+                    if matches!(
+                        parsed_type,
+                        GameIdentifier::Application | GameIdentifier::Package
+                    ) && parse_positive_u32(value).is_none()
                     {
                         return None;
                     }
 
                     Some((parsed_type, value.to_owned()))
                 }
-                // ASF returns false here (it does *not* fall through to the
+                // The reference returns false here (it does *not* fall through to the
                 // default-type handling once a slash format was attempted).
                 None => None,
             };
@@ -176,7 +178,7 @@ pub fn try_parse_game_identifier_str(
     }
 }
 
-/// ASF's numeric overload:
+/// The reference's numeric overload:
 /// `TryParseGameIdentifier(input, defaultType, out type, out uint id)`.
 /// Returns `(type, id)` on success.
 pub fn try_parse_game_identifier(
@@ -190,7 +192,7 @@ pub fn try_parse_game_identifier(
 
 #[cfg(test)]
 mod tests {
-    //! Ported 1:1 from `ArchiSteamFarm.Tests/SteamUtilities.cs` — all three
+    //! Ported 1:1 from `SteamUtilities.cs` — all three
     //! test methods, every `[DataRow]`.
     use super::*;
     use GameIdentifier::*;
@@ -205,8 +207,18 @@ mod tests {
             ("a/730", Package, Application, 730),
             ("sub/123", Application, Package, 123),
             ("s/123", Application, Package, 123),
-            ("https://store.steampowered.com/app/730", Package, Application, 730),
-            ("https://store.steampowered.com/sub/123", Application, Package, 123),
+            (
+                "https://store.steampowered.com/app/730",
+                Package,
+                Application,
+                730,
+            ),
+            (
+                "https://store.steampowered.com/sub/123",
+                Application,
+                Package,
+                123,
+            ),
             (
                 "https://store.steampowered.com/app/730/SomeGameName/",
                 Package,
@@ -230,7 +242,7 @@ mod tests {
 
     #[test]
     fn try_parse_game_identifier_returns_false_for_invalid_input() {
-        // (input, defaultType) — ASF also asserts type == null and id == 0.
+        // (input, defaultType) — the reference also asserts type == null and id == 0.
         let cases: [(&str, GameIdentifier); 11] = [
             ("0", Application),
             ("abc", Application),

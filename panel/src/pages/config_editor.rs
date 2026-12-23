@@ -412,7 +412,7 @@ fn swagger_cached() -> Option<Value> {
     })
 }
 
-/// Config fields kept only so ASF config files keep loading; the
+/// Config fields kept only so existing config files keep loading; the
 /// server never reads them, so the panel does not show them. Values
 /// already in a config survive saves because the whole loaded model
 /// is posted back and unrendered fields are never modified.
@@ -1233,7 +1233,7 @@ fn validate_value_legacy(
 /// security-critical fields (absent, no default) never block a save.
 ///
 /// Note: `x-valid-values` is treated as exemptions from the range
-/// (its ASF meaning: `0` is a valid SteamOwnerID), not as a
+/// (its meaning here: `0` is a valid SteamOwnerID), not as a
 /// whitelist. The previous validator treats it as a whitelist, which
 /// would flag every real SteamOwnerID and the default
 /// LootableTypes; that behaviour is deliberately not mirrored.

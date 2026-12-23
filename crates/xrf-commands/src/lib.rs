@@ -1,26 +1,25 @@
-//! ASF chat/console commands (`Steam/Interaction/Commands.cs` in ASF).
+//! Chat/console commands.
 //!
-//! ASF commands arrive as Steam chat messages like `!status`, `!start bot1`
-//! or `!addlicense ASF 730`. This crate owns parsing ([`parse`]) and
+//! Commands arrive as Steam chat messages like `!status`, `!start bot1`
+//! or `!addlicense XRF 730`. This crate owns parsing ([`parse`]) and
 //! execution against a [`BotApi`] ([`execute`]); the bot machinery itself
-//! lives in `asf-core`. Command names and argument shapes stay
-//! ASF-compatible — see docs/architecture.md.
+//! lives in `xrf-core`. Command names and argument shapes stay
+//! stable — see docs/architecture.md.
 //!
-//! Conventions, mirroring ASF's `Commands.Response`:
+//! Conventions:
 //! - The first argument of a bot command is the *bot names* target. The
-//!   special target `ASF` means "all bots" (ASF's `SharedInfo.ASF`).
-//!   ASF actually accepts a comma-separated list there; this crate keeps
+//!   special target `XRF` means "all bots". A comma-separated
+//!   list is also accepted there; this crate keeps
 //!   the whole token as one target string and lets the resolver decide.
-//! - Commands ASF also accepts with no target act on the bot that received
+//! - Commands also accepted with no target act on the bot that received
 //!   the message; those variants carry `target: Option<String>`.
-//! - ASF command names are case-insensitive; aliases (`AL`, `R`, `RL`, …)
+//! - Command names are case-insensitive; aliases (`AL`, `R`, `RL`, …)
 //!   map to the same variant as their long form.
 //!
-//! Commands present in this ASF version's `Commands.cs` but *not* modelled
-//! as dedicated variants fall through to [`Command::Unknown`] and are
-//! answered `Unknown command!`. (ASF would offer them to plugins first;
-//! XinuRustyFarm has no plugin system.) Note this ASF version has no
-//! `GAMES` or `BADGE` command in `Commands.cs`.
+//! Commands not modelled as dedicated variants fall through to
+//! [`Command::Unknown`] and are answered `Unknown command!`.
+//! (There is no plugin system to offer them to first.) There is no
+//! `GAMES` or `BADGE` command.
 //!
 //! `POINTS`, `REDEEMPOINTS` and `RMLICENSE` were modelled once but
 //! removed entirely (user decision, 2026-12-08): the Steam client
@@ -43,11 +42,11 @@ pub enum Command {
     Pause {
         target: String,
     },
-    /// `PAUSE~` in ASF: pause without the automatic resume timer.
+    /// `PAUSE~`: pause without the automatic resume timer.
     PausePermanent {
         target: String,
     },
-    /// `PAUSE&` in ASF: pause with an automatic resume after N seconds.
+    /// `PAUSE&`: pause with an automatic resume after N seconds.
     PauseTimed {
         target: String,
         resume_secs: Option<u64>,
@@ -65,7 +64,7 @@ pub enum Command {
     TwoFactorAuth {
         target: String,
     },
-    /// `2FAOK` (`accept: true`) / `2FANO` (`accept: false`) in ASF.
+    /// `2FAOK` (`accept: true`) / `2FANO` (`accept: false`).
     TwoFactorAuthConfirm {
         target: Option<String>,
         accept: bool,
@@ -107,7 +106,7 @@ pub enum Command {
     },
     /// `variant` is the suffix: `'\0'` plain LOOT, `'^'`/`'@'`
     /// loot only the given AppIDs, `'%'` loot everything except
-    /// the given AppIDs, `'&'` ASF's rarity form (unsupported:
+    /// the given AppIDs, `'&'` the rarity form (unsupported:
     /// answered honestly, never as plain loot).
     Loot {
         target: String,
@@ -163,14 +162,14 @@ pub enum Command {
     BackgroundGamesRedeemerClear {
         target: Option<String>,
     },
-    /// `SA` in ASF: status of ASF itself and of all bots.
+    /// `SA`: status of XRFarm itself and of all bots.
     StatusAll,
-    /// `ENCRYPT <method> <text…>` — static in ASF, no bot target.
+    /// `ENCRYPT <method> <text…>` — static, no bot target.
     Encrypt {
         method: String,
         text: String,
     },
-    /// `HASH <method> <text…>` — static in ASF, no bot target.
+    /// `HASH <method> <text…>` — static, no bot target.
     Hash {
         method: String,
         text: String,
@@ -186,7 +185,7 @@ pub enum Command {
     },
 }
 
-/// The four editable ASF lists behind `FB`/`FQ`/`MAB`/`TB` and their
+/// The four editable lists behind `FB`/`FQ`/`MAB`/`TB` and their
 /// `…ADD`/`…RM` forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListKind {
@@ -198,7 +197,7 @@ pub enum ListKind {
 
 impl Command {
     /// The bot-names target of this command, if it has one. `None` means
-    /// either a global command or "the receiving bot" (ASF's bare form).
+    /// either a global command or "the receiving bot" (the bare form).
     pub fn target(&self) -> Option<&str> {
         use Command::*;
         Some(match self {
@@ -243,7 +242,7 @@ impl Command {
         })
     }
 
-    /// Whether this command is a global (ASF-process) command rather than a
+    /// Whether this command is a global (process-wide) command rather than a
     /// per-bot one.
     pub fn is_global(&self) -> bool {
         matches!(
@@ -258,7 +257,7 @@ impl Command {
     }
 }
 
-/// Split a comma-separated argument (`730,570`) into values, ASF style
+/// Split a comma-separated argument (`730,570`) into values, reference style
 /// (`Utilities.GetArgsAsText(args, n, ",")` then split).
 fn csv<T: std::str::FromStr>(args: &[String], start: usize) -> Vec<T> {
     args.iter()
@@ -268,7 +267,7 @@ fn csv<T: std::str::FromStr>(args: &[String], start: usize) -> Vec<T> {
         .collect()
 }
 
-/// Join the message tail from token `start` with spaces (ASF's
+/// Join the message tail from token `start` with spaces (the reference's
 /// `GetArgsAsText(message, start)` for free-text arguments).
 fn tail(args: &[String], start: usize) -> Option<String> {
     let joined = args
@@ -284,9 +283,9 @@ fn tail(args: &[String], start: usize) -> Option<String> {
     }
 }
 
-/// Parse one ASF command line (with or without the leading `!`).
+/// Parse one command line (with or without the leading `!`).
 /// Returns `None` for ordinary chat text that is not a command, and for a
-/// command whose required arguments are missing (ASF likewise produces no
+/// command whose required arguments are missing (the reference likewise produces no
 /// response for a bare command prefix).
 pub fn parse(input: &str) -> Option<Command> {
     let text = input.trim().strip_prefix('!')?;
@@ -296,7 +295,7 @@ pub fn parse(input: &str) -> Option<Command> {
     let target = args.first().cloned();
 
     Some(match name.as_str() {
-        // --- per-bot, target required (ASF's bot-names form) ---
+        // --- per-bot, target required (the reference's bot-names form) ---
         "start" => Command::Start { target: target? },
         "stop" => Command::Stop { target: target? },
         "pause" => Command::Pause { target: target? },
@@ -311,7 +310,7 @@ pub fn parse(input: &str) -> Option<Command> {
             target: target?,
             app_ids: csv(&args, 1),
         },
-        // ALA: add license on all bots (ASF target), apps follow immediately
+        // ALA: add license on all bots (XRF target), apps follow immediately
         "ala" => Command::AddLicense {
             target: "XRF".into(),
             app_ids: csv(&args, 0),
@@ -335,7 +334,7 @@ pub fn parse(input: &str) -> Option<Command> {
             foreground: false,
             flags: Vec::new(),
         },
-        // ASF's advanced redeem: R^ <bot> <options> <keys>, where options
+        // The reference's advanced redeem: R^ <bot> <options> <keys>, where options
         // is a comma-separated list of redeem flags (FD, FF, SI, V, ...).
         "r^" | "redeem^" => Command::Redeem {
             target: target?,
@@ -439,18 +438,18 @@ pub fn parse(input: &str) -> Option<Command> {
 // ---------------------------------------------------------------------------
 
 /// One bot, as the command system needs to see it. Implemented by
-/// `asf-core`'s `Bot` in production and by fakes in tests. Every method
-/// returns the reply text ASF would send (`Ok`) or the error text ASF
-/// would reply with (`Err`) — command failures are chat replies, never
+/// `xrf-core`'s `Bot` in production and by fakes in tests. Every method
+/// returns the reply text to send (`Ok`) or the error text to reply
+/// with (`Err`) — command failures are chat replies, never
 /// panics.
 pub trait BotApi {
     fn status(&self) -> Result<String, String>;
     fn start(&self) -> Result<String, String>;
     fn stop(&self) -> Result<String, String>;
-    /// `permanent` is ASF's `PAUSE~` (no automatic resume).
+    /// `permanent` is the reference's `PAUSE~` (no automatic resume).
     fn pause(&self, permanent: bool) -> Result<String, String>;
     /// `PAUSE&`: pause, then resume automatically after `resume_secs`
-    /// (ASF resumes after the given number of seconds when provided).
+    /// (the reference resumes after the given number of seconds when provided).
     fn pause_timed(&self, resume_secs: Option<u64>) -> Result<String, String> {
         let _ = resume_secs;
         self.pause(false)
@@ -464,7 +463,7 @@ pub trait BotApi {
     fn two_factor_auth_confirm(&self, accept: bool) -> Result<String, String>;
     fn add_license(&self, app_ids: &[u32]) -> Result<String, String>;
     /// Fallback for every other parsed bot command (balance, loot, owns,
-    /// transfer, …). The default mirrors ASF having no handler: an error
+    /// transfer, …). The default mirrors the reference having no handler: an error
     /// text the executor relays as the reply.
     fn handle(&self, cmd: &Command) -> Result<String, String> {
         Err(format!(
@@ -474,7 +473,7 @@ pub trait BotApi {
     }
 }
 
-/// The ASF process itself, for global commands.
+/// The XRFarm process itself, for global commands.
 pub trait GlobalApi {
     fn version(&self) -> Result<String, String>;
     fn help(&self) -> Result<String, String>;
@@ -487,26 +486,26 @@ pub trait GlobalApi {
     }
 }
 
-/// Resolves command targets to bots, ASF style.
+/// Resolves command targets to bots, reference style.
 pub trait BotResolver {
-    /// The bot that received the message (ASF's bare-command target).
+    /// The bot that received the message (the bare-command target).
     fn current(&self) -> (&str, &dyn BotApi);
-    /// A bot by name (ASF bot names are case-insensitive).
+    /// A bot by name (bot names are case-insensitive).
     fn bot(&self, name: &str) -> Option<&dyn BotApi>;
     /// A bot by name, together with its canonical (config-cased) name:
-    /// ASF prefixes replies with the bot's real name, not with the
+    /// The reference prefixes replies with the bot's real name, not with the
     /// caller's spelling of it.
     fn bot_with_name(&self, name: &str) -> Option<(String, &dyn BotApi)> {
         self.bot(name).map(|bot| (name.to_owned(), bot))
     }
-    /// All bots, for the special `ASF` target and `SA`.
+    /// All bots, for the special `XRF` target and `SA`.
     fn all_bots(&self) -> Vec<(String, &dyn BotApi)>;
-    /// The ASF process, for global commands.
+    /// The XRFarm process, for global commands.
     fn global(&self) -> &dyn GlobalApi;
 }
 
 impl Command {
-    /// ASF's canonical (upper-case) command name, for messages/log lines.
+    /// The canonical (upper-case) command name, for messages/log lines.
     pub fn name(&self) -> &'static str {
         use Command::*;
         match self {
@@ -557,15 +556,15 @@ impl Command {
     }
 }
 
-/// ASF's static reply format: `<ASF> …` (`Commands.FormatStaticResponse`).
+/// Static reply format: `<XRF> …`.
 fn static_reply(text: &str) -> String {
     format!("<XRF> {text}")
 }
 
-/// ASF's bot reply format: `<BotName> …` (`Commands.FormatBotResponse`).
+/// Bot reply format: `<BotName> …`.
 fn bot_reply(bot_name: &str, result: Result<String, String>) -> String {
     let text = result.unwrap_or_else(|err| err);
-    // ASF formats every line of a bot response with the <Bot> prefix
+    // The reference formats every line of a bot response with the <Bot> prefix
     // (multi-line replies like `owns` rely on it, e.g. the panel's parser).
     text.lines()
         .map(|line| format!("<{bot_name}> {line}"))
@@ -593,7 +592,7 @@ fn dispatch_bot(cmd: &Command, bot: &dyn BotApi) -> Result<String, String> {
 }
 
 /// Fixed dispatch-level replies. XinuRustyFarm answers in English
-/// only (user decision, 2026-12-06): ASF's `CurrentCulture` config is
+/// only (user decision, 2026-12-06): the reference's `CurrentCulture` config is
 /// still parsed for compatibility but no longer selects a reply
 /// language, and there is no other string table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -617,9 +616,9 @@ pub fn bot_not_found(name: &str) -> String {
     format!("Couldn't find any bot named {name}!")
 }
 
-/// ASF's `EBotUserAccess` ladder: the effective access of a command
-/// caller (see `Bot.GetAccess` in asf-core). IPC and the local console
-/// always act as [`access::OWNER`], exactly like ASF's IPC controllers.
+/// The reference's `EBotUserAccess` ladder: the effective access of a command
+/// caller (see `Bot.GetAccess` in xrf-core). IPC and the local console
+/// always act as [`access::OWNER`], exactly like the reference's IPC controllers.
 pub mod access {
     pub const NONE: u8 = 0;
     pub const FAMILY_SHARING: u8 = 10;
@@ -628,10 +627,10 @@ pub mod access {
     pub const OWNER: u8 = 255;
 }
 
-/// The minimum effective access ASF's `Commands.cs` demands for a
+/// The minimum effective access the reference's `Commands.cs` demands for a
 /// command — the first `access < EBotUserAccess.X` gate of each bare
-/// (single-target) `Response…` handler, extracted from ASF's source.
-/// (Version/Help have no handler gate; ASF's chat layer answers them
+/// (single-target) `Response…` handler, extracted from the reference behavior.
+/// (Version/Help have no handler gate; the reference's chat layer answers them
 /// for anyone who rates feedback, i.e. FamilySharing.)
 pub fn min_access(cmd: &Command) -> u8 {
     use access::*;
@@ -679,7 +678,7 @@ pub fn min_access(cmd: &Command) -> u8 {
     }
 }
 
-/// ASF's `Commands.GetProxyAccess`: Owner access carries over to any
+/// The reference's `Commands.GetProxyAccess`: Owner access carries over to any
 /// target bot; anything lower is re-evaluated against the target bot.
 /// Public so the app layer's two-bot loot/transfer intercept applies
 /// exactly the same rule as this dispatcher instead of a copy of it.
@@ -697,22 +696,22 @@ fn denied(bot_name: &str) -> String {
     bot_reply(bot_name, Ok("Access denied!".to_owned()))
 }
 
-/// Execute a parsed command and return ASF's reply text.
+/// Execute a parsed command and return the reference's reply text.
 ///
 /// Never panics and never fails silently: an unknown command answers
 /// `Unknown command!` and an unresolvable target answers
-/// `Couldn't find any bot named …!`, both exactly as ASF does
+/// `Couldn't find any bot named …!`, both exactly as the reference does
 /// (`Strings.UnknownCommand` / `Strings.BotNotFound`).
 pub fn execute(cmd: &Command, resolver: &dyn BotResolver) -> String {
     execute_with_access(cmd, resolver, access::OWNER, &|_| access::OWNER)
 }
 
-/// [`execute`] for a caller with limited access (ASF's Steam
+/// [`execute`] for a caller with limited access (the reference's Steam
 /// chat path): `receiving_access` is the caller's effective access on
 /// the bot that received the message (`Bot.GetAccess`), and `access_of`
-/// resolves the caller's access on any other bot for ASF's proxy rule.
+/// resolves the caller's access on any other bot for the reference's proxy rule.
 ///
-/// ASF's feedback rules apply: a caller below FamilySharing gets total
+/// The reference's feedback rules apply: a caller below FamilySharing gets total
 /// silence (an empty reply); a caller who rates feedback but lacks the
 /// command's gate gets `Access denied!` (the chat layer's conversion of
 /// a null response); otherwise the command runs.
@@ -776,7 +775,7 @@ pub fn execute_with_access(
     }
 
     // Resolve one target bot and run the command against it, with
-    // ASF's reply shape. Shared by the single-target and the
+    // The reference's reply shape. Shared by the single-target and the
     // comma-list paths below.
     let resolve_and_run = |target: &str| -> String {
         match resolver.bot_with_name(target) {
@@ -805,7 +804,7 @@ pub fn execute_with_access(
             }
             bot_reply(current_name, dispatch_bot(cmd, current_bot))
         }
-        // ASF's special target: every bot, replies joined like ASF does.
+        // The special XRF target: every bot, replies joined.
         Some(name) if name.eq_ignore_ascii_case("XRF") => {
             let bots = resolver.all_bots();
             if bots.is_empty() {
@@ -941,7 +940,7 @@ mod tests {
                 accept: false
             })
         );
-        // aliases, ASF style
+        // aliases, reference style
         assert_eq!(
             parse("!al bot1 730"),
             Some(Command::AddLicense {
@@ -1145,14 +1144,14 @@ mod tests {
                 text: "abc".into()
             })
         );
-        // case-insensitive, ASF style
+        // case-insensitive, reference style
         assert_eq!(
             parse("!STATUS BOT1"),
             Some(Command::Status {
                 target: Some("BOT1".into())
             })
         );
-        // missing required arguments -> no command, like ASF's bare prefix
+        // missing required arguments -> no command, like the reference's bare prefix
         assert_eq!(parse("!start"), None);
         assert_eq!(parse("!input bot1 OnlyProp"), None);
         assert_eq!(parse("!"), None);
@@ -1304,7 +1303,7 @@ mod tests {
         use access::*;
         let r = FakeResolver::new();
         let no_access = |_: &str| NONE;
-        // A stranger (below FamilySharing) gets total silence, ASF-style.
+        // A stranger (below FamilySharing) gets total silence, reference-style.
         let reply = execute_with_access(&parse("!status").unwrap(), &r, NONE, &no_access);
         assert_eq!(reply, "");
         // FamilySharing may see status and version, nothing more.
@@ -1394,12 +1393,12 @@ mod tests {
     #[test]
     fn execute_errors_are_replies_not_panics() {
         let r = FakeResolver::new();
-        // unknown command, ASF wording
+        // unknown command, reference wording
         assert_eq!(
             execute(&parse("!bogus").unwrap(), &r),
             "<bot1> Unknown command!"
         );
-        // missing bot, ASF wording
+        // missing bot, reference wording
         assert_eq!(
             execute(&parse("!start nobody").unwrap(), &r),
             "<XRF> Couldn't find any bot named nobody!"

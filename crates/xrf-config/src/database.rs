@@ -1,18 +1,20 @@
-//! ASF database files (`ASF.db` and `<bot>.db`).
+//! Database files (`XRF.db` and `<bot>.db`).
 //!
-//! ASF's `.db` files are JSON documents written by `GenericDatabase`
-//! (`Storage/GenericDatabase.cs`): the serialized fields of
-//! `GlobalDatabase` / `BotDatabase` plus a free-form `KeyValueJsonStorage`
-//! object both share. This module mirrors those shapes — same JSON names
-//! (including ASF's `Backing*`, `_CellID` and `_MobileAuthenticator`
-//! renames), same value types — with `load`/`save` to disk.
+//! The `.db` files are JSON documents: the serialized fields of
+//! `GlobalDatabase` / `BotDatabase` plus a free-form
+//! `KeyValueJsonStorage` object both share. This module mirrors
+//! those shapes — same JSON names (including the `Backing*`,
+//! `_CellID` and `_MobileAuthenticator` renames), same value
+//! types — with `load`/`save` to disk.
 //!
-//! Like ASF, empty collections are meaningful state here; unlike ASF's
-//! saving mode (which omits empty/default fields via `ShouldSerialize*`),
-//! this module always writes the full shape, which ASF loads identically.
+//! Empty collections are meaningful state here; unlike the saving
+//! mode elsewhere (which omits empty/default fields via
+//! `ShouldSerialize*`), this module always writes the full shape,
+//! which loads identically.
 //!
-//! `DateTime` values are carried as ISO 8601 strings, the exact form
-//! System.Text.Json writes, and `Guid` as its string form (see crate docs).
+//! `DateTime` values are carried as ISO 8601 strings, the exact
+//! form System.Text.Json writes, and `Guid` as its string form
+//! (see crate docs).
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +22,7 @@ use std::path::Path;
 
 use crate::{ExtraFields, ProtocolTypes};
 
-/// ASF's `Storage/PackageData.cs` — one entry of `GlobalDatabase.PackagesData`.
+/// One entry of `GlobalDatabase.PackagesData`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PackageData {
@@ -38,12 +40,12 @@ pub struct PackageData {
         skip_serializing_if = "Option::is_none"
     )]
     pub prohibit_run_in_countries: Option<BTreeSet<String>>,
-    /// ASF `DateTime` — ISO 8601 string.
+    /// `DateTime` — ISO 8601 string.
     #[serde(rename = "ValidUntil")]
     pub valid_until: String,
 }
 
-/// One endpoint of ASF's `InMemoryServerListProvider`
+/// One endpoint of the `InMemoryServerListProvider`
 /// (`Steam/SteamKit2/ServerRecordEndPoint.cs`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -56,11 +58,11 @@ pub struct ServerRecordEndPoint {
     pub protocol_types: ProtocolTypes,
 }
 
-/// ASF's `InMemoryServerListProvider`, stored inside `GlobalDatabase`.
+/// The `InMemoryServerListProvider`, stored inside `GlobalDatabase`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ServerListProvider {
-    /// ASF `DateTime`; `None` stands for `DateTime.MinValue` (never refreshed).
+    /// `DateTime`; `None` stands for `DateTime.MinValue` (never refreshed).
     #[serde(
         rename = "LastServerListRefresh",
         skip_serializing_if = "Option::is_none"
@@ -70,9 +72,9 @@ pub struct ServerListProvider {
     pub server_records: Vec<ServerRecordEndPoint>,
 }
 
-/// ASF's `MobileAuthenticator` as stored in `BotDatabase` under
+/// The `MobileAuthenticator` as stored in `BotDatabase` under
 /// `_MobileAuthenticator` — only its two serialized secrets; the TOTP logic
-/// belongs to `asf-steam`. Placeholder values only, never log these.
+/// belongs to `xrf-steam`. Placeholder values only, never log these.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MobileAuthenticatorData {
@@ -95,7 +97,7 @@ macro_rules! db_impl {
             }
 
             /// Load from `path`; a missing file yields a fresh default
-            /// database, mirroring ASF's `CreateOrLoad`.
+            /// database (create-or-load).
             pub fn load(path: &Path) -> std::io::Result<Self> {
                 match crate::read_string_capped(path, crate::MAX_CONFIG_FILE_BYTES) {
                     Ok(text) => Self::from_json(&text)
@@ -119,7 +121,7 @@ macro_rules! db_impl {
                 crate::atomic_write(path, &text)
             }
 
-            /// ASF's `SaveToJsonStorage`: plugin key/value storage.
+            /// `SaveToJsonStorage`: plugin key/value storage.
             pub fn save_to_json_storage(
                 &mut self,
                 key: impl Into<String>,
@@ -128,13 +130,13 @@ macro_rules! db_impl {
                 self.key_value_json_storage.insert(key.into(), value);
             }
 
-            /// ASF's `LoadFromJsonStorage`; `None` when the key is absent
-            /// (ASF returns a default `JsonElement`, which is null-like).
+            /// `LoadFromJsonStorage`; `None` when the key is absent
+            /// (a default `JsonElement` is null-like).
             pub fn load_from_json_storage(&self, key: &str) -> Option<&serde_json::Value> {
                 self.key_value_json_storage.get(key)
             }
 
-            /// ASF's `DeleteFromJsonStorage`.
+            /// `DeleteFromJsonStorage`.
             pub fn delete_from_json_storage(&mut self, key: &str) {
                 self.key_value_json_storage.remove(key);
             }
@@ -142,11 +144,11 @@ macro_rules! db_impl {
     };
 }
 
-/// ASF's `GlobalDatabase` — the `ASF.db` file.
+/// The global database — the `XRF.db` file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GlobalDatabase {
-    /// ASF `Guid` — string form; a fresh ASF database gets a random one.
+    /// `Guid` — string form; a fresh database gets a random one.
     #[serde(rename = "Identifier", skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
     #[serde(rename = "CachedBadBots")]
@@ -163,7 +165,7 @@ pub struct GlobalDatabase {
     pub packages_access_tokens: BTreeMap<u32, u64>,
     #[serde(rename = "PackagesData")]
     pub packages_data: BTreeMap<u32, PackageData>,
-    /// From ASF's `GenericDatabase` base class.
+    /// From the `GenericDatabase` base class.
     #[serde(rename = "KeyValueJsonStorage")]
     pub key_value_json_storage: BTreeMap<String, serde_json::Value>,
     #[serde(flatten)]
@@ -172,7 +174,7 @@ pub struct GlobalDatabase {
 
 db_impl!(GlobalDatabase);
 
-/// ASF's `BotDatabase` — the `<bot>.db` file.
+/// A bot database — the `<bot>.db` file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BotDatabase {
@@ -188,7 +190,7 @@ pub struct BotDatabase {
     pub cached_steam_parental_code: Option<String>,
     #[serde(rename = "ExtraStorePackages")]
     pub extra_store_packages: BTreeSet<u32>,
-    /// ASF `DateTime`; `None` stands for `DateTime.MinValue`.
+    /// `DateTime`; `None` stands for `DateTime.MinValue`.
     #[serde(
         rename = "BackingExtraStorePackagesRefreshedAt",
         skip_serializing_if = "Option::is_none"
@@ -198,12 +200,12 @@ pub struct BotDatabase {
     pub farming_blacklist_app_ids: BTreeSet<u32>,
     #[serde(rename = "FarmingPriorityQueueAppIDs")]
     pub farming_priority_queue_app_ids: BTreeSet<u32>,
-    /// AppID → ASF `DateTime` (ISO 8601 string) until which it is ignored.
+    /// AppID → `DateTime` (ISO 8601 string) until which it is ignored.
     #[serde(rename = "FarmingRiskyIgnoredAppIDs")]
     pub farming_risky_ignored_app_ids: BTreeMap<u32, String>,
     #[serde(rename = "FarmingRiskyPrioritizedAppIDs")]
     pub farming_risky_prioritized_app_ids: BTreeSet<u32>,
-    /// ASF's `OrderedDictionary<string, string>` of CD keys awaiting
+    /// The `OrderedDictionary<string, string>` of CD keys awaiting
     /// background redemption: product key → game name, in insertion order.
     #[serde(
         rename = "GamesToRedeemInBackground",
@@ -230,7 +232,7 @@ pub struct BotDatabase {
         skip_serializing_if = "Option::is_none"
     )]
     pub steam_guard_data: Option<String>,
-    /// XinuRustyFarm extension (not an ASF field): the account name
+    /// XinuRustyFarm extension: the account name
     /// the stored refresh token was issued to. A token is only
     /// presented when the bot config still names this account —
     /// without the binding, editing SteamLogin left the old
@@ -253,19 +255,19 @@ pub struct BotDatabase {
         skip_serializing_if = "Option::is_none"
     )]
     pub refresh_token_steam_id: Option<u64>,
-    /// XinuRustyFarm extension (not an ASF field; ASF ignores the
-    /// unknown property when loading): set when the user stops this
+    /// XinuRustyFarm extension (an unknown property to other
+    /// readers, ignored when loading): set when the user stops this
     /// bot explicitly. A marked bot must not auto-start — not on
     /// process start, not on background starts — until an explicit
     /// Start clears the marker (user decision, 2026-12-06; a
-    /// deliberate deviation from ASF, where Stop is runtime-only).
+    /// deliberate deviation, where Stop is otherwise runtime-only).
     /// Omitted from the file while `false`, so unmarked databases
-    /// keep ASF's exact shape.
+    /// keep the exact established shape.
     #[serde(rename = "StoppedByUser", default, skip_serializing_if = "is_false")]
     pub stopped_by_user: bool,
     #[serde(rename = "TradingBlacklistSteamIDs")]
     pub trading_blacklist_steam_ids: BTreeSet<u64>,
-    /// From ASF's `GenericDatabase` base class.
+    /// From the `GenericDatabase` base class.
     #[serde(rename = "KeyValueJsonStorage")]
     pub key_value_json_storage: BTreeMap<String, serde_json::Value>,
     #[serde(flatten)]
@@ -279,7 +281,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Serialize an insertion-ordered pair list as a JSON object (ASF's
+/// Serialize an insertion-ordered pair list as a JSON object (the
 /// `OrderedDictionary` shape).
 fn serialize_ordered_pairs<S>(pairs: &[(String, String)], serializer: S) -> Result<S::Ok, S::Error>
 where
@@ -321,7 +323,7 @@ where
 mod tests {
     use super::*;
 
-    /// `ASF.db` in the shape ASF writes it (placeholder values only).
+    /// `XRF.db` in the established shape (placeholder values only).
     const GLOBAL_DB_JSON: &str = r#"{
         "Identifier": "12345678-1234-1234-1234-123456789abc",
         "CachedBadBots": [76561197960265728],
@@ -382,7 +384,7 @@ mod tests {
         assert_eq!(db, db2);
     }
 
-    /// `<bot>.db` in the shape ASF writes it (placeholder secrets only).
+    /// `<bot>.db` in the established shape (placeholder secrets only).
     const BOT_DB_JSON: &str = r#"{
         "BackingTradeRestrictionsAcknowledged": true,
         "BackingAccessToken": "placeholder-access-token",
@@ -463,7 +465,7 @@ mod tests {
     #[test]
     fn stopped_by_user_marker_round_trip() {
         // Absent from the file → false, and an unmarked database keeps
-        // ASF's exact shape (the field is not written at all).
+        // The exact established shape (the field is not written at all).
         let db = BotDatabase::from_json("{}").unwrap();
         assert!(!db.stopped_by_user);
         assert!(!db.to_json().unwrap().contains("StoppedByUser"));
@@ -497,7 +499,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xrf-config-db-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Missing file → fresh default database, like ASF's CreateOrLoad.
+        // Missing file → fresh default database (create-or-load).
         let global_path = dir.join("XRF.db");
         let mut global = GlobalDatabase::load(&global_path).unwrap();
         assert_eq!(global, GlobalDatabase::default());

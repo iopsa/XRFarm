@@ -10,5 +10,4 @@ serde_json = { workspace = true }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
-ureq = { workspace = true }
 xrf-config = { path = "../xrf-config" }

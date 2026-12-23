@@ -1,6 +1,6 @@
-//! Steam web session (ASF's `ArchiWebHandler` foundation).
+//! Steam web session.
 //!
-//! ASF does not log in to the Steam website separately: the access token
+//! The bot does not log in to the Steam website separately: the access token
 //! from the CM auth session becomes the `steamLoginSecure` cookie
 //! (`{steamID}||{accessToken}`), plus a random `sessionid`. This module is
 //! that cookie jar + HTTP client: one session per bot, cookies refreshed
@@ -270,10 +270,10 @@ pub struct WebSession {
     inner: std::sync::Arc<WebSessionInner>,
 }
 
-/// Per-bot web proxy (ASF's `BotConfig.WebProxy` cluster): the proxy
-/// URL text plus the optional separate credentials ASF applies on top
+/// Per-bot web proxy (the reference's `BotConfig.WebProxy` cluster): the proxy
+/// URL text plus the optional separate credentials the reference applies on top
 /// (`WebProxyUsername`/`WebProxyPassword` replace any URI userinfo).
-/// Only web traffic uses it — ASF never routes the CM connection
+/// Only web traffic uses it — the reference never routes the CM connection
 /// through the web proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyConfig {
@@ -282,7 +282,7 @@ pub struct ProxyConfig {
     pub password: Option<String>,
 }
 
-/// Build the ureq proxy for `cfg`, or a visible error. ASF silently
+/// Build the ureq proxy for `cfg`, or a visible error. The reference silently
 /// treats an unparseable proxy URI as "no proxy", which routes the
 /// bot's web traffic DIRECTLY — leaking the real IP the proxy was
 /// configured to hide, with nothing in the log. XRFarm deviates:
@@ -327,7 +327,7 @@ fn build_agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     // logged-out and served the PUBLIC badge list (earned badges
     // only, no card-drop progress) — badge discovery reported a
     // false "0 games with drops" for every bot while the access
-    // token (aud client+web, fresh) was perfectly valid. ASF's
+    // token (aud client+web, fresh) was perfectly valid. The reference's
     // cookie container reapplies the session cookies on each hop;
     // the manual loop below does the same.
     let mut builder = ureq::Agent::config_builder()
@@ -344,7 +344,7 @@ fn build_agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
 fn new_session_id() -> String {
     // 24 hex chars, seeded from the OS RNG when available: the
     // sessionid doubles as the CSRF token on every form POST, so it
-    // should be unpredictable (ASF uses random bytes). Time/pid
+    // should be unpredictable (the reference uses random bytes). Time/pid
     // remains only as a fallback seed.
     let mut seed = [0u8; 8];
     let from_os = match xrf_config::crypto::os_random_bytes(8) {
@@ -567,7 +567,7 @@ pub struct WebGet {
 }
 
 /// Redirect hops the manual loop follows before returning the
-/// last 3xx as-is (Steam needs one or two; ASF's HttpClient
+/// last 3xx as-is (Steam needs one or two; the reference's HttpClient
 /// default is far more generous, but a loop must terminate).
 const MAX_REDIRECT_HOPS: usize = 10;
 
@@ -603,7 +603,7 @@ fn authority_host(authority: &str) -> &str {
 }
 
 /// Hosts the session cookie may be carried to on a redirect hop:
-/// Steam's own domains (ASF plants the cookie on community, store,
+/// Steam's own domains (the reference plants the cookie on community, store,
 /// help, checkout and the WebAPI host). Anything else is refused,
 /// so an open redirect can never exfiltrate `steamLoginSecure`.
 fn is_steam_host(host: &str) -> bool {
@@ -764,7 +764,7 @@ fn resolve_redirect(current: &str, location: &str) -> Option<String> {
     Some(resolved)
 }
 
-/// ASF's `IsSessionExpiredUri`: the final URI is Steam's login
+/// The reference's `IsSessionExpiredUri`: the final URI is Steam's login
 /// page (or the `lostauth` host), meaning the web session died.
 pub fn session_expired_url(url: &str) -> bool {
     match split_url(url) {
@@ -813,7 +813,7 @@ impl WebSession {
     }
 
     /// A session whose HTTP traffic goes through the bot's configured
-    /// web proxy (ASF's `BotConfig.WebProxy`). An invalid proxy is
+    /// web proxy (the reference's `BotConfig.WebProxy`). An invalid proxy is
     /// an `Err` — the session is NOT built direct (see
     /// [`build_proxy`]).
     pub fn try_new_proxied(
@@ -955,7 +955,7 @@ impl WebSession {
         }
     }
 
-    /// ASF's `ArchiWebHandler.MarkInventory`: loading the own
+    /// The reference's `WebHandler.MarkInventory`: loading the own
     /// inventory page with the session is what clears Steam's "new
     /// items" notification (used for `DismissInventoryNotifications`).
     pub fn mark_inventory(&self) -> bool {
@@ -965,11 +965,11 @@ impl WebSession {
         )
     }
 
-    /// ASF's `Bot.GetPossiblyCompletedBadgeAppIDs`: app IDs whose
+    /// The reference's `Bot.GetPossiblyCompletedBadgeAppIDs`: app IDs whose
     /// badge can be crafted right now (a craft button on the badges
     /// page) or is already at level 5 — the games that may hold
-    /// complete card sets. ASF parses the DOM; this scans the same
-    /// markers in the page text. `None` on fetch failure (ASF aborts).
+    /// complete card sets. The reference parses the DOM; this scans the same
+    /// markers in the page text. `None` on fetch failure (the reference aborts).
     pub fn badge_craftable_app_ids(&self) -> Option<std::collections::BTreeSet<u32>> {
         self.badge_craftable_app_ids_paced(0)
     }
@@ -1043,9 +1043,9 @@ impl WebSession {
         Some(result)
     }
 
-    /// ASF's `ArchiWebHandler.GetCardCountForGame`: how many cards
+    /// The reference's `WebHandler.GetCardCountForGame`: how many cards
     /// the game's badge set has, from its game cards page (0 on
-    /// failure, which makes ASF's caller abort the round).
+    /// failure, which makes the reference's caller abort the round).
     pub fn card_count_for_game(&self, app_id: u32) -> u8 {
         let Ok((status, body)) = self.get(&format!(
             "https://steamcommunity.com/my/gamecards/{app_id}/?l=english"
@@ -1072,9 +1072,9 @@ impl WebSession {
         count.min(255) as u8
     }
 
-    /// ASF's `ArchiWebHandler.GetTradeOffers(active, received, !sent,
+    /// The reference's `WebHandler.GetTradeOffers(active, received, !sent,
     /// descriptions)`: the IEconService list of active received offers,
-    /// with item descriptions resolved into ASF's asset derivations.
+    /// with item descriptions resolved into the reference's asset derivations.
     pub fn get_trade_offers(&self) -> Result<Vec<TradeOfferData>, String> {
         let url = format!(
             "https://api.steampowered.com/IEconService/GetTradeOffers/v1?access_token={}&active_only=true&time_historical_cutoff=4294967295&get_received_offers=true&get_sent_offers=false&get_descriptions=true",
@@ -1087,7 +1087,7 @@ impl WebSession {
         parse_trade_offers(&body)
     }
 
-    /// ASF's `ArchiWebHandler.GetTradeOffer` (single offer, used for
+    /// The reference's `WebHandler.GetTradeOffer` (single offer, used for
     /// its escrow/hold data among other things).
     pub fn get_trade_offer(&self, trade_offer_id: u64) -> Result<Option<TradeOfferData>, String> {
         let url = format!(
@@ -1112,7 +1112,7 @@ impl WebSession {
             .map(|offer| trade_offer_from_json(offer, &descriptions)))
     }
 
-    /// ASF's `ArchiWebHandler.AcceptTradeOffer`: POST to the community
+    /// The reference's `WebHandler.AcceptTradeOffer`: POST to the community
     /// accept endpoint; Ok carries Steam's mobile-confirmation flag.
     pub fn accept_trade_offer(&self, trade_offer_id: u64) -> Result<bool, String> {
         let params = vec![
@@ -1147,13 +1147,13 @@ impl WebSession {
         pick_free_package(&value, app_id)
     }
 
-    /// ASF's `ArchiWebHandler.AddFreeLicense`: claim a free package
+    /// The reference's `WebHandler.AddFreeLicense`: claim a free package
     /// (sub) through the store endpoint, POST
     /// `/freelicense/addfreelicense/{subID}` with `ajax=true`. The CM
     /// RequestFreeLicense only grants apps whose own package is free;
     /// discounted-to-free offers (100%-off games, promo DLC packs)
     /// exist only as store packages and must go through this route.
-    /// The endpoint's replies vary wildly (in ASF's words, it returns
+    /// The endpoint's replies vary wildly (in the reference's words, it returns
     /// sometimes `[ ]`, sometimes a purchaseresultdetail object,
     /// sometimes an error object): success here means HTTP 200 with
     /// no `error` member and, when a purchaseresultdetail is
@@ -1175,14 +1175,14 @@ impl WebSession {
         parse_add_free_license_response(&body)
     }
 
-    /// ASF's `ArchiWebHandler.DeclineTradeOffer` (received offers).
+    /// The reference's `WebHandler.DeclineTradeOffer` (received offers).
     pub fn decline_trade_offer(&self, trade_offer_id: u64) -> bool {
         self.post_session_only(&format!(
             "https://steamcommunity.com/tradeoffer/{trade_offer_id}/decline"
         ))
     }
 
-    /// ASF's `ArchiWebHandler.CancelTradeOffer` (sent offers).
+    /// The reference's `WebHandler.CancelTradeOffer` (sent offers).
     pub fn cancel_trade_offer(&self, trade_offer_id: u64) -> bool {
         self.post_session_only(&format!(
             "https://steamcommunity.com/tradeoffer/{trade_offer_id}/cancel"
@@ -1345,10 +1345,10 @@ impl WebSession {
         Ok(items)
     }
 
-    /// ASF's `ArchiWebHandler.UnlockParentalAccount`: POST the PIN to
+    /// The reference's `WebHandler.UnlockParentalAccount`: POST the PIN to
     /// `/parental/ajaxunlock` on both the community and the store; the
     /// `steamparental` cookie Steam sets in reply is absorbed into this
-    /// session's jar. ASF counts a received, non-expired response as
+    /// session's jar. The reference counts a received, non-expired response as
     /// success (it never inspects a success field), so HTTP 200 on both
     /// services is our success bar too.
     /// Unlock once per pooled session; later calls are free.
@@ -1410,7 +1410,7 @@ impl WebSession {
     }
 
     /// GET like `get_with_retry_after`, additionally reporting the
-    /// final URL after redirects. ASF checks that final URI
+    /// final URL after redirects. The reference checks that final URI
     /// (`IsSessionExpiredUri`: a `/login` path means the session
     /// died); badge discovery logs it (redacted) so a false-empty
     /// scrape is diagnosable from the log alone.
@@ -1421,7 +1421,7 @@ impl WebSession {
     fn get_with_retry_after_final_capped(&self, url: &str, cap: u64) -> Result<WebGet, String> {
         validate_initial_url(url)?;
         // Manual redirect loop, reapplying the session cookies on
-        // every hop (ASF's cookie container does this; ureq strips
+        // every hop (the reference's cookie container does this; ureq strips
         // the Cookie header on redirect — see `build_agent`).
         // Steam canonicalizes `/my/badges/` to `/id/<vanity>/badges`
         // and `/my/gamecards/<id>/` likewise, so without this every
@@ -1494,7 +1494,7 @@ impl WebSession {
     }
 
     /// `post_form` with a `Referer` header. Steam Community's trade
-    /// accept endpoint rejects POSTs without one (HTTP 403); ASF's
+    /// accept endpoint rejects POSTs without one (HTTP 403); the reference's
     /// `AcceptTradeOffer` passes the trade offer page as the referer.
     pub fn post_form_with_referer(
         &self,
@@ -1533,10 +1533,10 @@ impl WebSession {
         // Manual redirect loop like the GET path: session cookies
         // reapplied on every hop (ureq would strip them). 307/308
         // resend the form; 301/302/303 become a GET, as browsers
-        // and ASF's HttpClient do. A chain that lands on Steam's
+        // and the reference's HttpClient do. A chain that lands on Steam's
         // login page means the session is dead — that is an error,
         // never a 200 the caller could mistake for success
-        // (ASF's `IsSessionExpiredUri` check on the final URI).
+        // (the reference's `IsSessionExpiredUri` check on the final URI).
         let initial_authority = split_url(url).map(|(_, authority, _)| authority.to_owned());
         let mut current = url.to_owned();
         let mut send_body = true;
@@ -1770,7 +1770,7 @@ fn craftable_next_page(
     (rows_on_page > 0 && !all_rows_seen, false)
 }
 
-/// The badges-page markers ASF's DOM queries select: craft buttons,
+/// The badges-page markers the reference's DOM queries select: craft buttons,
 /// and the rows of badges already at level 5. Audit-7: every
 /// marker is resolved against ITS OWN row only. The old global
 /// scan took the next href after a craft button (crossing into
@@ -1818,9 +1818,9 @@ pub fn badge_page_count(body: &str) -> u32 {
     max_page
 }
 
-/// One item of a trade offer or the community inventory, with ASF's
+/// One item of a trade offer or the community inventory, with the reference's
 /// `InventoryDescription` derivations applied (type/rarity/real app
-/// from the description tags). `asset_type`/`rarity` carry ASF's
+/// from the description tags). `asset_type`/`rarity` carry the reference's
 /// EAssetType/EAssetRarity discriminants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TradeItem {
@@ -1849,7 +1849,7 @@ pub struct DetailedItem {
     pub type_name: String,
 }
 
-/// A trade offer as reported by IEconService (ASF's `TradeOffer`).
+/// A trade offer as reported by IEconService (the reference's `TradeOffer`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TradeOfferData {
     pub id: u64,
@@ -1950,7 +1950,7 @@ fn take_array(root: &mut serde_json::Value, key: &str) -> Option<Vec<serde_json:
     }
 }
 
-/// ASF's `InventoryDescription.RealAppID`: the `app_<id>` tag of the
+/// The reference's `InventoryDescription.RealAppID`: the `app_<id>` tag of the
 /// `Game` category, 0 when absent.
 fn derive_real_app_id(description: &serde_json::Value) -> u32 {
     if let Some(tags) = description.get("tags").and_then(|v| v.as_array()) {
@@ -1967,9 +1967,9 @@ fn derive_real_app_id(description: &serde_json::Value) -> u32 {
     0
 }
 
-/// ASF's `InventoryDescription.Type`: `cardborder` decides cards and
+/// The reference's `InventoryDescription.Type`: `cardborder` decides cards and
 /// foils first; `item_class` covers the rest (with item_class_2 as the
-/// trading-card fallback). Returns ASF's EAssetType discriminant.
+/// trading-card fallback). Returns the reference's EAssetType discriminant.
 fn derive_asset_type(description: &serde_json::Value) -> u8 {
     const UNKNOWN: u8 = 0;
     const BOOSTER_PACK: u8 = 1;
@@ -2033,7 +2033,7 @@ fn derive_asset_type(description: &serde_json::Value) -> u8 {
     fallback
 }
 
-/// ASF's `InventoryDescription.Rarity` for the `droprate` category
+/// The reference's `InventoryDescription.Rarity` for the `droprate` category
 /// (0/1/2 -> Common/Uncommon/Rare; anything else stays Unknown).
 fn derive_rarity(description: &serde_json::Value) -> u8 {
     if let Some(tags) = description.get("tags").and_then(|v| v.as_array()) {
@@ -2146,7 +2146,7 @@ fn trade_offer_from_json(
     }
 }
 
-/// Parse an IEconService `GetTradeOffers` response body (ASF's
+/// Parse an IEconService `GetTradeOffers` response body (the reference's
 /// `TradeOffersResponse` handling).
 pub fn parse_trade_offers(body: &str) -> Result<Vec<TradeOfferData>, String> {
     let mut value: serde_json::Value =
@@ -2478,7 +2478,7 @@ mod tests {
     /// second hop used to arrive logged-out and serve the public
     /// badge list. The manual loop must reapply the session
     /// cookie (plus cookies absorbed from the redirect response)
-    /// on the hop, exactly like ASF's cookie container.
+    /// on the hop, exactly like the reference's cookie container.
     #[test]
     fn redirect_hop_reapplies_session_cookie() {
         use std::io::{Read, Write};
@@ -2700,7 +2700,7 @@ mod tests {
         assert_eq!(proxy.username(), Some("alice"));
         assert_eq!(proxy.password(), Some("s3cret"));
         // An unparseable proxy is a visible error, never a silent
-        // direct connection (ASF's behaviour, deliberately not kept).
+        // direct connection (the reference's behaviour, deliberately not kept).
         for url in [
             "not a uri",
             "ftp://proxy.example:21",

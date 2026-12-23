@@ -1,17 +1,17 @@
 //! Steam mobile confirmations (mobileconf) — the web protocol behind
-//! ASF's `MobileAuthenticator.GetConfirmations` / `HandleConfirmations`
+//! `MobileAuthenticator.GetConfirmations` / `HandleConfirmations`
 //! (execution-plan item 4).
 //!
 //! Requests are signed with [`crate::ma::generate_confirmation_hash`]
 //! (tag `conf`); the confirmation list comes from
 //! `GET /mobileconf/getlist`, decisions go to
 //! `POST /mobileconf/multiajaxop`. This module owns the pure parts —
-//! URL/parameter construction and response mapping into ASF's
+//! URL/parameter construction and response mapping into the reference's
 //! `Confirmation` shape — the HTTP itself rides the bot's
-//! [`asf_steam::web::WebSession`].
+//! [`xrf_steam::web::WebSession`].
 
-/// ASF's `MobileAuthenticator.Confirmation`, in the exact JSON shape
-/// ASF's IPC returns (snake_case property names, string-encoded u64s
+/// `MobileAuthenticator.Confirmation`, in the exact JSON shape the
+/// IPC returns (snake_case property names, string-encoded u64s
 /// deserialize to numbers in the swagger schema).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confirmation {
@@ -34,7 +34,7 @@ impl Confirmation {
     }
 }
 
-/// Query string for `GET /mobileconf/getlist` (ASF's parameter set:
+/// Query string for `GET /mobileconf/getlist` (the reference's parameter set:
 /// p=device, a=steamID, k=confirmation hash, t=time, m=react, tag=conf).
 pub fn getlist_url(device_id: &str, steam_id: u64, hash: &str, time: u64) -> String {
     format!(
@@ -96,7 +96,7 @@ pub fn missing_creator_ids(requested: &[u64], selected: &[Confirmation]) -> Vec<
     missing
 }
 
-/// Parse a mobileconf getlist response into ASF confirmations.
+/// Parse a mobileconf getlist response into confirmations.
 /// Steam answers `{"success": true, "conf": [...]}`; a failure body
 /// (bad hash, no authenticator, ...) yields `Err` with Steam's message
 /// when present.
