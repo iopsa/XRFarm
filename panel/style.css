@@ -97,13 +97,19 @@ html.theme-switching .app .switch-knob{transition:transform .3s!important}
    header/content spacing it tracks: fixed px heights stayed put
    while the root font scaling shrank the header and summary on
    laptop/tablet sizes, so the strip veiled the summary card.
-   The mask stays solid a little below the header pills (where
-   the footer band is visible in its empty space) and only then
-   fades, ending at the summary's resting spot; a slightly
-   stronger gradient keeps that short visible band readable. */
+   The header mirrors the footer exactly (user order 2026-12-23:
+   footer blur is right, header must match it): same radius and
+   saturate (shared .edge-blur), same gradient opacity and slope
+   (62% fading over the footer's 5.5rem, mirrored), and the same
+   2rem mask fade length (footer: solid 3.5rem of 5.5rem). The
+   one anchored difference is where the band ends: the footer
+   band ends in empty space above the footer pills, while the
+   header band must end at the summary card's resting spot
+   (5rem) or it veils the card, so the solid part is 3rem and
+   the identical 2rem fade runs 3rem to 5rem. */
 .edge-blur{-webkit-backdrop-filter:blur(16px) saturate(1.4);backdrop-filter:blur(16px) saturate(1.4);left:0;pointer-events:none;position:fixed;right:0;z-index:90}
-.edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 72%,transparent),color-mix(in srgb,var(--color-background) 48%,transparent) 62%,transparent);height:calc(5.125rem + var(--safe-top));
-  mask-image:linear-gradient(to bottom,black calc(4.5rem + var(--safe-top)),transparent);-webkit-mask-image:linear-gradient(to bottom,black calc(4.5rem + var(--safe-top)),transparent);top:0}
+.edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 62%,transparent),transparent calc(5.5rem + var(--safe-top)));height:calc(5rem + var(--safe-top));
+  mask-image:linear-gradient(to bottom,black calc(3rem + var(--safe-top)),transparent calc(5rem + var(--safe-top)));-webkit-mask-image:linear-gradient(to bottom,black calc(3rem + var(--safe-top)),transparent calc(5rem + var(--safe-top)));top:0}
 .edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 62%,transparent),transparent);bottom:0;height:calc(5.5rem + var(--safe-bottom));
   mask-image:linear-gradient(to top,black calc(3.5rem + var(--safe-bottom)),transparent);-webkit-mask-image:linear-gradient(to top,black calc(3.5rem + var(--safe-bottom)),transparent)}
 
@@ -352,16 +358,21 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
      note above): above the scrolling content, below the header
      pill, bottom nav pill, footer pills and floating Save. */
   .edge-blur{-webkit-backdrop-filter:blur(12px) saturate(1.25);backdrop-filter:blur(12px) saturate(1.25)}
-  .edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 68%,transparent),color-mix(in srgb,var(--color-background) 44%,transparent) 62%,transparent)}
+  /* Header mirrors the footer (see desktop note): same 58%
+     gradient slope over the footer's 8rem and the same 3.6rem
+     mask fade (footer: solid 4.4rem of 8rem). The footer band
+     is taller because it spans two pill rows (footer + nav);
+     the header band ends at the summary's resting spot
+     (4.8rem content padding + .5em main padding = 5.3rem) so
+     the card stays sharp, making the solid part 1.7rem. */
+  .edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 58%,transparent),transparent calc(8rem + var(--safe-top)));
+    height:calc(5.3rem + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(1.7rem + var(--safe-top)),transparent calc(5.3rem + var(--safe-top)));
+    -webkit-mask-image:linear-gradient(to bottom,black calc(1.7rem + var(--safe-top)),transparent calc(5.3rem + var(--safe-top)))}
   .edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 58%,transparent),transparent);
     /* Taller than desktop: the band spans the footer pills and
        the floating nav pill above them (both render above it). */
     height:calc(8rem + var(--safe-bottom));mask-image:linear-gradient(to top,black calc(4.4rem + var(--safe-bottom)),transparent);
     -webkit-mask-image:linear-gradient(to top,black calc(4.4rem + var(--safe-bottom)),transparent)}
-  /* Solid just below the header pill, then fade out before the
-     summary card, mirroring the visible footer band. */
-  .edge-blur--top{height:calc(5.25rem + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(4.25rem + var(--safe-top)),transparent);
-    -webkit-mask-image:linear-gradient(to bottom,black calc(4.25rem + var(--safe-top)),transparent)}
   .upper-navigation{flex-wrap:nowrap}
   .header-nav{bottom:calc(3.6rem + var(--safe-bottom));box-shadow:0 14px 36px rgba(0,0,0,.18);left:50%;margin:0;order:initial;
     padding:.35rem .6rem;position:fixed;transform:translateX(-50%);z-index:1002}
@@ -694,8 +705,10 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 /* Landscape phones: reclaim vertical space */
 @media screen and (max-height:500px) and (orientation:landscape){
   .content{padding-top:calc(3.6rem + var(--safe-top))}
-  .edge-blur--top{height:calc(4.25rem + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(3.5rem + var(--safe-top)),transparent);
-    -webkit-mask-image:linear-gradient(to bottom,black calc(3.5rem + var(--safe-top)),transparent)}
+  /* Same mirrored footer fade (2rem), ending at the summary's
+     landscape resting spot (3.6rem + .5em). */
+  .edge-blur--top{height:calc(4.1rem + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(2.1rem + var(--safe-top)),transparent calc(4.1rem + var(--safe-top)));
+    -webkit-mask-image:linear-gradient(to bottom,black calc(2.1rem + var(--safe-top)),transparent calc(4.1rem + var(--safe-top)))}
   .upper-navigation{padding-top:calc(.4rem + var(--safe-top));padding-bottom:.4rem}
   .brand,.header-actions{height:38px}
   .header-nav__link{height:38px;width:38px}
