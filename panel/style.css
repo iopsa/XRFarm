@@ -92,10 +92,18 @@ html.theme-switching .app .switch-knob{transition:transform .3s!important}
    mask fades the blur out before the summary card's resting spot
    below the header, and the background gradient stays light so
    the strip reads as blur, not a milky veil. pointer-events:none
-   keeps every click passing through. */
+   keeps every click passing through.
+   Header strip geometry is in rem, like the footer strip and the
+   header/content spacing it tracks: fixed px heights stayed put
+   while the root font scaling shrank the header and summary on
+   laptop/tablet sizes, so the strip veiled the summary card.
+   The mask stays solid a little below the header pills (where
+   the footer band is visible in its empty space) and only then
+   fades, ending at the summary's resting spot; a slightly
+   stronger gradient keeps that short visible band readable. */
 .edge-blur{-webkit-backdrop-filter:blur(16px) saturate(1.4);backdrop-filter:blur(16px) saturate(1.4);left:0;pointer-events:none;position:fixed;right:0;z-index:90}
-.edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 62%,transparent),transparent);height:calc(82px + var(--safe-top));
-  mask-image:linear-gradient(to bottom,black calc(62px + var(--safe-top)),transparent);-webkit-mask-image:linear-gradient(to bottom,black calc(62px + var(--safe-top)),transparent);top:0}
+.edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 72%,transparent),color-mix(in srgb,var(--color-background) 48%,transparent) 62%,transparent);height:calc(5.125rem + var(--safe-top));
+  mask-image:linear-gradient(to bottom,black calc(4.5rem + var(--safe-top)),transparent);-webkit-mask-image:linear-gradient(to bottom,black calc(4.5rem + var(--safe-top)),transparent);top:0}
 .edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 62%,transparent),transparent);bottom:0;height:calc(5.5rem + var(--safe-bottom));
   mask-image:linear-gradient(to top,black calc(3.5rem + var(--safe-bottom)),transparent);-webkit-mask-image:linear-gradient(to top,black calc(3.5rem + var(--safe-bottom)),transparent)}
 
@@ -330,9 +338,11 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 @media screen and (max-width:1100px){
   .upper-navigation{display:flex;flex-wrap:wrap;justify-content:space-between;padding:calc(.7rem + var(--safe-top)) calc(1rem + var(--safe-right)) .7rem calc(1rem + var(--safe-left));row-gap:.6rem}
   .header-nav{justify-content:center;margin:0 auto;order:3}
-  .content{padding-top:calc(8rem + var(--safe-top))}
-  .edge-blur--top{height:calc(136px + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(112px + var(--safe-top)),transparent);
-    -webkit-mask-image:linear-gradient(to bottom,black calc(112px + var(--safe-top)),transparent)}
+  /* The header pills fit one row at every width in this range
+     (brand + nav + actions < 701px), so content spacing and the
+     header blur band match desktop instead of reserving a
+     second row that never happens. */
+  .content{padding-top:calc(4.5rem + var(--safe-top))}
 }
 /* Mobile: bottom floating nav pill, Bots center */
 @media screen and (max-width:700px){
@@ -342,14 +352,16 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
      note above): above the scrolling content, below the header
      pill, bottom nav pill, footer pills and floating Save. */
   .edge-blur{-webkit-backdrop-filter:blur(12px) saturate(1.25);backdrop-filter:blur(12px) saturate(1.25)}
-  .edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 58%,transparent),transparent)}
+  .edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 68%,transparent),color-mix(in srgb,var(--color-background) 44%,transparent) 62%,transparent)}
   .edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 58%,transparent),transparent);
     /* Taller than desktop: the band spans the footer pills and
        the floating nav pill above them (both render above it). */
     height:calc(8rem + var(--safe-bottom));mask-image:linear-gradient(to top,black calc(4.4rem + var(--safe-bottom)),transparent);
     -webkit-mask-image:linear-gradient(to top,black calc(4.4rem + var(--safe-bottom)),transparent)}
-  .edge-blur--top{height:calc(5.25rem + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(3.5rem + var(--safe-top)),transparent);
-    -webkit-mask-image:linear-gradient(to bottom,black calc(3.5rem + var(--safe-top)),transparent)}
+  /* Solid just below the header pill, then fade out before the
+     summary card, mirroring the visible footer band. */
+  .edge-blur--top{height:calc(5.25rem + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(4.25rem + var(--safe-top)),transparent);
+    -webkit-mask-image:linear-gradient(to bottom,black calc(4.25rem + var(--safe-top)),transparent)}
   .upper-navigation{flex-wrap:nowrap}
   .header-nav{bottom:calc(3.6rem + var(--safe-bottom));box-shadow:0 14px 36px rgba(0,0,0,.18);left:50%;margin:0;order:initial;
     padding:.35rem .6rem;position:fixed;transform:translateX(-50%);z-index:1002}
@@ -682,6 +694,8 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 /* Landscape phones: reclaim vertical space */
 @media screen and (max-height:500px) and (orientation:landscape){
   .content{padding-top:calc(3.6rem + var(--safe-top))}
+  .edge-blur--top{height:calc(4.25rem + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(3.5rem + var(--safe-top)),transparent);
+    -webkit-mask-image:linear-gradient(to bottom,black calc(3.5rem + var(--safe-top)),transparent)}
   .upper-navigation{padding-top:calc(.4rem + var(--safe-top));padding-bottom:.4rem}
   .brand,.header-actions{height:38px}
   .header-nav__link{height:38px;width:38px}
