@@ -1,5 +1,5 @@
 //! Bot config modal: schema-driven editor over the Bots page with a
-//! floating Save + Copy pair, a static raw-config download at the
+//! sticky in-card Save + Copy pair, a static raw-config download at the
 //! form bottom, rename-on-save and an unsaved-changes guard.
 
 use crate::api;
@@ -441,9 +441,10 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                             }
                         }}
                         </div>
-                        // Static at the form bottom: only Save and
-                        // Copy bot float (user request 2026-12-12).
-                        <div style="text-align:center;margin:1em 0 5em">
+                        // Static at the form bottom (user
+                        // request 2026-12-12); Save + Copy bot
+                        // stick inside the card below.
+                        <div style="text-align:center;margin:1em 0 1.2em">
                             <button
                                 type="button"
                                 class="button button--ghost"
@@ -460,7 +461,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                 {move || pending_reload.get().then(|| view! {
                     <div
                         class="card"
-                        style="position:sticky;bottom:5.5rem;z-index:210;margin-bottom:5em"
+                        style="position:sticky;bottom:5.2rem;z-index:210;margin-bottom:1em"
                         role="alertdialog"
                         aria-label="Reload config"
                     >
@@ -486,7 +487,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                     </div>
                 })}
 
-                <div class="floating-pair">
+                <div class="config-actions">
                     <button
                         type="button"
                         class="button"
