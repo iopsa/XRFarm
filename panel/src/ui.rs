@@ -1026,7 +1026,7 @@ pub fn Header() -> impl IntoView {
                     </span>
                     <h3>{if action == "restart" { "Restart XRFarm?" } else { "Shutdown XRFarm?" }}</h3>
                     <p>{if action == "restart" {
-                        "Bots will reconnect automatically. Main stays stopped."
+                        "Bots will reconnect automatically."
                     } else {
                         "All bots will go offline until XRFarm is started again on the server."
                     }}</p>
