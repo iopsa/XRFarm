@@ -591,6 +591,8 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 .log-line--warn{color:#fbbf24}.log-line--error{color:#f87171}.log-line--debug{color:#8a8a8a}
 .log-toolbar{align-items:center;display:flex;flex-wrap:wrap;gap:.6rem;margin-bottom:.8rem}
 .log-toolbar__actions{display:inline-flex;flex-wrap:wrap;gap:.6rem;margin-left:auto}
+.log-status{align-items:center;display:inline-flex;font-size:.9em;gap:.45em}
+.log-btn__short{display:none}
 .setup{align-items:center;display:flex;justify-content:center;min-height:100vh;min-height:100svh;min-height:100dvh;position:relative;z-index:1;padding:calc(1.2rem + var(--safe-top)) calc(1.2rem + var(--safe-right)) calc(1.2rem + var(--safe-bottom)) calc(1.2rem + var(--safe-left))}
 .setup__card{background:var(--color-background-light);border-radius:24px;box-shadow:0 24px 60px rgba(0,0,0,.16);
   max-width:440px;padding:2.4em 2.2em;text-align:center;width:100%}
@@ -754,12 +756,26 @@ html{scrollbar-gutter:stable}
   .main-container:has(>.page--fit){overflow:hidden;
     padding-top:.2em;padding-bottom:.5em;scroll-padding-bottom:0}
   .page--fit{display:flex;flex-direction:column;height:100%;
-    min-height:0;padding-bottom:0}
+    min-height:0;padding-bottom:0;position:relative}
   .page--fit .page__title{flex:none;font-size:1.35rem;margin:.1rem 0 .15rem}
   .page--fit .page__subtitle{flex:none;font-size:.92em;margin-bottom:.7rem}
-  .page--fit .log-toolbar{flex:none;gap:.45rem;margin-bottom:.6rem}
-  .page--fit .log-toolbar__actions{gap:.45rem}
-  .page--fit .button--small{padding:.5em .85em}
+  /* Log toolbar: one compact row on phones (user request
+     2026-12-23) — icon + short label per button, never
+     stacking. The Live status moves up beside the title so
+     the row only carries buttons. */
+  .page--fit .log-status{font-size:.85em;max-width:62%;position:absolute;
+    right:0;top:.45rem}
+  .page--fit .log-status__text{overflow:hidden;text-overflow:ellipsis;
+    white-space:nowrap}
+  .page--fit .log-toolbar{flex:none;flex-wrap:nowrap;gap:.35rem;
+    margin-bottom:.6rem}
+  .page--fit .log-toolbar__actions{display:contents}
+  .page--fit .log-toolbar .button{flex:1 1 auto;font-size:.8em;gap:.3em;
+    min-width:0;padding:.5em .3em;white-space:nowrap}
+  .page--fit .log-toolbar .button::after{display:none}
+  .page--fit .log-btn__full{display:none}
+  .page--fit .log-btn__short{display:inline;overflow:hidden;
+    text-overflow:ellipsis}
   .page--fit .log-view,.page--fit .terminal{flex:1 1 auto;
     height:auto;min-height:0}
   .page--fit .log-view{overscroll-behavior:contain;padding:1em .9em}

@@ -24,6 +24,19 @@ const MAX_LINES: usize = 2000;
 /// DEBUG lines never reach the view (the backend journal and
 /// the retained-log download still carry them).
 const PAGE_LINES: usize = 50;
+
+/// Rendered window after `added` live lines arrive. While
+/// following, and while merely paused at the live tail, the
+/// window stays at PAGE_LINES; it widens only once Load
+/// previous has opened older history (visible > PAGE_LINES),
+/// so the rows being read do not slide away.
+fn widen_visible(visible: usize, added: usize, follow: bool) -> usize {
+    if follow || visible <= PAGE_LINES {
+        PAGE_LINES
+    } else {
+        visible + added
+    }
+}
 /// Automatic reconnects are bounded; after this many failed
 /// attempts the page stays disconnected with a Retry button.
 const MAX_RECONNECT_ATTEMPTS: u32 = 8;
@@ -432,11 +445,16 @@ impl Ctx {
         });
         if self.follow.try_get_untracked() == Some(false) {
             let _ = self.new_count.try_update(|total| *total += count);
-            // Widen the window by the new rows so the rows being
-            // read stay put instead of sliding out of the tail.
-            let _ = self
-                .visible_count
-                .try_update(|visible| *visible += count as usize);
+            // Widen the window by the new rows only when older
+            // history was loaded (visible > PAGE_LINES), so the
+            // rows being read stay put. Plain pause/scroll-up at
+            // the live tail must keep the 50-line cap: widening
+            // there let the view grow past 50 without Load
+            // previous ever being pressed (user report
+            // 2026-12-23).
+            let _ = self.visible_count.try_update(|visible| {
+                *visible = widen_visible(*visible, count as usize, false);
+            });
         }
     }
 
@@ -1249,26 +1267,37 @@ pub fn LogPage() -> impl IntoView {
                     </p>
                     <div class="log-toolbar">
                         <button type="button" class="button button--small button--ghost"
+                            aria-label="Load 50 previous lines"
                             disabled=move || loading.get() || last_at.get() == Some(0)
                             on:click=move |_| load_button(false)>
                             {move || if api::mock_mode() {
-                                view! { "Mock log" }.into_any()
+                                view! { {ui::icon("clock")}
+                                    <span class="log-btn__full">"Mock log"</span>
+                                    <span class="log-btn__short">"Mock"</span> }.into_any()
                             } else if loading.get() {
-                                view! { {ui::icon("spinner")} " Loading…" }.into_any()
+                                view! { {ui::icon("spinner")}
+                                    <span class="log-btn__full">"Loading…"</span>
+                                    <span class="log-btn__short">"…"</span> }.into_any()
                             } else if last_at.get() == Some(0) {
-                                view! { "Full log loaded" }.into_any()
+                                view! { {ui::icon("check")}
+                                    <span class="log-btn__full">"Full log loaded"</span>
+                                    <span class="log-btn__short">"Full"</span> }.into_any()
                             } else {
-                                view! {
-                                    {format!("Load {PAGE_LINES} previous lines")}
-                                }.into_any()
+                                view! { {ui::icon("clock")}
+                                    <span class="log-btn__full">
+                                        {format!("Load {PAGE_LINES} previous lines")}
+                                    </span>
+                                    <span class="log-btn__short">
+                                        {format!("+{PAGE_LINES} older")}
+                                    </span> }.into_any()
                             }}
                         </button>
-                        <span role="status" style="display:inline-flex;align-items:center;gap:.45em;font-size:.9em">
+                        <span class="log-status" role="status" title=move || ctx.conn.get().text()>
                             <span style=move || format!(
                                 "width:.6em;height:.6em;border-radius:50%;background:{};display:inline-block",
                                 ctx.conn.get().color()
                             )></span>
-                            {move || ctx.conn.get().text()}
+                            <span class="log-status__text">{move || ctx.conn.get().text()}</span>
                         </span>
                         {move || matches!(
                                 ctx.conn.get(),
@@ -1277,8 +1306,11 @@ pub fn LogPage() -> impl IntoView {
                             .then(|| {
                                 view! {
                                     <button type="button" class="button button--small"
+                                        aria-label="Reconnect now"
                                         on:click=move |_| retry.with_value(|retry| retry())>
-                                        "Reconnect now"
+                                        {ui::icon("restart")}
+                                        <span class="log-btn__full">"Reconnect now"</span>
+                                        <span class="log-btn__short">"Retry"</span>
                                     </button>
                                 }
                             })}
@@ -1298,15 +1330,26 @@ pub fn LogPage() -> impl IntoView {
                                     }
                                 }>
                                 {move || if ctx.follow.get() {
-                                    "Pause autoscroll".to_string()
+                                    view! { {ui::icon("pause")}
+                                        <span class="log-btn__full">"Pause autoscroll"</span>
+                                        <span class="log-btn__short">"Pause"</span> }.into_any()
                                 } else if ctx.new_count.get() > 0 {
-                                    format!("Resume ({} new)", ctx.new_count.get())
+                                    view! { {ui::icon("play")}
+                                        <span class="log-btn__full">
+                                            {format!("Resume ({} new)", ctx.new_count.get())}
+                                        </span>
+                                        <span class="log-btn__short">
+                                            {format!("Resume ({})", ctx.new_count.get())}
+                                        </span> }.into_any()
                                 } else {
-                                    "Resume autoscroll".to_string()
+                                    view! { {ui::icon("play")}
+                                        <span class="log-btn__full">"Resume autoscroll"</span>
+                                        <span class="log-btn__short">"Resume"</span> }.into_any()
                                 }}
                             </button>
                             {move || (visible_count.get() > PAGE_LINES).then(|| view! {
                                 <button type="button" class="button button--small"
+                                    aria-label="Back to live"
                                     on:click=move |_| {
                                         visible_count.set(PAGE_LINES);
                                         ctx.follow.set(true);
@@ -1315,10 +1358,13 @@ pub fn LogPage() -> impl IntoView {
                                             element.set_scroll_top(element.scroll_height());
                                         }
                                     }>
-                                    "Back to live"
+                                    {ui::icon("angle-down")}
+                                    <span class="log-btn__full">"Back to live"</span>
+                                    <span class="log-btn__short">"Latest"</span>
                                 </button>
                             })}
                             <button type="button" class="button button--small button--ghost"
+                                aria-label="Clear view"
                                 on:click=move |_| {
                                     // Cancel in-flight history/download
                                     // completions: they must not refill
@@ -1337,7 +1383,9 @@ pub fn LogPage() -> impl IntoView {
                                         last_at.set(None);
                                     }
                                 }>
-                                "Clear view"
+                                {ui::icon("trash")}
+                                <span class="log-btn__full">"Clear view"</span>
+                                <span class="log-btn__short">"Clear"</span>
                             </button>
                             <button type="button" class="button button--small button--ghost"
                                 title="Downloads the log XRFarm retains in memory \
@@ -1345,13 +1393,17 @@ pub fn LogPage() -> impl IntoView {
                                 disabled=move || downloading.get()
                                 on:click=move |_| download()>
                                 {move || if downloading.get() {
-                                    view! { {ui::icon("spinner")} " Downloading…" }.into_any()
+                                    view! { {ui::icon("spinner")}
+                                        <span class="log-btn__full">"Downloading…"</span>
+                                        <span class="log-btn__short">"…"</span> }.into_any()
                                 } else if api::mock_mode() {
-                                    view! { {ui::icon("download")} " Download mock log" }.into_any()
+                                    view! { {ui::icon("download")}
+                                        <span class="log-btn__full">"Download mock log"</span>
+                                        <span class="log-btn__short">"Download"</span> }.into_any()
                                 } else {
-                                    view! {
-                                        {ui::icon("download")} " Download retained log"
-                                    }.into_any()
+                                    view! { {ui::icon("download")}
+                                        <span class="log-btn__full">"Download retained log"</span>
+                                        <span class="log-btn__short">"Download"</span> }.into_any()
                                 }}
                             </button>
                         </span>
@@ -1639,6 +1691,23 @@ mod tests {
 
     fn lines(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn live_window_caps_at_page_without_load_previous() {
+        // Following the tail: always one page.
+        assert_eq!(widen_visible(PAGE_LINES, 120, true), PAGE_LINES);
+        // Paused/scrolled up at the live tail without Load
+        // previous: still one page, however many lines arrive.
+        let mut visible = PAGE_LINES;
+        for _ in 0..12 {
+            visible = widen_visible(visible, 10, false);
+        }
+        assert_eq!(visible, PAGE_LINES);
+        // After Load previous opened history (100 shown), live
+        // lines widen the window so read rows stay put.
+        assert_eq!(widen_visible(100, 10, false), 110);
+        assert_eq!(widen_visible(150, 1, false), 151);
     }
 
     #[test]
