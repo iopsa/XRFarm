@@ -22,8 +22,8 @@ The pipeline answers that at three levels:
    `rustc_version`/`trunk_version` that built it, builder OS/arch,
    and sha256 of both `Cargo.lock` files) and `SHA256SUMS` covering
    every staged file. Operator scripts (`scripts/backup-config.sh`,
-   `verify-release.sh`, `install-release.sh`), `LICENSE`, `README.md`
-   and `NOTICE.md` ship inside the artifact too, so an install dir is
+   `verify-release.sh`, `install-release.sh`), `LICENSE` and `README.md`
+   ship inside the artifact too, so an install dir is
    self-describing without a repo checkout.
 3. **Outside the artifact** — a `.sha256` sidecar per artifact
    (published on the release alongside it), a combined `SHA256SUMS`
@@ -33,7 +33,7 @@ The pipeline answers that at three levels:
 Provenance proves *origin*, not safety or license status: an
 attestation says this artifact was built by that workflow from that
 commit; it does not audit the code, and it does not settle the
-protocol-crate license question in `docs/NOTICE.md`. Artifacts are
+license status of any dependency. Artifacts are
 also **not bit-reproducible** (archive timestamps/order, compiler
 build paths): verify by checksum + attestation + `MANIFEST`
 agreement, not by rebuilding and comparing bytes.
@@ -135,8 +135,8 @@ same rules.
 ### Verifying before you deploy
 
 ```sh
-scripts/verify-release.sh XRFarm-0.3.1-linux-x64.tar.gz
-# VERIFY_OK mode=RELEASE version=0.3.1 git_head=<sha> binary=xrfarm
+scripts/verify-release.sh XRFarm-0.3.2-linux-x64.tar.gz
+# VERIFY_OK mode=RELEASE version=0.3.2 git_head=<sha> binary=xrfarm
 ```
 
 This checks the sidecar checksum, `SHA256SUMS`, MANIFEST ↔ www-manifest
@@ -165,9 +165,9 @@ or issue that touches it; do not silence the workflow.
 ```sh
 # 1. Back up config first (see Backups). Then stop the daemon if the
 #    binary changes; a panel-only swap may be done live.
-scripts/install-release.sh --artifact XRFarm-0.3.1-linux-x64.tar.gz \
+scripts/install-release.sh --artifact XRFarm-0.3.2-linux-x64.tar.gz \
     --dest /opt/xrfarm --dry-run
-scripts/install-release.sh --artifact XRFarm-0.3.1-linux-x64.tar.gz \
+scripts/install-release.sh --artifact XRFarm-0.3.2-linux-x64.tar.gz \
     --dest /opt/xrfarm
 # 2. Start the daemon again; check the panel and bot states.
 ```

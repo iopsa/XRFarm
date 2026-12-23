@@ -6080,7 +6080,7 @@ mod tests {
         let document = swagger_document();
         assert_eq!(document["info"]["contact"]["name"], "iopsa/XRFarm");
         assert_eq!(document["info"]["license"]["name"], "MIT");
-        assert_eq!(document["info"]["version"], "0.3.1");
+        assert_eq!(document["info"]["version"], "0.3.2");
         let (status, json) = call(router(test_state()), get("/swagger/XRF/swagger.json")).await;
         assert_eq!(status, StatusCode::OK);
         let text = json.to_string();

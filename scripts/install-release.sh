@@ -114,7 +114,7 @@ cp "$WORK/SHA256SUMS" "$DEST/SHA256SUMS"
 # Docs + operator scripts from the artifact, so the install dir is
 # self-describing and scripts/backup-config.sh exists where the
 # systemd templates expect it. config/ remains untouched.
-for extra in LICENSE README.md NOTICE.md; do
+for extra in LICENSE README.md; do
   [ -f "$WORK/$extra" ] && cp "$WORK/$extra" "$DEST/$extra"
 done
 if [ -d "$WORK/scripts" ]; then

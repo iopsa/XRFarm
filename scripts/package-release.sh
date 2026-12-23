@@ -11,7 +11,7 @@
 #   <stage>/MANIFEST            version, git head, binary sha256/size,
 #                               www file count + index hash
 #   <stage>/SHA256SUMS          sha256 of every staged file
-#   <stage>/LICENSE, README.md, NOTICE.md, scripts/{backup,verify,
+#   <stage>/LICENSE, README.md, scripts/{backup,verify,
 #           install}-*.sh (operator scripts; the systemd templates
 #           in docs/systemd/ expect scripts/backup-config.sh here)
 #
@@ -141,7 +141,7 @@ if [ "$PANEL_ONLY" = 0 ]; then
   chmod +x "$STAGE/$BIN_NAME" 2>/dev/null || true
   BIN_SHA="$(sha256sum "$STAGE/$BIN_NAME" | awk '{print $1}')"
 fi
-for extra in LICENSE README.md docs/NOTICE.md; do
+for extra in LICENSE README.md; do
   [ -f "$ROOT/$extra" ] && cp "$ROOT/$extra" "$STAGE/$(basename "$extra")"
 done
 # Operator scripts ship in the artifact so a release install can back
