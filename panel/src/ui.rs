@@ -32,6 +32,9 @@ pub fn icon(name: &str) -> impl IntoView {
         "key" => {
             r#"<circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16 7l3 3M13.5 9.5l2.5 2.5"/>"#
         }
+        "gift" => {
+            r#"<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M5 12v9h14v-9M12 8v13M12 8H7.5a2.5 2.5 0 1 1 2.5-2.5c1.2 0 2 1.3 2 2.5Zm0 0h4.5a2.5 2.5 0 1 0-2.5-2.5C12.8 5.5 12 6.8 12 8Z"/>"#
+        }
         "pause" => r#"<path d="M9 5v14M15 5v14"/>"#,
         "play" => r#"<path d="M7 4.5v15l13-7.5Z"/>"#,
         "rocket" => {

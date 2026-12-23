@@ -1,8 +1,6 @@
-//! Bot detail modal: profile, action circles (config / 2FA token /
-//! pause-resume / start-stop / delete), copy + background redeemer
-//! entry points, farming pills and game tiles. Behaviour mirrors
-//! the previous panel's modals/Bot.vue + Bot/Games.vue, with the 2FA
-//! token and copy/BGR rows the panel adds here.
+//! Bot detail modal: profile, action circles (config / background
+//! redeemer / pause-resume / start-stop / delete), copy entry
+//! point, farming pills and game tiles.
 
 use crate::api;
 use crate::model::{humanize_remaining, timespan_seconds, wallet_is_positive, BotStatus, Game};
@@ -17,13 +15,10 @@ struct ModalState {
     app: AppState,
     name: StoredValue<String>,
     busy: RwSignal<bool>,
-    token_busy: RwSignal<bool>,
     /// Lifecycle state a start/stop click is waiting to reach; the
     /// spinner stays up until the server reports it (or a fallback
     /// timeout), so a stale poll cannot flash the old icon.
     pending_target: RwSignal<Option<&'static str>>,
-    token: RwSignal<Option<String>>,
-    token_expires_ms: RwSignal<f64>,
 }
 
 impl ModalState {
@@ -103,76 +98,6 @@ impl ModalState {
         });
     }
 
-    fn fetch_token(self) {
-        if self.token_busy.get_untracked() {
-            return;
-        }
-        self.token_busy.set(true);
-        // A fresh fetch replaces (and re-arms expiry for) any
-        // code already on screen.
-        self.token.set(None);
-        let name = self.name.get_value();
-        leptos::task::spawn_local(async move {
-            let path = format!("bot/{}/twoFactorAuthentication/token", api::encode(&name));
-            let result = api::get_with_timeout(&path, 15_000).await;
-            if self.token_busy.try_get_untracked().is_none() {
-                return; // modal closed meanwhile: no stale toast/code
-            }
-            let _ = self.token_busy.try_set(false);
-            match result {
-                Ok(value) => {
-                    // Nested per-bot envelope:
-                    // { <name>: { Success, Message, Result: "ABC12" } }
-                    // (fall back to a bare string / Result string).
-                    let entry = value.get(&name).cloned();
-                    if let Some(entry) = &entry {
-                        if entry.get("Success").and_then(|v| v.as_bool()) == Some(false) {
-                            let message = entry
-                                .get("Message")
-                                .and_then(|v| v.as_str())
-                                .filter(|m| !m.is_empty())
-                                .unwrap_or("No 2FA token available for this bot")
-                                .to_string();
-                            self.app.err(message);
-                            return;
-                        }
-                    }
-                    let code = entry
-                        .as_ref()
-                        .and_then(|e| e.get("Result"))
-                        .and_then(|v| v.as_str())
-                        .or_else(|| value.as_str())
-                        .or_else(|| value.get("Result").and_then(|v| v.as_str()))
-                        .map(str::to_string);
-                    match code {
-                        Some(code) if !code.is_empty() => {
-                            // Steam codes roll every 30s; the exact
-                            // phase is unknown here, so show the code
-                            // for at most 25s and then clear it
-                            // instead of leaving a stale code up.
-                            let expires = js_sys::Date::now() + 25_000.0;
-                            self.token_expires_ms.set(expires);
-                            self.token.set(Some(code));
-                            let token = self.token;
-                            let expires_signal = self.token_expires_ms;
-                            set_timeout(
-                                move || {
-                                    if expires_signal.try_get_untracked() == Some(expires) {
-                                        let _ = token.try_set(None);
-                                    }
-                                },
-                                std::time::Duration::from_millis(25_000),
-                            );
-                        }
-                        _ => self
-                            .app
-                            .err("No 2FA token available for this bot".to_string()),
-                    }
-                }
-                Err(err) => self.app.err(err.message),
-            }
-        });
-    }
 }
 
 fn wallet_text(balance: &str, currency: i64) -> Option<String> {
@@ -279,10 +204,7 @@ pub fn BotModal(name: String) -> impl IntoView {
         app,
         name: StoredValue::new(name.clone()),
         busy: RwSignal::new(false),
-        token_busy: RwSignal::new(false),
         pending_target: RwSignal::new(None),
-        token: RwSignal::new(None),
-        token_expires_ms: RwSignal::new(0.0),
     };
     let name_store = state.name;
 
@@ -456,16 +378,27 @@ pub fn BotModal(name: String) -> impl IntoView {
                         }>
                         {ui::icon("wrench")}
                     </button>
-                    <button type="button" class="bot-action" title="2FA token"
-                        aria-label="2FA token"
-                        aria-disabled=move || state.token_busy.get().to_string()
-                        aria-busy=move || state.token_busy.get().to_string()
-                        on:click=move |_| state.fetch_token()>
-                        {move || ui::icon(if state.token_busy.get() {
-                            "spinner"
-                        } else {
-                            "key"
-                        })}
+                    <button type="button" class="bot-action"
+                        title=move || {
+                            let bgr = bgr_count.get();
+                            if bgr > 0 {
+                                format!("Background redeemer ({bgr})")
+                            } else {
+                                "Background redeemer".to_string()
+                            }
+                        }
+                        aria-label=move || {
+                            let bgr = bgr_count.get();
+                            if bgr > 0 {
+                                format!("Background redeemer ({bgr})")
+                            } else {
+                                "Background redeemer".to_string()
+                            }
+                        }
+                        on:click=move |_| {
+                            app.navigate(Route::BotBgr(name_store.get_value()))
+                        }>
+                        {ui::icon("gift")}
                     </button>
                     <button type="button" class="bot-action"
                         style=move || if pause_visible.get() {
@@ -547,20 +480,6 @@ pub fn BotModal(name: String) -> impl IntoView {
                         }>
                         {ui::icon("copy")} "Copy bot"
                     </button>
-                    <button type="button" class="button button--ghost button--small"
-                        on:click=move |_| {
-                            app.navigate(Route::BotBgr(name_store.get_value()))
-                        }>
-                        {ui::icon("key")}
-                        {move || {
-                            let bgr = bgr_count.get();
-                            if bgr > 0 {
-                                format!(" Background redeemer ({bgr})")
-                            } else {
-                                " Background redeemer".to_string()
-                            }
-                        }}
-                    </button>
                     <button type="button" class="button button--small"
                         style=move || if required_input.get() != 0 {
                             ""
@@ -580,63 +499,6 @@ pub fn BotModal(name: String) -> impl IntoView {
                     </button>
                 </div>
 
-                {move || state.token.get().map(|code| { let code_copy = code.clone(); view! {
-                    <div class="bot-farming-info">
-                        <span class="chip" role="status" aria-label="Steam Guard code">
-                            "2FA code: "
-                            <b style="font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:.12em">
-                                {code}
-                            </b>
-                        </span>
-                        <span class="field__help">
-                            {move || {
-                                let left = ((state.token_expires_ms.get()
-                                    - app.now_ms.get())
-                                    / 1000.0)
-                                    .ceil()
-                                    .max(0.0) as i64;
-                                format!(
-                                    "Hidden again in {left}s so a stale code is not left on screen — Steam codes roll every 30s, fetch a fresh one if you need it."
-                                )
-                            }}
-                        </span>
-                        <button type="button" class="button button--ghost button--small"
-                            on:click={
-                                let code = code_copy.clone();
-                                move |_| {
-                                    let Some(window) = web_sys::window() else {
-                                        return;
-                                    };
-                                    let clipboard = window.navigator().clipboard();
-                                    if wasm_bindgen::JsValue::from(clipboard.clone())
-                                        .is_undefined()
-                                    {
-                                        app.err("Copy was blocked — type the code manually.");
-                                        return;
-                                    }
-                                    let code = code.clone();
-                                    leptos::task::spawn_local(async move {
-                                        match wasm_bindgen_futures::JsFuture::from(
-                                            clipboard.write_text(&code),
-                                        )
-                                        .await
-                                        {
-                                            Ok(_) => app.ok("2FA code copied."),
-                                            Err(_) => app.err(
-                                                "Copy was blocked — type the code manually.",
-                                            ),
-                                        }
-                                    });
-                                }
-                            }>
-                            "Copy"
-                        </button>
-                        <button type="button" class="button button--ghost button--small"
-                            on:click=move |_| state.token.set(None)>
-                            "Hide"
-                        </button>
-                    </div>
-                } })}
 
                 {move || farming.get().map(|(is_farming, games_count, seconds, cards)| {
                     let (games_text, time_text, time_compact, cards_text) = if is_farming {
