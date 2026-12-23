@@ -77,8 +77,10 @@ html.theme-switching .app .switch-knob{transition:transform .3s!important}
   .dot-halo{background:radial-gradient(circle 190px at var(--dot-x,50%) var(--dot-y,40%),rgba(var(--accent-rgb),.05),transparent 70%)}
   .app--dark-mode .dot-halo{background:radial-gradient(circle 190px at var(--dot-x,50%) var(--dot-y,40%),rgba(var(--accent-rgb),.07),transparent 70%)}
 
-/* Edge blur strips */
-.edge-blur{backdrop-filter:blur(12px) saturate(1.4);-webkit-backdrop-filter:blur(12px) saturate(1.4);left:0;pointer-events:none;position:fixed;right:0;z-index:90}
+/* Edge blur strips. Order matters: -webkit- first, standard last,
+   or the minifier keeps only the prefixed property and Chrome
+   applies no blur at all (found 2026-12-23). */
+.edge-blur{-webkit-backdrop-filter:blur(12px) saturate(1.4);backdrop-filter:blur(12px) saturate(1.4);left:0;pointer-events:none;position:fixed;right:0;z-index:90}
 .edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 80%,transparent),transparent);height:120px;
   mask-image:linear-gradient(to bottom,black 58%,transparent);-webkit-mask-image:linear-gradient(to bottom,black 58%,transparent);top:0}
 .edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 80%,transparent),transparent);bottom:0;height:calc(5.5rem + var(--safe-bottom));
@@ -320,7 +322,7 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
      12px keeps the GPU cost sane over a scrolling list, and the
      gradient is translucent enough that content scrolling under
      the pills reads as blurred, not hidden. */
-  .edge-blur{backdrop-filter:blur(8px) saturate(1.25);-webkit-backdrop-filter:blur(8px) saturate(1.25)}
+  .edge-blur{-webkit-backdrop-filter:blur(8px) saturate(1.25);backdrop-filter:blur(8px) saturate(1.25)}
   .edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 72%,transparent),transparent)}
   .edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 72%,transparent),transparent);
     /* Taller than desktop: the strip must cover the footer pills
@@ -486,7 +488,7 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 /* Bot config Save + Copy: sticky inside the modal card (user
    request 2026-12-23), not floating over the page. */
 .config-actions{align-items:center;background:color-mix(in srgb,var(--color-background-modal) 86%,transparent);
-  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid var(--color-border);
+  -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);border:1px solid var(--color-border);
   border-radius:999px;bottom:.8rem;display:flex;gap:.6rem;justify-content:center;margin:0 auto;
   padding:.5rem;position:sticky;width:fit-content;max-width:100%;z-index:200}
 .config-actions .button{box-shadow:0 10px 28px rgba(0,0,0,.22);padding:.95em 2.2em}
@@ -580,7 +582,7 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 .kv dt{color:var(--color-text-secondary);font-weight:600}
 .kv dd{margin:0;word-break:break-all}
 @media(prefers-reduced-transparency:reduce){
-  .edge-blur{backdrop-filter:none;-webkit-backdrop-filter:none}
+  .edge-blur{-webkit-backdrop-filter:none;backdrop-filter:none}
 }
 /* iOS Safari zooms the page when a focused field is under 16px, and the
    root font-size scaling above puts .9375em fields at ~11px on phones.
