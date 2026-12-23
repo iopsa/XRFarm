@@ -80,19 +80,24 @@ html.theme-switching .app .switch-knob{transition:transform .3s!important}
 /* Edge blur strips. Order matters: -webkit- first, standard last,
    or the minifier keeps only the prefixed property and Chrome
    applies no blur at all (found 2026-12-23).
-   Layering (user report 2026-12-23): the strips sit at z-index 0,
-   BEHIND .content (z-index 1), header, nav, footer pills, Save and
-   modals. At z-index 90 they veiled everything inside .content's
-   stacking context -- the floating Save and the farming summary
-   card rendered blurred under the strip. Behind the content the
-   blur only softens the page background/dots in the header and
-   footer bands and in the gaps around cards; no card, button or
-   other interactive element is ever covered or blurred. */
-.edge-blur{-webkit-backdrop-filter:blur(12px) saturate(1.4);backdrop-filter:blur(12px) saturate(1.4);left:0;pointer-events:none;position:fixed;right:0;z-index:0}
-.edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 55%,transparent),transparent);height:96px;
-  mask-image:linear-gradient(to bottom,black 55%,transparent);-webkit-mask-image:linear-gradient(to bottom,black 55%,transparent);top:0}
-.edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 55%,transparent),transparent);bottom:0;height:calc(4.5rem + var(--safe-bottom));
-  mask-image:linear-gradient(to top,black 45%,transparent);-webkit-mask-image:linear-gradient(to top,black 45%,transparent)}
+   Layering (user reports 2026-12-23): the strips sit at z-index 90,
+   ABOVE the scrolling .main-container (z-index 1) so content
+   visibly blurs as it scrolls under the header/footer bands, but
+   BELOW every fixed control: footer pills (95), floating Save
+   (200), header/nav (1002), modals (1020) and toasts (1100) all
+   stay sharp. That only works because .content carries no
+   z-index of its own: with one, it formed a stacking context that
+   trapped the floating Save under the strip no matter its own
+   z-index, and the Save and summary card rendered veiled. The
+   mask fades the blur out before the summary card's resting spot
+   below the header, and the background gradient stays light so
+   the strip reads as blur, not a milky veil. pointer-events:none
+   keeps every click passing through. */
+.edge-blur{-webkit-backdrop-filter:blur(16px) saturate(1.4);backdrop-filter:blur(16px) saturate(1.4);left:0;pointer-events:none;position:fixed;right:0;z-index:90}
+.edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 62%,transparent),transparent);height:calc(82px + var(--safe-top));
+  mask-image:linear-gradient(to bottom,black calc(62px + var(--safe-top)),transparent);-webkit-mask-image:linear-gradient(to bottom,black calc(62px + var(--safe-top)),transparent);top:0}
+.edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 62%,transparent),transparent);bottom:0;height:calc(5.5rem + var(--safe-bottom));
+  mask-image:linear-gradient(to top,black calc(3.5rem + var(--safe-bottom)),transparent);-webkit-mask-image:linear-gradient(to top,black calc(3.5rem + var(--safe-bottom)),transparent)}
 
 /* Header: three floating pills */
 .upper-navigation{align-items:center;background:transparent;box-sizing:border-box;display:grid;gap:1rem;
@@ -147,7 +152,13 @@ html.theme-switching .app .switch-knob{transition:transform .3s!important}
 
 /* Content */
 .content{box-sizing:border-box;display:grid;grid-template-rows:minmax(0,1fr) auto;grid-template-areas:'main' 'footer';
-  height:100vh;height:100svh;height:100dvh;padding-top:calc(4.5rem + var(--safe-top));position:relative;z-index:1;
+  /* No z-index here on purpose: .content must not form a stacking
+     context, or the fixed floating Save inside it is trapped under
+     the edge-blur strips (z-index 90) and renders veiled. The
+     scrolling .main-container carries z-index 1 instead, above the
+     dot-glow (0) and below the blur; Save (200) competes globally
+     and stays sharp. */
+  height:100vh;height:100svh;height:100dvh;padding-top:calc(4.5rem + var(--safe-top));position:relative;
   /* Page transition: fade + rise on menu switch. Each page mounts
      its own .content, while bot modals overlay without remounting
      Bots, so opening a modal never replays this. .content is
@@ -156,7 +167,7 @@ html.theme-switching .app .switch-knob{transition:transform .3s!important}
   animation:page-in .38s cubic-bezier(.22,1,.36,1) backwards}
 @keyframes page-in{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 .main-container{grid-area:main;min-width:0;height:100%;overscroll-behavior:contain;overflow:auto;
-  padding:.5em calc(1.5em + var(--safe-right)) 1.5em calc(1.5em + var(--safe-left));scroll-padding-bottom:5rem}
+  padding:.5em calc(1.5em + var(--safe-right)) 1.5em calc(1.5em + var(--safe-left));position:relative;scroll-padding-bottom:5rem;z-index:1}
 .bots-overview{display:grid;grid-gap:.85rem;grid-template-columns:1fr;grid-template-rows:min-content min-content min-content;align-content:start}
 
 /* Summary card */
@@ -320,25 +331,25 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
   .upper-navigation{display:flex;flex-wrap:wrap;justify-content:space-between;padding:calc(.7rem + var(--safe-top)) calc(1rem + var(--safe-right)) .7rem calc(1rem + var(--safe-left));row-gap:.6rem}
   .header-nav{justify-content:center;margin:0 auto;order:3}
   .content{padding-top:calc(8rem + var(--safe-top))}
-  .edge-blur--top{height:140px;mask-image:linear-gradient(to bottom,black 62%,transparent);
-    -webkit-mask-image:linear-gradient(to bottom,black 62%,transparent)}
+  .edge-blur--top{height:calc(136px + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(112px + var(--safe-top)),transparent);
+    -webkit-mask-image:linear-gradient(to bottom,black calc(112px + var(--safe-top)),transparent)}
 }
 /* Mobile: bottom floating nav pill, Bots center */
 @media screen and (max-width:700px){
   /* Edge blur stays on mobile too (user report 2026-12-23: header
-     and footer had no blur): a lighter 8px radius than desktop's
-     12px keeps the GPU cost sane; the strip stays behind the
-     content (see layering note above), so it only softens the
-     background around the pills. */
-  .edge-blur{-webkit-backdrop-filter:blur(8px) saturate(1.25);backdrop-filter:blur(8px) saturate(1.25)}
-  .edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 50%,transparent),transparent)}
-  .edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 50%,transparent),transparent);
+     and footer had no blur): a lighter 12px radius than desktop's
+     16px keeps the GPU cost sane. Same layering as desktop (see
+     note above): above the scrolling content, below the header
+     pill, bottom nav pill, footer pills and floating Save. */
+  .edge-blur{-webkit-backdrop-filter:blur(12px) saturate(1.25);backdrop-filter:blur(12px) saturate(1.25)}
+  .edge-blur--top{background:linear-gradient(to bottom,color-mix(in srgb,var(--color-background) 58%,transparent),transparent)}
+  .edge-blur--bottom{background:linear-gradient(to top,color-mix(in srgb,var(--color-background) 58%,transparent),transparent);
     /* Taller than desktop: the band spans the footer pills and
        the floating nav pill above them (both render above it). */
-    height:calc(8rem + var(--safe-bottom));mask-image:linear-gradient(to top,black 55%,transparent);
-    -webkit-mask-image:linear-gradient(to top,black 55%,transparent)}
-  .edge-blur--top{height:calc(4.5rem + var(--safe-top));mask-image:linear-gradient(to bottom,black 50%,transparent);
-    -webkit-mask-image:linear-gradient(to bottom,black 50%,transparent)}
+    height:calc(8rem + var(--safe-bottom));mask-image:linear-gradient(to top,black calc(4.4rem + var(--safe-bottom)),transparent);
+    -webkit-mask-image:linear-gradient(to top,black calc(4.4rem + var(--safe-bottom)),transparent)}
+  .edge-blur--top{height:calc(5.25rem + var(--safe-top));mask-image:linear-gradient(to bottom,black calc(3.5rem + var(--safe-top)),transparent);
+    -webkit-mask-image:linear-gradient(to bottom,black calc(3.5rem + var(--safe-top)),transparent)}
   .upper-navigation{flex-wrap:nowrap}
   .header-nav{bottom:calc(3.6rem + var(--safe-bottom));box-shadow:0 14px 36px rgba(0,0,0,.18);left:50%;margin:0;order:initial;
     padding:.35rem .6rem;position:fixed;transform:translateX(-50%);z-index:1002}
