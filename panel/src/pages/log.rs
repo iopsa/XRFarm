@@ -1242,12 +1242,12 @@ pub fn LogPage() -> impl IntoView {
     view! {
         <div class="content">
             <main class="main-container">
-                <div class="page">
+                <div class="page page--fit">
                     <h1 class="page__title">"Log"</h1>
                     <p class="page__subtitle">
                         "Live XRFarm log — latest 50 lines. Load previous to see older lines."
                     </p>
-                    <div style="display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin-bottom:.8rem">
+                    <div class="log-toolbar">
                         <button type="button" class="button button--small button--ghost"
                             disabled=move || loading.get() || last_at.get() == Some(0)
                             on:click=move |_| load_button(false)>
@@ -1282,7 +1282,7 @@ pub fn LogPage() -> impl IntoView {
                                     </button>
                                 }
                             })}
-                        <span style="margin-left:auto;display:inline-flex;gap:.6rem;flex-wrap:wrap">
+                        <span class="log-toolbar__actions">
                             <button type="button" class="button button--small button--ghost"
                                 on:click=move |_| {
                                     let next = !ctx.follow.get_untracked();

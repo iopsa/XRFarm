@@ -589,6 +589,8 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 .log-view{background:#141414;border-radius:20px;color:#d8d8d8;font-family:var(--font-mono);
   font-size:.82em;height:min(66vh,680px);height:min(66svh,680px);height:min(66dvh,680px);line-height:1.55;overflow:auto;padding:1.2em 1.4em;white-space:pre-wrap;word-break:break-word}
 .log-line--warn{color:#fbbf24}.log-line--error{color:#f87171}.log-line--debug{color:#8a8a8a}
+.log-toolbar{align-items:center;display:flex;flex-wrap:wrap;gap:.6rem;margin-bottom:.8rem}
+.log-toolbar__actions{display:inline-flex;flex-wrap:wrap;gap:.6rem;margin-left:auto}
 .setup{align-items:center;display:flex;justify-content:center;min-height:100vh;min-height:100svh;min-height:100dvh;position:relative;z-index:1;padding:calc(1.2rem + var(--safe-top)) calc(1.2rem + var(--safe-right)) calc(1.2rem + var(--safe-bottom)) calc(1.2rem + var(--safe-left))}
 .setup__card{background:var(--color-background-light);border-radius:24px;box-shadow:0 24px 60px rgba(0,0,0,.16);
   max-width:440px;padding:2.4em 2.2em;text-align:center;width:100%}
@@ -735,3 +737,44 @@ input:-webkit-autofill,textarea:-webkit-autofill{animation:xrf-autofill-start .0
 html{scrollbar-gutter:stable}
 .log-view,.terminal__output,.modal__body{scrollbar-gutter:stable}
 .toast{max-height:40vh;overflow-wrap:anywhere;overflow-y:auto}
+
+/* Mobile Log + Console fit the phone screen exactly (user
+   request 2026-12-23): no page scroll, only the log/terminal
+   output scrolls internally. The flex column takes the space
+   between the header pill and the bottom nav/footer pills;
+   title, toolbar, input and Help stay visible. Desktop keeps
+   the fixed-height terminal/log. */
+@media screen and (max-width:700px){
+  .content:has(>.main-container>.page--fit){
+    padding-top:calc(4.1rem + var(--safe-top));
+    /* Reserve nav + footer pills, plus the keyboard inset
+       where the platform exposes it (0 elsewhere; the visual
+       viewport scrolls the focused input into view). */
+    padding-bottom:calc(7.7rem + var(--safe-bottom) + env(keyboard-inset-height,0px))}
+  .main-container:has(>.page--fit){overflow:hidden;
+    padding-top:.2em;padding-bottom:.5em;scroll-padding-bottom:0}
+  .page--fit{display:flex;flex-direction:column;height:100%;
+    min-height:0;padding-bottom:0}
+  .page--fit .page__title{flex:none;font-size:1.35rem;margin:.1rem 0 .15rem}
+  .page--fit .page__subtitle{flex:none;font-size:.92em;margin-bottom:.7rem}
+  .page--fit .log-toolbar{flex:none;gap:.45rem;margin-bottom:.6rem}
+  .page--fit .log-toolbar__actions{gap:.45rem}
+  .page--fit .button--small{padding:.5em .85em}
+  .page--fit .log-view,.page--fit .terminal{flex:1 1 auto;
+    height:auto;min-height:0}
+  .page--fit .log-view{overscroll-behavior:contain;padding:1em .9em}
+  .page--fit .terminal__output{min-height:0;overscroll-behavior:contain;
+    padding:1em .9em}
+  .page--fit .terminal__input{flex:none;gap:.5em;padding:.65em .9em;
+    scroll-margin-bottom:calc(7.7rem + var(--safe-bottom))}
+  .page--fit .terminal__input input{min-width:0}
+  .page--fit .terminal__help{min-height:44px}
+}
+/* Landscape phones: footer pills hide and the nav sits lower,
+   so the fit pages reclaim that band too. */
+@media screen and (max-width:700px) and (max-height:500px) and (orientation:landscape){
+  .content:has(>.main-container>.page--fit){
+    padding-top:calc(3.4rem + var(--safe-top));
+    padding-bottom:calc(4rem + var(--safe-bottom) + env(keyboard-inset-height,0px))}
+  .page--fit .page__subtitle{display:none}
+}

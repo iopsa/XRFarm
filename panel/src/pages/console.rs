@@ -969,7 +969,7 @@ pub fn ConsolePage() -> impl IntoView {
     view! {
         <div class="content">
             <main class="main-container">
-                <div class="page">
+                <div class="page page--fit">
                     <h1 class="page__title">"Console"</h1>
                     <p class="page__subtitle">
                         "Run XRFarm commands. Tab completes; Help lists every command."
