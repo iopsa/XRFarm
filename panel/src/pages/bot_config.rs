@@ -5,9 +5,9 @@
 use crate::api;
 use crate::pages::bots::BotAvatar;
 use crate::pages::config_editor::{
-    bot_categories, category_slug, download_config, load_schema, merge_config_changes,
-    models_semantically_equal, name_field, normalize_model, scroll_to_id, strip_for_post,
-    validate_changed, Category, ConfigEditor, FieldSchema, PendingEntries, SchemaKind,
+    bot_categories, download_config, load_schema, merge_config_changes,
+    models_semantically_equal, name_field, normalize_model, strip_for_post, validate_changed,
+    Category, ConfigEditor, FieldSchema, PendingEntries, SchemaKind,
 };
 use crate::state::{use_app, Route};
 use crate::ui::{icon, magnetic, magnetic_reset, Modal};
@@ -82,7 +82,6 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
     let saving = RwSignal::new(false);
     let editor_key = RwSignal::new(0u64);
     let load_key = RwSignal::new(0u64);
-    let active_tab = RwSignal::new(String::new());
     // Reload-after-conflict awaiting confirmation. Leaving the
     // page (close/copy) is guarded once by the global unsaved
     // dialog on navigate; no inline leave prompt here.
@@ -368,32 +367,6 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
         download_config(&config, &bot_name.get_value());
     };
 
-    let tabs = move || {
-        // Untracked: tabs() runs while building the Ready branch,
-        // and tracked reads here would subscribe that whole
-        // branch (editor included) to schema/categories.
-        let present: Vec<String> = schema
-            .get_untracked()
-            .iter()
-            .map(|field| field.param.clone())
-            .collect();
-        let mut tabs: Vec<(String, String)> = categories
-            .get_untracked()
-            .into_iter()
-            .filter(|cat| cat.fields.iter().any(|field| present.contains(field)))
-            .map(|cat| (format!("bot-{}", category_slug(&cat.name)), cat.name))
-            .collect();
-        let categorized: Vec<String> = categories
-            .get_untracked()
-            .into_iter()
-            .flat_map(|cat| cat.fields)
-            .collect();
-        if present.iter().any(|param| !categorized.contains(param)) {
-            tabs.push(("bot-other".to_string(), "Other".to_string()));
-        }
-        tabs
-    };
-
     view! {
         <Modal
             wide=true
@@ -446,30 +419,10 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                             aria-busy=move || rename_lock.get().to_string()
                             style="border:0;margin:0;padding:0;min-width:0"
                         >
-                        {(!categories.get_untracked().is_empty()).then(|| view! {
-                            <nav class="tabs" aria-label="Sections" style="margin-top:1.2em">
-                                {tabs().into_iter().map(|(id, label)| {
-                                    let id_click = id.clone();
-                                    let id_class = id.clone();
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class=move || if active_tab.get() == id_class {
-                                                "active"
-                                            } else {
-                                                ""
-                                            }
-                                            on:click=move |_| {
-                                                active_tab.set(id_click.clone());
-                                                scroll_to_id(&id_click);
-                                            }
-                                        >
-                                            {label}
-                                        </button>
-                                    }
-                                }).collect_view()}
-                            </nav>
-                        })}
+                        // No category tabs (user request
+                        // 2026-12-23): every category card
+                        // stacks in one scrolling page.
+                        <div style="margin-top:1.2em">
                         {move || {
                             // Remount on load/merge so field buffers
                             // never show a previous model's values.
@@ -487,6 +440,7 @@ pub fn BotConfigPage(name: String) -> impl IntoView {
                                 />
                             }
                         }}
+                        </div>
                         // Static at the form bottom: only Save and
                         // Copy bot float (user request 2026-12-12).
                         <div style="text-align:center;margin:1em 0 5em">
