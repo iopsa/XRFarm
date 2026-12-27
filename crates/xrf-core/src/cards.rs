@@ -248,16 +248,22 @@ fn strip_tags(html: &str) -> String {
 /// the drops text inside the row's stats content: "N card drops
 /// remaining" (the progress_info_bold number renders directly
 /// before that phrase) or the dialog body's "N more trading
-/// cards". A bare progress_info_bold number is NOT drops — on
-/// non-game badges it is a task count, and on game rows without
-/// the phrase Steam prints "No card drops remaining".
+/// cards". Steam uses the singular for exactly one drop ("1 card
+/// drop remaining", "get 1 more trading card") — matching only
+/// the plural made a game vanish from discovery the moment its
+/// remaining drops reached 1 (live: Banishers, 2026-12-27). A
+/// bare progress_info_bold number is NOT drops — on non-game
+/// badges it is a task count, and on game rows without the
+/// phrase Steam prints "No card drops remaining".
 fn cards_remaining(row: &str) -> u16 {
     let Some(stats) = stats_content(row) else {
         return 0;
     };
     let text = strip_tags(stats);
     number_before(&text, "card drops remaining")
+        .or_else(|| number_before(&text, "card drop remaining"))
         .or_else(|| number_before(&text, "more trading cards"))
+        .or_else(|| number_before(&text, "more trading card"))
         .unwrap_or(0)
 }
 
@@ -539,6 +545,26 @@ mod tests {
         assert_eq!(games[0].app_id, 1493640);
         assert_eq!(games[0].cards_remaining, 3);
         assert_eq!(games[0].name, "Banishers: Ghosts of New Eden");
+
+        // Singular variant (live 2026-12-27): exactly one drop
+        // left renders as "1 card drop remaining" / "get 1 more
+        // trading card". Plural-only matching dropped the game
+        // from discovery at 1 remaining, so it never farmed its
+        // last card.
+        let singular = BANISHERS
+            .replace(
+                "<span class=\"progress_info_bold\">3</span>",
+                "<span class=\"progress_info_bold\">1</span>",
+            )
+            .replace("card drops remaining", "card drop remaining")
+            .replace(
+                "You can get 3 more trading cards by playing Banishers: Ghosts of New Eden.",
+                "You can get 1 more trading card by playing Banishers: Ghosts of New Eden.",
+            );
+        let games = parse_badge_page(&singular);
+        assert_eq!(games.len(), 1, "singular 1-drop row must be discovered");
+        assert_eq!(games[0].app_id, 1493640);
+        assert_eq!(games[0].cards_remaining, 1);
     }
 
     #[test]

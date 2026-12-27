@@ -1312,7 +1312,11 @@ impl<C: SteamClient> Bot<C> {
             }
             let rows_on_page = body.matches("badge_row_inner").count();
             rows_scanned += rows_on_page;
-            drops_phrase += body.matches("card drops remaining").count();
+            // Plural + singular ("1 card drop remaining"): the
+            // singular is not a substring of the plural, so the
+            // counts add without double-counting.
+            drops_phrase += body.matches("card drops remaining").count()
+                + body.matches("card drop remaining").count();
             no_drops_phrase += body.matches("No card drops remaining").count();
             progress_bold += body.matches("progress_info_bold").count();
             for game in crate::cards::parse_badge_page(&body) {
